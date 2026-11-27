@@ -276,6 +276,10 @@ impl Branch {
             }
         }
         if !tags.is_empty() {
+            #[expect(
+                clippy::expect_used,
+                reason = "branches without a tag payload are filtered out when tags are present"
+            )]
             let payload = self
                 .payload
                 .expect("branches without a tag payload are skipped for tag filters");
@@ -296,6 +300,10 @@ impl Branch {
         }
         if let Some(name) = cron_name {
             let p = statement.param(Bind::Text(name.clone()));
+            #[expect(
+                clippy::expect_used,
+                reason = "branches without metadata are filtered out when a cron name is present"
+            )]
             let column = self
                 .cron_name
                 .as_ref()
@@ -303,6 +311,10 @@ impl Branch {
             conditions.push(format!("{column} = {p}"));
         }
         if let Some(reason) = dlq_reason {
+            #[expect(
+                clippy::expect_used,
+                reason = "a DLQ reason filter selects only the DLQ branch, which has the column"
+            )]
             let column = self
                 .dlq_reason
                 .expect("a DLQ reason filter reads only the DLQ branch");
