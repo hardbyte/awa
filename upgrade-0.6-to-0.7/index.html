@@ -3582,8 +3582,8 @@ within one ring cycle. <code>--now</code> builds populated partitions immediatel
 <code>CREATE INDEX CONCURRENTLY</code>, at the cost of holding back vacuum and blocking
 pruning of each partition while it builds. Tag lookups work throughout and
 scan any partition that has no index yet. See <a href="../finding-jobs/">Finding jobs</a>.</p>
-<p>A batch operation whose filter uses several tags, several states or
-<code>dead_lettered</code> is refused until every live runtime is 0.7.0-alpha.2 or
+<p>A batch operation whose filter uses several tags, several states,
+<code>dead_lettered</code>, <code>cron_name</code> or <code>dlq_reason</code> is refused until every live runtime is 0.7.0-alpha.2 or
 later. Several tags or states travel as a list under <code>tag</code> or <code>state</code>,
 which a 0.6 server or runner refuses rather than ignoring, and DLQ retry and
 purge by the full filter go to new endpoints (<code>/api/dlq/retry-matching</code>,
