@@ -262,7 +262,7 @@ export function JobDetailPage() {
               Schedule <ScheduleLink name={cronOrigin.name} />
               {cronOrigin.manual && <span className="text-muted-fg"> (manual trigger)</span>}
               {" · "}
-              <FilterLink filter={{ kind: job.kind, cron: cronOrigin.name }} className="text-sm">
+              <FilterLink filter={{ cron: cronOrigin.name }} className="text-sm">
                 Jobs from this schedule
               </FilterLink>
             </DescriptionDetails>

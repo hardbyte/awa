@@ -162,7 +162,7 @@ export function CronDetailPage() {
             <DescriptionDetails><Time value={cron.updated_at} /></DescriptionDetails>
           </DescriptionList>
           <div className="flex flex-col gap-1 text-sm">
-            <FilterLink filter={{ kind: cron.kind, cron: cron.name }} data-testid="cron-jobs-link">
+            <FilterLink filter={{ cron: cron.name }} data-testid="cron-jobs-link">
               Jobs from this schedule
             </FilterLink>
             <FilterLink filter={{ kind: cron.kind, queue: cron.queue }}>

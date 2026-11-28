@@ -76,7 +76,7 @@ test.describe("Schedule page", () => {
     await page.goto(`/cron/${encodeURIComponent("nightly/report run")}`);
     await page.getByTestId("cron-jobs-link").click();
     await page.waitForURL(/\/jobs\?/);
-    expect(new URL(page.url()).searchParams.get("q")).toBe('kind:e2e_job cron:"nightly/report run"');
+    expect(new URL(page.url()).searchParams.get("q")).toBe('cron:"nightly/report run"');
     await expect(page.getByText('cron:"nightly/report run"', { exact: true })).toBeVisible();
   });
 
@@ -86,7 +86,7 @@ test.describe("Schedule page", () => {
       page.waitForResponse((r) => r.url().includes("/api/jobs?") && r.url().includes("cron=e2e_cron_owner") && r.ok()),
       page.getByRole("link", { name: "Jobs from this schedule" }).click(),
     ]);
-    expect(new URL(page.url()).searchParams.get("q")).toBe("kind:e2e_job cron:e2e_cron_owner");
+    expect(new URL(page.url()).searchParams.get("q")).toBe("cron:e2e_cron_owner");
     await expect(page.getByText("#800005").filter({ visible: true }).first()).toBeVisible();
     await expect(page.getByText("#800006")).toHaveCount(0);
   });

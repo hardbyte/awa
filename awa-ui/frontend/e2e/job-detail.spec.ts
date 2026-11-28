@@ -383,7 +383,7 @@ test.describe("Job detail page", () => {
     await page.goBack();
     await origin.getByRole("link", { name: "Jobs from this schedule" }).click();
     await page.waitForURL(/\/jobs\?/);
-    expect(new URL(page.url()).searchParams.get("q")).toBe("kind:e2e_job cron:e2e_cron_owner");
+    expect(new URL(page.url()).searchParams.get("q")).toBe("cron:e2e_cron_owner");
   });
 });
 
