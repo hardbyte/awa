@@ -2799,7 +2799,7 @@ checks it:</p>
   <code>test_dlq_bulk_bodies_never_mean_more_on_an_older_server</code>). No rehearsal
   runs a released 0.6 runner against list-valued filters.</li>
 <li><strong>Extended batch filters wait for the fleet.</strong> A batch operation with
-  several tags or states, or <code>dead_lettered</code>, is refused while any live
+  several tags or states, <code>dead_lettered</code>, <code>cron_name</code> or <code>dlq_reason</code>, is refused while any live
   runtime reports a version older than 0.7.0-alpha.2
   (<code>extended_filters_wait_for_the_fleet</code> in <code>awa/tests/job_filter_test.rs</code>,
   using a recorded runtime row rather than a running 0.6 binary).</li>

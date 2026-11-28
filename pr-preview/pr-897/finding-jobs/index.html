@@ -2592,18 +2592,23 @@ nothing, and batch operations are still refused.</p>
 <td><code>created_at_gte</code>, <code>created_at_lt</code></td>
 <td>The original insert time, unchanged by retries and moves.</td>
 </tr>
+<tr>
+<td><code>cron_name</code></td>
+<td>The cron schedule that enqueued the job: the <code>cron_name</code> it writes into each job's metadata.</td>
+</tr>
+<tr>
+<td><code>dlq_reason</code></td>
+<td>The reason the job was dead-lettered, matched exactly. It selects only dead-lettered jobs, as <code>dead_lettered: true</code> does.</td>
+</tr>
 </tbody>
 </table>
-<p>A field that is not set does not narrow the population. Unknown fields are an
-error, so a typo cannot widen what a purge or batch operation acts on. The
-same holds for the query parameters of <code>GET /api/jobs</code>, <code>/api/jobs/count</code> and
-<code>/api/dlq</code>, where an empty value is an error too. In Rust the lists are the
-<code>states</code> and <code>tags</code> fields.</p>
+<p>A field that is not set does not narrow the population. Unknown fields are an error, so a typo cannot widen what a purge or batch operation acts on. The same holds for the query parameters of <code>GET /api/jobs</code>, <code>/api/jobs/count</code> and <code>/api/dlq</code>, where an empty value is an error too. In Rust the lists are the <code>states</code> and <code>tags</code> fields. The query parameters for <code>cron_name</code> and <code>dlq_reason</code> are <code>cron</code> and <code>reason</code>, and the CLI flags <code>--cron</code> and <code>--reason</code>.</p>
+<p><code>cron_name</code> and <code>dlq_reason</code> have no index of their own. <code>dlq_reason</code> reads only the DLQ, and <code>cron_name</code> reads job metadata, which suits a filter that also names a kind or queue, as the admin UI's links do. Without one, a <code>cron_name</code> filter walks recent jobs until the page fills, within the request budget below. A filter with <code>dlq_reason</code> and <code>dead_lettered: false</code>, or with states that leave out <code>failed</code>, matches nothing, as <code>dead_lettered: true</code> with those states does.</p>
 <p>Listing and counting share one 30-second budget per request, across every
 pass over candidates and every load of their rows. A filter that needs longer
 fails with an error asking to narrow it. Batch operations scan without that
 budget, since a failed scan fails the operation.</p>
-<p>A DLQ purge or bulk retry, and a batch operation, needs a field that picks out particular jobs (kind, queue, tag, ids or a created bound), or <code>allow_all</code>. A state alone isn't enough: it still names every job in it. Over HTTP the full filter goes to <code>POST /api/dlq/retry-matching</code> or <code>/api/dlq/purge-matching</code>: <code>{"filter": {"queue": "billing", "tag": ["tenant:acme"]}}</code>, or <code>{"filter": {}, "all": true}</code> for the whole DLQ. Each submits a <code>retry_from_dlq</code> or <code>purge_dlq</code> batch operation with that filter and answers <code>202 Accepted</code> with it, as <code>GET /api/batch-ops/{id}</code> returns it.</p>
+<p>A DLQ purge or bulk retry, and a batch operation, needs a field that picks out particular jobs (kind, queue, tag, cron schedule, DLQ reason, ids or a created bound), or <code>allow_all</code>. A state alone isn't enough: it still names every job in it. Over HTTP the full filter goes to <code>POST /api/dlq/retry-matching</code> or <code>/api/dlq/purge-matching</code>: <code>{"filter": {"queue": "billing", "tag": ["tenant:acme"]}}</code>, or <code>{"filter": {}, "all": true}</code> for the whole DLQ. Each submits a <code>retry_from_dlq</code> or <code>purge_dlq</code> batch operation with that filter and answers <code>202 Accepted</code> with it, as <code>GET /api/batch-ops/{id}</code> returns it.</p>
 <p>Each job appears once, in its current state. Listing is newest first; page by
 passing the last id you saw as <code>before_id</code>. A job whose claim is in flight
 can be missed or shown in its previous state, and a job can change state
@@ -2665,10 +2670,7 @@ reports more as "10,000+". It reads the whole matching population, so the
 admin UI fetches it when the filter changes rather than on every poll.</p>
 <h2 id="from-a-search-to-a-batch-operation">From a search to a batch operation<a class="headerlink" href="#from-a-search-to-a-batch-operation" title="Permanent link">&para;</a></h2>
 <p>On the jobs page, a filter that can match available or scheduled jobs offers <strong>Change priority or queue of matching jobs</strong>, which opens the batch operations form with the same filter. <code>set_priority</code> and <code>move_queue</code> act only on available and scheduled jobs, so the preview counts those; running, waiting and finished jobs in the same filter are left alone. The other operation kinds (<code>retry</code>, <code>cancel</code>, <code>discard</code>, <code>move_to_dlq</code>, <code>retry_from_dlq</code>, <code>purge_dlq</code>) each act on their own set of states, listed in <a href="../adr/030-batch-operations/#bulk-action-operations">ADR-030</a>, and the preview counts only those.</p>
-<p>A batch operation whose filter uses several tags, several states or
-<code>dead_lettered</code> is refused while a runtime older than 0.7.0-alpha.2 is live:
-an older runner can't read them. A 0.6 server or runner refuses a list under
-<code>tag</code> or <code>state</code> rather than acting on more jobs.</p>
+<p>A batch operation whose filter uses several tags, several states, <code>dead_lettered</code>, <code>cron_name</code> or <code>dlq_reason</code> is refused while a runtime older than 0.7.0-alpha.2 is live: an older runner can't read them, or ignores them and acts on more jobs. A 0.6 server or runner refuses a list under <code>tag</code> or <code>state</code> rather than acting on more jobs. Only <code>retry_from_dlq</code> and <code>purge_dlq</code> take a <code>dlq_reason</code>; every other kind refuses it, since it acts on no dead-lettered job.</p>
 <h2 id="building-the-tag-indexes">Building the tag indexes<a class="headerlink" href="#building-the-tag-indexes" title="Permanent link">&para;</a></h2>
 <p>New queue-storage schemas, and the empty partitions of existing ones, get
 their tag indexes when they are prepared or migrated. For populated
