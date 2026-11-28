@@ -242,6 +242,7 @@ pub async fn run_watchers(shared: Arc<Shared>) -> Result<(), String> {
                         "/api/stats/outcomes",
                         "/api/stats/outcomes?minutes=120&bucket=60s"
                     ),
+                    http.get("/api/stats/attention", "/api/stats/attention"),
                     http.get("/api/queues", "/api/queues"),
                     http.get("/api/jobs", "/api/jobs?state=failed&limit=10"),
                     http.get("/api/runtime", "/api/runtime"),

@@ -47,6 +47,23 @@ pub async fn get_outcomes(
     Ok(outcomes.into_response())
 }
 
+/// `GET /api/stats/attention`: running jobs past their deadline or with a
+/// stale heartbeat, and callbacks about to time out; see
+/// [`admin::attention_counts`].
+pub async fn get_attention(
+    State(state): State<AppState>,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    let query = super::filter_params::parse_attention(raw.as_deref())?;
+    let pool = state.pool.clone();
+    let counts = state
+        .cache
+        .attention
+        .get_keyed(query.clone(), || admin::attention_counts(&pool, &query))
+        .await?;
+    Ok(counts.into_response())
+}
+
 pub async fn get_distinct_kinds(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<String>>, ApiError> {

@@ -1,10 +1,10 @@
 //! Query-string form of a [`JobFilter`] (ADR-049), shared by the jobs and
 //! DLQ endpoints. `tag` and `state` may repeat (all of the tags, any of the
 //! states); `ids` is comma-separated. `cron` and `reason` are the filter's
-//! `cron_name` and `dlq_reason`. The outcomes endpoint's parameters are
-//! parsed here too, by the same rules.
+//! `cron_name` and `dlq_reason`. The outcomes and attention endpoints'
+//! parameters are parsed here too, by the same rules.
 
-use awa_model::admin::OutcomeQuery;
+use awa_model::admin::{AttentionQuery, OutcomeQuery};
 use awa_model::filter::{MAX_FILTER_IDS, MAX_FILTER_TAGS};
 use awa_model::{AwaError, JobFilter, JobState};
 use chrono::{DateTime, Utc};
@@ -150,9 +150,62 @@ pub fn parse_outcomes(raw: Option<&str>) -> Result<OutcomeQuery, ApiError> {
     Ok(query)
 }
 
+/// Parse the query string of `GET /api/stats/attention`: `callback_minutes`,
+/// with the same refusals as [`parse`] for unknown parameters and empty
+/// values.
+pub fn parse_attention(raw: Option<&str>) -> Result<AttentionQuery, ApiError> {
+    let mut query = AttentionQuery::default();
+    let Some(raw) = raw else {
+        return Ok(query);
+    };
+    for (name, value) in url::form_urlencoded::parse(raw.as_bytes()) {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(ApiError::Awa(AwaError::Validation(format!(
+                "`{name}` needs a value"
+            ))));
+        }
+        match name.as_ref() {
+            "callback_minutes" => {
+                query.callback_minutes = value
+                    .parse()
+                    .map_err(|_| invalid("callback_minutes", value))?
+            }
+            other => {
+                return Err(ApiError::Awa(AwaError::Validation(format!(
+                    "unknown parameter `{other}`; attention takes callback_minutes"
+                ))))
+            }
+        }
+    }
+    query.validate()?;
+    Ok(query)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attention_parameters_are_bounded_and_unknown_ones_refused() {
+        assert_eq!(parse_attention(None).unwrap(), AttentionQuery::default());
+        assert_eq!(
+            parse_attention(Some("callback_minutes=30")).unwrap(),
+            AttentionQuery {
+                callback_minutes: 30
+            }
+        );
+        for refused in [
+            "callback_minutes=0",
+            "callback_minutes=1441",
+            "callback_minutes=-1",
+            "callback_minutes=5m",
+            "callback_minutes=",
+            "minutes=60",
+        ] {
+            assert!(parse_attention(Some(refused)).is_err(), "{refused}");
+        }
+    }
 
     #[test]
     fn outcome_parameters_are_bounded_and_unknown_ones_refused() {

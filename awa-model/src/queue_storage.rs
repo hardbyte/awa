@@ -1788,20 +1788,36 @@ pub fn open_receipt_running_claims_sql(schema: &str) -> String {
 /// (see `ensure_claim_batch_job_index_tx`) and otherwise reads every retained
 /// batch header; only batches holding one of the jobs are unnested and checked.
 pub(crate) fn open_receipt_running_claims_sql_for(schema: &str, job_ids: Option<&str>) -> String {
-    open_receipt_running_claims_sql_from(schema, job_ids, None)
+    open_receipt_running_claims_sql_from(schema, job_ids, None, false)
 }
 
 /// The same open-claim projection, scoped to one physical claim slot.
 /// Ready and terminal history are deliberately not restricted to that slot.
 pub(crate) fn open_receipt_running_claims_sql_in_slot(schema: &str, slot: usize) -> String {
-    open_receipt_running_claims_sql_from(schema, None, Some(slot))
+    open_receipt_running_claims_sql_from(schema, None, Some(slot), false)
+}
+
+/// [`open_receipt_running_claims_sql_in_slot`] with each claim's
+/// `deadline_at` and `claimed_at` after `job_id`, `run_lease` and `queue`. A
+/// compact batch's deadline and claim time are its members'.
+pub(crate) fn open_receipt_running_claim_times_sql_in_slot(schema: &str, slot: usize) -> String {
+    open_receipt_running_claims_sql_from(schema, None, Some(slot), true)
 }
 
 fn open_receipt_running_claims_sql_from(
     schema: &str,
     job_ids: Option<&str>,
     slot: Option<usize>,
+    with_times: bool,
 ) -> String {
+    let (row_times, batch_times) = if with_times {
+        (
+            ", claims.deadline_at, claims.claimed_at",
+            ", batches.deadline_at, batches.claimed_at",
+        )
+    } else {
+        ("", "")
+    };
     let (claims_rel, batches_rel, closure_rel, closure_batch_rel) = match slot {
         Some(slot) => (
             claim_child_name(schema, slot),
@@ -1832,7 +1848,7 @@ fn open_receipt_running_claims_sql_from(
     };
     format!(
         r#"
-        SELECT claims.job_id, claims.run_lease, claims.queue
+        SELECT claims.job_id, claims.run_lease, claims.queue{row_times}
         FROM {claims_rel} AS claims
         WHERE {row_filter}{row_open}
           AND NOT EXISTS (
@@ -1841,7 +1857,7 @@ fn open_receipt_running_claims_sql_from(
                 AND lease.run_lease = claims.run_lease
           )
         UNION ALL
-        SELECT items.job_id, items.run_lease, batches.queue
+        SELECT items.job_id, items.run_lease, batches.queue{batch_times}
         FROM {batches_rel} AS batches
         CROSS JOIN LATERAL unnest(
             batches.job_ids,

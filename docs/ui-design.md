@@ -65,6 +65,14 @@ GET  /api/stats/outcomes?minutes=60&bucket=60s
                                         are zeros. `covered_since`, `completed`, `failed` and
                                         `cancelled` are reserved and null (see below). Unknown or
                                         empty parameters are a 400.
+GET  /api/stats/attention?callback_minutes=10
+                                        { observed_at, stuck, past_deadline, stale_heartbeat,
+                                        heartbeat_interval_ms, heartbeat_interval_source,
+                                        stale_after_ms, callback_timeouts, callbacks_overdue,
+                                        callback_minutes }: each count is { count, examples } with up
+                                        to five job ids, the longest affected first. `callback_minutes`
+                                        is 1 to 1440 (default 10). Unknown or empty parameters are a
+                                        400.
 GET  /api/stats/timeseries?minutes=60   Deprecated: jobs by creation minute and current state.
                                         Unused by the UI; use /api/stats/outcomes.
 
@@ -134,6 +142,8 @@ POST /api/callbacks/:callback_id/heartbeat
 
 GET  /api/capabilities                  Feature flags / read-only detection
 ```
+
+`GET /api/stats/attention` counts running and waiting jobs that need an operator, on whichever engine is active, each count with up to five example job ids. `past_deadline` counts running jobs whose deadline has passed. `stale_heartbeat` counts running jobs whose last heartbeat is older than `stale_after_ms`, three heartbeat intervals (the ratio of the worker's 30-second interval to its 90-second rescue staleness); a job with no heartbeat yet is measured from its claim, so a receipt claim, which stores none until the runtime's first heartbeat pass, counts only once that long has passed since it was claimed, as heartbeat rescue treats it. The interval is the longest one a live runtime reports in its snapshot (`heartbeat_interval_source: "runtime"`), or the 30-second default when none does (`"default"`, as from runtimes older than this field); attempts don't record which runtime holds them, so the longest keeps a slower runtime's jobs from counting early. `stuck` is either, each job once. `callback_timeouts` counts jobs waiting for a callback whose timeout falls within `callback_minutes` or has passed, the earliest first, and `callbacks_overdue` those that have passed. On queue storage it reads `leases` and the open receipt claims slot by slot, each statement in a savepoint that is rolled back so it releases its ring partitions' locks before the next, and its cost follows the live attempts, not retained history; on the canonical engine it reads `awa.jobs_hot` along its partial heartbeat and callback-timeout indexes. The last outcome of each schedule is not reported: no index leads to the newest job carrying a schedule's `cron_name`, and terminal rows leave through prune and cleanup unrecorded, so a missing last fire could not be told from one never made. The response is cached server-side for the dashboard cache TTL, per parameter set. A server without the endpoint answers 404.
 
 `GET /api/stats/outcomes` reports no terminal outcomes on either engine: `covered_since` is null and every `completed`, `failed` and `cancelled` count is null, and no terminal row is read. Queue-ring prune truncates a generation's terminal rows whenever their jobs finished, and canonical cleanup removes them past `completed_retention` and `failed_retention` (worker settings with per-queue overrides). Neither records when rows leave, so no retained count can be told complete, and a missing completion would read as a higher failure rate. The fields are reserved for when prune or a rollup records that time. Dead letters are counted from `dlq_entries` on queue storage, which ring prune does not touch, from the window start (`dead_lettered_covered_since`). That assumes the DLQ retention, which the database does not record (30 days by default, configurable per queue), is longer than the window, at most 24 hours; a shorter retention undercounts. The canonical engine has no dead letters, so the series is zero there. The response is cached server-side for the dashboard cache TTL, per parameter set. A server without the endpoint answers 404.
 

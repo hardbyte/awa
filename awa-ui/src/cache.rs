@@ -29,6 +29,7 @@ pub struct DashboardCache {
     pub queue_runtime: FencedCache<Vec<admin::QueueRuntimeSummary>>,
     pub storage: FencedCache<awa_model::storage::StorageStatusReport>,
     pub outcomes: FencedCache<admin::JobOutcomes, admin::OutcomeQuery>,
+    pub attention: FencedCache<admin::AttentionCounts, admin::AttentionQuery>,
 }
 
 /// A fill is keyed by the generation it observed before starting, and by the
@@ -201,6 +202,7 @@ impl DashboardCache {
             storage: build_cache(ttl),
             // Room for two generations of a handful of parameter sets.
             outcomes: FencedCache::with_capacity(ttl, 16),
+            attention: FencedCache::with_capacity(ttl, 8),
         }
     }
 }

@@ -568,6 +568,8 @@ canonical cleanup record no time at which terminal rows leave, so no retained
 count can be told complete. `GET /api/stats/timeseries` is deprecated; the UI
 no longer reads it.
 
+`GET /api/stats/attention[?callback_minutes=]` counts running jobs past their deadline (`past_deadline`), running jobs whose last heartbeat, or claim before the first heartbeat, is older than three heartbeat intervals (`stale_heartbeat`, threshold in `stale_after_ms`), both as `stuck`, and jobs waiting for a callback whose timeout falls within `callback_minutes` (default 10) or has passed (`callback_timeouts`, with `callbacks_overdue`), each with up to five example job ids, on both engines. The interval is the longest a live runtime reports (`heartbeat_interval_source: "runtime"`), else the 30-second default. A lasting `past_deadline`, `stale_heartbeat` or `callbacks_overdue` count means rescue is not reaching those jobs: check the maintenance leader. Per-schedule last-fire outcomes are not reported.
+
 ## Before You Finish A Change
 
 1. Confirm the resolved target and that you are on the intended context.
