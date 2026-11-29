@@ -33,8 +33,12 @@ export const OVERVIEW_QUEUE_LIMIT = 5;
 /** Newest failed jobs the Overview groups by kind and error. */
 export const OVERVIEW_FAILED_SAMPLE = 50;
 
-/** Newest running jobs the Overview checks for stuck ones. */
+/** Newest running jobs the Overview checks for stuck ones against a server
+ * without `GET /api/stats/attention`. */
 export const OVERVIEW_RUNNING_SAMPLE = 100;
+
+/** How far ahead the Overview looks for callbacks about to time out. */
+export const OVERVIEW_ATTENTION = { callbackMinutes: 10 } as const;
 
 /** Failure groups the attention list shows. */
 export const ATTENTION_FAILURE_GROUPS = 5;
@@ -42,8 +46,8 @@ export const ATTENTION_FAILURE_GROUPS = 5;
 /** An unpaused queue whose oldest ready job has waited this long needs attention. */
 export const LAG_ATTENTION_SECONDS = 60;
 
-/** A running job whose heartbeat is older than this reads as stuck: three of
- * the default 30-second heartbeat intervals. */
+/** A sampled running job whose heartbeat is older than this reads as stuck:
+ * three of the default 30-second heartbeat intervals. */
 export const STUCK_HEARTBEAT_MS = 90_000;
 
 /** A failed bulk operation stays on the Overview for this long. */

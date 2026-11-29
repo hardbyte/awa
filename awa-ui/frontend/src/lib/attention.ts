@@ -3,6 +3,7 @@
  * pages already make. Every function here is pure; `now` is passed in.
  */
 import type {
+  AttentionCounts,
   BatchOperation,
   CronJobRow,
   DlqDepthResponse,
@@ -35,6 +36,7 @@ export type AttentionSeverity = "action" | "warning" | "notice";
 /** Where an attention item leads: a route and its params and search. */
 export type AttentionTarget =
   | { to: "/jobs"; search: { state?: string; q?: string } }
+  | { to: "/jobs/$id"; params: { id: string } }
   | { to: "/queues/$name"; params: { name: string } }
   | { to: "/queues/$name/jobs"; params: { name: string }; search: { state?: string } }
   | { to: "/queues/$name/dlq"; params: { name: string } }
@@ -63,9 +65,13 @@ export interface AttentionInput {
   cron?: CronJobRow[];
   /** The newest failed jobs, at most `OVERVIEW_FAILED_SAMPLE`. */
   failedJobs?: JobRow[];
-  /** The newest running jobs, at most `OVERVIEW_RUNNING_SAMPLE`. The jobs
-   * API lists newest first only, so older running jobs go unchecked when
-   * there are more. */
+  /** Stuck jobs and callbacks nearing their timeout, counted by the
+   * server; null from a server without the endpoint, which leaves the
+   * running sample to find stuck jobs. */
+  attention?: AttentionCounts | null;
+  /** The newest running jobs, at most `OVERVIEW_RUNNING_SAMPLE`, read only
+   * from a server without the attention counts. The jobs API lists newest
+   * first only, so older running jobs go unchecked when there are more. */
   runningJobs?: JobRow[];
   /** Outcomes over the last two hours in `outcomeBucketSeconds` buckets;
    * null from a server without the endpoint. */
@@ -158,6 +164,29 @@ export function isStuck(job: Pick<JobRow, "state" | "deadline_at" | "heartbeat_a
   return job.heartbeat_at !== null && now - new Date(job.heartbeat_at).getTime() > STUCK_HEARTBEAT_MS;
 }
 
+/**
+ * Where a count's example jobs are: the job itself for one, the jobs list
+ * filtered to their ids for several (in whatever state they have reached
+ * since), and `fallback` for none.
+ */
+export function exampleJobsTarget(examples: number[], fallback: AttentionTarget): AttentionTarget {
+  if (examples.length === 1) return { to: "/jobs/$id", params: { id: String(examples[0]) } };
+  if (examples.length > 1) return { to: "/jobs", search: { q: `id:${examples.join(",")}` } };
+  return fallback;
+}
+
+/** "2 past deadline · 1 without a heartbeat for 1m 30s": what a server stuck count is made of. */
+export function stuckBreakdown(attention: AttentionCounts): string {
+  const { past_deadline, stale_heartbeat, stale_after_ms } = attention;
+  return [
+    past_deadline.count > 0 && `${formatNumber(past_deadline.count)} past deadline`,
+    stale_heartbeat.count > 0 &&
+      `${formatNumber(stale_heartbeat.count)} without a heartbeat for ${formatDuration(stale_after_ms / 1000)}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
 /** The distinct versions that live instances report, newest-looking last. */
 export function liveVersions(runtime: RuntimeOverview): string[] {
   return [...new Set(runtime.instances.filter((i) => !i.stale).map((i) => i.version))].sort();
@@ -220,7 +249,43 @@ export function attentionItems(input: AttentionInput): AttentionItem[] {
     }
   }
 
-  if (runningJobs) {
+  const { attention } = input;
+  if (attention) {
+    const { stuck, callback_timeouts: callbacks, callbacks_overdue: overdue } = attention;
+    if (stuck.count > 0) {
+      push(2, stuck.count, {
+        id: "jobs:stuck",
+        severity: "action",
+        title: `${plural(stuck.count, "running job")} past deadline or without a recent heartbeat`,
+        detail:
+          stuckBreakdown(attention) +
+          (stuck.count > stuck.examples.length ? `; opens the ${formatNumber(stuck.examples.length)} stuck longest` : ""),
+        target: exampleJobsTarget(stuck.examples, { to: "/jobs", search: { state: "running" } }),
+      });
+    }
+    if (callbacks.count > 0) {
+      const minutes = attention.callback_minutes;
+      push(2, callbacks.count, {
+        id: "jobs:callbacks",
+        severity: overdue > 0 ? "action" : "warning",
+        title:
+          overdue === callbacks.count
+            ? `${plural(overdue, "callback")} past ${overdue === 1 ? "its" : "their"} timeout`
+            : `${plural(callbacks.count, "callback")} time${callbacks.count === 1 ? "s" : ""} out within ${plural(minutes, "minute")}`,
+        detail: [
+          overdue > 0 &&
+            overdue < callbacks.count &&
+            `${formatNumber(overdue)} already past ${overdue === 1 ? "its" : "their"} timeout`,
+          overdue > 0 && "Rescue hasn't reached them; check the maintenance leader",
+          callbacks.count > callbacks.examples.length &&
+            `Opens the ${formatNumber(callbacks.examples.length)} timing out first`,
+        ]
+          .filter(Boolean)
+          .join(" · ") || undefined,
+        target: exampleJobsTarget(callbacks.examples, { to: "/jobs", search: { state: "waiting_external" } }),
+      });
+    }
+  } else if (runningJobs) {
     const stuck = runningJobs.filter((job) => isStuck(job, now));
     if (stuck.length > 0) {
       push(2, stuck.length, {
@@ -400,8 +465,13 @@ export interface HealthFigures {
   deadLetteredLastHour: number | null;
   /** The queue with the most dead letters. */
   topDeadLetters: { queue: string; count: number } | null;
-  /** Stuck jobs among the running sample, and the sample's size. */
-  stuck: { count: number; sampled: number } | null;
+  /** Stuck running jobs: counted over every job by the server, or found
+   * among the running sample, with the sample's size, from a server without
+   * the attention counts. */
+  stuck:
+    | { source: "server"; count: number; examples: number[]; breakdown: string }
+    | { source: "sample"; count: number; sampled: number }
+    | null;
   /** Bulk operations still changing jobs. */
   activeBatchOps: number | null;
   /** The newest failed bulk operation within the failure window. */
@@ -409,7 +479,7 @@ export interface HealthFigures {
 }
 
 export function healthFigures(input: AttentionInput): HealthFigures {
-  const { now, queues, dlqDepth, batchOps, runningJobs } = input;
+  const { now, queues, dlqDepth, batchOps, runningJobs, attention } = input;
   const trends = outcomeTrends(input.outcomes, input.outcomeBucketSeconds ?? 60);
   let oldestReady: HealthFigures["oldestReady"] = null;
   let topRetrying: HealthFigures["topRetrying"] = null;
@@ -437,7 +507,16 @@ export function healthFigures(input: AttentionInput): HealthFigures {
     failureRate: trends.failureRate,
     deadLetteredLastHour: trends.deadLetteredLastHour,
     topDeadLetters: topDlq && topDlq.count > 0 ? topDlq : null,
-    stuck: runningJobs ? { count: runningJobs.filter((job) => isStuck(job, now)).length, sampled: runningJobs.length } : null,
+    stuck: attention
+      ? {
+          source: "server",
+          count: attention.stuck.count,
+          examples: attention.stuck.examples,
+          breakdown: stuckBreakdown(attention),
+        }
+      : runningJobs
+        ? { source: "sample", count: runningJobs.filter((job) => isStuck(job, now)).length, sampled: runningJobs.length }
+        : null,
     activeBatchOps: batchOps ? batchOps.filter((op) => ACTIVE_BATCH_STATES.has(op.state)).length : null,
     latestFailedBatchOp: failedOps[0] ?? null,
   };

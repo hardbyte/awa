@@ -8,6 +8,7 @@ import {
 import { useManagedQuery } from "@/hooks/use-managed-query";
 import { useNow } from "@/hooks/use-now";
 import {
+  fetchAttention,
   fetchCronJobs,
   fetchJobs,
   fetchOutcomes,
@@ -15,6 +16,7 @@ import {
   fetchQueues,
   fetchRuntime,
   fetchStats,
+  type AttentionCounts,
   type CronJobRow,
   type JobOutcomes,
   type JobRow,
@@ -25,6 +27,7 @@ import {
 } from "@/lib/api";
 import {
   attentionItems,
+  exampleJobsTarget,
   healthFigures,
   liveFailedCount,
   queuesNeedingAttention,
@@ -34,6 +37,7 @@ import {
 } from "@/lib/attention";
 import { batchOpsQuery, dlqDepthQuery } from "@/lib/shared-queries";
 import {
+  OVERVIEW_ATTENTION,
   OVERVIEW_FAILED_SAMPLE,
   OVERVIEW_OUTCOMES,
   OVERVIEW_QUEUE_LIMIT,
@@ -162,9 +166,16 @@ export function DashboardPage() {
     queryKey: ["jobs", FAILED_SAMPLE],
     queryFn: () => fetchJobs(FAILED_SAMPLE),
   });
+  // Null from a server without the endpoint; the running sample then finds stuck jobs.
+  const attentionQuery = useManagedQuery<AttentionCounts | null>({
+    queryKey: ["stats", "attention", OVERVIEW_ATTENTION],
+    queryFn: () => fetchAttention(OVERVIEW_ATTENTION),
+  });
+  const sampleRunning = attentionQuery.data === null;
   const runningQuery = useManagedQuery<JobRow[]>({
     queryKey: ["jobs", RUNNING_SAMPLE],
     queryFn: () => fetchJobs(RUNNING_SAMPLE),
+    enabled: sampleRunning,
   });
   // Null from a server without the endpoint, which leaves both tiles as they were.
   const outcomesQuery = useManagedQuery<JobOutcomes | null>({
@@ -181,6 +192,7 @@ export function DashboardPage() {
     batchOps: batchQuery.data,
     cron: cronQuery.data,
     failedJobs: failedQuery.data,
+    attention: attentionQuery.data,
     runningJobs: runningQuery.data,
     outcomes: outcomesQuery.data,
     outcomeBucketSeconds: OVERVIEW_OUTCOMES.bucketSeconds,
@@ -195,7 +207,7 @@ export function DashboardPage() {
     ["bulk operations", batchQuery],
     ["schedules", cronQuery],
     ["failed jobs", failedQuery],
-    ["running jobs", runningQuery],
+    sampleRunning ? ["running jobs", runningQuery] : ["stuck jobs and callbacks", attentionQuery],
     ["failure rate", outcomesQuery],
   ];
   const failedChecks = checks.filter(([, q]) => q.isError).map(([name]) => name);
@@ -213,6 +225,8 @@ export function DashboardPage() {
     ? queuesNeedingAttention(queuesQuery.data, dlqQuery.data, OVERVIEW_QUEUE_LIMIT)
     : [];
   const statsError = statsQuery.isError ? statsQuery.error : null;
+  const stuckQuery = sampleRunning ? runningQuery : attentionQuery;
+  const stuck = figures.stuck;
   // A queue's failed count includes its dead letters until their count loads.
   const failedUnknownReason = dlqQuery.isError
     ? `Failed to load dead letters: ${dlqQuery.error.message}`
@@ -290,15 +304,21 @@ export function DashboardPage() {
         <HealthTile
           label="Stuck running"
           testId="tile-stuck"
-          value={figures.stuck?.count}
-          error={runningQuery.isError ? runningQuery.error : null}
-          tone={(figures.stuck?.count ?? 0) > 0 ? "danger" : "neutral"}
-          link={{ to: "/jobs", search: { state: "running" } }}
+          value={stuck?.count}
+          error={stuckQuery.isError ? stuckQuery.error : null}
+          tone={(stuck?.count ?? 0) > 0 ? "danger" : "neutral"}
+          link={
+            stuck?.source === "server"
+              ? exampleJobsTarget(stuck.examples, { to: "/jobs", search: { state: "running" } })
+              : { to: "/jobs", search: { state: "running" } }
+          }
         >
-          {figures.stuck &&
-            (figures.stuck.sampled >= OVERVIEW_RUNNING_SAMPLE
-              ? `in the ${formatNumber(figures.stuck.sampled)} newest running jobs`
-              : `of ${plural(figures.stuck.sampled, "running job")}`)}
+          {stuck?.source === "server"
+            ? stuck.breakdown || "none past deadline or silent"
+            : stuck &&
+              (stuck.sampled >= OVERVIEW_RUNNING_SAMPLE
+                ? `in the ${formatNumber(stuck.sampled)} newest running jobs`
+                : `of ${plural(stuck.sampled, "running job")}`)}
         </HealthTile>
         <HealthTile
           label="Bulk operations"
@@ -372,9 +392,9 @@ export function DashboardPage() {
                     {" "}· checked <Time value={new Date(checkedAt).toISOString()} />
                   </>
                 )}
-                {figures.stuck && figures.stuck.sampled >= OVERVIEW_RUNNING_SAMPLE && (
+                {stuck?.source === "sample" && stuck.sampled >= OVERVIEW_RUNNING_SAMPLE && (
                   <span className="block" data-testid="attention-stuck-sample">
-                    Stuck jobs were looked for among the {formatNumber(figures.stuck.sampled)} newest running jobs only.
+                    Stuck jobs were looked for among the {formatNumber(stuck.sampled)} newest running jobs only.
                   </span>
                 )}
               </span>
