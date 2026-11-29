@@ -91,6 +91,7 @@ impl AppState {
         self.cache.queue_runtime.invalidate_all();
         self.cache.storage.invalidate_all();
         self.cache.outcomes.invalidate_all();
+        self.cache.attention.invalidate_all();
     }
 }
 

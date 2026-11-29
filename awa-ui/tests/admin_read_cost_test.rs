@@ -36,6 +36,7 @@ use tower::util::ServiceExt;
 const POLLED_ENDPOINTS: &[&str] = &[
     "/api/stats",
     "/api/stats/outcomes?minutes=120&bucket=60s",
+    "/api/stats/attention",
     "/api/queues",
     "/api/queues/runtime",
     "/api/runtime",
@@ -46,6 +47,12 @@ const POLLED_ENDPOINTS: &[&str] = &[
     "/api/dlq/reasons",
     "/api/cron",
 ];
+
+/// Polled endpoints that read only live work, with the most tuples one
+/// request may read in either measurement, where the fixture holds 40 open
+/// claims. The work beyond the claims themselves is the open-claim
+/// projection's closure probes.
+const LIVE_WORK_TUPLE_BUDGETS: &[(&str, i64)] = &[("/api/stats/attention", 1_000)];
 
 /// Polled endpoints that still read retained history on queue storage, with
 /// why. The test fails if one of these stops growing, so the list can only
@@ -515,6 +522,16 @@ async fn exercise(fixture: &Fixture) -> TestResult {
         let found = violations(uri, &small[uri], &large, &header_sizes);
         let total = |work: &Work| work.values().map(|w| w.tuples).sum::<i64>();
         eprintln!("{uri}: tuples {} -> {}", total(&small[uri]), total(&large));
+        if let Some((_, budget)) = LIVE_WORK_TUPLE_BUDGETS.iter().find(|(u, _)| u == uri) {
+            for (label, work) in [("small", &small[uri]), ("large", &large)] {
+                if total(work) > *budget {
+                    failures.push(format!(
+                        "{uri}: {} tuples read with {label} history (budget {budget})",
+                        total(work)
+                    ));
+                }
+            }
+        }
         if known.contains(uri) {
             if found.is_empty() {
                 failures.push(format!(

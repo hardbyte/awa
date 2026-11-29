@@ -1519,6 +1519,7 @@ struct RuntimeReporterState {
     pid: i32,
     version: &'static str,
     snapshot_interval: Duration,
+    heartbeat_interval: Duration,
     effective_storage: Arc<RwLock<RuntimeStorage>>,
     queue_storage_capable: bool,
     transition_role: TransitionWorkerRole,
@@ -1772,6 +1773,7 @@ impl Client {
             pid: self.runtime_pid,
             version: self.runtime_version,
             snapshot_interval: self.runtime_snapshot_interval,
+            heartbeat_interval: self.heartbeat_interval,
             effective_storage: self.effective_storage.clone(),
             queue_storage_capable: self.storage.queue_storage().is_some(),
             transition_role: self.transition_role,
@@ -2882,6 +2884,9 @@ impl RuntimeReporterState {
                     max_rate: rl.max_rate,
                     burst: rl.burst,
                 }),
+                heartbeat_interval_ms: Some(
+                    u64::try_from(self.heartbeat_interval.as_millis()).unwrap_or(u64::MAX),
+                ),
             },
         }
     }

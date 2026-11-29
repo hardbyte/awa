@@ -558,15 +558,9 @@ stops repeated dashboard polls from piling up slow queries. When embedding
 The release hook recovers connections whose request was dropped mid-query;
 without it, a cancelled query can leak the pool slot over TLS.
 
-`GET /api/stats/outcomes?minutes=&bucket=[&queue=][&kind=]` counts jobs
-dead-lettered per bucket by `dlq_at`, from the window start
-(`dead_lettered_covered_since`); that assumes DLQ retention (30 days by
-default, configurable per queue, not recorded in the database) is longer than
-the window, at most 24 hours. Its completed, failed and cancelled series and
-`covered_since` are reserved and null on both engines: queue-ring prune and
-canonical cleanup record no time at which terminal rows leave, so no retained
-count can be told complete. `GET /api/stats/timeseries` is deprecated; the UI
-no longer reads it.
+`GET /api/stats/outcomes?minutes=&bucket=[&queue=][&kind=]` counts the dead letters still in the DLQ per bucket of their `dlq_at`, from the window start (`dead_lettered_covered_since`); retrying or purging a dead letter deletes its row, so past buckets go down and the series is not an arrival count. It assumes DLQ retention (30 days by default, configurable per queue, not recorded in the database) is longer than the window, at most 24 hours. Its completed, failed and cancelled series and `covered_since` are reserved and null on both engines: queue-ring prune and canonical cleanup record no time at which terminal rows leave, so no retained count can be told complete. `GET /api/stats/timeseries` is deprecated; the UI no longer reads it.
+
+`GET /api/stats/attention[?callback_minutes=]` counts running jobs past their deadline (`past_deadline`), running jobs whose last heartbeat, or claim before the first heartbeat, is older than three heartbeat intervals (`stale_heartbeat`, threshold in `stale_after_ms`), both as `stuck`, and jobs waiting for a callback whose timeout falls within `callback_minutes` (default 10) or has passed (`callback_timeouts`, with `callbacks_overdue`), each with up to five example job ids, on both engines. The interval is the longest a live runtime reports (`heartbeat_interval_source: "runtime"`), else the 30-second default. A lasting `past_deadline`, `stale_heartbeat` or `callbacks_overdue` count means rescue is not reaching those jobs: check the maintenance leader. Per-schedule last-fire outcomes are not reported. The Overview's Stuck running tile and its callback item read it and link to the example jobs.
 
 ## Before You Finish A Change
 

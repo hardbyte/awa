@@ -98,6 +98,7 @@ fn weighted_config(weight: u32) -> QueueRuntimeConfigSnapshot {
             max_rate: 5.5,
             burst: 10,
         }),
+        heartbeat_interval_ms: Some(30_000),
     }
 }
 

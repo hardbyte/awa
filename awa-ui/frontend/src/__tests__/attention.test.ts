@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   attentionItems,
+  exampleJobsTarget,
   failureRateRising,
   healthFigures,
   isStuck,
@@ -12,6 +13,7 @@ import {
 import { FAILURE_RATE_ATTENTION, OVERVIEW_FAILED_SAMPLE, OVERVIEW_RUNNING_SAMPLE } from "@/lib/constants";
 import { formatPercent } from "@/lib/number";
 import type {
+  AttentionCounts,
   BatchOperation,
   CronJobRow,
   JobOutcomes,
@@ -411,7 +413,103 @@ describe("healthFigures", () => {
     expect(figures.topDeadLetters).toEqual({ queue: "b", count: 4 });
     expect(figures.activeBatchOps).toBe(1);
     expect(figures.latestFailedBatchOp?.last_error).toBe("newer");
-    expect(figures.stuck).toEqual({ count: 1, sampled: 2 });
+    expect(figures.stuck).toEqual({ source: "sample", count: 1, sampled: 2 });
+  });
+});
+
+function counts(overrides: Partial<AttentionCounts> = {}): AttentionCounts {
+  const none = { count: 0, examples: [] };
+  return {
+    observed_at: ago(0),
+    stuck: none,
+    past_deadline: none,
+    stale_heartbeat: none,
+    heartbeat_interval_ms: 30_000,
+    heartbeat_interval_source: "default",
+    stale_after_ms: 90_000,
+    callback_timeouts: none,
+    callbacks_overdue: 0,
+    callback_minutes: 10,
+    ...overrides,
+  };
+}
+
+describe("server attention counts", () => {
+  const stuck = counts({
+    stuck: { count: 7, examples: [11, 12, 13, 14, 15] },
+    past_deadline: { count: 2, examples: [11, 12] },
+    stale_heartbeat: { count: 6, examples: [12, 13, 14, 15, 16] },
+  });
+
+  it("count every running job rather than the newest, and link to the examples", () => {
+    const items = attentionItems({ now: NOW, attention: stuck });
+    expect(items).toEqual([
+      {
+        id: "jobs:stuck",
+        severity: "action",
+        title: "7 running jobs past deadline or without a recent heartbeat",
+        detail: "2 past deadline · 6 without a heartbeat for 1m 30s; opens the 5 stuck longest",
+        target: { to: "/jobs", search: { q: "id:11,12,13,14,15" } },
+      },
+    ]);
+    expect(healthFigures({ now: NOW, attention: stuck }).stuck).toEqual({
+      source: "server",
+      count: 7,
+      examples: [11, 12, 13, 14, 15],
+      breakdown: "2 past deadline · 6 without a heartbeat for 1m 30s",
+    });
+  });
+
+  it("take precedence over a running sample and leave it unread", () => {
+    const running = [job({ id: 1, state: "running", deadline_at: ago(1000) })];
+    expect(attentionItems({ now: NOW, attention: counts(), runningJobs: running })).toEqual([]);
+    expect(healthFigures({ now: NOW, attention: counts() }).stuck).toMatchObject({ source: "server", count: 0 });
+    // Null from an older server: the sample decides.
+    expect(attentionItems({ now: NOW, attention: null, runningJobs: running }).map((i) => i.id)).toEqual(["jobs:stuck"]);
+  });
+
+  it("warn about callbacks about to time out and escalate overdue ones", () => {
+    const soon = attentionItems({
+      now: NOW,
+      attention: counts({ callback_timeouts: { count: 3, examples: [21, 22, 23] } }),
+    });
+    expect(soon).toEqual([
+      {
+        id: "jobs:callbacks",
+        severity: "warning",
+        title: "3 callbacks time out within 10 minutes",
+        detail: undefined,
+        target: { to: "/jobs", search: { q: "id:21,22,23" } },
+      },
+    ]);
+    const mixed = attentionItems({
+      now: NOW,
+      attention: counts({ callback_timeouts: { count: 8, examples: [1, 2, 3, 4, 5] }, callbacks_overdue: 2 }),
+    });
+    expect(mixed[0]).toMatchObject({
+      severity: "action",
+      title: "8 callbacks time out within 10 minutes",
+      detail:
+        "2 already past their timeout · Rescue hasn't reached them; check the maintenance leader · Opens the 5 timing out first",
+    });
+    const overdue = attentionItems({
+      now: NOW,
+      attention: counts({ callback_timeouts: { count: 1, examples: [9] }, callbacks_overdue: 1 }),
+    });
+    expect(overdue[0]).toMatchObject({
+      severity: "action",
+      title: "1 callback past its timeout",
+      target: { to: "/jobs/$id", params: { id: "9" } },
+    });
+  });
+});
+
+describe("exampleJobsTarget", () => {
+  it("opens one job, filters to several and falls back for none", () => {
+    const fallback = { to: "/jobs", search: { state: "running" } } as const;
+    expect(exampleJobsTarget([5], fallback)).toEqual({ to: "/jobs/$id", params: { id: "5" } });
+    expect(exampleJobsTarget([5, 6], fallback)).toEqual({ to: "/jobs", search: { q: "id:5,6" } });
+    expect(exampleJobsTarget([], fallback)).toBe(fallback);
   });
 });
 
@@ -613,7 +711,7 @@ describe("failure rate in the Overview", () => {
     }
   });
 
-  it("gives the strip both hours' rates and the dead letters added in the last hour", () => {
+  it("gives the strip both hours' rates and the last hour's dead letters still in the DLQ", () => {
     const figures = healthFigures({ ...input(), outcomes: outcomes({ completed: 1 }, { completed: 3, failed: 1, dead_lettered: 1 }) });
     expect(figures.failureRate?.current.rate).toBe(0.25);
     expect(figures.failureRate?.previous.rate).toBe(0);

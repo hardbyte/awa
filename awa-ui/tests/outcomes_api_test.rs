@@ -1,5 +1,6 @@
-//! `GET /api/stats/outcomes`: dead letters per bucket, by queue and kind and
-//! across bucket boundaries; terminal outcomes reported with no coverage on
+//! `GET /api/stats/outcomes`: dead letters still in the DLQ per bucket, by
+//! queue and kind and across bucket boundaries, going down as retry and
+//! purge delete them; terminal outcomes reported with no coverage on
 //! either engine, without reading terminal rows; and parameter validation.
 
 use awa_model::queue_storage::{PruneOutcome, QueueStorage, RotateOutcome};
@@ -421,4 +422,37 @@ async fn canonical_reports_no_terminal_coverage_and_reads_nothing() {
     pool.close().await;
     assert_eq!(scans_after - scans_before, 0, "awa.jobs_hot was scanned");
     assert_eq!(tuples_after - tuples_before, 0, "awa.jobs_hot was read");
+}
+
+#[tokio::test]
+async fn retry_and_purge_lower_past_dead_letter_buckets() {
+    let (db, store) = queue_storage().await;
+    let pool = db.pool().clone();
+    let app = awa_ui::router(pool.clone(), Duration::ZERO).await.unwrap();
+    let uri = "/api/stats/outcomes?minutes=60&bucket=60s";
+    insert(&pool, "send", "gone_q", 3).await;
+    work_queue(&pool, &store, "gone_q", 0, 0, 3).await;
+    // All three dead-lettered half an hour ago, in one past bucket.
+    sqlx::query("UPDATE awa.dlq_entries SET dlq_at = now() - interval '30 minutes'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT job_id FROM awa.dlq_entries ORDER BY job_id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let past = |outcomes: &Outcomes| dead_letters(outcomes).iter().sum::<i64>();
+    assert_eq!(past(&outcomes(&app, uri).await), 3);
+
+    // The series counts the rows still in the DLQ, not arrivals.
+    awa_model::dlq::retry_from_dlq(&pool, ids[0], &Default::default())
+        .await
+        .unwrap()
+        .expect("retried");
+    assert_eq!(past(&outcomes(&app, uri).await), 2);
+    assert!(awa_model::dlq::purge_dlq_job(&pool, ids[1]).await.unwrap());
+    assert_eq!(past(&outcomes(&app, uri).await), 1);
+    // The retry woke its queue; send that before the database is dropped,
+    // so no connection is left opening against it.
+    assert!(awa_model::flush_wakeups(&pool, Duration::from_secs(10)).await);
 }

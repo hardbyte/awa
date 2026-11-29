@@ -69,6 +69,27 @@ interface Fixture {
   running: unknown[];
   /** `GET /api/stats/outcomes`; absent answers 404, as a server without the endpoint does. */
   outcomes?: unknown;
+  /** `GET /api/stats/attention`; absent answers 404, as a server without the endpoint does. */
+  attention?: unknown;
+}
+
+const NONE = { count: 0, examples: [] };
+
+/** An attention-counts response: nothing stuck and no callback near its timeout, unless overridden. */
+function attention(overrides: Record<string, unknown> = {}) {
+  return {
+    observed_at: now(),
+    stuck: NONE,
+    past_deadline: NONE,
+    stale_heartbeat: NONE,
+    heartbeat_interval_ms: 30_000,
+    heartbeat_interval_source: "default",
+    stale_after_ms: 90_000,
+    callback_timeouts: NONE,
+    callbacks_overdue: 0,
+    callback_minutes: 10,
+    ...overrides,
+  };
 }
 
 interface HourCounts {
@@ -165,6 +186,10 @@ async function mockOverview(page: Page, fixture: Fixture) {
         return fixture.outcomes === undefined
           ? route.fulfill({ status: 404, contentType: "text/plain", body: "Not Found" })
           : route.fulfill(json(fixture.outcomes));
+      case "/api/stats/attention":
+        return fixture.attention === undefined
+          ? route.fulfill({ status: 404, contentType: "text/plain", body: "Not Found" })
+          : route.fulfill(json(fixture.attention));
       default:
         return route.fallback();
     }
@@ -182,7 +207,15 @@ const BUSY: Fixture = {
   dlq: { total: 2, by_queue: [{ queue: "billing", count: 2 }] },
   failed: [job({ id: 3 }), job({ id: 2 }), job({ id: 1, kind: "sync_ledger", errors: [{ error: "KeyError: 'region'" }] })],
   running: [job({ id: 9, state: "running", deadline_at: new Date(Date.now() - 60_000).toISOString() })],
+  attention: attention({
+    stuck: { count: 1, examples: [9] },
+    past_deadline: { count: 1, examples: [9] },
+    callback_timeouts: { count: 2, examples: [31, 32] },
+  }),
 };
+
+/** BUSY as a server without the attention counts serves it. */
+const BUSY_WITHOUT_ATTENTION: Fixture = { ...BUSY, attention: undefined };
 
 test.describe("Overview", () => {
   test("health strip shows each figure and keeps future work out of the backlog", async ({ page }) => {
@@ -204,6 +237,87 @@ test.describe("Overview", () => {
     await expect(page.getByTestId("deferred-line")).toContainText("3,108 scheduled · 35 waiting for callback");
     await expect(page.getByTestId("fleet-line")).toContainText("1/1 healthy · leader worker-a");
     await expect(page.locator("section[aria-label='Health']")).not.toContainText("3,108");
+  });
+
+  test("stuck jobs and callbacks come from the server's counts and link to the jobs", async ({ page }) => {
+    let runningReads = 0;
+    page.on("request", (request) => {
+      const url = new URL(request.url());
+      if (url.pathname === "/api/jobs" && url.searchParams.get("state") === "running") runningReads++;
+    });
+    await mockOverview(page, {
+      ...BUSY,
+      attention: attention({
+        stuck: { count: 7, examples: [41, 42, 43, 44, 45] },
+        past_deadline: { count: 2, examples: [41, 42] },
+        stale_heartbeat: { count: 6, examples: [42, 43, 44, 45, 46] },
+        callback_timeouts: { count: 3, examples: [51, 52, 53] },
+        callbacks_overdue: 1,
+      }),
+    });
+    await page.goto("/");
+    const tile = page.getByTestId("tile-stuck");
+    await expect(tile.getByTestId("tile-value")).toHaveText("7");
+    await expect(tile).toContainText("2 past deadline · 6 without a heartbeat for 1m 30s");
+    expect(decodeURIComponent((await tile.getAttribute("href")) ?? "")).toContain("q=id:41,42,43,44,45");
+
+    const stuck = page.locator("[data-testid='attention-item'][data-id='jobs:stuck']");
+    await expect(stuck).toContainText("7 running jobs past deadline or without a recent heartbeat");
+    await expect(stuck).toContainText("opens the 5 stuck longest");
+    const callbacks = page.locator("[data-testid='attention-item'][data-id='jobs:callbacks']");
+    await expect(callbacks).toHaveAttribute("data-severity", "action");
+    await expect(callbacks).toContainText("3 callbacks time out within 10 minutes");
+    await expect(callbacks).toContainText("1 already past its timeout");
+    await callbacks.getByRole("link").click();
+    await expect(page).toHaveURL(/\/jobs\?/);
+    expect(decodeURIComponent(page.url())).toContain("q=id:51,52,53");
+    await expect(page.getByTestId("attention-stuck-sample")).toHaveCount(0);
+    expect(runningReads).toBe(0);
+  });
+
+  test("one stuck job links to its page", async ({ page }) => {
+    await mockOverview(page, BUSY);
+    await page.goto("/");
+    const tile = page.getByTestId("tile-stuck");
+    await expect(tile).toContainText("1 past deadline");
+    await expect(tile).toHaveAttribute("href", /\/jobs\/9$/);
+    await page.locator("[data-testid='attention-item'][data-id='jobs:stuck']").getByRole("link").click();
+    await expect(page).toHaveURL(/\/jobs\/9$/);
+  });
+
+  test("an older server without attention counts finds stuck jobs in the running sample", async ({ page }) => {
+    let attentionReads = 0;
+    let runningReads = 0;
+    page.on("request", (request) => {
+      const url = new URL(request.url());
+      if (url.pathname === "/api/stats/attention") attentionReads++;
+      if (url.pathname === "/api/jobs" && url.searchParams.get("state") === "running") runningReads++;
+    });
+    await mockOverview(page, BUSY_WITHOUT_ATTENTION);
+    await page.goto("/");
+    const tile = page.getByTestId("tile-stuck");
+    await expect(tile.getByTestId("tile-value")).toHaveText("1");
+    await expect(tile).toContainText("of 1 running job");
+    await expect(tile).toHaveAttribute("href", /\/jobs\?state=running$/);
+    await expect(page.locator("[data-id='jobs:stuck']")).toContainText("Of 1 running job");
+    await expect(page.locator("[data-id='jobs:callbacks']")).toHaveCount(0);
+    await expect(page.getByTestId("attention-failed-checks")).toHaveCount(0);
+    // The 404 stops the read rather than polling it; the sample keeps polling.
+    await page.waitForTimeout(7_000);
+    expect(attentionReads).toBe(1);
+    expect(runningReads).toBeGreaterThan(0);
+  });
+
+  test("a failed attention read shows a dash, never zero, and names the check", async ({ page }) => {
+    await mockOverview(page, BUSY);
+    await page.route("**/api/stats/attention**", (route) =>
+      route.fulfill({ status: 500, json: { error: "database unavailable" } })
+    );
+    await page.goto("/");
+    const tile = page.getByTestId("tile-stuck");
+    await expect(tile.getByTestId("tile-value")).toHaveText("—");
+    await expect(tile).toContainText("Failed to load");
+    await expect(page.getByTestId("attention-failed-checks")).toContainText("stuck jobs and callbacks");
   });
 
   test("an older server without outcomes keeps the strip as it was", async ({ page }) => {
@@ -234,7 +348,7 @@ test.describe("Overview", () => {
     await expect(failed.getByTestId("failure-rate")).toHaveText("20% failed in the last hour1% the hour before");
     await expect(failed).not.toContainText("completed in the last hour");
     const dead = page.getByTestId("tile-dead-letters");
-    await expect(dead.getByTestId("dead-letter-trend")).toHaveText("+60 in the last hour");
+    await expect(dead.getByTestId("dead-letter-trend")).toHaveText("60 from the last hour still in the DLQ");
     await expect(dead).toContainText("most in billing (2)");
 
     const item = page.locator("[data-testid='attention-item'][data-id='jobs:failure-rate']");
@@ -257,7 +371,7 @@ test.describe("Overview", () => {
     // Covered for the last 90 minutes: the dead letters' hour is, the rate's two are not.
     await mockOverview(page, { ...BUSY, outcomes: outcomes({ failed: 5 }, { completed: 1 }, 90, 90) });
     await page.reload();
-    await expect(page.getByTestId("dead-letter-trend")).toHaveText("none added in the last hour");
+    await expect(page.getByTestId("dead-letter-trend")).toHaveText("none from the last hour still in the DLQ");
     await expect(page.getByTestId("failure-rate")).toHaveCount(0);
   });
 
@@ -269,7 +383,7 @@ test.describe("Overview", () => {
     await expect(page.getByTestId("tile-failed")).toContainText("1,473 completed in the last hour");
     await expect(page.getByTestId("failure-rate")).toHaveCount(0);
     await expect(page.locator("[data-id='jobs:failure-rate']")).toHaveCount(0);
-    await expect(page.getByTestId("dead-letter-trend")).toHaveText("+120 in the last hour");
+    await expect(page.getByTestId("dead-letter-trend")).toHaveText("120 from the last hour still in the DLQ");
     await expect(page.getByTestId("tile-dead-letters")).toContainText("most in billing (2)");
   });
 
@@ -294,11 +408,12 @@ test.describe("Overview", () => {
     await expect(items.nth(0)).toHaveAttribute("data-id", "jobs:stuck");
     await expect(items.nth(1)).toContainText("2× GatewayTimeout in e2e_job");
     await expect(items.nth(2)).toContainText("1× KeyError in sync_ledger");
-    await expect(items.nth(3)).toContainText("Contact imports is paused with 140 ready jobs");
-    await expect(items.nth(4)).toContainText("2 dead letters in billing");
+    await expect(items.nth(3)).toHaveAttribute("data-id", "jobs:callbacks");
+    await expect(items.nth(4)).toContainText("Contact imports is paused with 140 ready jobs");
+    await expect(items.nth(5)).toContainText("2 dead letters in billing");
 
-    await expect(items.nth(3).getByRole("link")).toHaveAttribute("href", /\/queues\/imports$/);
-    await expect(items.nth(4).getByRole("link")).toHaveAttribute("href", /\/queues\/billing\/dlq$/);
+    await expect(items.nth(4).getByRole("link")).toHaveAttribute("href", /\/queues\/imports$/);
+    await expect(items.nth(5).getByRole("link")).toHaveAttribute("href", /\/queues\/billing\/dlq$/);
     await items.nth(1).getByRole("link").click();
     await expect(page).toHaveURL(/\/jobs\?.*state=failed/);
     expect(decodeURIComponent(page.url())).toContain("q=kind:e2e_job");
@@ -350,9 +465,12 @@ test.describe("Overview", () => {
       dlq: { total: 0, by_queue: [] },
       failed: [],
       running: [],
+      attention: attention(),
     });
     await page.goto("/");
     await expect(page.getByTestId("attention-empty")).toContainText("Nothing needs attention · checked");
+    await expect(page.getByTestId("tile-stuck").getByTestId("tile-value")).toHaveText("0");
+    await expect(page.getByTestId("tile-stuck")).toContainText("none past deadline or silent");
     await expect(page.getByTestId("queues-attention-empty")).toBeVisible();
     await expect(page.getByTestId("attention-item")).toHaveCount(0);
     await expect(page.getByTestId("attention-stuck-sample")).toHaveCount(0);

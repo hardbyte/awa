@@ -2326,6 +2326,11 @@ pub struct QueueRuntimeConfigSnapshot {
     #[serde(default)]
     pub dlq_enabled: Option<bool>,
     pub rate_limit: Option<RateLimitSnapshot>,
+    /// How often the runtime heartbeats the attempts it runs, in
+    /// milliseconds. A runtime-wide setting, repeated on each of its queues;
+    /// `None` from a runtime that doesn't report it.
+    #[serde(default)]
+    pub heartbeat_interval_ms: Option<u64>,
 }
 
 /// Runtime state for one queue on one worker instance.
@@ -4565,6 +4570,9 @@ pub struct OutcomeBucket {
     pub failed: Option<i64>,
     /// Reserved, as `completed`.
     pub cancelled: Option<i64>,
+    /// Dead letters still in the DLQ whose `dlq_at` falls in the bucket.
+    /// Retrying or purging a dead letter deletes its row, so a past bucket's
+    /// count goes down; it is not how many arrived.
     pub dead_lettered: Option<i64>,
 }
 
@@ -4576,16 +4584,16 @@ pub struct JobOutcomes {
     /// at which terminal rows leave, so no retained count can be told
     /// complete.
     pub covered_since: Option<DateTime<Utc>>,
-    /// The earliest time the dead-lettered counts are complete from: the
-    /// window start.
+    /// The earliest time the dead-lettered counts cover, the window start:
+    /// every dead letter still in the DLQ from then on is counted.
     pub dead_lettered_covered_since: DateTime<Utc>,
     /// Every bucket of the window, oldest first; the last holds the current
     /// time. A bucket with no dead letters has a zero count.
     pub buckets: Vec<OutcomeBucket>,
 }
 
-/// Dead letters per bucket of `$2` seconds from `$1`, optionally for the
-/// queue and kind bound after them.
+/// Dead letters still in the DLQ per bucket of `$2` seconds from `$1`,
+/// optionally for the queue and kind bound after them.
 fn queue_storage_dead_letter_sql(schema: &str, query: &OutcomeQuery) -> String {
     let bucket = "date_bin($2::bigint * interval '1 second', dlq.dlq_at, \
                   TIMESTAMPTZ '1970-01-01 00:00:00+00')";
@@ -4636,8 +4644,9 @@ fn queue_storage_dead_letter_sql(schema: &str, query: &OutcomeQuery) -> String {
     }
 }
 
-/// Jobs dead-lettered per bucket over the last `query.minutes`, by `dlq_at`,
-/// with the completed, failed and cancelled series reserved.
+/// Dead letters still in the DLQ per bucket of their `dlq_at`, over the
+/// last `query.minutes`, with the completed, failed and cancelled series
+/// reserved.
 ///
 /// Terminal counts are not reported on either engine: every count is
 /// `None` and [`JobOutcomes::covered_since`] is `None`. Queue-ring prune
@@ -4648,8 +4657,10 @@ fn queue_storage_dead_letter_sql(schema: &str, query: &OutcomeQuery) -> String {
 /// missing completion would read as a higher failure rate. The fields stay
 /// in the response for when prune or a rollup records that time.
 ///
-/// Dead letters are counted on queue storage from `dlq_entries`, which ring
-/// prune does not touch. DLQ cleanup removes them past a retention (30 days
+/// Dead letters are counted on queue storage from the rows `dlq_entries`
+/// holds now, which ring prune does not touch. Retrying or purging a dead
+/// letter deletes its row, so a past bucket's count goes down: the series
+/// counts what remains, not arrivals. DLQ cleanup removes them past a retention (30 days
 /// by default, configurable per queue) that the database does not record;
 /// it is taken to be longer than the window, at most 24 hours, so
 /// [`JobOutcomes::dead_lettered_covered_since`] is the window start. A
@@ -4709,6 +4720,409 @@ pub async fn job_outcomes(pool: &PgPool, query: &OutcomeQuery) -> Result<JobOutc
         covered_since: None,
         dead_lettered_covered_since: since,
         buckets,
+    })
+}
+
+/// The most example job ids each count of [`attention_counts`] carries.
+pub const ATTENTION_EXAMPLES: usize = 5;
+
+/// Heartbeat intervals a running attempt may go without a heartbeat before
+/// [`attention_counts`] reads it as stale. Three is the ratio of the
+/// worker's defaults (a 30-second interval, 90-second rescue staleness) and
+/// the ratio below which the worker warns that `heartbeat_staleness` is
+/// unsafe, so one late heartbeat never counts.
+pub const STALE_HEARTBEAT_INTERVALS: u32 = 3;
+
+/// The worker's default heartbeat interval, in milliseconds: what
+/// [`attention_counts`] assumes when no live runtime reports its own.
+pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 30_000;
+
+/// The furthest ahead [`attention_counts`] looks for callback timeouts, in
+/// minutes.
+pub const MAX_CALLBACK_WINDOW_MINUTES: u32 = 24 * 60;
+
+/// The parameters of an [`attention_counts`] read.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AttentionQuery {
+    /// A waiting job's callback timeout counts when it falls within this
+    /// many minutes, or has passed: 1 to [`MAX_CALLBACK_WINDOW_MINUTES`].
+    pub callback_minutes: u32,
+}
+
+impl Default for AttentionQuery {
+    fn default() -> Self {
+        Self {
+            callback_minutes: 10,
+        }
+    }
+}
+
+impl AttentionQuery {
+    pub fn validate(&self) -> Result<(), AwaError> {
+        if self.callback_minutes == 0 || self.callback_minutes > MAX_CALLBACK_WINDOW_MINUTES {
+            return Err(AwaError::Validation(format!(
+                "callback_minutes must be between 1 and {MAX_CALLBACK_WINDOW_MINUTES}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// How many jobs match one condition of [`attention_counts`], with a few of
+/// them to link to.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttentionCount {
+    pub count: i64,
+    /// Up to [`ATTENTION_EXAMPLES`] job ids, the one longest in the
+    /// condition first.
+    pub examples: Vec<i64>,
+}
+
+/// Where [`AttentionCounts::heartbeat_interval_ms`] came from.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HeartbeatIntervalSource {
+    /// The longest interval a live runtime reports.
+    Runtime,
+    /// [`DEFAULT_HEARTBEAT_INTERVAL_MS`]: no live runtime reports one.
+    Default,
+}
+
+/// Running and waiting jobs that need an operator; see [`attention_counts`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttentionCounts {
+    /// The database time the conditions were checked against.
+    pub observed_at: DateTime<Utc>,
+    /// Running jobs past their deadline, with a stale heartbeat, or both:
+    /// each job once.
+    pub stuck: AttentionCount,
+    /// Running jobs whose deadline has passed.
+    pub past_deadline: AttentionCount,
+    /// Running jobs whose last heartbeat, or claim before their first, is
+    /// older than [`Self::stale_after_ms`].
+    pub stale_heartbeat: AttentionCount,
+    /// The heartbeat interval staleness is measured in.
+    pub heartbeat_interval_ms: u64,
+    pub heartbeat_interval_source: HeartbeatIntervalSource,
+    /// [`STALE_HEARTBEAT_INTERVALS`] heartbeat intervals.
+    pub stale_after_ms: u64,
+    /// Jobs waiting for a callback whose timeout falls within
+    /// [`Self::callback_minutes`] or has passed, the earliest timeout first.
+    pub callback_timeouts: AttentionCount,
+    /// Of [`Self::callback_timeouts`], those whose timeout has passed: rescue
+    /// has not reached them yet.
+    pub callbacks_overdue: i64,
+    pub callback_minutes: u32,
+}
+
+/// Counts each condition of [`attention_counts`] over `live`, the body of a
+/// CTE of running and waiting attempts with `job_id`, `state`,
+/// `deadline_at`, `callback_timeout_at` and `beat` (the attempt's last
+/// heartbeat, or its claim time before the first). `$1` is the read time,
+/// `$2` the stale-heartbeat cutoff, `$3` the callback horizon and `$4` the
+/// number of examples. Each row is a condition, its count, and its earliest
+/// examples with the time each entered the condition.
+fn attention_sql(live: &str) -> String {
+    format!(
+        r#"
+        WITH live AS MATERIALIZED ({live}),
+        flagged AS (
+            SELECT 'past_deadline' AS category, job_id, deadline_at AS at
+            FROM live
+            WHERE state = 'running' AND deadline_at < $1
+            UNION ALL
+            SELECT 'stale_heartbeat', job_id, beat
+            FROM live
+            WHERE state = 'running' AND beat < $2
+            UNION ALL
+            -- When the job became stuck: its deadline, or the moment its
+            -- heartbeat went stale, whichever came first.
+            SELECT
+                'stuck',
+                job_id,
+                LEAST(
+                    CASE WHEN deadline_at < $1 THEN deadline_at END,
+                    CASE WHEN beat < $2 THEN beat + ($1 - $2) END
+                )
+            FROM live
+            WHERE state = 'running' AND (deadline_at < $1 OR beat < $2)
+            UNION ALL
+            SELECT 'callback_timeout', job_id, callback_timeout_at
+            FROM live
+            WHERE state = 'waiting_external' AND callback_timeout_at < $3
+            UNION ALL
+            SELECT 'callback_overdue', job_id, callback_timeout_at
+            FROM live
+            WHERE state = 'waiting_external' AND callback_timeout_at < $1
+        )
+        SELECT
+            category,
+            count(*)::bigint,
+            (array_agg(job_id ORDER BY at, job_id))[1:$4],
+            (array_agg(at ORDER BY at, job_id))[1:$4]
+        FROM flagged
+        GROUP BY category
+        "#
+    )
+}
+
+/// A condition, its count, and examples with the time each entered it.
+type AttentionRow = (String, i64, Vec<i64>, Vec<DateTime<Utc>>);
+
+/// The read time and the bounds [`attention_sql`] binds.
+#[derive(Debug, Clone, Copy)]
+struct AttentionBounds {
+    at: DateTime<Utc>,
+    stale_cutoff: DateTime<Utc>,
+    callback_horizon: DateTime<Utc>,
+    interval_ms: u64,
+    source: HeartbeatIntervalSource,
+}
+
+/// The database time and the longest heartbeat interval a live runtime
+/// reports. A runtime is live as `RuntimeInstance::stale` has it: seen
+/// within three snapshot intervals, and at least 30 seconds.
+async fn attention_bounds<'e, E: PgExecutor<'e>>(
+    executor: E,
+    query: &AttentionQuery,
+) -> Result<AttentionBounds, AwaError> {
+    let (at, reported): (DateTime<Utc>, Option<i64>) = sqlx::query_as(
+        r#"
+        SELECT
+            clock_timestamp(),
+            (
+                SELECT max((queue_config.value -> 'config' ->> 'heartbeat_interval_ms')::bigint)
+                FROM awa.runtime_instances AS runtime
+                CROSS JOIN LATERAL jsonb_array_elements(
+                    CASE WHEN jsonb_typeof(runtime.queues) = 'array'
+                         THEN runtime.queues ELSE '[]'::jsonb END
+                ) AS queue_config(value)
+                WHERE jsonb_typeof(queue_config.value -> 'config' -> 'heartbeat_interval_ms') = 'number'
+                  AND runtime.last_seen_at >= clock_timestamp() - make_interval(
+                      secs => GREATEST(GREATEST(runtime.snapshot_interval_ms, 1000) * 3, 30000) / 1000.0
+                  )
+            )
+        "#,
+    )
+    .fetch_one(executor)
+    .await?;
+    let (interval_ms, source) = match reported.and_then(|ms| u64::try_from(ms).ok()) {
+        Some(ms) if ms > 0 => (ms, HeartbeatIntervalSource::Runtime),
+        _ => (
+            DEFAULT_HEARTBEAT_INTERVAL_MS,
+            HeartbeatIntervalSource::Default,
+        ),
+    };
+    let stale_after = interval_ms.saturating_mul(u64::from(STALE_HEARTBEAT_INTERVALS));
+    let stale_after = Duration::milliseconds(i64::try_from(stale_after).unwrap_or(i64::MAX / 2));
+    Ok(AttentionBounds {
+        at,
+        stale_cutoff: at - stale_after,
+        callback_horizon: at + Duration::minutes(i64::from(query.callback_minutes)),
+        interval_ms,
+        source,
+    })
+}
+
+fn bind_attention<'q>(
+    sql: String,
+    bounds: &AttentionBounds,
+) -> sqlx::query::QueryAs<'q, sqlx::Postgres, AttentionRow, sqlx::postgres::PgArguments> {
+    sqlx::query_as::<_, AttentionRow>(audited_sql(sql))
+        .bind(bounds.at)
+        .bind(bounds.stale_cutoff)
+        .bind(bounds.callback_horizon)
+        .bind(ATTENTION_EXAMPLES as i32)
+}
+
+/// Running attempts on `awa.jobs_hot`, along its partial heartbeat index,
+/// and waiting ones along its partial callback-timeout index.
+const CANONICAL_ATTENTION_LIVE: &str = r#"
+    SELECT id AS job_id, state, deadline_at, callback_timeout_at,
+           COALESCE(heartbeat_at, attempted_at) AS beat
+    FROM awa.jobs_hot
+    WHERE state = 'running'
+    UNION ALL
+    SELECT id, state, deadline_at, callback_timeout_at, NULL::timestamptz
+    FROM awa.jobs_hot
+    WHERE state = 'waiting_external' AND callback_timeout_at < $3
+"#;
+
+/// Materialised attempts: every running or waiting row of `leases`, with the
+/// heartbeat `attempt_state` holds for it.
+fn queue_storage_lease_attention_live(schema: &str) -> String {
+    format!(
+        r#"
+        SELECT
+            lease.job_id,
+            lease.state,
+            lease.deadline_at,
+            lease.callback_timeout_at,
+            COALESCE(attempt.heartbeat_at, lease.heartbeat_at, lease.attempted_at) AS beat
+        FROM {schema}.leases AS lease
+        LEFT JOIN {schema}.attempt_state AS attempt
+          ON attempt.job_id = lease.job_id
+         AND attempt.run_lease = lease.run_lease
+        WHERE lease.state IN ('running', 'waiting_external')
+        "#
+    )
+}
+
+/// The open receipt claims of one claim slot. A claim never waits for a
+/// callback: registering one materialises it into `leases` first.
+fn queue_storage_claim_attention_live(schema: &str, slot: usize) -> String {
+    let open = crate::queue_storage::open_receipt_running_claim_times_sql_in_slot(schema, slot);
+    format!(
+        r#"
+        SELECT
+            open_claims.job_id,
+            'running'::awa.job_state AS state,
+            open_claims.deadline_at,
+            NULL::timestamptz AS callback_timeout_at,
+            COALESCE(attempt.heartbeat_at, open_claims.claimed_at) AS beat
+        FROM ({open}) AS open_claims
+        LEFT JOIN {schema}.attempt_state AS attempt
+          ON attempt.job_id = open_claims.job_id
+         AND attempt.run_lease = open_claims.run_lease
+        "#
+    )
+}
+
+/// [`attention_sql`] over `leases`, then over each claim slot that may hold
+/// an open claim, in one repeatable-read snapshot so an attempt that
+/// materialises between the two is read once. Each statement runs in a
+/// savepoint that is rolled back, releasing its ring partitions' locks
+/// before the next, as [`queue_storage_open_claims`] does.
+async fn queue_storage_attention(
+    store: &QueueStorage,
+    pool: &PgPool,
+    query: &AttentionQuery,
+) -> Result<(AttentionBounds, Vec<AttentionRow>), AwaError> {
+    let schema = store.schema();
+    let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool).await?;
+    let mut tx = sqlx::Connection::begin_with(
+        &mut *begin_guard.connection,
+        "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+    )
+    .await?;
+    begin_guard.begin_pending = false;
+    sqlx::query("SET LOCAL jit = off")
+        .execute(tx.as_mut())
+        .await?;
+    let bounds = attention_bounds(tx.as_mut(), query).await?;
+    let mut rows = Vec::new();
+    let mut statements = vec![attention_sql(&queue_storage_lease_attention_live(schema))];
+    for slot in queue_storage_claim_slots(&mut tx, store).await? {
+        statements.push(attention_sql(&queue_storage_claim_attention_live(
+            schema, slot,
+        )));
+    }
+    for sql in statements {
+        sqlx::query("SAVEPOINT awa_attention")
+            .execute(tx.as_mut())
+            .await?;
+        // A claim slot's statement names its partitions, so none is kept in
+        // a pooled connection's statement cache.
+        rows.extend(
+            bind_attention(sql, &bounds)
+                .persistent(false)
+                .fetch_all(tx.as_mut())
+                .await?,
+        );
+        sqlx::query("ROLLBACK TO SAVEPOINT awa_attention")
+            .execute(tx.as_mut())
+            .await?;
+        sqlx::query("RELEASE SAVEPOINT awa_attention")
+            .execute(tx.as_mut())
+            .await?;
+    }
+    tx.commit().await?;
+    drop(begin_guard);
+    Ok((bounds, rows))
+}
+
+/// Running and waiting jobs that need an operator, counted on whichever
+/// engine is active, each count with up to [`ATTENTION_EXAMPLES`] job ids.
+///
+/// - **Past deadline**: a running attempt whose `deadline_at` has passed.
+///   Deadline rescue fails or retries it on the maintenance leader's next
+///   pass, so a lasting count means rescue is not running.
+/// - **Stale heartbeat**: a running attempt whose last heartbeat is older
+///   than [`STALE_HEARTBEAT_INTERVALS`] heartbeat intervals. An attempt with
+///   no heartbeat yet (a receipt claim stores none until the runtime's first
+///   heartbeat pass) is measured from its claim time instead, so it counts
+///   only once it has gone that long since being claimed, as heartbeat
+///   rescue treats it. The interval is the longest one a live runtime
+///   reports in its snapshot, and [`DEFAULT_HEARTBEAT_INTERVAL_MS`] when
+///   none does; attempts do not record which runtime holds them, so the
+///   longest keeps a slower runtime's attempts from counting early.
+/// - **Stuck**: either of the above, each job once.
+/// - **Callback timeouts**: a job waiting for a callback whose
+///   `callback_timeout_at` falls within `query.callback_minutes`, or has
+///   passed; `callbacks_overdue` counts those that have passed.
+///
+/// On queue storage, running attempts are the `leases` rows and the open
+/// receipt claims, read slot by slot; the reads cost what the live attempts
+/// do, not what the retained history does. On the canonical engine they are
+/// `awa.jobs_hot`'s running and waiting rows, read along its partial
+/// heartbeat and callback-timeout indexes.
+///
+/// The last outcome of each cron schedule is not reported: it would need the
+/// newest job carrying the schedule's `cron_name` metadata, which no index
+/// leads to on either engine, and terminal rows leave through prune and
+/// cleanup without a record, so a missing last fire could not be told from
+/// one never made.
+pub async fn attention_counts(
+    pool: &PgPool,
+    query: &AttentionQuery,
+) -> Result<AttentionCounts, AwaError> {
+    query.validate()?;
+    let (bounds, rows) = match active_queue_storage(pool).await? {
+        Some(store) => queue_storage_attention(&store, pool, query).await?,
+        None => {
+            let bounds = attention_bounds(pool, query).await?;
+            let rows = bind_attention(attention_sql(CANONICAL_ATTENTION_LIVE), &bounds)
+                .fetch_all(pool)
+                .await?;
+            (bounds, rows)
+        }
+    };
+
+    // Each condition's count and its examples, keyed by when each entered it.
+    type Merged = (i64, Vec<(DateTime<Utc>, i64)>);
+    let mut merged: HashMap<String, Merged> = HashMap::new();
+    for (category, count, ids, ats) in rows {
+        let entry = merged.entry(category).or_default();
+        entry.0 += count;
+        entry.1.extend(ats.into_iter().zip(ids));
+    }
+    let mut take = |category: &str| {
+        let (count, mut examples) = merged.remove(category).unwrap_or_default();
+        examples.sort();
+        examples.truncate(ATTENTION_EXAMPLES);
+        AttentionCount {
+            count,
+            examples: examples.into_iter().map(|(_, id)| id).collect(),
+        }
+    };
+    let stuck = take("stuck");
+    let past_deadline = take("past_deadline");
+    let stale_heartbeat = take("stale_heartbeat");
+    let callback_timeouts = take("callback_timeout");
+    let callbacks_overdue = take("callback_overdue").count;
+    Ok(AttentionCounts {
+        observed_at: bounds.at,
+        stuck,
+        past_deadline,
+        stale_heartbeat,
+        heartbeat_interval_ms: bounds.interval_ms,
+        heartbeat_interval_source: bounds.source,
+        stale_after_ms: bounds
+            .interval_ms
+            .saturating_mul(u64::from(STALE_HEARTBEAT_INTERVALS)),
+        callback_timeouts,
+        callbacks_overdue,
+        callback_minutes: query.callback_minutes,
     })
 }
 

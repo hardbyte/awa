@@ -133,6 +133,8 @@ export interface QueueRuntimeConfigSnapshot {
   priority_aging_interval_secs: number;
   dlq_enabled?: boolean | null;
   rate_limit: RateLimitSnapshot | null;
+  /** The runtime's heartbeat interval; absent or null from a runtime that doesn't report it. */
+  heartbeat_interval_ms?: number | null;
 }
 
 export interface QueueRuntimeSnapshot {
@@ -233,6 +235,8 @@ export interface OutcomeBucket {
   completed: number | null;
   failed: number | null;
   cancelled: number | null;
+  /** Dead letters from this bucket still in the DLQ: retry and purge
+   * delete rows, so a past bucket's count goes down. */
   dead_lettered: number | null;
 }
 
@@ -254,6 +258,38 @@ export interface OutcomeParams {
   bucketSeconds: number;
   queue?: string;
   kind?: string;
+}
+
+/** How many jobs match one condition, with up to five of their ids, the
+ * one longest in the condition first. */
+export interface AttentionCount {
+  count: number;
+  examples: number[];
+}
+
+/** `GET /api/stats/attention`: running jobs that need an operator and
+ * callbacks about to time out, counted over every job on the server. */
+export interface AttentionCounts {
+  observed_at: string;
+  /** Past their deadline, with a stale heartbeat, or both; each job once. */
+  stuck: AttentionCount;
+  past_deadline: AttentionCount;
+  /** Last heartbeat (or claim, before the first) older than `stale_after_ms`. */
+  stale_heartbeat: AttentionCount;
+  heartbeat_interval_ms: number;
+  /** "runtime" when a live runtime reported the interval, else "default". */
+  heartbeat_interval_source: "runtime" | "default";
+  stale_after_ms: number;
+  /** Waiting jobs whose callback times out within `callback_minutes` or has, earliest first. */
+  callback_timeouts: AttentionCount;
+  /** Of `callback_timeouts`, those already past their timeout. */
+  callbacks_overdue: number;
+  callback_minutes: number;
+}
+
+export interface AttentionParams {
+  /** How far ahead a callback timeout counts, in minutes: 1 to 1440. */
+  callbackMinutes: number;
 }
 
 /** A named link to a peer Awa UI serving a different database. */
@@ -796,6 +832,17 @@ export async function fetchOutcomes(params: OutcomeParams): Promise<JobOutcomes 
   });
   if (res.status === 404) return null;
   return checkedJson<JobOutcomes>(res);
+}
+
+/** Stuck jobs and callbacks nearing their timeout; null from a server without the endpoint. */
+export async function fetchAttention(params: AttentionParams): Promise<AttentionCounts | null> {
+  const search = new URLSearchParams({ callback_minutes: String(params.callbackMinutes) });
+  const res = await fetch(apiPath(`/stats/attention?${search}`), {
+    headers: { "Content-Type": "application/json" }, credentials: "same-origin", cache: "no-store",
+    redirect: "error", signal: currentReadSignal(),
+  });
+  if (res.status === 404) return null;
+  return checkedJson<AttentionCounts>(res);
 }
 
 /** @deprecated `GET /api/stats/timeseries` is deprecated; use {@link fetchOutcomes}. */
