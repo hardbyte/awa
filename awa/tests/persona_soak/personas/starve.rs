@@ -32,6 +32,8 @@ pub const QUEUE: &str = "awa_soak_starve";
 const BUSY_PRIORITY: i16 = 1;
 const STARVED_PRIORITY: i16 = 4;
 const SAMPLE_EVERY: Duration = Duration::from_secs(5);
+/// How long the priority-1 producer takes to build its backlog at the start.
+const RAMP: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Serialize, Deserialize, JobArgs)]
 pub struct StarveJob {
@@ -204,14 +206,20 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
         ),
     );
     let mut seq = 0u64;
-    let mut next_trickle = tokio::time::Instant::now();
+    let started = tokio::time::Instant::now();
+    let mut next_trickle = started;
     while !shared.load_stop.sleep(Duration::from_millis(100)).await {
         let backlog = state.busy_enqueued.load(Ordering::Relaxed)
             - state.busy_completed.load(Ordering::Relaxed);
         let mut batch = Vec::new();
-        // At most a tenth of the backlog per tick: the opening fill takes a second
-        // rather than landing as one insert, and later top-ups stay small.
-        let busy = (depth - backlog).clamp(0, (depth / 10).max(1)) as usize;
+        // The backlog ramps up over the first RAMP rather than landing as one insert;
+        // after that each tick tops it up in full, so priority 1 never runs dry.
+        let cap = if started.elapsed() < RAMP {
+            (depth / (RAMP.as_millis() as i64 / 100)).max(1)
+        } else {
+            depth
+        };
+        let busy = (depth - backlog).clamp(0, cap) as usize;
         if busy > 0 {
             batch.extend(params(&shared, &mut seq, busy, BUSY_PRIORITY));
         }
