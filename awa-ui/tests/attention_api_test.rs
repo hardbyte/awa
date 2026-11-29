@@ -182,6 +182,30 @@ async fn invalid_parameters_are_refused() {
 }
 
 #[tokio::test]
+async fn a_live_runtime_that_reports_no_interval_counts_as_the_default() {
+    let db = TestDatabase::canonical().await;
+    let pool = db.pool().clone();
+    let app = awa_ui::router(pool.clone(), Duration::ZERO).await.unwrap();
+
+    admin::upsert_runtime_snapshot(&pool, &snapshot(Some(1_000)))
+        .await
+        .unwrap();
+    let fast = attention(&app, "/api/stats/attention").await;
+    assert_eq!(fast.heartbeat_interval_source, "runtime");
+    assert_eq!(fast.heartbeat_interval_ms, 1_000);
+
+    // An older runtime alongside it heartbeats at the default, so its
+    // attempts are measured against 30 s, not 1 s.
+    admin::upsert_runtime_snapshot(&pool, &snapshot(None))
+        .await
+        .unwrap();
+    let mixed = attention(&app, "/api/stats/attention").await;
+    assert_eq!(mixed.heartbeat_interval_source, "runtime");
+    assert_eq!(mixed.heartbeat_interval_ms, 30_000);
+    assert_eq!(mixed.stale_after_ms, 90_000);
+}
+
+#[tokio::test]
 async fn queue_storage_counts_leases_and_open_claims() {
     let db = TestDatabase::queue_storage().await;
     let pool = db.pool().clone();
@@ -310,8 +334,8 @@ async fn queue_storage_counts_leases_and_open_claims() {
     admin::upsert_runtime_snapshot(&pool, &snapshot(Some(600_000)))
         .await
         .unwrap();
-    // One that doesn't report an interval, and one no longer live, change
-    // nothing.
+    // One that doesn't report an interval counts as 30 s, under the ten
+    // minutes; one no longer live is left out.
     admin::upsert_runtime_snapshot(&pool, &snapshot(None))
         .await
         .unwrap();
