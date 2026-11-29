@@ -4570,6 +4570,9 @@ pub struct OutcomeBucket {
     pub failed: Option<i64>,
     /// Reserved, as `completed`.
     pub cancelled: Option<i64>,
+    /// Dead letters still in the DLQ whose `dlq_at` falls in the bucket.
+    /// Retrying or purging a dead letter deletes its row, so a past bucket's
+    /// count goes down; it is not how many arrived.
     pub dead_lettered: Option<i64>,
 }
 
@@ -4581,16 +4584,16 @@ pub struct JobOutcomes {
     /// at which terminal rows leave, so no retained count can be told
     /// complete.
     pub covered_since: Option<DateTime<Utc>>,
-    /// The earliest time the dead-lettered counts are complete from: the
-    /// window start.
+    /// The earliest time the dead-lettered counts cover, the window start:
+    /// every dead letter still in the DLQ from then on is counted.
     pub dead_lettered_covered_since: DateTime<Utc>,
     /// Every bucket of the window, oldest first; the last holds the current
     /// time. A bucket with no dead letters has a zero count.
     pub buckets: Vec<OutcomeBucket>,
 }
 
-/// Dead letters per bucket of `$2` seconds from `$1`, optionally for the
-/// queue and kind bound after them.
+/// Dead letters still in the DLQ per bucket of `$2` seconds from `$1`,
+/// optionally for the queue and kind bound after them.
 fn queue_storage_dead_letter_sql(schema: &str, query: &OutcomeQuery) -> String {
     let bucket = "date_bin($2::bigint * interval '1 second', dlq.dlq_at, \
                   TIMESTAMPTZ '1970-01-01 00:00:00+00')";
@@ -4641,8 +4644,9 @@ fn queue_storage_dead_letter_sql(schema: &str, query: &OutcomeQuery) -> String {
     }
 }
 
-/// Jobs dead-lettered per bucket over the last `query.minutes`, by `dlq_at`,
-/// with the completed, failed and cancelled series reserved.
+/// Dead letters still in the DLQ per bucket of their `dlq_at`, over the
+/// last `query.minutes`, with the completed, failed and cancelled series
+/// reserved.
 ///
 /// Terminal counts are not reported on either engine: every count is
 /// `None` and [`JobOutcomes::covered_since`] is `None`. Queue-ring prune
@@ -4653,8 +4657,10 @@ fn queue_storage_dead_letter_sql(schema: &str, query: &OutcomeQuery) -> String {
 /// missing completion would read as a higher failure rate. The fields stay
 /// in the response for when prune or a rollup records that time.
 ///
-/// Dead letters are counted on queue storage from `dlq_entries`, which ring
-/// prune does not touch. DLQ cleanup removes them past a retention (30 days
+/// Dead letters are counted on queue storage from the rows `dlq_entries`
+/// holds now, which ring prune does not touch. Retrying or purging a dead
+/// letter deletes its row, so a past bucket's count goes down: the series
+/// counts what remains, not arrivals. DLQ cleanup removes them past a retention (30 days
 /// by default, configurable per queue) that the database does not record;
 /// it is taken to be longer than the window, at most 24 hours, so
 /// [`JobOutcomes::dead_lettered_covered_since`] is the window start. A

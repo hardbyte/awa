@@ -293,8 +293,8 @@ export function DashboardPage() {
           {figures.deadLetteredLastHour !== null && (
             <span className="block" data-testid="dead-letter-trend">
               {figures.deadLetteredLastHour > 0
-                ? `+${formatNumber(figures.deadLetteredLastHour)} in the last hour`
-                : "none added in the last hour"}
+                ? `${formatNumber(figures.deadLetteredLastHour)} from the last hour still in the DLQ`
+                : "none from the last hour still in the DLQ"}
             </span>
           )}
           {figures.topDeadLetters

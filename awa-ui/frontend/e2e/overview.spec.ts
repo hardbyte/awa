@@ -348,7 +348,7 @@ test.describe("Overview", () => {
     await expect(failed.getByTestId("failure-rate")).toHaveText("20% failed in the last hour1% the hour before");
     await expect(failed).not.toContainText("completed in the last hour");
     const dead = page.getByTestId("tile-dead-letters");
-    await expect(dead.getByTestId("dead-letter-trend")).toHaveText("+60 in the last hour");
+    await expect(dead.getByTestId("dead-letter-trend")).toHaveText("60 from the last hour still in the DLQ");
     await expect(dead).toContainText("most in billing (2)");
 
     const item = page.locator("[data-testid='attention-item'][data-id='jobs:failure-rate']");
@@ -371,7 +371,7 @@ test.describe("Overview", () => {
     // Covered for the last 90 minutes: the dead letters' hour is, the rate's two are not.
     await mockOverview(page, { ...BUSY, outcomes: outcomes({ failed: 5 }, { completed: 1 }, 90, 90) });
     await page.reload();
-    await expect(page.getByTestId("dead-letter-trend")).toHaveText("none added in the last hour");
+    await expect(page.getByTestId("dead-letter-trend")).toHaveText("none from the last hour still in the DLQ");
     await expect(page.getByTestId("failure-rate")).toHaveCount(0);
   });
 
@@ -383,7 +383,7 @@ test.describe("Overview", () => {
     await expect(page.getByTestId("tile-failed")).toContainText("1,473 completed in the last hour");
     await expect(page.getByTestId("failure-rate")).toHaveCount(0);
     await expect(page.locator("[data-id='jobs:failure-rate']")).toHaveCount(0);
-    await expect(page.getByTestId("dead-letter-trend")).toHaveText("+120 in the last hour");
+    await expect(page.getByTestId("dead-letter-trend")).toHaveText("120 from the last hour still in the DLQ");
     await expect(page.getByTestId("tile-dead-letters")).toContainText("most in billing (2)");
   });
 

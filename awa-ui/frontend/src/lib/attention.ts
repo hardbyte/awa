@@ -90,7 +90,8 @@ export interface HourOutcomes {
 export interface OutcomeTrends {
   /** The last hour and the one before; null unless the counts cover both. */
   failureRate: { current: HourOutcomes; previous: HourOutcomes } | null;
-  /** Jobs dead-lettered in the last hour; null unless the counts cover it. */
+  /** Dead letters from the last hour still in the DLQ (retry and purge
+   * lower it); null unless the counts cover the hour. */
   deadLetteredLastHour: number | null;
 }
 
@@ -461,7 +462,7 @@ export interface HealthFigures {
   /** Failed share of finished jobs, last hour and the one before; null
    * unless the outcome counts cover both hours. */
   failureRate: OutcomeTrends["failureRate"];
-  /** Jobs dead-lettered in the last hour; null unless covered. */
+  /** Dead letters from the last hour still in the DLQ; null unless covered. */
   deadLetteredLastHour: number | null;
   /** The queue with the most dead letters. */
   topDeadLetters: { queue: string; count: number } | null;

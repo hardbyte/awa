@@ -711,7 +711,7 @@ describe("failure rate in the Overview", () => {
     }
   });
 
-  it("gives the strip both hours' rates and the dead letters added in the last hour", () => {
+  it("gives the strip both hours' rates and the last hour's dead letters still in the DLQ", () => {
     const figures = healthFigures({ ...input(), outcomes: outcomes({ completed: 1 }, { completed: 3, failed: 1, dead_lettered: 1 }) });
     expect(figures.failureRate?.current.rate).toBe(0.25);
     expect(figures.failureRate?.previous.rate).toBe(0);

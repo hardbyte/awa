@@ -235,6 +235,8 @@ export interface OutcomeBucket {
   completed: number | null;
   failed: number | null;
   cancelled: number | null;
+  /** Dead letters from this bucket still in the DLQ: retry and purge
+   * delete rows, so a past bucket's count goes down. */
   dead_lettered: number | null;
 }
 
