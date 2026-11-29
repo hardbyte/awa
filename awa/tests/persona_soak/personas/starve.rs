@@ -1,8 +1,14 @@
 //! Starve: one queue under strict priority (priority aging off) whose priority-1 lane
 //! never runs dry, with a trickle of priority-4 jobs. Without escalation the
 //! priority-4 lane is never claimed while load runs, and its rows pin the queue ring
-//! (#779). With escalation (the default) its head is claimed once it pins. Records
-//! each priority-4 job's wait, the queue ring's pin, rotations and footprint.
+//! (#779). With escalation (the default) the lane's rows in the pinned slot are claimed
+//! once the leader sees the lane starved. Records each priority-4 job's wait, the queue
+//! ring's pin, rotations and footprint, and the lane's rows left in the pinned slot.
+//!
+//! Both lanes enqueue continuously, so each ring slot holds the lane's rows from its
+//! whole lifetime. Run it with a queue rotation of tens of seconds
+//! (`AWA_SOAK_QUEUE_ROTATE_MS`) for the pinned slot to hold that many seconds of the
+//! priority-4 lane, and its draining to show more than one head row.
 
 use super::super::config::Persona;
 use super::super::db::{connect_pool, connect_sampler_pool, ClientFactory};
@@ -18,7 +24,7 @@ use awa::{
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::io::Write;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -49,6 +55,8 @@ struct State {
     busy_enqueued: AtomicI64,
     busy_completed: AtomicI64,
     starved: Mutex<Vec<StarvedJob>>,
+    /// The queue ring's slot count, as the sampler last read it.
+    slot_count: AtomicI32,
 }
 
 struct StarveWorker {
@@ -102,10 +110,12 @@ fn client_factory(shared: Arc<Shared>, state: Arc<State>) -> ClientFactory {
         let config = QueueConfig {
             max_workers: shared.config.starve_workers,
             priority_aging_interval: Duration::ZERO,
-            ring_pin_aging_escalation: shared.config.starve_escalation,
             ..QueueConfig::default()
         };
-        tune(Client::builder(pool).queue(QUEUE, config), &shared)
+        let builder = Client::builder(pool)
+            .queue(QUEUE, config)
+            .queue_ring_pin_aging_escalation(QUEUE, shared.config.starve_escalation);
+        tune(builder, &shared)
             .register_worker(StarveWorker {
                 shared: shared.clone(),
                 state: state.clone(),
@@ -146,6 +156,7 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
         busy_enqueued: AtomicI64::new(0),
         busy_completed: AtomicI64::new(0),
         starved: Mutex::new(Vec::new()),
+        slot_count: AtomicI32::new(0),
     });
     let workers = shared.config.starve_workers;
     let fleet = Fleet::start(
@@ -176,7 +187,11 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
     )
     .await
     .map_err(|error| error.to_string())?;
-    let sampler = tokio::spawn(sample_ring(shared.clone(), sampler_pool.clone()));
+    let sampler = tokio::spawn(sample_ring(
+        shared.clone(),
+        sampler_pool.clone(),
+        state.clone(),
+    ));
 
     let depth = shared.config.starve_depth as i64;
     let trickle = shared.config.starve_trickle;
@@ -194,7 +209,9 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
         let backlog = state.busy_enqueued.load(Ordering::Relaxed)
             - state.busy_completed.load(Ordering::Relaxed);
         let mut batch = Vec::new();
-        let busy = (depth - backlog).clamp(0, 2_000) as usize;
+        // At most a tenth of the backlog per tick: the opening fill takes a second
+        // rather than landing as one insert, and later top-ups stay small.
+        let busy = (depth - backlog).clamp(0, (depth / 10).max(1)) as usize;
         if busy > 0 {
             batch.extend(params(&shared, &mut seq, busy, BUSY_PRIORITY));
         }
@@ -240,7 +257,7 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
 
 /// Every [`SAMPLE_EVERY`]: the queue ring's generation, the lanes pinning it and the
 /// size of its tables, appended to `starve-ring.csv`.
-async fn sample_ring(shared: Arc<Shared>, pool: PgPool) {
+async fn sample_ring(shared: Arc<Shared>, pool: PgPool, state: Arc<State>) {
     let schema = shared
         .info
         .queue_storage_schema
@@ -261,7 +278,7 @@ async fn sample_ring(shared: Arc<Shared>, pool: PgPool) {
         Ok(mut file) => {
             let _ = writeln!(
                 file,
-                "run_s,generation,current_slot,pinned,pin_slot,pin_lanes,starve_lane_pins,oldest_pin_head_age_s,footprint_mb"
+                "run_s,generation,current_slot,pinned,pin_slot,pin_lanes,starve_lane_pins,oldest_pin_head_age_s,starve_rows_in_pinned_slot,starve_newest_in_pinned_slot_age_s,footprint_mb"
             );
             file
         }
@@ -277,19 +294,50 @@ async fn sample_ring(shared: Arc<Shared>, pool: PgPool) {
          CROSS JOIN LATERAL pg_partition_tree(parent) AS tree"
     );
     let ring_sql = format!(
-        "SELECT generation, current_slot FROM {schema}.queue_ring_state WHERE singleton = TRUE"
+        "SELECT generation, current_slot, slot_count FROM {schema}.queue_ring_state WHERE singleton = TRUE"
+    );
+    // The starved lane's rows in the pinned slot at or past its head: how many are left
+    // and how long the newest has been ready.
+    let pinned_rows_sql = format!(
+        "SELECT count(*)::bigint, \
+                COALESCE(EXTRACT(EPOCH FROM clock_timestamp() - max(run_at)), 0)::float8 \
+         FROM {schema}.ready_entries \
+         WHERE ready_slot = $1 AND ready_generation = $2 AND queue = $3 AND priority = $4 \
+           AND enqueue_shard = $5 AND lane_seq >= $6"
     );
     let stats = shared.stats(Persona::Starve);
     loop {
         tokio::time::sleep(SAMPLE_EVERY).await;
         let run_s = shared.now_ms() as f64 / 1000.0;
-        let ring: Result<(i64, i32), _> = sqlx::query_as(&ring_sql).fetch_one(&pool).await;
+        let ring: Result<(i64, i32, i32), _> = sqlx::query_as(&ring_sql).fetch_one(&pool).await;
         let pin = store.queue_ring_pin(&pool).await;
         let footprint: Result<i64, _> = sqlx::query_scalar(&footprint_sql).fetch_one(&pool).await;
-        let (Ok((generation, current_slot)), Ok(pin), Ok(footprint)) = (ring, pin, footprint)
+        let (Ok((generation, current_slot, slot_count)), Ok(pin), Ok(footprint)) =
+            (ring, pin, footprint)
         else {
             stats.add("ring_samples_skipped", 1);
             continue;
+        };
+        state.slot_count.store(slot_count, Ordering::Relaxed);
+        let starved_lane = pin.as_ref().and_then(|pin| {
+            pin.lanes
+                .iter()
+                .find(|lane| lane.queue == QUEUE && lane.priority == STARVED_PRIORITY)
+                .map(|lane| (pin, lane))
+        });
+        let (rows_left, newest_age) = match starved_lane {
+            Some((pin, lane)) => sqlx::query_as::<_, (i64, f64)>(&pinned_rows_sql)
+                .bind(pin.slot)
+                .bind(pin.generation)
+                .bind(&lane.queue)
+                .bind(lane.priority)
+                .bind(lane.enqueue_shard)
+                .bind(lane.head_lane_seq)
+                .fetch_one(&pool)
+                .await
+                .map(|(rows, age)| (rows.to_string(), format!("{age:.1}")))
+                .unwrap_or_default(),
+            None => (String::new(), String::new()),
         };
         let footprint_mb = footprint as f64 / 1_048_576.0;
         let (pin_slot, lanes, starve_pins, oldest) = match &pin {
@@ -320,7 +368,7 @@ async fn sample_ring(shared: Arc<Shared>, pool: PgPool) {
         stats.set_max("queue_ring_generation", generation);
         let _ = writeln!(
             file,
-            "{run_s:.1},{generation},{current_slot},{},{pin_slot},{lanes},{starve_pins},{oldest:.1},{footprint_mb:.1}",
+            "{run_s:.1},{generation},{current_slot},{},{pin_slot},{lanes},{starve_pins},{oldest:.1},{rows_left},{newest_age},{footprint_mb:.1}",
             pin.is_some()
         );
     }
@@ -353,7 +401,20 @@ fn write_starved(shared: &Shared, state: &State) {
     if !shared.config.starve_escalation {
         return;
     }
-    let bound = shared.config.starve_max_wait.as_millis() as i64;
+    let bound = match shared.config.starve_max_wait {
+        Some(bound) => bound.as_millis() as i64,
+        None => {
+            // A row can't pin until its slot is the oldest, a lap of the ring after it
+            // was written; allow half a lap more for the leader to see the lane starved.
+            let slots = i64::from(state.slot_count.load(Ordering::Relaxed).max(1));
+            let rotate = shared
+                .config
+                .queue_rotate_interval
+                .unwrap_or(Duration::from_secs(1))
+                .as_millis() as i64;
+            (slots * rotate * 3 / 2).max(120_000) + 60_000
+        }
+    };
     let late: Vec<&StarvedJob> = jobs
         .iter()
         .filter(|job| job.finished_ms - job.enqueued_ms > bound)

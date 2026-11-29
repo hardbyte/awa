@@ -218,13 +218,14 @@ pub struct SoakConfig {
     /// The starve persona: workers on its queue, the priority-1 backlog its producer
     /// keeps, each job's handler time, the interval between priority-4 jobs, whether
     /// ring-pin aging escalation is on, and the longest priority-4 wait it accepts
-    /// with escalation on.
+    /// with escalation on (default: one and a half laps of the queue ring plus a
+    /// minute, at least three minutes).
     pub starve_workers: u32,
     pub starve_depth: u64,
     pub starve_handler: Duration,
     pub starve_trickle: Duration,
     pub starve_escalation: bool,
-    pub starve_max_wait: Duration,
+    pub starve_max_wait: Option<Duration>,
 }
 
 fn env_string(name: &str) -> Option<String> {
@@ -406,9 +407,8 @@ impl SoakConfig {
                 env_parse("AWA_SOAK_STARVE_TRICKLE_MS").unwrap_or(1_000),
             ),
             starve_escalation: env_parse::<u8>("AWA_SOAK_STARVE_ESCALATION").unwrap_or(1) != 0,
-            starve_max_wait: Duration::from_secs(
-                env_parse("AWA_SOAK_STARVE_MAX_WAIT_S").unwrap_or(300),
-            ),
+            starve_max_wait: env_parse::<u64>("AWA_SOAK_STARVE_MAX_WAIT_S")
+                .map(Duration::from_secs),
         })
     }
 
