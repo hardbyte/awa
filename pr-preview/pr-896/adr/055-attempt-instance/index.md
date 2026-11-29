@@ -61,7 +61,7 @@ CREATE TABLE awa.runtime_attempts (
 
 - The reporter scans the in-flight registry (`InFlightRegistry`, the same set the heartbeat loop sends) once per snapshot interval and numbers its scans. The registry stamps each attempt with the current scan number when it registers it, which costs one atomic load and no clock read. A scan selects the attempts stamped at least two scans ago, so an attempt is first selected when it is between one and two snapshot intervals old, 10 to 20 s by default.
 - It lists the 1,000 oldest of them, by stamp and then job id, and records how many there are in `held_total`. Oldest first keeps a stuck attempt listed however many newer ones the instance holds.
-- It writes its row, in its own transaction, separate from the runtime snapshot, only when the list or `held_total` differs from what it last wrote, and so at most once per snapshot interval. There is no keepalive. A runtime whose attempts all finish within a snapshot interval writes its row once, empty, when it starts, and never again. The row is written only by its own instance, so the upsert meets no other writer.
+- It writes its row, in its own transaction, separate from the runtime snapshot, only when the list or `held_total` differs from what it last wrote, and so at most once per snapshot interval. There is no keepalive. A runtime whose attempts all finish within a snapshot interval writes its row once, empty, when it starts, and never again. The row is written only by its own instance, so the upsert meets no other writer. If cleanup removed the instance's rows while its snapshots were long stale, its next snapshot upsert inserts rather than updates (`xmax = 0` in its `RETURNING`), and on that tick it rewrites its attempts row even when the list is unchanged.
 - The cap, the age rule and the cadence are fixed, not configuration. The cost bound in [Cost](#cost) depends on the cap and on the snapshot interval, which is already an operator setting.
 - On clean shutdown the runtime deletes its row. `cleanup_runtime_snapshots` deletes the `runtime_attempts` rows that have no `runtime_instances` row and whose `published_at` is older than the age at which it deletes snapshots, so a dead instance's list lasts as long as its snapshot does and a live instance's unchanged row is kept.
 - An attempt leaves the set when the registry drops it, which is after its finalize is acknowledged, so the set includes attempts whose handler has returned and whose completion is still in flight.
@@ -181,11 +181,11 @@ Collecting every attempt allocates 16 B each, 0.6 MB at 40,000; selecting alloca
 Per runtime, whatever its throughput, in-flight count or duration distribution:
 
 - at most one row write per snapshot interval, of at most 1,000 attempts, and none while its list is unchanged;
-- at most about 0.7 KB/s of WAL at the default 10 s interval (6.9 KB per write, measured at the cap with checkpoints and autovacuum included), and about 1.7 KB/s if the ids did not compress at all (estimated from 16 KB of array data plus TOAST and record overhead);
+- about 0.7 KB/s of WAL per runtime on average at the default 10 s interval (6.9 KB per write, measured at the cap over 330 s with checkpoints and autovacuum included). A single capped write just after a checkpoint is 25 to 28 KB, so the worst 10 s interval is about 2.8 KB/s. About 1.7 KB/s on average if the ids did not compress at all (estimated from 16 KB of array data plus TOAST and record overhead);
 - at most one dead heap row and nine dead TOAST chunks per write;
 - one scan of its registry per interval, measured at 0.15 to 1.3 ms for 40,000 to 100,000 attempts.
 
-At 20,000 jobs/s the WAL bound is under 0.01% of what the runtime writes to claim and complete its jobs, and with jobs under 10 s it is zero. A fleet multiplies it: 200 runtimes all at the cap wrote 139 KB/s.
+At 20,000 jobs/s the average is under 0.01% of what the runtime writes to claim and complete its jobs, and the worst 10 s interval under 0.05%; with jobs under 10 s it is zero. A fleet multiplies it: 200 runtimes all at the cap wrote 139 KB/s.
 
 The earlier draft's cap bounded its bytes to much the same figure, 0.45 to 0.49 KB/s per runtime measured. What it did not do was stay quiet on a busy runtime, or publish attempts that still existed when read. Without a cap the same design costs 17 KB/s per runtime at 40,000 in flight and grows with throughput.
 
@@ -210,7 +210,7 @@ Tried and not adopted: lz4 instead of pglz stored the 1,000-attempt list larger 
 
 - No cost on the claim, heartbeat, finalize, rescue or prune paths, and no change to any claim-ring or lease-ring table, so ADR-053 and ADR-054 are untouched and no TLA+ model changes.
 - The cost is bounded per runtime independent of throughput, as [Cost](#cost) states, and is zero for a runtime whose jobs finish within a snapshot interval. The write stays outside the cron protocol lock.
-- A job is attributed once its attempt is between one and two snapshot intervals old (10 to 20 s by default), plus the admin cache. Jobs shorter than that are never attributed, which includes the receipt short-job case that also lacks a heartbeat. The UI's purpose, finding where a long-running or stuck job runs, is served, and every job the attention counts keep flagging is old enough to be listed.
+- A job is attributed once its attempt is between one and two snapshot intervals old (10 to 20 s by default), plus the admin cache. Jobs shorter than that are never attributed, which includes the receipt short-job case that also lacks a heartbeat. The UI's purpose, finding where a long-running or stuck job runs, is served. Age makes an attempt eligible, not certain to be listed: an instance at the 1,000 cap leaves out its newer long-running attempts, so a job the attention counts flag, such as one past a short deadline, can still show no instance.
 - An instance holding more than 1,000 long-running attempts lists its oldest 1,000. Its other long-running jobs show no instance, and the runtime page says how many it holds. An instance of 40,000 minute-long attempts is therefore mostly unattributed; its stuck attempts, being the oldest, are still listed.
 - After an instance dies its row lasts until its snapshot row is deleted, so its attempts stay attributed until they are rescued. Who held a rescued attempt is not recorded durably.
 - Nothing refreshes an unchanged row, so a reporter that cannot write is visible only as an old `published_at` and in the runtime's log and metrics.
@@ -266,7 +266,7 @@ The UI shows the instances serving a job's queue, as the queue overview does, an
 ## Open questions
 
 - Is listing only the oldest 1,000 long-running attempts per instance acceptable for instances that hold tens of thousands of long jobs, or should those be attributed through the heartbeat write instead?
-- Should the age rule follow the heartbeat interval (30 s by default) instead of the snapshot interval? The published set would then be exactly the attempts that have a stored heartbeat, at the price of a later first attribution.
+- Should the age rule follow the heartbeat interval (30 s by default) instead of the snapshot interval? The published set would then roughly match the attempts that have a stored heartbeat, at the price of a later first attribution. Not exactly: an attempt claimed just before a heartbeat pass has a stored heartbeat while still younger than the interval, and the cap can leave out attempts that have one.
 - Should `GET /api/stats/attention` return the instance beside each example job id, and, once attempts have an instance, measure each attempt's heartbeat against its own runtime's interval instead of the fleet's longest?
 - Should a reporter that cannot write be surfaced in the runtime snapshot's health flags, given that no keepalive shows it?
 
