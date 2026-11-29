@@ -4782,7 +4782,9 @@ pub struct AttentionCount {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum HeartbeatIntervalSource {
-    /// The longest interval a live runtime reports.
+    /// The longest interval among live runtimes, at least one of which
+    /// reports one; a live runtime that reports none counts as
+    /// [`DEFAULT_HEARTBEAT_INTERVAL_MS`].
     Runtime,
     /// [`DEFAULT_HEARTBEAT_INTERVAL_MS`]: no live runtime reports one.
     Default,
@@ -4879,33 +4881,40 @@ struct AttentionBounds {
     source: HeartbeatIntervalSource,
 }
 
-/// The database time and the longest heartbeat interval a live runtime
-/// reports. A runtime is live as `RuntimeInstance::stale` has it: seen
-/// within three snapshot intervals, and at least 30 seconds.
+/// The database time and the longest heartbeat interval among live
+/// runtimes, counting one that reports none as
+/// [`DEFAULT_HEARTBEAT_INTERVAL_MS`], the interval it runs at by default. A
+/// runtime is live as `RuntimeInstance::stale` has it: seen within three
+/// snapshot intervals, and at least 30 seconds.
 async fn attention_bounds<'e, E: PgExecutor<'e>>(
     executor: E,
     query: &AttentionQuery,
 ) -> Result<AttentionBounds, AwaError> {
-    let (at, reported): (DateTime<Utc>, Option<i64>) = sqlx::query_as(
+    let (at, longest, any_reported): (DateTime<Utc>, Option<i64>, Option<bool>) = sqlx::query_as(
         r#"
+        WITH live AS (
+            SELECT queue_config.value -> 'config' -> 'heartbeat_interval_ms' AS reported
+            FROM awa.runtime_instances AS runtime
+            CROSS JOIN LATERAL jsonb_array_elements(
+                CASE WHEN jsonb_typeof(runtime.queues) = 'array'
+                     THEN runtime.queues ELSE '[]'::jsonb END
+            ) AS queue_config(value)
+            WHERE runtime.last_seen_at >= clock_timestamp() - make_interval(
+                secs => GREATEST(GREATEST(runtime.snapshot_interval_ms, 1000) * 3, 30000) / 1000.0
+            )
+        )
         SELECT
             clock_timestamp(),
-            (
-                SELECT max((queue_config.value -> 'config' ->> 'heartbeat_interval_ms')::bigint)
-                FROM awa.runtime_instances AS runtime
-                CROSS JOIN LATERAL jsonb_array_elements(
-                    CASE WHEN jsonb_typeof(runtime.queues) = 'array'
-                         THEN runtime.queues ELSE '[]'::jsonb END
-                ) AS queue_config(value)
-                WHERE jsonb_typeof(queue_config.value -> 'config' -> 'heartbeat_interval_ms') = 'number'
-                  AND runtime.last_seen_at >= clock_timestamp() - make_interval(
-                      secs => GREATEST(GREATEST(runtime.snapshot_interval_ms, 1000) * 3, 30000) / 1000.0
-                  )
-            )
+            (SELECT max(CASE WHEN jsonb_typeof(reported) = 'number'
+                             THEN (reported #>> '{}')::bigint ELSE $1 END)
+             FROM live),
+            (SELECT bool_or(jsonb_typeof(reported) = 'number') FROM live)
         "#,
     )
+    .bind(DEFAULT_HEARTBEAT_INTERVAL_MS as i64)
     .fetch_one(executor)
     .await?;
+    let reported = longest.filter(|_| any_reported == Some(true));
     let (interval_ms, source) = match reported.and_then(|ms| u64::try_from(ms).ok()) {
         Some(ms) if ms > 0 => (ms, HeartbeatIntervalSource::Runtime),
         _ => (
