@@ -4,7 +4,7 @@
 
 ## Status
 
-Proposed. Nothing is implemented. The admin UI wants to show which runtime instance is executing a running job, link the job to that instance, and list an instance's in-flight jobs on its `/runtime/:id` page. This revision bounds the cost for runtimes that process tens of thousands of jobs per second: it publishes only attempts that have outlived a snapshot interval, and adds the [Cost](#cost) section.
+Accepted. Not yet implemented. The admin UI wants to show which runtime instance is executing a running job, link the job to that instance, and list an instance's in-flight jobs on its `/runtime/:id` page. This revision bounds the cost for runtimes that process tens of thousands of jobs per second: it publishes only attempts that have outlived a snapshot interval, and adds the [Cost](#cost) section.
 
 ## Context
 
@@ -65,7 +65,7 @@ CREATE TABLE awa.runtime_attempts (
 - The cap, the age rule and the cadence are fixed, not configuration. The cost bound in [Cost](#cost) depends on the cap and on the snapshot interval, which is already an operator setting.
 - On clean shutdown the runtime deletes its row. `cleanup_runtime_snapshots` deletes the `runtime_attempts` rows that have no `runtime_instances` row and whose `published_at` is older than the age at which it deletes snapshots, so a dead instance's list lasts as long as its snapshot does and a live instance's unchanged row is kept.
 - An attempt leaves the set when the registry drops it, which is after its finalize is acknowledged, so the set includes attempts whose handler has returned and whose completion is still in flight.
-- A failed write is logged and counted and retried on the next scan. Until it succeeds the published list is out of date, which readers see only as its `published_at`.
+- A failed write is logged and counted and retried on the next scan. The runtime records the time of the first failure since its last successful write and reports it in its next runtime snapshot as `attempts_unpublished_since`, cleared by the next successful write, so a list that is out of date is marked as such rather than read as unchanged. It does not affect `healthy`: a runtime that cannot publish attributions still runs its jobs.
 
 ### Reading
 
@@ -79,20 +79,22 @@ The table holds one row per instance, so lookups scan it without an index: a job
 
 - `JobResponse` gains `instance_id: Option<Uuid>` and `instance_reported_at: Option<DateTime<Utc>>`, filled for running and `waiting_external` jobs on the job detail and job list endpoints. The field goes on the API response rather than on `JobRow` because it is an observation with a freshness, not stored job state, and `JobRow` is also what handlers and the Python bindings receive. The JSON name is `instance_id`, as the UI plan uses. A model helper, `admin::attempt_instances(pool, &[(job_id, run_lease)])`, serves both endpoints and Rust callers of the admin API. The Python admin bindings do not expose it in the first version; they can call the same helper later without a schema change.
 - A new `GET /api/runtime/{instance_id}` returns the `RuntimeInstance` and a `long_running` object: `reported_at`, `total` (`held_total`), `truncated`, and the listed attempts, each with `job_id`, `run_lease`, `queue` and `kind` from storage and `current: bool`, false when storage no longer has that attempt running (it was rescued, cancelled or finalised while the runtime still held it). It returns 404 for an unknown instance and a `long_running` of `null` for an instance that has no row.
+- `GET /api/stats/attention` returns, beside each example job id, the instance that lists it, or null. The counts do not change: each attempt's heartbeat is still measured against the longest heartbeat interval in the fleet, because attempts younger than the age rule, past the cap or held by N-1 runtimes have no instance and would otherwise be measured by a different rule.
+- `RuntimeInstance` gains `attempts_unpublished_since: Option<DateTime<Utc>>`, null when the last write succeeded and for runtimes that do not report it.
 - The job list gets no `?instance=` filter. It could return only the listed long-running attempts, which is the runtime page's card, and as a job filter it would look complete when it is not.
 
 ### UI
 
-- Job detail, for a running or waiting job: an "Instance" row linking to `/runtime/:id` with the instance label and how long ago it reported, marked when that instance's snapshot is stale. With no attribution it says why: "Not reported yet" when the attempt started less than two snapshot intervals ago; "Not reported by this version" when every live instance serving the queue has no row; "Not listed" when a live instance serving the queue reports more long-running attempts than it lists; otherwise "Unknown".
-- Runtime instance page: switch from the fleet overview to `GET /api/runtime/{instance_id}` and add a "Long-running jobs" card listing the attempts, oldest first, with job links, queue, kind and run lease; attempts with `current: false` are marked as held after rescue or finalisation, which is a useful sign of a stuck handler; "Showing 1,000 of N" when truncated, beside the in-flight count the snapshot already gives; and an empty state that tells "none" from "this version does not report".
-- The Overview's stuck-job examples from `GET /api/stats/attention` link to job pages, which now name the instance. The attention counts find the stuck jobs; this decision adds where they run.
+- Job detail, for a running or waiting job: an "Instance" row linking to `/runtime/:id` with the instance label and how long ago it reported, marked when that instance's snapshot is stale or it reports `attempts_unpublished_since`. With no attribution it says why: "Not reported yet" when the attempt started less than two snapshot intervals ago; "Not reported by this version" when every live instance serving the queue has no row; "Not listed" when a live instance serving the queue reports more long-running attempts than it lists; otherwise "Unknown".
+- Runtime instance page: switch from the fleet overview to `GET /api/runtime/{instance_id}` and add a "Long-running jobs" card listing the attempts, oldest first, with job links, queue, kind and run lease; attempts with `current: false` are marked as held after rescue or finalisation, which is a useful sign of a stuck handler; "Showing 1,000 of N" when truncated, beside the in-flight count the snapshot already gives; an empty state that tells "none" from "this version does not report"; and, when `attempts_unpublished_since` is set, a note that the list has not been updated since then.
+- The Overview's stuck-job examples from `GET /api/stats/attention` link to job pages and to the instance that holds each one. The attention counts find the stuck jobs; this decision adds where they run.
 - The job list may show the short instance id for running jobs; it is not required by this decision.
 
 ### Migration and mixed fleets
 
-One additive migration (v065 or the next free number) creates `awa.runtime_attempts`. It takes no lock on any existing table, scans nothing, and needs no runtime version floor. It does not touch the claim, heartbeat or finalize functions, their signatures, owners or grants.
+One additive migration (v065 or the next free number) creates `awa.runtime_attempts` and adds a nullable `attempts_unpublished_since TIMESTAMPTZ` column to `awa.runtime_instances`. The column has no default, so adding it is a catalog change; it takes `ACCESS EXCLUSIVE` on `runtime_instances` for that moment, which waits only for snapshot writes and admin reads of a table with one row per instance. It scans nothing and needs no runtime version floor. It does not touch the claim, heartbeat or finalize functions, their signatures, owners or grants.
 
-- **N-1 runtimes on the N schema** do not know the table and do not publish. Their jobs show no instance and their runtime pages show the "does not report" state, decided from the absence of a row. Nothing else changes for them.
+- **N-1 runtimes on the N schema** do not know the table and do not publish. Their snapshot upserts name their columns, so they leave `attempts_unpublished_since` null. Their jobs show no instance and their runtime pages show the "does not report" state, decided from the absence of a row. Nothing else changes for them.
 - **N runtimes on the N-1 schema**, while the migration is pending, find the table missing (`to_regclass`) and skip publishing; they check again on each scan, so they write their row once the migration commits.
 - **Mixed fleets** show attributions for jobs held by N runtimes and none for jobs held by N-1 runtimes. No reader treats a missing attribution as evidence of anything.
 - **N admin on the N-1 schema** treats the missing table as no data. **Rolling back** binaries leaves the table in place and unused.
@@ -213,7 +215,7 @@ Tried and not adopted: lz4 instead of pglz stored the 1,000-attempt list larger 
 - A job is attributed once its attempt is between one and two snapshot intervals old (10 to 20 s by default), plus the admin cache. Jobs shorter than that are never attributed, which includes the receipt short-job case that also lacks a heartbeat. The UI's purpose, finding where a long-running or stuck job runs, is served. Age makes an attempt eligible, not certain to be listed: an instance at the 1,000 cap leaves out its newer long-running attempts, so a job the attention counts flag, such as one past a short deadline, can still show no instance.
 - An instance holding more than 1,000 long-running attempts lists its oldest 1,000. Its other long-running jobs show no instance, and the runtime page says how many it holds. An instance of 40,000 minute-long attempts is therefore mostly unattributed; its stuck attempts, being the oldest, are still listed.
 - After an instance dies its row lasts until its snapshot row is deleted, so its attempts stay attributed until they are rescued. Who held a rescued attempt is not recorded durably.
-- Nothing refreshes an unchanged row, so a reporter that cannot write is visible only as an old `published_at` and in the runtime's log and metrics.
+- Nothing refreshes an unchanged row. A reporter that cannot write is reported through the runtime snapshot's `attempts_unpublished_since`; if the snapshot cannot be written either, the instance goes stale, which the UI already shows.
 - Canonical-storage runtimes publish too, since the registry is storage-independent, but canonical storage is deprecated ([ADR-037](../037-canonical-engine-deprecation/index.md)) and the admin join is only required for queue storage.
 
 ## Alternatives considered
@@ -263,11 +265,10 @@ A cap near 100 keeps every row in the heap and out of TOAST and lowers the bound
 
 The UI shows the instances serving a job's queue, as the queue overview does, and the attention counts name stuck jobs. It costs nothing and answers "where could this run" and "what is stuck" but not "where is it running", and the runtime page cannot list jobs.
 
-## Open questions
+## Decisions on the review questions
 
-- Is listing only the oldest 1,000 long-running attempts per instance acceptable for instances that hold tens of thousands of long jobs, or should those be attributed through the heartbeat write instead?
-- Should the age rule follow the heartbeat interval (30 s by default) instead of the snapshot interval? The published set would then roughly match the attempts that have a stored heartbeat, at the price of a later first attribution. Not exactly: an attempt claimed just before a heartbeat pass has a stored heartbeat while still younger than the interval, and the cap can leave out attempts that have one.
-- Should `GET /api/stats/attention` return the instance beside each example job id, and, once attempts have an instance, measure each attempt's heartbeat against its own runtime's interval instead of the fleet's longest?
-- Should a reporter that cannot write be surfaced in the runtime snapshot's health flags, given that no keepalive shows it?
-
-Settled in this revision: the row records the queue-storage schema; the cap stays at 1,000 and is not configurable; the Python admin bindings do not expose the attribution in the first version; the job list gets no instance filter.
+- The cap stays at 1,000, oldest first, and is not configurable. Recording the instance in heartbeat writes is the next step if instances holding more than 1,000 long-running attempts need full attribution.
+- The age rule follows the snapshot interval, so a long-running attempt is attributed 10 to 20 s after its claim by default.
+- `GET /api/stats/attention` returns the instance beside each example job id. It keeps measuring every attempt against the fleet's longest heartbeat interval; measuring each against its own runtime's interval is revisited if fleets with mixed heartbeat intervals need it.
+- A runtime that cannot write its row reports `attempts_unpublished_since` in its snapshot, rather than restoring a keepalive.
+- The row records the queue-storage schema; the Python admin bindings do not expose the attribution in the first version; the job list gets no instance filter.
