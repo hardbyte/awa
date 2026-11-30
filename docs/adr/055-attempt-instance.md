@@ -83,7 +83,7 @@ The table holds one row per instance, so lookups scan it without an index: a job
 
 ### UI
 
-- Job detail, for a running or waiting job: an "Instance" row linking to `/runtime/:id` with the instance label and how long ago it reported, marked when that instance's snapshot is stale or it reports `attempts_unpublished_since`. With no attribution it says why: "Waiting for its callback, not held by a runtime" for a `waiting_external` job that no instance lists; "Not reported yet" when the attempt started less than two snapshot intervals ago; "Not reported by this version" when every live instance serving the queue has no row; "Not listed" when a live instance serving the queue reports more long-running attempts than it lists; otherwise "Unknown".
+- Job detail, for a running or waiting job: an "Instance" row linking to `/runtime/:id` with the instance label and how long ago it reported, marked when that instance's snapshot is stale or it reports `attempts_unpublished_since`. With no attribution it says why: "Waiting for its callback, not held by a runtime" for a `waiting_external` job that no instance lists; "Not reported yet" when the attempt started less than two snapshot intervals ago; "Not published" when a live instance serving the queue reports `attempts_unpublished_since`; "Not reported by this version" when every live instance serving the queue has no row and reports no publication failure; "Not listed" when a live instance serving the queue reports more long-running attempts than it lists; otherwise "Unknown".
 - Runtime instance page: switch from the fleet overview to `GET /api/runtime/{instance_id}` and add a "Long-running jobs" card listing the attempts, oldest first, with job links, queue, kind and run lease; attempts with `current: false` are marked as held after rescue or finalisation, which is a useful sign of a stuck handler; "Showing 1,000 of N" when truncated, beside the in-flight count the snapshot already gives; an empty state that tells "none" from "this version does not report"; and, when `attempts_unpublished_since` is set, a note that the list has not been updated since then.
 - The Overview's stuck-job examples from `GET /api/stats/attention` link to job pages and to the instance that holds each one. The attention counts find the stuck jobs; this decision adds where they run.
 - The job list may show the short instance id for running jobs; it is not required by this decision.
@@ -185,7 +185,7 @@ Per runtime, whatever its throughput, in-flight count or duration distribution:
 - at most one dead heap row and nine dead TOAST chunks per write;
 - one scan of its registry per interval, measured at 0.15 to 1.3 ms for 40,000 to 100,000 attempts.
 
-At 20,000 jobs/s the average is under 0.01% of what the runtime writes to claim and complete its jobs, and the worst 10 s interval under 0.05%; with jobs under 10 s it is zero. A fleet multiplies it: 200 runtimes all at the cap wrote 139 KB/s.
+At 20,000 jobs/s the average is under 0.01% of what the runtime writes to claim and complete its jobs, and the worst 10 s interval under 0.05%; with jobs under 10 s it writes nothing after its first, empty row. A fleet multiplies it: 200 runtimes all at the cap wrote 139 KB/s.
 
 The earlier draft's cap bounded its bytes to much the same figure, 0.45 to 0.49 KB/s per runtime measured. What it did not do was stay quiet on a busy runtime, or publish attempts that still existed when read. Without a cap the same design costs 17 KB/s per runtime at 40,000 in flight and grows with throughput.
 
@@ -209,10 +209,10 @@ Tried and not adopted: lz4 instead of pglz stored the 1,000-attempt list larger 
 ## Consequences
 
 - No cost on the claim, heartbeat, finalize, rescue or prune paths, and no change to any claim-ring or lease-ring table, so ADR-053 and ADR-054 are untouched and no TLA+ model changes.
-- The cost is bounded per runtime independent of throughput, as [Cost](#cost) states, and is zero for a runtime whose jobs finish within a snapshot interval. The write stays outside the cron protocol lock.
-- A job is attributed once its attempt is between one and two snapshot intervals old (10 to 20 s by default), plus the admin cache. Jobs shorter than that are never attributed, which includes the receipt short-job case that also lacks a heartbeat. The UI's purpose, finding where a long-running or stuck job runs, is served. Age makes an attempt eligible, not certain to be listed: an instance at the 1,000 cap leaves out its newer long-running attempts, so a job the attention counts flag, such as one past a short deadline, can still show no instance.
+- The write cost is bounded per runtime independent of throughput, as [Cost](#cost) states, and a runtime whose jobs finish within a snapshot interval writes only its first, empty row. The registry scan is not bounded by the cap: it grows with the in-flight count, at 0.15 to 1.3 ms per interval for 40,000 to 100,000 attempts. The write stays outside the cron protocol lock.
+- A job becomes eligible for attribution once its attempt is between one and two snapshot intervals old (10 to 20 s by default), plus the admin cache. Jobs shorter than that are never attributed, which includes the receipt short-job case that also lacks a heartbeat. The UI's purpose, finding where a long-running or stuck job runs, is served. Age makes an attempt eligible, not certain to be listed: an instance at the 1,000 cap leaves out its newer long-running attempts, so a job the attention counts flag, such as one past a short deadline, can still show no instance.
 - An instance holding more than 1,000 long-running attempts lists its oldest 1,000. Its other long-running jobs show no instance, and the runtime page says how many it holds. An instance of 40,000 minute-long attempts is therefore mostly unattributed; its stuck attempts, being the oldest, are still listed.
-- After an instance dies its row lasts until its snapshot row is deleted, so its attempts stay attributed until they are rescued. Who held a rescued attempt is not recorded durably.
+- After an instance dies its row lasts until its snapshot row is deleted, so its attempts stay attributed until they are rescued or, if rescue has not run by then, until cleanup deletes the instance's rows. Who held a rescued attempt is not recorded durably.
 - Nothing refreshes an unchanged row. A reporter that cannot write is reported through the runtime snapshot's `attempts_unpublished_since`; if the snapshot cannot be written either, the instance goes stale, which the UI already shows.
 - Canonical-storage runtimes publish too, since the registry is storage-independent, but canonical storage is deprecated ([ADR-037](037-canonical-engine-deprecation.md)) and the admin join is only required for queue storage.
 
@@ -266,7 +266,7 @@ The UI shows the instances serving a job's queue, as the queue overview does, an
 ## Decisions on the review questions
 
 - The cap stays at 1,000, oldest first, and is not configurable. Recording the instance in heartbeat writes is the next step if instances holding more than 1,000 long-running attempts need full attribution.
-- The age rule follows the snapshot interval, so a long-running attempt is attributed 10 to 20 s after its claim by default.
+- The age rule follows the snapshot interval, so a long-running attempt becomes eligible 10 to 20 s after its claim by default; the cap can leave it out after that.
 - `GET /api/stats/attention` returns the instance beside each example job id. It keeps measuring every attempt against the fleet's longest heartbeat interval; measuring each against its own runtime's interval is revisited if fleets with mixed heartbeat intervals need it.
 - A runtime that cannot write its row reports `attempts_unpublished_since` in its snapshot, rather than restoring a keepalive.
 - The row records the queue-storage schema; the Python admin bindings do not expose the attribution in the first version; the job list gets no instance filter.
