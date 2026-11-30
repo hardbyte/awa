@@ -218,8 +218,8 @@ pub struct SoakConfig {
     /// The starve persona: workers on its queue, the priority-1 backlog its producer
     /// keeps, each job's handler time, the interval between priority-4 jobs, whether
     /// ring-pin aging escalation is on, and the longest priority-4 wait it accepts
-    /// with escalation on (default: one and a half laps of the queue ring plus a
-    /// minute, at least three minutes).
+    /// with escalation on (default: one queue-ring cycle, slot count × rotation
+    /// interval, plus 30 s).
     pub starve_workers: u32,
     pub starve_depth: u64,
     pub starve_handler: Duration,

@@ -412,15 +412,16 @@ fn write_starved(shared: &Shared, state: &State) {
     let bound = match shared.config.starve_max_wait {
         Some(bound) => bound.as_millis() as i64,
         None => {
-            // A row can't pin until its slot is the oldest, a lap of the ring after it
-            // was written; allow half a lap more for the leader to see the lane starved.
+            // Escalation acts only once the row's slot is the one pinning the ring, a
+            // full ring cycle after it was written; allow 30 s for the leader to see the
+            // lane starved.
             let slots = i64::from(state.slot_count.load(Ordering::Relaxed).max(1));
             let rotate = shared
                 .config
                 .queue_rotate_interval
                 .unwrap_or(Duration::from_secs(1))
                 .as_millis() as i64;
-            (slots * rotate * 3 / 2).max(120_000) + 60_000
+            slots * rotate + 30_000
         }
     };
     let late: Vec<&StarvedJob> = jobs

@@ -38,8 +38,8 @@
 #                             the starve persona's workers (default 16), priority-1 backlog
 #                             (2000), handler time (5), interval between priority-4 jobs (1000),
 #                             ring-pin aging escalation (1, on) and the longest priority-4 wait
-#                             accepted with escalation on (default 1.5 queue-ring laps plus 60 s,
-#                             at least 180 s); give it a queue rotation of tens of seconds
+#                             accepted with escalation on (default one queue-ring cycle, slot
+#                             count x rotation interval, plus 30 s); give it a queue rotation of tens of seconds
 #                             (AWA_SOAK_QUEUE_ROTATE_MS) so each ring slot holds that much of
 #                             the priority-4 lane
 #   AWA_SOAK_RESCUE_INTERVAL_SECONDS
