@@ -1930,10 +1930,21 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#v064-retained-enqueue-shard" class="md-nav__link">
+  <a href="#v064-bounded-claim-reads" class="md-nav__link">
     <span class="md-ellipsis">
       
-        v064: retained enqueue shard
+        v064: bounded claim reads
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#v065-retained-enqueue-shard" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v065: retained enqueue shard
       
     </span>
   </a>
@@ -3042,10 +3053,21 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#v064-retained-enqueue-shard" class="md-nav__link">
+  <a href="#v064-bounded-claim-reads" class="md-nav__link">
     <span class="md-ellipsis">
       
-        v064: retained enqueue shard
+        v064: bounded claim reads
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#v065-retained-enqueue-shard" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v065: retained enqueue shard
       
     </span>
   </a>
@@ -3567,9 +3589,12 @@ workers report not ready until the migration runs, as for any version bump.</p>
 <p>Binaries before v062 keep reading the cursor directly and behave as before, including their <code>REPEATABLE READ</code> producers, so they can run before or after the migration and rolling back needs no schema change. The floor protects a lane only when every producer writing to it raises the floor, so while binaries before v062 still enqueue, a <code>REPEATABLE READ</code> or <code>SERIALIZABLE</code> producer on this release can still land behind one of their jobs in an older generation, in the moment between a rotation committing and the floor catching up. Keep such producers on <code>READ COMMITTED</code>, or hold them back, until every producer runs this release. Under 0.6-style compat ring authority, a 0.6 rotator does not raise the floor; producers still do, so lane order holds, but a snapshot older than a whole turn of the ring is protected only once rotation is done by this release.</p>
 <h2 id="v063-bulk-action-batch-operations">v063: bulk-action batch operations<a class="headerlink" href="#v063-bulk-action-batch-operations" title="Permanent link">&para;</a></h2>
 <p>v063 widens the <code>op_kind</code> check constraint on <code>awa.batch_operations</code> to the new batch operation kinds <code>retry</code>, <code>cancel</code>, <code>discard</code>, <code>move_to_dlq</code>, <code>retry_from_dlq</code> and <code>purge_dlq</code> (<a href="../adr/030-batch-operations/#bulk-action-operations">ADR-030</a>). It drops and re-adds the constraint, which holds an <code>ACCESS EXCLUSIVE</code> lock on <code>awa.batch_operations</code> only, a small control table, while the new constraint checks its rows. No job or queue-storage table is touched. Binaries before v063 never write the new kinds, so they can run before or after it. A maintenance leader before this release cannot read an operation of a new kind and marks it failed, so submitting one through any interface (<code>awa batch-ops</code>, the DLQ commands, HTTP, the admin UI or Python) is refused, naming the runtimes, while a live runtime reports a version older than 0.7.0-alpha.2. External migration runners apply <code>awa migrate --sql --from 62 --to 63</code>.</p>
-<h2 id="v064-retained-enqueue-shard">v064: retained enqueue shard<a class="headerlink" href="#v064-retained-enqueue-shard" title="Permanent link">&para;</a></h2>
-<p>v064 adds a nullable <code>enqueue_shard</code> column to <code>deferred_jobs</code> and <code>dlq_entries</code> in the default and every discovered custom queue-storage schema. A job that is retried, snoozed, rescued, dead-lettered or scheduled with an <code>ordering_key</code> keeps the shard of its lane, and goes back to it, taken modulo the destination queue's <code>enqueue_shards</code>, when it becomes ready again. NULL routes the job through the rotor, as every row written before v064 is. <a href="../adr/033-per-key-execution-control/">ADR-033</a> builds per-key execution control on this.</p>
-<p>Adding the column takes an <code>ACCESS EXCLUSIVE</code> lock on <code>deferred_jobs</code> and <code>dlq_entries</code> until the migration commits, waiting at most 2 s for each when no <code>lock_timeout</code> is set. Neither table is scanned or rewritten, and a schema that already has the column is not locked. Binaries before v064 write these rows with explicit column lists, which leave the column NULL, so they can run before or after it. Binaries from this release check for the column and leave it out until it exists, so they can run before the migration too. <code>awa.insert_job_compat</code> and <code>awa.insert_jobs_compat_batch</code> are unchanged and leave it NULL on scheduled rows. External migration runners apply <code>awa migrate --sql --from 63 --to 64</code>.</p>
+<h2 id="v064-bounded-claim-reads">v064: bounded claim reads<a class="headerlink" href="#v064-bounded-claim-reads" title="Permanent link">&para;</a></h2>
+<p>v064 rewrites <code>&lt;schema&gt;.claim_ready_runtime</code> and each <code>&lt;schema&gt;.claim_ready_slot_&lt;n&gt;</code> in the default and every discovered custom queue-storage schema from their own definitions, so signatures, owners, privileges and settings are unchanged. A claim now resolves its target slot again after taking the lane's head lock and reads the slot only below the first segment of another slot, looking at the nearest two segments for the first row and the nearest <code>max_batch + 1</code> for the batch (<a href="../adr/054-claim-target-bound/">ADR-054</a>). A function that already carries the change is left alone, so a replay and a fresh install are no-ops; a function whose body does not match the released text is left exactly as it is, and the migration raises a warning naming it. A function is rewritten only when every one of its changes applies. It reinstalls no table or trigger and takes no lock on any <code>awa</code> or queue-storage table; a claim in flight finishes on the old body.</p>
+<p>The old read was wrong for any lane whose unclaimed rows in its target slot were not one contiguous run. That is the layout behind <a href="https://github.com/hardbyte/awa/issues/847">#847</a>, where a producer above <code>READ COMMITTED</code> wrote a row into an older ring generation behind rows of a newer one and claims skipped it. v062 stops current binaries writing it, but binaries before v062 still can in a mixed fleet, and the bound is the claim-side fix for that layout. It is also a prerequisite for moving rows between slots (#779), which would produce the layout too. Binaries before v064 call the functions with the same arguments and results, so they run before or after the migration and rolling back binaries needs no schema change. An older <code>prepare_schema</code> can reinstall an older claim body and remove the bound, so anything that moves rows between slots must check that the installed functions carry it. <code>claim_target_bound_test</code> checks the rewrite against the installer's text and replays it. External migration runners apply the complete <code>awa migrate --sql --from 63 --to 64</code> bundle as the owner of the claim functions, or as a role that can <code>SET ROLE</code> to it.</p>
+<h2 id="v065-retained-enqueue-shard">v065: retained enqueue shard<a class="headerlink" href="#v065-retained-enqueue-shard" title="Permanent link">&para;</a></h2>
+<p>v065 adds a nullable <code>enqueue_shard</code> column to <code>deferred_jobs</code> and <code>dlq_entries</code> in the default and every discovered custom queue-storage schema. A job that is retried, snoozed, rescued, dead-lettered or scheduled with an <code>ordering_key</code> keeps the shard of its lane, and goes back to it, taken modulo the destination queue's <code>enqueue_shards</code>, when it becomes ready again. NULL routes the job through the rotor, as every row written before v065 is. <a href="../adr/033-per-key-execution-control/">ADR-033</a> builds per-key execution control on this.</p>
+<p>Adding the column takes an <code>ACCESS EXCLUSIVE</code> lock on <code>deferred_jobs</code> and <code>dlq_entries</code> until the migration commits, waiting at most 2 s for each when no <code>lock_timeout</code> is set. Neither table is scanned or rewritten, and a schema that already has the column is not locked. Binaries before v065 write these rows with explicit column lists, which leave the column NULL, so they can run before or after it. Binaries from this release check for the column and leave it out until it exists, so they can run before the migration too. <code>awa.insert_job_compat</code> and <code>awa.insert_jobs_compat_batch</code> are unchanged and leave it NULL on scheduled rows. External migration runners apply <code>awa migrate --sql --from 64 --to 65</code>.</p>
 <h2 id="tag-indexes-adr-049">Tag indexes (ADR-049)<a class="headerlink" href="#tag-indexes-adr-049" title="Permanent link">&para;</a></h2>
 <p>Tags become the indexed way to find jobs on queue storage. There is no
 migration: new schemas, and the empty partitions of existing ones, get their
@@ -3582,8 +3607,8 @@ within one ring cycle. <code>--now</code> builds populated partitions immediatel
 <code>CREATE INDEX CONCURRENTLY</code>, at the cost of holding back vacuum and blocking
 pruning of each partition while it builds. Tag lookups work throughout and
 scan any partition that has no index yet. See <a href="../finding-jobs/">Finding jobs</a>.</p>
-<p>A batch operation whose filter uses several tags, several states or
-<code>dead_lettered</code> is refused until every live runtime is 0.7.0-alpha.2 or
+<p>A batch operation whose filter uses several tags, several states,
+<code>dead_lettered</code>, <code>cron_name</code> or <code>dlq_reason</code> is refused until every live runtime is 0.7.0-alpha.2 or
 later. Several tags or states travel as a list under <code>tag</code> or <code>state</code>,
 which a 0.6 server or runner refuses rather than ignoring, and DLQ retry and
 purge by the full filter go to new endpoints (<code>/api/dlq/retry-matching</code>,

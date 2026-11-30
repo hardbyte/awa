@@ -2879,7 +2879,11 @@ changes bear on it.</p>
 <td>A striped queue picks a stripe from the ordering key, else the unique key. The policy id spans stripes, so exactness holds, but a key without an ordering key can land on several stripes. Stripes are deprecated in favour of enqueue shards, so Tier 2 does not add stripe routing by concurrency key; on a striped queue, only an explicit ordering key gives locality.</td>
 </tr>
 <tr>
-<td>Retained enqueue shard (v064)</td>
+<td>Claim target bound (v064, <a href="../054-claim-target-bound/">ADR-054</a>)</td>
+<td>A claim re-resolves its target slot after taking the lane's head lock and reads only below the first segment of another slot, so it can return nothing after meeting a stale target. That empty result is neither <code>idle</code> nor <code>key_gated</code>, and the result contract has to tell it apart. Key gating keeps the bound, and a candidate that moves rows between slots, such as parking (d), builds on it (#779).</td>
+</tr>
+<tr>
+<td>Retained enqueue shard (v065)</td>
 <td>Deferred and DLQ rows keep the shard their job was claimed from, and a scheduled job with an ordering key keeps the shard its key selects. A job returns to that shard when it becomes ready again, taken modulo the destination queue's current width. Rows written by older binaries or the SQL compat insert functions carry no retained shard and are routed through the rotor. Tier 2 adds the concurrency-key digest beside the shard.</td>
 </tr>
 </tbody>
