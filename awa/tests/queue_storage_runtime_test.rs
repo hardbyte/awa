@@ -6999,9 +6999,11 @@ async fn test_ring_rotation_ledger_append_is_a_generation_cas() {
 ///
 /// Under `columns` the schema also takes the shape a 0.6 schema has after the
 /// upgrade: the singleton cursor columns hold the cursor and are NOT NULL,
-/// each `{ring}_ring_slots.generation` holds the generation at which the ring
-/// last opened that slot (-1 for a slot it has not opened yet), and that
-/// column has no DEFAULT.
+/// `queue_ring_slots.generation` holds the generation at which the ring last
+/// opened each slot (-1 for a slot it has not opened yet), and the
+/// `{ring}_ring_slots.generation` columns have no DEFAULT. A 0.6 rotator
+/// stamps only the queue ring's per-slot generation, so the lease and claim
+/// rings' columns are left as they are.
 async fn set_ring_authority(pool: &sqlx::PgPool, schema: &str, authority: &str) {
     sqlx::query(audited_sql(format!(
         "UPDATE {schema}.ring_cursor_authority SET authority = $1, \
@@ -7040,7 +7042,9 @@ async fn set_ring_authority(pool: &sqlx::PgPool, schema: &str, authority: &str) 
             .execute(pool)
             .await
             .expect("give the ring the 0.6 column shape");
-            stamp_ring_slot_generations(pool, schema, ring).await;
+            if ring == "queue" {
+                stamp_ring_slot_generations(pool, schema, ring).await;
+            }
         }
     }
 }
@@ -7048,7 +7052,8 @@ async fn set_ring_authority(pool: &sqlx::PgPool, schema: &str, authority: &str) 
 /// Stamp every `{ring}_ring_slots.generation` with the generation at which
 /// the ring last opened that slot, given the singleton columns' cursor
 /// (`slot = generation mod slot_count`), or -1 for a slot not yet opened.
-/// This is the per-slot state a 0.6 rotator leaves.
+/// This is the per-slot state a 0.6 rotator leaves on the queue ring; it does
+/// not stamp the lease and claim rings' column.
 async fn stamp_ring_slot_generations(pool: &sqlx::PgPool, schema: &str, ring: &str) {
     sqlx::query(audited_sql(format!(
         "UPDATE {schema}.{ring}_ring_slots AS slots \
@@ -7070,8 +7075,8 @@ async fn stamp_ring_slot_generations(pool: &sqlx::PgPool, schema: &str, ring: &s
 }
 
 /// Advance a ring the way a 0.6 rotator does under compat authority: move the
-/// singleton columns and stamp the newly opened slot's generation, leaving the
-/// rotation ledger untouched.
+/// singleton columns and, for the queue ring only, stamp the newly opened
+/// slot's generation, leaving the rotation ledger untouched.
 async fn advance_ring_as_0_6(pool: &sqlx::PgPool, schema: &str, ring: &str, generation: i64) {
     sqlx::query(audited_sql(format!(
         "UPDATE {schema}.{ring}_ring_state \
@@ -7082,7 +7087,9 @@ async fn advance_ring_as_0_6(pool: &sqlx::PgPool, schema: &str, ring: &str, gene
     .execute(pool)
     .await
     .expect("advance the ring columns as a 0.6 rotator does");
-    stamp_ring_slot_generations(pool, schema, ring).await;
+    if ring == "queue" {
+        stamp_ring_slot_generations(pool, schema, ring).await;
+    }
 }
 
 async fn ring_authority(pool: &sqlx::PgPool, schema: &str) -> String {
@@ -11127,13 +11134,8 @@ async fn test_queue_storage_rescue_walks_the_current_slot_a_0_6_rotator_advanced
     )
     .await;
     set_ring_authority(&pool, schema, "columns").await;
-    sqlx::raw_sql(audited_sql(format!(
-        "UPDATE {schema}.claim_ring_state SET current_slot = 1, generation = 1 WHERE singleton; \
-         UPDATE {schema}.claim_ring_slots SET generation = 1 WHERE slot = 1"
-    )))
-    .execute(&pool)
-    .await
-    .expect("advance the claim cursor as a 0.6 rotator does");
+    // A 0.6 rotator moves only the claim ring's singleton columns.
+    advance_ring_as_0_6(&pool, schema, "claim", 1).await;
 
     let options = awa::model::RescueBatchOptions::default();
     let rescue = || {
@@ -11175,6 +11177,77 @@ async fn test_queue_storage_rescue_walks_the_current_slot_a_0_6_rotator_advanced
         batch.rescued.iter().map(|job| job.id).collect::<Vec<_>>(),
         vec![job_id],
         "the dead claim in the current slot is rescued"
+    );
+}
+
+/// Under compat ring authority a 0.6 rotator advances only `claim_ring_state`,
+/// so `claim_ring_slots.generation` keeps its install value. A proof that a
+/// sealed slot is closed must not stay keyed on that column: after the ring
+/// rotates into the slot and out again, rescue proves it again and finds a
+/// dead claim taken there meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_queue_storage_rescue_reproves_a_slot_a_0_6_rotator_rotated_through() {
+    let (_db_guard, pool) = setup_pool(10).await;
+    let queue = "qs_rescue_compat_reprove";
+    let schema = "awa_qs_runtime_rescue_compat_reprove";
+    let store = create_store_with_config(
+        &pool,
+        QueueStorageConfig {
+            schema: schema.to_string(),
+            queue_slot_count: 4,
+            lease_slot_count: 2,
+            queue_stripe_count: 1,
+            lease_claim_receipts: true,
+            claim_slot_count: 4,
+        },
+    )
+    .await;
+    set_ring_authority(&pool, schema, "columns").await;
+    let options = awa::model::RescueBatchOptions::default();
+    let rescue = || {
+        store.rescue_stale_heartbeats_batch(&pool, Duration::from_secs(90), &|_| false, &options)
+    };
+
+    // Every slot but the current one is empty, so rescue proves each closed.
+    let first = rescue().await.expect("rescue an empty ring");
+    assert!(first.rescued.is_empty());
+
+    // A 0.6 rotator opens slot 1, a worker claims a job there and dies, and
+    // the rotator moves on to slot 2, sealing slot 1 with an open claim.
+    advance_ring_as_0_6(&pool, schema, "claim", 1).await;
+    let job_id = enqueue_job(
+        &pool,
+        &store,
+        &CompleteJob { id: 0 },
+        InsertOpts {
+            queue: queue.to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let claimed = store
+        .claim_runtime_batch(&pool, queue, 1, Duration::from_secs(30))
+        .await
+        .expect("claim into slot 1");
+    assert_eq!(
+        claimed[0].claim.claim_slot, 1,
+        "claims follow the column cursor"
+    );
+    advance_ring_as_0_6(&pool, schema, "claim", 2).await;
+    age_receipt_claim(
+        &pool,
+        &store,
+        claimed[0].job.id,
+        claimed[0].job.run_lease,
+        Duration::from_secs(300),
+    )
+    .await;
+
+    let batch = rescue().await.expect("rescue the dead claim");
+    assert_eq!(
+        batch.rescued.iter().map(|job| job.id).collect::<Vec<_>>(),
+        vec![job_id],
+        "the dead claim in the slot the ring rotated through is rescued"
     );
 }
 
