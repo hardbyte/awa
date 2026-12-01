@@ -2299,8 +2299,17 @@ impl MaintenanceService {
                 };
                 tokio::join!(recovery, hygiene);
             };
-            run_leader_term(observer, &self.cancel, work).await;
+            // The leader and due gauges drop to 0 as soon as the term
+            // relinquishes leadership, not after the branch in flight
+            // drains. The due gauges are cleared again below, in case the
+            // draining branch recorded them once more.
+            run_leader_term(observer, &self.cancel, work, || {
+                self.record_leader_metric(false);
+                self.clear_due_work();
+            })
+            .await;
             self.record_leader_metric(false);
+            self.clear_due_work();
             self.clear_queue_ring_pin();
             self.release_idle_check_conn().await;
             if self.cancel.is_cancelled() {
@@ -4999,10 +5008,14 @@ impl MaintenanceService {
 
 struct MaintenanceAliveGuard(Arc<AtomicBool>);
 
+/// Run `work` for one leader term. When the leader session is lost or the
+/// service shuts down, the term relinquishes leadership at once, calling
+/// `relinquished`, and then drains the branch in flight.
 async fn run_leader_term(
     observer: LeaderObserver,
     shutdown: &CancellationToken,
     work: impl std::future::Future<Output = ()>,
+    relinquished: impl FnOnce(),
 ) {
     tokio::pin!(work);
     tokio::select! {
@@ -5013,6 +5026,7 @@ async fn run_leader_term(
         _ = &mut work => return,
     }
     drop(observer);
+    relinquished();
     tokio::select! {
         _ = &mut work => {},
         _ = shutdown.cancelled() => {
@@ -5384,16 +5398,33 @@ impl MaintenanceService {
     /// and every queue recorded last pass, with zeroes where none is due, so
     /// a gauge falls back to 0 once its backlog is promoted or its queue is
     /// gone. See [`DueWork::points`].
+    ///
+    /// Nothing is recorded once this runtime has stopped leading. The leader
+    /// flag is read and the gauges written under the `due_recorded` lock, so
+    /// a pass still draining after leadership is relinquished cannot record
+    /// values after [`Self::clear_due_work`] zeroed them.
     fn record_due_work(&self, queues: impl Iterator<Item = String>, due: DueWork) {
-        let points = {
-            let mut recorded = self
-                .due_recorded
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            due.points(queues, &mut recorded)
-        };
-        for (queue, state, depth, lag) in points {
+        let mut recorded = self
+            .due_recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.leader.load(Ordering::SeqCst) {
+            return;
+        }
+        for (queue, state, depth, lag) in due.points(queues, &mut recorded) {
             self.metrics.record_queue_due(&queue, &state, depth, lag);
+        }
+    }
+
+    /// Record 0 for every due gauge this runtime recorded, when it stops
+    /// leading and so stops updating them.
+    fn clear_due_work(&self) {
+        let mut recorded = self
+            .due_recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (queue, state) in std::mem::take(&mut *recorded) {
+            self.metrics.record_queue_due(&queue, &state, 0, 0.0);
         }
     }
 
@@ -5654,19 +5685,26 @@ mod tests {
         let (committed, committed_rx) = tokio::sync::oneshot::channel();
         let (finish, finish_rx) = tokio::sync::oneshot::channel();
         let worker = pool.clone();
+        let relinquished = Arc::new(AtomicBool::new(false));
+        let relinquished_in_term = relinquished.clone();
         let task = tokio::spawn(async move {
-            run_leader_term(observer, &CancellationToken::new(), async move {
-                sqlx::query("INSERT INTO committed_effects VALUES (1)")
-                    .execute(&worker)
-                    .await
-                    .unwrap();
-                committed.send(()).unwrap();
-                finish_rx.await.unwrap();
-                sqlx::query("INSERT INTO committed_effects VALUES (2)")
-                    .execute(&worker)
-                    .await
-                    .unwrap();
-            })
+            run_leader_term(
+                observer,
+                &CancellationToken::new(),
+                async move {
+                    sqlx::query("INSERT INTO committed_effects VALUES (1)")
+                        .execute(&worker)
+                        .await
+                        .unwrap();
+                    committed.send(()).unwrap();
+                    finish_rx.await.unwrap();
+                    sqlx::query("INSERT INTO committed_effects VALUES (2)")
+                        .execute(&worker)
+                        .await
+                        .unwrap();
+                },
+                move || relinquished_in_term.store(true, Ordering::SeqCst),
+            )
             .await;
         });
         committed_rx.await.unwrap();
@@ -5675,6 +5713,10 @@ mod tests {
         assert!(
             !task.is_finished(),
             "leadership loss must drain post-commit effects"
+        );
+        assert!(
+            relinquished.load(Ordering::SeqCst),
+            "the term must relinquish leadership before the branch in flight drains"
         );
         let mut next = pool.acquire().await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
