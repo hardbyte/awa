@@ -73,6 +73,14 @@ fn is_unique_claim_conflict(err: &awa_model::AwaError) -> bool {
     }
 }
 
+/// What still makes a canonical attempt eligible for each rescue, rechecked
+/// by the duplicate cancellation that follows a conflicted per-row rescue.
+/// `$4` is the heartbeat staleness in milliseconds.
+const HEARTBEAT_RESCUE_ELIGIBLE: &str = "heartbeat_at < now() - ($4 * interval '1 millisecond')";
+const DEADLINE_RESCUE_ELIGIBLE: &str = "deadline_at IS NOT NULL AND deadline_at < now()";
+const CALLBACK_RESCUE_ELIGIBLE: &str =
+    "callback_timeout_at IS NOT NULL AND callback_timeout_at < now()";
+
 /// Canonical rescue statements write the physical tables directly — the
 /// same `DELETE` from `awa.jobs_hot` + `INSERT` into `awa.scheduled_jobs`
 /// move the `awa.jobs` view's canonical UPDATE branch performs. The view
@@ -1113,6 +1121,9 @@ const PRUNE_BRANCH_QUEUE: &str = "queue";
 pub struct MaintenanceService {
     control: Arc<PruneControl>,
     instance_id: Option<uuid::Uuid>,
+    /// The `(queue, state)` keys the last queue-health pass recorded due
+    /// gauges for; see [`DueWork::points`].
+    due_recorded: std::sync::Mutex<HashSet<(String, String)>>,
     pool: PgPool,
     metrics: crate::metrics::AwaMetrics,
     cancel: CancellationToken,
@@ -1221,6 +1232,42 @@ impl DueWork {
         let entry = self.0.entry((queue, state)).or_insert((0, 0.0));
         entry.0 += depth;
         entry.1 = entry.1.max(lag.max(0.0));
+    }
+
+    /// The `(queue, state, depth, lag)` points to record: both states of
+    /// every queue in `queues` and every queue with due work, with zeroes
+    /// where none is due, and zeroes for each key in `recorded`, the keys the
+    /// previous pass recorded, that this pass would leave out. Without the
+    /// last, a queue that drops out of the queue list, such as a canonical
+    /// queue once a storage transition has drained it, would keep its last
+    /// depth and lag. `recorded` becomes this pass's keys.
+    fn points(
+        mut self,
+        queues: impl Iterator<Item = String>,
+        recorded: &mut HashSet<(String, String)>,
+    ) -> Vec<(String, String, i64, f64)> {
+        let mut points = Vec::new();
+        for queue in queues {
+            for state in ["scheduled", "retryable"] {
+                let key = (queue.clone(), state.to_string());
+                let (depth, lag) = self.0.remove(&key).unwrap_or((0, 0.0));
+                points.push((key.0, key.1, depth, lag));
+            }
+        }
+        for ((queue, state), (depth, lag)) in self.0 {
+            points.push((queue, state, depth, lag));
+        }
+        let current: HashSet<(String, String)> = points
+            .iter()
+            .map(|(queue, state, _, _)| (queue.clone(), state.clone()))
+            .collect();
+        for (queue, state) in recorded.drain() {
+            if !current.contains(&(queue.clone(), state.clone())) {
+                points.push((queue, state, 0, 0.0));
+            }
+        }
+        *recorded = current;
+        points
     }
 }
 
@@ -1548,6 +1595,7 @@ impl MaintenanceService {
         Self {
             control: Arc::new(PruneControl::default()),
             instance_id: None,
+            due_recorded: std::sync::Mutex::new(HashSet::new()),
             pool,
             metrics,
             cancel,
@@ -2251,8 +2299,17 @@ impl MaintenanceService {
                 };
                 tokio::join!(recovery, hygiene);
             };
-            run_leader_term(observer, &self.cancel, work).await;
+            // The leader and due gauges drop to 0 as soon as the term
+            // relinquishes leadership, not after the branch in flight
+            // drains. The due gauges are cleared again below, in case the
+            // draining branch recorded them once more.
+            run_leader_term(observer, &self.cancel, work, || {
+                self.record_leader_metric(false);
+                self.clear_due_work();
+            })
+            .await;
             self.record_leader_metric(false);
+            self.clear_due_work();
             self.clear_queue_ring_pin();
             self.release_idle_check_conn().await;
             if self.cancel.is_cancelled() {
@@ -2882,6 +2939,7 @@ impl MaintenanceService {
                     HEARTBEAT_RESCUE_PER_ROW_SQL,
                     Some(staleness_ms),
                     "running",
+                    HEARTBEAT_RESCUE_ELIGIBLE,
                     RESCUED_STALE_DUPLICATE_ERROR,
                     "heartbeat",
                 )
@@ -3070,6 +3128,7 @@ impl MaintenanceService {
                     DEADLINE_RESCUE_PER_ROW_SQL,
                     None,
                     "running",
+                    DEADLINE_RESCUE_ELIGIBLE,
                     RESCUED_EXPIRED_DUPLICATE_ERROR,
                     "deadline",
                 )
@@ -3241,6 +3300,7 @@ impl MaintenanceService {
                     CALLBACK_RESCUE_PER_ROW_SQL,
                     None,
                     "waiting_external",
+                    CALLBACK_RESCUE_ELIGIBLE,
                     RESCUED_TIMED_OUT_DUPLICATE_ERROR,
                     "callback_timeout",
                 )
@@ -3390,12 +3450,14 @@ impl MaintenanceService {
     /// wins), and a row that can't even be cancelled (its mask claims
     /// `cancelled` too) is skipped with a loud log so it never blocks the
     /// rest of the batch.
+    #[allow(clippy::too_many_arguments)]
     async fn rescue_canonical_per_row(
         &self,
         candidates_sql: &str,
         per_row_sql: &str,
         staleness_ms: Option<i64>,
         from_state: &str,
+        still_eligible: &'static str,
         duplicate_error: &str,
         rescue_kind: &'static str,
     ) -> Result<Vec<JobRow>, awa_model::AwaError> {
@@ -3439,7 +3501,13 @@ impl MaintenanceService {
                          cancelling the superseded job (#388)"
                     );
                     match self
-                        .cancel_unique_conflicted_job(id, from_state, duplicate_error)
+                        .cancel_unique_conflicted_job(
+                            id,
+                            from_state,
+                            still_eligible,
+                            staleness_ms,
+                            duplicate_error,
+                        )
                         .await
                     {
                         Ok(Some(row)) => rescued.push(row),
@@ -3542,13 +3610,21 @@ impl MaintenanceService {
     /// so the cancellation claims nothing even when the mask names it, and
     /// the original mask is recorded in the error entry for a retry to
     /// restore; the row keeps its unique key.
+    ///
+    /// The failed rescue statement released its row lock, so the attempt can
+    /// change before this runs: a worker can heartbeat again, or the job can
+    /// be rescued and claimed anew. `still_eligible` is the rescue's own
+    /// condition (`$4` is the staleness in milliseconds, when given), so an
+    /// attempt that no longer meets it is left alone.
     async fn cancel_unique_conflicted_job(
         &self,
         job_id: i64,
         from_state: &str,
+        still_eligible: &'static str,
+        staleness_ms: Option<i64>,
         error_message: &str,
     ) -> Result<Option<JobRow>, awa_model::AwaError> {
-        let row = sqlx::query_as::<_, JobRow>(
+        let sql = format!(
             r#"
             UPDATE awa.jobs_hot
             SET state = 'cancelled',
@@ -3565,19 +3641,23 @@ impl MaintenanceService {
                     'error', $3::text,
                     'attempt', attempt,
                     'at', now(),
+                    'terminal', true,
                     'duplicate_unique_states', unique_states::text
                 )::jsonb,
                 unique_states = set_bit(unique_states, 6, 0)
-            WHERE id = $1 AND state = $2::awa.job_state
+            WHERE id = $1 AND state = $2::awa.job_state AND ({still_eligible})
             RETURNING *
             "#,
-        )
-        .bind(job_id)
-        .bind(from_state)
-        .bind(error_message)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row)
+        );
+        let query = sqlx::query_as::<_, JobRow>(&sql)
+            .bind(job_id)
+            .bind(from_state)
+            .bind(error_message);
+        let query = match staleness_ms {
+            Some(ms) => query.bind(ms),
+            None => query,
+        };
+        Ok(query.fetch_optional(&self.pool).await?)
     }
 
     /// Signal cancellation to any rescued jobs that are still running on this instance.
@@ -4014,6 +4094,7 @@ impl MaintenanceService {
                     'error', $2::text,
                     'attempt', attempt,
                     'at', now(),
+                    'terminal', true,
                     'duplicate_unique_states', unique_states::text
                 )::jsonb,
                 metadata,
@@ -4037,6 +4118,9 @@ impl MaintenanceService {
     /// Promote one batch of due `state` rows a statement per row, cancelling
     /// each row whose promotion conflicts with a unique key another job
     /// holds. Returns the rows promoted, their queues and the cancelled rows.
+    /// Like the batched selection, it passes over rows another transaction
+    /// holds, so a locked prefix cannot fill the batch; its row locks end
+    /// with the selecting statement.
     async fn promote_canonical_per_row(
         &self,
         state: &'static str,
@@ -4049,6 +4133,7 @@ impl MaintenanceService {
               AND run_at <= now()
             ORDER BY run_at ASC, id ASC
             LIMIT $1
+            FOR UPDATE SKIP LOCKED
             "#
         ))
         .bind(PROMOTE_BATCH_SIZE)
@@ -4923,10 +5008,14 @@ impl MaintenanceService {
 
 struct MaintenanceAliveGuard(Arc<AtomicBool>);
 
+/// Run `work` for one leader term. When the leader session is lost or the
+/// service shuts down, the term relinquishes leadership at once, calling
+/// `relinquished`, and then drains the branch in flight.
 async fn run_leader_term(
     observer: LeaderObserver,
     shutdown: &CancellationToken,
     work: impl std::future::Future<Output = ()>,
+    relinquished: impl FnOnce(),
 ) {
     tokio::pin!(work);
     tokio::select! {
@@ -4937,6 +5026,7 @@ async fn run_leader_term(
         _ = &mut work => return,
     }
     drop(observer);
+    relinquished();
     tokio::select! {
         _ = &mut work => {},
         _ = shutdown.cancelled() => {
@@ -5304,21 +5394,37 @@ impl MaintenanceService {
         Ok(())
     }
 
-    /// Record `due` for every queue in `queues` and every queue with due work,
-    /// with zeroes where none is due, so a gauge falls back to 0 once its
-    /// backlog is promoted.
-    fn record_due_work(&self, queues: impl Iterator<Item = String>, mut due: DueWork) {
-        for queue in queues {
-            for state in ["scheduled", "retryable"] {
-                let (depth, lag) = due
-                    .0
-                    .remove(&(queue.clone(), state.to_string()))
-                    .unwrap_or((0, 0.0));
-                self.metrics.record_queue_due(&queue, state, depth, lag);
-            }
+    /// Record `due` for every queue in `queues`, every queue with due work
+    /// and every queue recorded last pass, with zeroes where none is due, so
+    /// a gauge falls back to 0 once its backlog is promoted or its queue is
+    /// gone. See [`DueWork::points`].
+    ///
+    /// Nothing is recorded once this runtime has stopped leading. The leader
+    /// flag is read and the gauges written under the `due_recorded` lock, so
+    /// a pass still draining after leadership is relinquished cannot record
+    /// values after [`Self::clear_due_work`] zeroed them.
+    fn record_due_work(&self, queues: impl Iterator<Item = String>, due: DueWork) {
+        let mut recorded = self
+            .due_recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.leader.load(Ordering::SeqCst) {
+            return;
         }
-        for ((queue, state), (depth, lag)) in due.0 {
+        for (queue, state, depth, lag) in due.points(queues, &mut recorded) {
             self.metrics.record_queue_due(&queue, &state, depth, lag);
+        }
+    }
+
+    /// Record 0 for every due gauge this runtime recorded, when it stops
+    /// leading and so stops updating them.
+    fn clear_due_work(&self) {
+        let mut recorded = self
+            .due_recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (queue, state) in std::mem::take(&mut *recorded) {
+            self.metrics.record_queue_due(&queue, &state, 0, 0.0);
         }
     }
 
@@ -5579,19 +5685,26 @@ mod tests {
         let (committed, committed_rx) = tokio::sync::oneshot::channel();
         let (finish, finish_rx) = tokio::sync::oneshot::channel();
         let worker = pool.clone();
+        let relinquished = Arc::new(AtomicBool::new(false));
+        let relinquished_in_term = relinquished.clone();
         let task = tokio::spawn(async move {
-            run_leader_term(observer, &CancellationToken::new(), async move {
-                sqlx::query("INSERT INTO committed_effects VALUES (1)")
-                    .execute(&worker)
-                    .await
-                    .unwrap();
-                committed.send(()).unwrap();
-                finish_rx.await.unwrap();
-                sqlx::query("INSERT INTO committed_effects VALUES (2)")
-                    .execute(&worker)
-                    .await
-                    .unwrap();
-            })
+            run_leader_term(
+                observer,
+                &CancellationToken::new(),
+                async move {
+                    sqlx::query("INSERT INTO committed_effects VALUES (1)")
+                        .execute(&worker)
+                        .await
+                        .unwrap();
+                    committed.send(()).unwrap();
+                    finish_rx.await.unwrap();
+                    sqlx::query("INSERT INTO committed_effects VALUES (2)")
+                        .execute(&worker)
+                        .await
+                        .unwrap();
+                },
+                move || relinquished_in_term.store(true, Ordering::SeqCst),
+            )
             .await;
         });
         committed_rx.await.unwrap();
@@ -5600,6 +5713,10 @@ mod tests {
         assert!(
             !task.is_finished(),
             "leadership loss must drain post-commit effects"
+        );
+        assert!(
+            relinquished.load(Ordering::SeqCst),
+            "the term must relinquish leadership before the branch in flight drains"
         );
         let mut next = pool.acquire().await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -5860,6 +5977,86 @@ mod tests {
             .rollback()
             .await
             .expect("release receipt table locks");
+    }
+
+    /// A conflicted per-row rescue releases its row lock before the
+    /// duplicate cancellation runs, so the attempt can heartbeat in between.
+    /// The cancellation rechecks the rescue's condition and leaves a
+    /// refreshed attempt running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn canonical_rescue_duplicate_cancellation_leaves_a_refreshed_attempt_running() {
+        let _guard = db_test_mutex().lock().await;
+        let pool = setup_pool(4).await;
+        reset_schema(&pool).await;
+        migrations::run(&pool)
+            .await
+            .expect("migrations should succeed");
+
+        let id: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO awa.jobs_hot (
+                kind, queue, args, state, priority, attempt, max_attempts,
+                run_at, heartbeat_at, attempted_at, created_at, errors, metadata,
+                tags, unique_key, unique_states, run_lease
+            )
+            VALUES (
+                'rescue_recheck', 'rescue_recheck', '{}'::jsonb, 'running', 2, 1, 25,
+                now(), now(), now(), now(), ARRAY[]::jsonb[], '{}'::jsonb,
+                ARRAY[]::text[], NULL, NULL, 1
+            )
+            RETURNING id
+            "#,
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("seed running attempt");
+
+        let service = MaintenanceService::new(
+            pool.clone(),
+            metrics_for_test(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            CancellationToken::new(),
+            Arc::new(Vec::new()),
+            InFlightMap::default(),
+            RuntimeStorage::Canonical,
+            Arc::new(HashMap::new()),
+            Arc::new(HashMap::new()),
+        );
+        let cancel = || {
+            service.cancel_unique_conflicted_job(
+                id,
+                "running",
+                HEARTBEAT_RESCUE_ELIGIBLE,
+                Some(60_000),
+                RESCUED_STALE_DUPLICATE_ERROR,
+            )
+        };
+        let state = || async {
+            sqlx::query_scalar::<_, String>("SELECT state::text FROM awa.jobs_hot WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("job state")
+        };
+
+        let refreshed = cancel().await.expect("cancel a refreshed attempt");
+        assert!(refreshed.is_none(), "a fresh heartbeat is not rescued");
+        assert_eq!(state().await, "running");
+
+        sqlx::query(
+            "UPDATE awa.jobs_hot SET heartbeat_at = now() - interval '10 minutes' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("make the heartbeat stale");
+        let stale = cancel()
+            .await
+            .expect("cancel a stale attempt")
+            .expect("a stale attempt is cancelled");
+        assert_eq!(stale.state, JobState::Cancelled);
+        assert_eq!(state().await, "cancelled");
     }
 
     /// A canonical promotion pass whose first batch meets a unique duplicate
@@ -6371,6 +6568,49 @@ mod tests {
                 .await
                 .expect("count leftover canonical hot rows");
         assert_eq!(leftover, 0, "no stuck canonical rows may remain");
+    }
+
+    /// A queue/state whose due work was recorded, and which then drops out
+    /// of both the queue list and the due rows, is recorded once more at 0,
+    /// so its gauges do not keep the last depth and lag.
+    #[test]
+    fn due_gauges_of_a_vanished_queue_fall_back_to_zero() {
+        let mut recorded = HashSet::new();
+        let mut due = DueWork::default();
+        due.add("canonical_only".into(), "scheduled".into(), 3, 600.0);
+        let mut first = due.points(std::iter::once("kept".to_string()), &mut recorded);
+        first.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        assert_eq!(
+            first,
+            vec![
+                ("canonical_only".into(), "scheduled".into(), 3, 600.0),
+                ("kept".into(), "retryable".into(), 0, 0.0),
+                ("kept".into(), "scheduled".into(), 0, 0.0),
+            ]
+        );
+
+        let mut second =
+            DueWork::default().points(std::iter::once("kept".to_string()), &mut recorded);
+        second.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        assert_eq!(
+            second,
+            vec![
+                ("canonical_only".into(), "scheduled".into(), 0, 0.0),
+                ("kept".into(), "retryable".into(), 0, 0.0),
+                ("kept".into(), "scheduled".into(), 0, 0.0),
+            ],
+            "the vanished queue is set back to 0"
+        );
+
+        let third = DueWork::default().points(std::iter::empty(), &mut recorded);
+        assert_eq!(
+            third.len(),
+            2,
+            "each key is zeroed once after it vanishes: {third:?}"
+        );
+        assert!(DueWork::default()
+            .points(std::iter::empty(), &mut recorded)
+            .is_empty());
     }
 
     #[test]

@@ -1611,6 +1611,23 @@ fn oldest_initialized_ring_slot(
     Some((oldest_slot, oldest_generation))
 }
 
+/// The generation at which `slot` was last the claim ring's current slot,
+/// given the ring cursor: the ring advances one slot and one generation per
+/// rotation. -1 for a slot the ring has not reached yet, `None` for a slot
+/// outside the ring.
+fn claim_slot_generation(
+    current_slot: i32,
+    generation: i64,
+    slot_count: i32,
+    slot: i32,
+) -> Option<i64> {
+    if slot_count <= 0 || !(0..slot_count).contains(&slot) {
+        return None;
+    }
+    let behind = (current_slot - slot).rem_euclid(slot_count) as i64;
+    Some((generation - behind).max(-1))
+}
+
 #[cfg(test)]
 mod identifier_tests {
     use super::{validate_ident, QueueStorage, QueueStorageConfig};
@@ -1712,7 +1729,24 @@ mod shard_routing_tests {
 
 #[cfg(test)]
 mod ring_slot_tests {
-    use super::oldest_initialized_ring_slot;
+    use super::{claim_slot_generation, oldest_initialized_ring_slot};
+
+    #[test]
+    fn claim_slot_generation_follows_the_cursor() {
+        // Fresh ring: only slot 0 has been current.
+        assert_eq!(claim_slot_generation(0, 0, 4, 0), Some(0));
+        assert_eq!(claim_slot_generation(0, 0, 4, 1), Some(-1));
+        assert_eq!(claim_slot_generation(0, 0, 4, 3), Some(-1));
+        // Two rotations in: slots 0 and 1 are sealed, 3 never current.
+        assert_eq!(claim_slot_generation(2, 2, 4, 1), Some(1));
+        assert_eq!(claim_slot_generation(2, 2, 4, 0), Some(0));
+        assert_eq!(claim_slot_generation(2, 2, 4, 3), Some(-1));
+        // Past a full lap, every slot has a generation below the cursor's.
+        assert_eq!(claim_slot_generation(1, 9, 4, 2), Some(6));
+        assert_eq!(claim_slot_generation(1, 9, 4, 1), Some(9));
+        assert_eq!(claim_slot_generation(1, 9, 4, 4), None);
+        assert_eq!(claim_slot_generation(1, 9, 4, -1), None);
+    }
 
     #[test]
     fn oldest_initialized_ring_slot_is_none_until_second_slot_exists() {
@@ -4859,6 +4893,12 @@ impl QueueStorage {
         self.claimer_gates
             .lock()
             .expect("claimer gate cache poisoned")
+            .clear();
+        // Generations restart at zero, so a proof kept from before the reset
+        // could match a slot's new generation.
+        self.claim_slot_proofs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         Ok(())
     }
@@ -14096,34 +14136,38 @@ impl QueueStorage {
     /// for the rest of the rescue transaction. A proof is kept for its slot's
     /// generation for [`CLAIM_SLOT_PROOF_TTL`]. The current slot is never
     /// skipped.
+    ///
+    /// Each slot's generation comes from the claim ring cursor, read once at
+    /// the start: claim rotation advances only `claim_ring_state`, never
+    /// `claim_ring_slots.generation`. A slot the ring rotates into, during
+    /// this call or after it, therefore gets a newer generation than any
+    /// proof kept for it, and is proven again once sealed. Without a cursor,
+    /// nothing is skipped.
     async fn closed_sealed_claim_slots_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         slots: &[i32],
     ) -> Result<HashSet<i32>, AwaError> {
         let schema = self.schema();
-        let current_slot: Option<i32> = sqlx::query_scalar(&format!(
-            "SELECT current_slot FROM {schema}.claim_ring_state WHERE singleton = TRUE"
+        let cursor: Option<(i32, i64, i32)> = sqlx::query_as(&format!(
+            "SELECT current_slot, generation, slot_count FROM {schema}.claim_ring_state \
+             WHERE singleton = TRUE"
         ))
         .fetch_optional(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
-        let generations: HashMap<i32, i64> = sqlx::query_as::<_, (i32, i64)>(&format!(
-            "SELECT slot, generation FROM {schema}.claim_ring_slots WHERE slot = ANY($1)"
-        ))
-        .bind(slots)
-        .fetch_all(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?
-        .into_iter()
-        .collect();
+        let Some((current_slot, current_generation, slot_count)) = cursor else {
+            return Ok(HashSet::new());
+        };
 
         let mut closed = HashSet::new();
         for &slot in slots {
-            if Some(slot) == current_slot {
+            if slot == current_slot {
                 continue;
             }
-            let Some(&generation) = generations.get(&slot) else {
+            let Some(generation) =
+                claim_slot_generation(current_slot, current_generation, slot_count, slot)
+            else {
                 continue;
             };
             let cached = self
@@ -17256,6 +17300,7 @@ impl QueueStorage {
         row: JobRow,
         unique_states: Option<String>,
         duplicate_error: &str,
+        ran_attempt: i16,
     ) -> Result<JobRow, AwaError> {
         let payload = Self::payload_from_parts(row.metadata, row.tags, row.errors, row.progress)?;
         let deferred = DeferredJobRow {
@@ -17296,7 +17341,7 @@ impl QueueStorage {
         }
 
         let mut cancelled_payload = RuntimePayload::from_json(deferred.payload.clone())?;
-        cancelled_payload.push_error(lifecycle_error(duplicate_error, deferred.attempt, true));
+        cancelled_payload.push_error(lifecycle_error(duplicate_error, ran_attempt, true));
         let (ready_slot, ready_generation) = self.current_queue_ring(tx).await?;
         let mut done = DoneJobRow {
             ready_slot,
@@ -17307,7 +17352,9 @@ impl QueueStorage {
             args: deferred.args,
             state: JobState::Cancelled,
             priority: deferred.priority,
-            attempt: deferred.attempt,
+            // The cancelled row records the attempt that ran, not a snooze
+            // successor's decremented one.
+            attempt: ran_attempt,
             run_lease: deferred.run_lease,
             max_attempts: deferred.max_attempts,
             // The successor never entered a ready lane. Mirror deferred-job
