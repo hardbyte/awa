@@ -2777,7 +2777,8 @@ pub struct AttemptInstance {
 }
 
 /// The instances that list each `(job_id, run_lease)` attempt, for the
-/// storage the database runs on now ([ADR-055]).
+/// storage the database runs on now as `awa.active_queue_storage_schema()`
+/// resolves it ([ADR-055]).
 ///
 /// Pass each job's current `run_lease`, read with its state, and only for
 /// jobs that are `running` or `waiting_external`: a list names an attempt
@@ -2796,9 +2797,9 @@ pub async fn attempt_instances(
     if attempts.is_empty() || !runtime_attempts_installed(pool).await? {
         return Ok(HashMap::new());
     }
-    let schema = active_queue_storage(pool)
-        .await?
-        .map(|store| store.schema().to_string());
+    let schema: Option<String> = sqlx::query_scalar("SELECT awa.active_queue_storage_schema()")
+        .fetch_one(pool)
+        .await?;
     let (job_ids, run_leases): (Vec<i64>, Vec<i64>) = attempts.iter().copied().unzip();
     let rows: Vec<(i64, i64, Uuid, DateTime<Utc>)> = sqlx::query_as(
         r#"

@@ -2,7 +2,7 @@
 //! migration v065).
 
 use awa_model::admin::{self, RuntimeSnapshotInput, StorageCapability};
-use awa_model::{audited_sql, migrations, QueueStorage};
+use awa_model::{audited_sql, migrations, QueueStorage, QueueStorageConfig};
 use chrono::{TimeDelta, Utc};
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -238,5 +238,39 @@ async fn cleanup_keeps_lists_while_their_snapshot_or_age_says_so(pool: PgPool) -
     let mut expected = vec![live_unchanged, dead_recent];
     expected.sort();
     assert_eq!(left, expected);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn attempt_instances_follow_the_active_schema_without_the_backend_marker(
+    pool: PgPool,
+) -> TestResult {
+    migrations::run(&pool).await?;
+    let store = QueueStorage::new(QueueStorageConfig {
+        schema: "attempts_qs".into(),
+        ..Default::default()
+    })?;
+    store.install(&pool).await?;
+    store.activate_backend(&pool).await?;
+    let instance = Uuid::new_v4();
+    publish(
+        &pool,
+        instance,
+        Some("attempts_qs"),
+        TimeDelta::zero(),
+        &[(7, 1)],
+    )
+    .await?;
+    publish(&pool, Uuid::new_v4(), None, TimeDelta::zero(), &[(7, 1)]).await?;
+
+    sqlx::query("DELETE FROM awa.runtime_storage_backends WHERE backend = 'queue_storage'")
+        .execute(&pool)
+        .await?;
+    let found = admin::attempt_instances(&pool, &[(7, 1)]).await?;
+    assert_eq!(
+        found.get(&(7, 1)).map(|attempt| attempt.instance_id),
+        Some(instance),
+        "the transition state names the active schema when the marker row is gone"
+    );
     Ok(())
 }
