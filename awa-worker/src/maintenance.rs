@@ -5271,14 +5271,15 @@ impl MaintenanceService {
     /// Runs as part of the leader's cleanup cycle (not on every snapshot publish).
     #[tracing::instrument(skip(self), name = "maintenance.cleanup_runtime_snapshots")]
     async fn cleanup_stale_runtime_snapshots(&self) {
-        if let Err(err) = awa_model::admin::cleanup_runtime_snapshots(
-            &self.pool,
-            chrono::TimeDelta::try_hours(24).unwrap(),
-        )
-        .await
-        {
+        let max_age = chrono::TimeDelta::hours(24);
+        if let Err(err) = awa_model::admin::cleanup_runtime_snapshots(&self.pool, max_age).await {
             branch_failed(&err);
             tracing::warn!(error = %err, "Failed to clean up stale runtime snapshots");
+            return;
+        }
+        if let Err(err) = awa_model::admin::cleanup_runtime_attempts(&self.pool, max_age).await {
+            branch_failed(&err);
+            tracing::warn!(error = %err, "Failed to clean up stale runtime attempt lists");
         }
     }
 
