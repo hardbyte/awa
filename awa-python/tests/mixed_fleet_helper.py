@@ -120,13 +120,29 @@ async def main() -> None:
             start_kwargs["queue_storage_queue_rotate_interval_ms"] = int(
                 queue_rotate_interval_ms
             )
+        claim_rotate_interval_ms = os.environ.get("MIXED_CLAIM_ROTATE_INTERVAL_MS")
+        if claim_rotate_interval_ms:
+            start_kwargs["queue_storage_claim_rotate_interval_ms"] = int(
+                claim_rotate_interval_ms
+            )
+        # "0" keeps this runtime out of maintenance leader election, so a
+        # rehearsal can run released claimers beside one chosen leader.
+        if os.environ.get("MIXED_MAINTENANCE_LEADER") == "0":
+            start_kwargs["maintenance_leader"] = False
+        # An explicit staleness is used as given, unscaled. A rehearsal sets a
+        # very long one on a released leader that must not rescue anything.
+        heartbeat_staleness_ms = os.environ.get("MIXED_HEARTBEAT_STALENESS_MS")
         queue_config = {"name": queue, "max_workers": 1}
         if deadline_duration_ms:
             queue_config["deadline_duration_ms"] = deadline_duration_ms
         await client.start(
             [queue_config],
             heartbeat_rescue_interval_ms=100,
-            heartbeat_staleness_ms=_staleness_ms(500),
+            heartbeat_staleness_ms=(
+                int(heartbeat_staleness_ms)
+                if heartbeat_staleness_ms
+                else _staleness_ms(500)
+            ),
             deadline_rescue_interval_ms=100,
             **start_kwargs,
         )
