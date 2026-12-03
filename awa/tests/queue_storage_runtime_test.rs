@@ -9387,6 +9387,87 @@ async fn test_queue_storage_rescue_skips_sealed_claim_slots_proven_closed() {
     );
 }
 
+/// A proof that a claim slot is closed holds only for the generation the ring
+/// cursor gave the slot when it was proven. Rotation advances only the claim
+/// ring's cursor, not `claim_ring_slots.generation`, so a proof keyed on that
+/// column outlived the ring rotating into the slot and out again, and rescue
+/// skipped a dead claim taken in the slot meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_queue_storage_rescue_reproves_a_slot_the_ring_has_rotated_through() {
+    let (_db_guard, pool) = setup_pool(10).await;
+    let queue = "qs_rescue_reproves_rotated_slot";
+    let schema = "awa_qs_runtime_rescue_reproves_rotated_slot";
+    let store = create_store_with_config(
+        &pool,
+        QueueStorageConfig {
+            schema: schema.to_string(),
+            queue_slot_count: 4,
+            lease_slot_count: 2,
+            queue_stripe_count: 1,
+            lease_claim_receipts: true,
+            claim_slot_count: 4,
+        },
+    )
+    .await;
+    let options = awa::model::RescueBatchOptions::default();
+    let rescue = || {
+        store.rescue_stale_heartbeats_batch(&pool, Duration::from_secs(90), &|_| false, &options)
+    };
+
+    // Every slot but the current one is empty, so rescue proves each closed.
+    let first = rescue().await.expect("rescue an empty ring");
+    assert!(first.rescued.is_empty());
+
+    // The ring rotates into the next slot, a worker claims a job there and
+    // dies, and the ring rotates on, sealing the slot with an open claim.
+    let rotated = store
+        .rotate_claims(&pool)
+        .await
+        .expect("rotate into slot 1");
+    assert!(
+        matches!(rotated, RotateOutcome::Rotated { slot: 1, .. }),
+        "{rotated:?}"
+    );
+    let job_id = enqueue_job(
+        &pool,
+        &store,
+        &CompleteJob { id: 0 },
+        InsertOpts {
+            queue: queue.to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let claimed = store
+        .claim_runtime_batch(&pool, queue, 1, Duration::from_secs(30))
+        .await
+        .expect("claim into slot 1");
+    assert_eq!(claimed[0].claim.claim_slot, 1);
+    let rotated = store
+        .rotate_claims(&pool)
+        .await
+        .expect("rotate past slot 1");
+    assert!(
+        matches!(rotated, RotateOutcome::Rotated { slot: 2, .. }),
+        "{rotated:?}"
+    );
+    age_receipt_claim(
+        &pool,
+        &store,
+        claimed[0].job.id,
+        claimed[0].job.run_lease,
+        Duration::from_secs(300),
+    )
+    .await;
+
+    let batch = rescue().await.expect("rescue the dead claim");
+    assert_eq!(
+        batch.rescued.iter().map(|job| job.id).collect::<Vec<_>>(),
+        vec![job_id],
+        "the dead claim in the slot the ring rotated through is rescued"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_queue_storage_receipt_rescue_cursor_sweeps_past_fresh_claims_and_wraps() {
     let (_db_guard, pool) = setup_pool(10).await;

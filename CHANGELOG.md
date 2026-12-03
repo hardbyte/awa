@@ -2,7 +2,9 @@
 
 Notable changes between releases. Detailed migration notes for storage transitions live in [`docs/upgrade-0.5-to-0.6.md`](docs/upgrade-0.5-to-0.6.md).
 
-## [Unreleased]
+## [0.6.20] — 2026-12-01
+
+Recommended for everyone on 0.6.19 using queue storage. Rescue no longer cancels a healthy attempt that heartbeated while its rescue was resolving a unique-key conflict, and it no longer skips a dead worker's claim for up to 30 seconds after the claim ring rotates through its slot. The maintenance alerts and gauges added in 0.6.19 now report correctly when no runtime leads, when a queue drops out and when a runtime stops leading. The admin UI gets a round of fixes for phone widths, contrast, failed reads, missing pages and batch operation counts. There is no schema change: a rolling upgrade from 0.6.19 replaces binaries only, and `awa migrate` has nothing new to apply.
 
 ### Changed
 
@@ -10,6 +12,14 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Fixed
 
+- **Canonical rescue no longer cancels an attempt that recovered after its rescue conflicted on a unique key.** When a stale-heartbeat, deadline or callback-timeout rescue of one row failed on a unique claim, the fallback cancelled the job by id and state alone, after the failed statement had released its row lock. A worker that heartbeated in between, or a job rescued and claimed anew, could be cancelled and its handler told to stop. The cancellation now rechecks the rescue's own condition and leaves such an attempt running.
+- **Canonical promotion's row-by-row fallback passes over due rows another transaction holds,** as the batched promotion does, so a locked prefix no longer fills its batch and ends the pass.
+- **A duplicate cancellation of a migrated snooze records the attempt that ran,** not the snooze successor's decremented attempt, and canonical duplicate cancellations mark their error entry `terminal`, as queue storage's do.
+- **`awa_maintenance_leader_count` fires when no runtime reports `awa_maintenance_leader`.** The rule summed the metric, so a fleet with no runtime reporting it had no data, and `noDataState: OK` hid it. It now reads `sum(awa_maintenance_leader) or vector(0)`, so a silent fleet counts as 0 leaders.
+- **The due gauges of a queue that drops out fall back to 0.** `awa.queue.due.depth` and `awa.queue.due.lag` were recorded for the queues listed and the queues with due work, so a queue that dropped out of both, such as a canonical queue once a storage transition drained it, kept its last depth and lag. The leader now records 0 once for each key the previous pass recorded and this one leaves out.
+- **`QueueStorage::reset` clears rescue's claim-slot proofs.** Ring generations restart at zero after a reset, so a kept proof could match a slot's new generation and let rescue skip it.
+- **A runtime that stops leading zeroes its due and leader gauges.** Only the leader records `awa.queue.due.depth` and `awa.queue.due.lag`, so an ex-leader kept exporting its last values, and the due-lag alert could fire after a new leader had drained the backlog. The ex-leader now records 0 for each due gauge it recorded. `awa.maintenance.leader` also drops to 0 as soon as the runtime gives up leadership, not after the maintenance branch in flight drains.
+- **Rescue proves a sealed claim slot again after the ring has rotated through it.** 0.6.19 began skipping sealed claim slots whose claims are all closed, and kept each proof for 30 seconds keyed on the slot's generation. It read that generation from `claim_ring_slots`, which claim rotation never advances, so a proof outlived the ring rotating into the slot and out again, and rescue could skip a dead claim taken in the slot meanwhile until the proof expired. Each slot's generation now comes from the claim ring cursor, read once at the start of the pass, so a slot the ring rotates into, even while it is being proven, is proven again once sealed.
 - **Admin UI: the phone navigation drawer opens.** Below 768px, which includes a desktop browser at 200% zoom, the drawer closed in the same moment it opened, so no page could be reached from the navigation. It now opens, and closes once a page is chosen. At that width wide tables scroll inside their own frame instead of widening the page.
 - **Admin UI: error text is readable in light mode, and warnings in dark mode.** List errors and the label of an unhealthy runtime loop used the near-white colour meant for text on a red background, and the read-only banner, the storage-transition warning and the queues page's "Mismatch" warnings used a near-black one in dark mode. They now pass WCAG AA contrast in both themes, as do job ids and the default priority in the jobs list, and `waiting_external` badges have dark-mode colours.
 - **Admin UI: a failed read no longer shows as zero or as an empty list.** When job counts fail to load, the dashboard's state tiles show "—" and the error instead of 0. Batch operations and Cron show loading, an error with Try again, or their empty state, where they showed "No data found" or "No cron schedules found".
