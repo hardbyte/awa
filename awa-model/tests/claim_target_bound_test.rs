@@ -10,6 +10,8 @@
 //! sequence (`ALTER SEQUENCE ... OWNER TO`), which the claim's first statement
 //! reads through `sequence_next_value` after taking its snapshot.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use awa_model::{audited_sql, migrations, QueueStorage, QueueStorageConfig};
 use sqlx::PgPool;
 use std::collections::BTreeSet;

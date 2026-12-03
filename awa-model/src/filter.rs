@@ -486,7 +486,11 @@ pub(crate) async fn require_live_runtimes_at_least(
     minimum: &str,
     what: &str,
 ) -> Result<(), AwaError> {
-    let floor = semver::Version::parse(minimum).expect("the runtime floor is valid semver");
+    let floor = semver::Version::parse(minimum).map_err(|error| {
+        AwaError::Validation(format!(
+            "runtime floor {minimum} is not valid semver: {error}"
+        ))
+    })?;
     let live: Vec<(String, String)> = sqlx::query_as(
         // The same liveness window cron reconciliation uses: three snapshot
         // intervals, and never under 30 seconds.
