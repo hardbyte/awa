@@ -756,6 +756,13 @@ pub struct PendingReadyLane {
     pub head_age: Duration,
 }
 
+/// What bounds one spent-claim-head advance call.
+#[derive(Debug, Clone, Copy)]
+enum SpentClaimAdvanceLimit {
+    WindowsPerLane(usize),
+    Budget(Duration),
+}
+
 /// A lane whose claim cursor [`QueueStorage::advance_spent_claim_heads`]
 /// moved over spent rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -790,6 +797,13 @@ pub struct SpentClaimHeadFailure {
 pub struct SpentClaimHeadAdvances {
     pub advanced: Vec<SpentClaimHeadAdvance>,
     pub failed: Vec<SpentClaimHeadFailure>,
+    /// Windows of [`DRAIN_BATCH_SIZE`] positions the call ran, one
+    /// transaction each, including windows that moved nothing.
+    pub windows: usize,
+    /// The call stopped at its time budget while a lane still had spent
+    /// rows to step over. Always `false` for a call bounded by a window
+    /// count.
+    pub budget_exhausted: bool,
 }
 
 /// The oldest sealed queue ring slot and the lanes whose pending ready rows
@@ -11509,6 +11523,50 @@ impl QueueStorage {
         lanes: &[PendingReadyLane],
         max_windows: usize,
     ) -> Result<SpentClaimHeadAdvances, AwaError> {
+        self.advance_spent_claim_heads_limited(
+            pool,
+            lanes,
+            SpentClaimAdvanceLimit::WindowsPerLane(max_windows),
+        )
+        .await
+    }
+
+    /// Like [`Self::advance_spent_claim_heads`], bounded by time instead of a
+    /// window count: a lane keeps advancing, one transaction per window,
+    /// while each window moves a full [`DRAIN_BATCH_SIZE`] positions, until
+    /// `budget` has elapsed. Lanes take one window each in turn, in
+    /// (queue, priority, shard) order, so a lane with a long spent prefix
+    /// does not keep the lanes after it waiting. Every lane gets its first
+    /// window whatever the budget, and the window in flight when the budget
+    /// elapses finishes, so a call can overrun the budget by up to one
+    /// window per lane. [`SpentClaimHeadAdvances::budget_exhausted`] says
+    /// whether spent rows remain.
+    #[tracing::instrument(skip_all, name = "queue_storage.advance_spent_claim_heads_within")]
+    pub async fn advance_spent_claim_heads_within(
+        &self,
+        pool: &PgPool,
+        lanes: &[PendingReadyLane],
+        budget: Duration,
+    ) -> Result<SpentClaimHeadAdvances, AwaError> {
+        self.advance_spent_claim_heads_limited(pool, lanes, SpentClaimAdvanceLimit::Budget(budget))
+            .await
+    }
+
+    async fn advance_spent_claim_heads_limited(
+        &self,
+        pool: &PgPool,
+        lanes: &[PendingReadyLane],
+        limit: SpentClaimAdvanceLimit,
+    ) -> Result<SpentClaimHeadAdvances, AwaError> {
+        let started = std::time::Instant::now();
+        let max_windows = match limit {
+            SpentClaimAdvanceLimit::WindowsPerLane(max_windows) => max_windows,
+            SpentClaimAdvanceLimit::Budget(_) => usize::MAX,
+        };
+        let over_budget = || match limit {
+            SpentClaimAdvanceLimit::Budget(budget) => started.elapsed() >= budget,
+            SpentClaimAdvanceLimit::WindowsPerLane(_) => false,
+        };
         let mut outcome = SpentClaimHeadAdvances::default();
         if lanes.is_empty() || max_windows == 0 {
             return Ok(outcome);
@@ -11610,67 +11668,106 @@ impl QueueStorage {
         };
         probe.commit().await.map_err(map_sqlx_error)?;
 
+        struct LaneProgress {
+            queue: String,
+            priority: i16,
+            enqueue_shard: i16,
+            moved: Option<SpentClaimHeadAdvance>,
+            windows: usize,
+            active: bool,
+        }
+
         let sql = self.spent_claim_prefix_advance_sql(&claimed);
-        for (queue, priority, enqueue_shard) in candidates {
-            let mut moved: Option<SpentClaimHeadAdvance> = None;
-            for _ in 0..max_windows {
+        let mut lanes: Vec<LaneProgress> = candidates
+            .into_iter()
+            .map(|(queue, priority, enqueue_shard)| LaneProgress {
+                queue,
+                priority,
+                enqueue_shard,
+                moved: None,
+                windows: 0,
+                active: true,
+            })
+            .collect();
+        // Lanes take one window each in turn, and every lane gets its first
+        // window before the budget is checked, so a lane with a long spent
+        // prefix cannot hold the whole budget, call after call, while the
+        // lanes after it wait.
+        let mut first_round = true;
+        'rounds: while lanes.iter().any(|lane| lane.active) {
+            for lane in lanes.iter_mut().filter(|lane| lane.active) {
+                if lane.windows == max_windows {
+                    lane.active = false;
+                    continue;
+                }
+                if !first_round && over_budget() {
+                    outcome.budget_exhausted = true;
+                    break 'rounds;
+                }
+                outcome.windows += 1;
+                lane.windows += 1;
                 let step = self
                     .advance_spent_claim_head_window(
                         pool,
                         &sql,
                         receipts,
-                        &queue,
-                        priority,
-                        enqueue_shard,
+                        &lane.queue,
+                        lane.priority,
+                        lane.enqueue_shard,
                     )
                     .await;
                 let step = match step {
                     Ok(step) => step,
                     Err(AwaError::Database(err)) if is_prune_contention_error(&err) => {
                         tracing::debug!(
-                            queue = %queue,
-                            priority,
-                            enqueue_shard,
+                            queue = %lane.queue,
+                            priority = lane.priority,
+                            enqueue_shard = lane.enqueue_shard,
                             error = %err,
                             "Skipped a claim-cursor advance on a locked queue-storage table"
                         );
-                        break;
+                        lane.active = false;
+                        continue;
                     }
                     Err(AwaError::Database(err)) if is_connection_error(&err) => {
                         return Err(AwaError::Database(err));
                     }
                     Err(err) => {
                         outcome.failed.push(SpentClaimHeadFailure {
-                            queue: queue.clone(),
-                            priority,
-                            enqueue_shard,
+                            queue: lane.queue.clone(),
+                            priority: lane.priority,
+                            enqueue_shard: lane.enqueue_shard,
                             error: err.to_string(),
                         });
-                        break;
+                        lane.active = false;
+                        continue;
                     }
                 };
                 let Some(step) = step else {
-                    break;
+                    lane.active = false;
+                    continue;
                 };
-                let unfinished = step.unfinished;
-                match moved.as_mut() {
-                    Some(lane) => lane.to_seq = step.next_seq,
+                match lane.moved.as_mut() {
+                    Some(moved) => moved.to_seq = step.next_seq,
                     None => {
-                        moved = Some(SpentClaimHeadAdvance {
-                            queue: queue.clone(),
-                            priority,
-                            enqueue_shard,
+                        lane.moved = Some(SpentClaimHeadAdvance {
+                            queue: lane.queue.clone(),
+                            priority: lane.priority,
+                            enqueue_shard: lane.enqueue_shard,
                             from_seq: step.claim_seq,
                             to_seq: step.next_seq,
                         })
                     }
                 }
-                if !unfinished {
-                    break;
+                if !step.unfinished {
+                    lane.active = false;
                 }
             }
-            outcome.advanced.extend(moved);
+            first_round = false;
         }
+        outcome
+            .advanced
+            .extend(lanes.into_iter().filter_map(|lane| lane.moved));
         Ok(outcome)
     }
 
