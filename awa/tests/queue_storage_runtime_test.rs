@@ -4826,6 +4826,68 @@ async fn test_queue_ring_pin_advance_budget_bounds_a_read() {
     assert_eq!(reads, expected_reads);
 }
 
+/// #800: lanes take windows in turn and each gets one whatever the budget,
+/// so a long spent prefix on the first lane does not hold back the lanes
+/// after it, read after read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_queue_ring_pin_advance_budget_is_shared_between_lanes() {
+    let (_db_guard, pool) = setup_pool(6).await;
+    let store = create_ring_pin_store(&pool, "awa_qs_advance_budget_shared").await;
+    let queue = "qs_advance_budget_shared";
+
+    let lanes = [
+        (
+            1_i16,
+            enqueue_lane_in_batches(&pool, &store, queue, 1, 4_000).await,
+        ),
+        (
+            2_i16,
+            enqueue_lane_in_batches(&pool, &store, queue, 2, 4_000).await,
+        ),
+    ];
+    assert_rotated_to(&store, &pool, 1).await;
+    let mut spans = Vec::new();
+    for (priority, jobs) in &lanes {
+        cancel_newest_first(&pool, jobs, 1_000).await;
+        let start = claim_cursor(&pool, &store, queue, *priority).await;
+        let end = first_lane_seqs(&pool, &store, &jobs[jobs.len() - 1..]).await[0] + 1;
+        assert!(end - start > 1_000, "lane {priority} needs several windows");
+        spans.push((*priority, start, end));
+    }
+
+    let mut reads = 0;
+    while let Some(pin) = store
+        .queue_ring_pin(&pool)
+        .await
+        .expect("read queue ring pin")
+    {
+        let mut before = Vec::new();
+        for (priority, _, _) in &spans {
+            before.push(claim_cursor(&pool, &store, queue, *priority).await);
+        }
+        let outcome = store
+            .advance_spent_claim_heads_within(&pool, &pin.lanes, Duration::ZERO)
+            .await
+            .expect("advance spent claim heads");
+        reads += 1;
+        assert!(outcome.failed.is_empty(), "no lane fails: {outcome:?}");
+        for ((priority, _, end), before) in spans.iter().zip(before) {
+            let after = claim_cursor(&pool, &store, queue, *priority).await;
+            if before < *end {
+                assert_eq!(
+                    after,
+                    (before + 1_000).min(*end),
+                    "read {reads} gave lane {priority} one window"
+                );
+            }
+        }
+        assert!(reads <= 4, "both lanes are released within four reads");
+    }
+    for (priority, _, end) in &spans {
+        assert_eq!(claim_cursor(&pool, &store, queue, *priority).await, *end);
+    }
+}
+
 /// #800: the advance stops at the first window that reaches a row that can
 /// still be claimed, and a lane whose head is live costs no window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

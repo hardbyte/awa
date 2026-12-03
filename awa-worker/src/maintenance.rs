@@ -4618,7 +4618,9 @@ impl MaintenanceService {
             Ok(after) => after,
             Err(err) => {
                 debug!(error = %err, "Failed to read the lanes pinning the queue ring");
-                return (Some(pin), false, false);
+                // The advanced windows are committed, so a read that used
+                // its whole budget still makes the next read due.
+                return (Some(pin), false, advance_pending);
             }
         };
         let still_pinning = |lane: &SpentClaimHeadAdvance| {
