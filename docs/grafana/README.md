@@ -114,6 +114,10 @@ curl -s "http://localhost:9090/api/v1/label/__name__/values" | grep awa
 
 Expected metrics: `awa_job_completed_total`, `awa_job_in_flight`, `awa_job_duration_seconds_*`, etc.
 
+If your own metrics arrive and awa's do not, check that the meter provider is set before the client is built, then check that your application and awa use the same copy of `opentelemetry`. Each 0.x version is a separate crate with its own global meter provider, and Cargo resolves awa's requirement (`>=0.30, <0.34`) to the newest version it allows, not to the one your application uses. `cargo tree -d` lists every crate with more than one version; two `opentelemetry` entries mean awa records to a provider your exporter never sees.
+
+To move awa onto your version, name the newer copy and your version, for example `cargo update -p opentelemetry@0.33.1 --precise 0.32.0`. A plain `cargo update` resolves to the newest version again and splits them, so repeat the command after one, or move your application to the newest `opentelemetry` awa supports.
+
 ## Metrics Reference
 
 All metrics use the `awa` OTel meter name and are exported via OTLP to your configured collector.

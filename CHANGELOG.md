@@ -6,7 +6,7 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Fixed
 
-- **awa accepts OpenTelemetry 0.33.** The `opentelemetry` and `opentelemetry_sdk` range is now `>=0.30, <0.34`. An application on 0.33 got a second copy of the crate, with its own global meter provider, so every awa metric was recorded to a provider with no exporter and silently dropped. Cargo now resolves one copy. The lock file stays on 0.31. If awa metrics are missing, `cargo tree -i opentelemetry` showing two versions is the cause.
+- **awa accepts OpenTelemetry 0.33.** The `opentelemetry` and `opentelemetry_sdk` range is now `>=0.30, <0.34`. Each 0.x version is a separate crate with its own global meter provider, so an application whose `opentelemetry` differs from awa's records awa's metrics to a provider with no exporter. Before, an application on 0.33 could not share a copy with awa at all. Cargo resolves awa's requirement to the newest version the range allows, so an application on 0.33 now shares one copy by default, and an application on 0.30 to 0.32 needs one `cargo update --precise` to share it, which a later plain `cargo update` undoes; [the dashboard guide](docs/grafana/README.md#3-verify-metrics-are-flowing) gives the commands. awa's own lock file, which applications do not use, stays on 0.31.
 
 ## [0.6.20] — 2026-12-01
 
