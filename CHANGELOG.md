@@ -2,6 +2,12 @@
 
 Notable changes between releases. Detailed migration notes for storage transitions live in [`docs/upgrade-0.5-to-0.6.md`](docs/upgrade-0.5-to-0.6.md).
 
+## [Unreleased]
+
+### Fixed
+
+- **awa accepts OpenTelemetry 0.33.** The `opentelemetry` and `opentelemetry_sdk` range is now `>=0.30, <0.34`. An application on 0.33 got a second copy of the crate, with its own global meter provider, so every awa metric was recorded to a provider with no exporter and silently dropped. Cargo now resolves one copy. The lock file stays on 0.31. If awa metrics are missing, `cargo tree -i opentelemetry` showing two versions is the cause.
+
 ## [0.6.20] — 2026-12-01
 
 Recommended for everyone on 0.6.19 using queue storage. Rescue no longer cancels a healthy attempt that heartbeated while its rescue was resolving a unique-key conflict, and it no longer skips a dead worker's claim for up to 30 seconds after the claim ring rotates through its slot. The maintenance alerts and gauges added in 0.6.19 now report correctly when no runtime leads, when a queue drops out and when a runtime stops leading. The admin UI gets a round of fixes for phone widths, contrast, failed reads, missing pages and batch operation counts. There is no schema change: a rolling upgrade from 0.6.19 replaces binaries only, and `awa migrate` has nothing new to apply.
