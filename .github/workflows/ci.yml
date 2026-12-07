@@ -336,6 +336,26 @@ jobs:
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/awa_test
 
+  otel-range:
+    name: OpenTelemetry range (${{ matrix.end }})
+    needs: [rust-lint]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        end: [lowest, highest]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: otel-range-${{ matrix.end }}
+      - name: Build an application on the ${{ matrix.end }} opentelemetry awa accepts and check awa's metrics reach it
+        run: scripts/check-otel-range.sh "${{ matrix.end }}"
+
   # ─── Python (awa-python) ────────────────────────────────
   python-build-test:
     name: Python build + test (${{ matrix.python }})
