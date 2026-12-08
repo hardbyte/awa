@@ -3,6 +3,8 @@
 //! purge delete them; terminal outcomes reported with no coverage on
 //! either engine, without reading terminal rows; and parameter validation.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use awa_model::queue_storage::{PruneOutcome, QueueStorage, RotateOutcome};
 use awa_testing::setup::TestDatabase;
 use axum::body::{to_bytes, Body};
