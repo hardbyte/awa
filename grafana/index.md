@@ -189,6 +189,10 @@ curl -s "http://localhost:9090/api/v1/label/__name__/values" | grep awa
 
 Expected metrics: `awa_job_completed_total`, `awa_job_in_flight`, `awa_job_duration_seconds_*`, etc.
 
+If your own metrics arrive and awa's do not, check that the meter provider is set before the client is built, then check that your application and awa use the same copy of `opentelemetry`. Each 0.x version is a separate crate with its own global meter provider, and Cargo resolves awa's requirements to the newest versions they allow, not to the ones your application uses, unless your lock file already holds them: a fresh lock file or a plain `cargo update` gives awa the newest. `cargo tree -d` lists every crate with more than one version. If `opentelemetry` is among them, run `cargo tree -i opentelemetry@<version>` for each listed version: awa records to a provider your exporter never sees only when awa's crates sit under a different version from your application's own `opentelemetry`.
+
+`awa-worker` also depends on `tracing-opentelemetry`, and each of its releases requires one `opentelemetry` version, so move that to the release that matches yours: for `opentelemetry` 0.32, `cargo update -p tracing-opentelemetry --precise 0.33.0` (0.32.x for 0.31, 0.31.x for 0.30). awa's `opentelemetry` follows it. The command works only when every crate that depends on awa's copy accepts the older version; if another dependency requires the newer one, update that dependency or move your application up instead. A plain `cargo update` resolves to the newest versions again and splits them, so repeat the command after one, or move your application to the newest `opentelemetry` awa supports.
+
 ### 4. Traces
 
 With trace propagation enabled (ADR-039; automatic when your producer runs
