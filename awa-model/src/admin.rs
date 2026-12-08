@@ -2483,6 +2483,13 @@ pub struct RuntimeInstance {
     pub leader: bool,
     pub global_max_workers: Option<u32>,
     pub queues: Vec<QueueRuntimeSnapshot>,
+    /// When the instance first failed to write its long-running attempts
+    /// since its last successful write ([ADR-055]); `None` while its list is
+    /// current, and for runtimes that do not publish one.
+    ///
+    /// [ADR-055]: https://github.com/hardbyte/awa/blob/main/docs/adr/055-attempt-instance.md
+    #[serde(default)]
+    pub attempts_unpublished_since: Option<DateTime<Utc>>,
 }
 
 impl RuntimeInstance {
@@ -2524,6 +2531,7 @@ impl RuntimeInstance {
             leader: row.leader,
             global_max_workers: row.global_max_workers.map(|v| v as u32),
             queues: row.queues.0,
+            attempts_unpublished_since: row.attempts_unpublished_since,
         })
     }
 }
@@ -2608,6 +2616,7 @@ struct RuntimeInstanceRow {
     leader: bool,
     global_max_workers: Option<i32>,
     queues: Json<Vec<QueueRuntimeSnapshot>>,
+    attempts_unpublished_since: Option<DateTime<Utc>>,
 }
 
 /// Upsert a runtime observability snapshot for one worker instance.
@@ -2720,6 +2729,161 @@ where
     Ok(result.rows_affected())
 }
 
+/// Delete the long-running attempt lists ([ADR-055]) of instances whose
+/// runtime snapshot is gone and whose list is older than `max_age`, the age
+/// [`cleanup_runtime_snapshots`] deletes snapshots at, so a dead instance's
+/// list lasts as long as its snapshot and a live instance's unchanged list is
+/// kept. Returns 0 on a schema before v065.
+///
+/// [ADR-055]: https://github.com/hardbyte/awa/blob/main/docs/adr/055-attempt-instance.md
+pub async fn cleanup_runtime_attempts(pool: &PgPool, max_age: Duration) -> Result<u64, AwaError> {
+    if !runtime_attempts_installed(pool).await? {
+        return Ok(0);
+    }
+    let seconds = max(max_age.num_seconds(), 1);
+    let result = sqlx::query(
+        r#"
+        DELETE FROM awa.runtime_attempts AS attempts
+        WHERE attempts.published_at < now() - make_interval(secs => $1)
+          AND NOT EXISTS (
+              SELECT 1 FROM awa.runtime_instances AS runtime
+              WHERE runtime.instance_id = attempts.instance_id
+          )
+        "#,
+    )
+    .bind(seconds)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Whether `awa.runtime_attempts` (migration v065) exists.
+async fn runtime_attempts_installed(pool: &PgPool) -> Result<bool, AwaError> {
+    let installed: bool =
+        sqlx::query_scalar("SELECT to_regclass('awa.runtime_attempts') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+    Ok(installed)
+}
+
+/// The instance that lists an attempt as one of its long-running attempts,
+/// and when it published that list ([ADR-055]).
+///
+/// [ADR-055]: https://github.com/hardbyte/awa/blob/main/docs/adr/055-attempt-instance.md
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptInstance {
+    pub instance_id: Uuid,
+    pub reported_at: DateTime<Utc>,
+}
+
+/// The instances that list each `(job_id, run_lease)` attempt, for the
+/// storage the database runs on now as `awa.active_queue_storage_schema()`
+/// resolves it ([ADR-055]).
+///
+/// Pass each job's current `run_lease`, read with its state, and only for
+/// jobs that are `running` or `waiting_external`: a list names an attempt
+/// until its runtime drops it, which can be after the attempt finished or was
+/// rescued, and the `run_lease` keeps an old list from naming a newer attempt
+/// of the same job. Attempts no instance lists are absent from the map, as is
+/// everything on a schema before v065. The age of a list does not limit it:
+/// while storage has the attempt open under that `run_lease`, the instance
+/// that listed it holds it, or held it last if it has died.
+///
+/// [ADR-055]: https://github.com/hardbyte/awa/blob/main/docs/adr/055-attempt-instance.md
+pub async fn attempt_instances(
+    pool: &PgPool,
+    attempts: &[(i64, i64)],
+) -> Result<HashMap<(i64, i64), AttemptInstance>, AwaError> {
+    if attempts.is_empty() || !runtime_attempts_installed(pool).await? {
+        return Ok(HashMap::new());
+    }
+    let schema: Option<String> = sqlx::query_scalar("SELECT awa.active_queue_storage_schema()")
+        .fetch_one(pool)
+        .await?;
+    let (job_ids, run_leases): (Vec<i64>, Vec<i64>) = attempts.iter().copied().unzip();
+    let rows: Vec<(i64, i64, Uuid, DateTime<Utc>)> = sqlx::query_as(
+        r#"
+        SELECT listed.job_id, listed.run_lease, attempts.instance_id, attempts.published_at
+        FROM awa.runtime_attempts AS attempts
+        CROSS JOIN LATERAL unnest(attempts.job_ids, attempts.run_leases)
+            AS listed(job_id, run_lease)
+        WHERE attempts.storage_schema IS NOT DISTINCT FROM $1
+          AND attempts.job_ids && $2
+          AND (listed.job_id, listed.run_lease) IN (
+              SELECT wanted.job_id, wanted.run_lease
+              FROM unnest($2::bigint[], $3::bigint[]) AS wanted(job_id, run_lease)
+          )
+        ORDER BY attempts.published_at DESC
+        "#,
+    )
+    .bind(schema)
+    .bind(&job_ids)
+    .bind(&run_leases)
+    .fetch_all(pool)
+    .await?;
+    let mut found = HashMap::with_capacity(rows.len());
+    for (job_id, run_lease, instance_id, reported_at) in rows {
+        // Only one live runtime can hold an attempt; if two lists name it,
+        // the newer one wins.
+        found.entry((job_id, run_lease)).or_insert(AttemptInstance {
+            instance_id,
+            reported_at,
+        });
+    }
+    Ok(found)
+}
+
+/// One instance's published list of long-running attempts ([ADR-055]).
+///
+/// [ADR-055]: https://github.com/hardbyte/awa/blob/main/docs/adr/055-attempt-instance.md
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeAttempts {
+    pub instance_id: Uuid,
+    /// The queue-storage schema the instance claims from; `None` on
+    /// canonical storage.
+    pub storage_schema: Option<String>,
+    pub published_at: DateTime<Utc>,
+    /// How many long-running attempts the instance held when it published,
+    /// listed or not.
+    pub held_total: i32,
+    /// The listed `(job_id, run_lease)` attempts, oldest first, at most
+    /// 1,000.
+    pub attempts: Vec<(i64, i64)>,
+}
+
+/// The long-running attempts `instance_id` last published ([ADR-055]);
+/// `None` when it has no list, including on a schema before v065.
+///
+/// [ADR-055]: https://github.com/hardbyte/awa/blob/main/docs/adr/055-attempt-instance.md
+pub async fn runtime_attempts(
+    pool: &PgPool,
+    instance_id: Uuid,
+) -> Result<Option<RuntimeAttempts>, AwaError> {
+    if !runtime_attempts_installed(pool).await? {
+        return Ok(None);
+    }
+    type Row = (Option<String>, DateTime<Utc>, i32, Vec<i64>, Vec<i64>);
+    let row: Option<Row> = sqlx::query_as(
+        r#"
+        SELECT storage_schema, published_at, held_total, job_ids, run_leases
+        FROM awa.runtime_attempts
+        WHERE instance_id = $1
+        "#,
+    )
+    .bind(instance_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(
+        |(storage_schema, published_at, held_total, job_ids, run_leases)| RuntimeAttempts {
+            instance_id,
+            storage_schema,
+            published_at,
+            held_total,
+            attempts: job_ids.into_iter().zip(run_leases).collect(),
+        },
+    ))
+}
+
 /// Delete descriptor rows whose `last_seen_at` is older than `max_age`.
 ///
 /// Intended to run on the maintenance leader's cleanup cycle — a descriptor
@@ -2780,8 +2944,12 @@ where
             shutting_down,
             leader,
             global_max_workers,
-            queues
-        FROM awa.runtime_instances
+            queues,
+            -- Read through the row so a schema before v065, which has no
+            -- such column, reads it as null.
+            (to_jsonb(runtime) ->> 'attempts_unpublished_since')::timestamptz
+                AS attempts_unpublished_since
+        FROM awa.runtime_instances AS runtime
         ORDER BY leader DESC, last_seen_at DESC, started_at DESC
         "#,
     )
