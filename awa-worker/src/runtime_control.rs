@@ -84,6 +84,7 @@ pub(crate) struct PruneControl {
     abandoned: AtomicUsize,
     uncertain_since: Mutex<Option<Instant>>,
     report_sequence: AtomicU64,
+    missing_row: AtomicBool,
 }
 
 impl Default for PruneControl {
@@ -96,6 +97,7 @@ impl Default for PruneControl {
             abandoned: AtomicUsize::new(0),
             uncertain_since: Mutex::new(None),
             report_sequence: AtomicU64::new(0),
+            missing_row: AtomicBool::new(false),
         }
     }
 }
@@ -233,8 +235,21 @@ impl PruneControl {
         }
         let started = Instant::now();
         let value = match runtime_control::read(conn).await {
-            Ok(value) => value,
+            Ok(value) => {
+                if self.missing_row.swap(false, Ordering::SeqCst) {
+                    tracing::info!("maintenance.prune control row restored");
+                }
+                value
+            }
             Err(err) => {
+                if matches!(err, sqlx::Error::RowNotFound)
+                    && !self.missing_row.swap(true, Ordering::SeqCst)
+                {
+                    tracing::error!(
+                        "maintenance.prune control row is missing; pruning stays halted until \
+                         `awa migrate` restores it"
+                    );
+                }
                 let mut observation = self.observation.lock().expect("control observation");
                 if observation
                     .last_read_started
@@ -427,9 +442,10 @@ impl LeaderObserver {
         .unwrap_or(Err(sqlx::Error::PoolTimedOut))?;
         match tokio::time::timeout(Duration::from_secs(1), control.initialize(&mut conn)).await {
             Ok(Err(err)) if connection_lost(&err) => return Err(err),
-            Ok(Err(err)) => {
+            Ok(Err(err)) if !missing_control_row(&err) => {
                 tracing::warn!(error = %err, "Initial prune control read failed; admission stays closed")
             }
+            Ok(Err(_)) => {}
             Err(_) => tracing::warn!(
                 "Initial prune control read deadline expired; admission stays closed"
             ),
@@ -461,7 +477,10 @@ impl LeaderObserver {
                     tokio::time::timeout(Duration::from_secs(1), control.observe(&mut conn)).await;
                 match read {
                     Ok(Err(ref err)) if connection_lost(err) => break,
-                    Ok(Err(err)) => tracing::warn!(error = %err, "Prune control read failed"),
+                    Ok(Err(err)) if !missing_control_row(&err) => {
+                        tracing::warn!(error = %err, "Prune control read failed")
+                    }
+                    Ok(Err(_)) => {}
                     Err(_) => tracing::warn!("Prune control read deadline expired"),
                     Ok(Ok(())) => {
                         last_liveness = Instant::now();
@@ -508,6 +527,11 @@ impl LeaderObserver {
         });
         Ok(result)
     }
+}
+
+/// A missing control row is logged once by [`PruneControl::observe`].
+pub(crate) fn missing_control_row(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::RowNotFound)
 }
 
 fn connection_lost(err: &sqlx::Error) -> bool {
@@ -638,9 +662,7 @@ mod tests {
             !control.allowed(),
             "an installed missing row must fail closed"
         );
-        pool.execute("INSERT INTO awa.runtime_controls(scope) VALUES ('maintenance.prune')")
-            .await
-            .unwrap();
+        migrations::run(&pool).await.unwrap();
         wait_for(|| control.allowed()).await;
         assert_eq!(control.status()["observed_revision"], 0);
         drop(observer);

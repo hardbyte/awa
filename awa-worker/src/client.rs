@@ -2695,8 +2695,11 @@ impl RuntimeReporterState {
 
     async fn publish_snapshot(&self) {
         if !self.leader.load(Ordering::SeqCst) {
-            if let Err(err) = self.runtime_control.observe_pool(&self.pool).await {
-                warn!(error = %err, "Reporter control read failed");
+            match self.runtime_control.observe_pool(&self.pool).await {
+                Err(err) if !crate::runtime_control::missing_control_row(&err) => {
+                    warn!(error = %err, "Reporter control read failed");
+                }
+                _ => {}
             }
         }
         let queue_descriptors = self.declared_queue_descriptors();

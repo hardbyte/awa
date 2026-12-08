@@ -239,3 +239,29 @@ async fn patch_installs_without_waiting_for_runtime_heartbeats(pool: PgPool) {
     assert!(observations_exist);
     heartbeat.rollback().await.unwrap();
 }
+
+#[sqlx::test(migrations = false)]
+async fn migrate_restores_a_deleted_control_row(pool: PgPool) {
+    migrations::run(&pool).await.unwrap();
+    assert!(!pending(&pool).await.contains(&"prune_controls"));
+    pool.execute("DELETE FROM awa.runtime_controls")
+        .await
+        .unwrap();
+    assert!(pending(&pool).await.contains(&"prune_controls"));
+    migrations::run(&pool).await.unwrap();
+    let restored = runtime_control::read(&mut pool.acquire().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(restored.scope, runtime_control::PRUNE_SCOPE);
+    assert!(restored.halt_id.is_none());
+    assert!(!pending(&pool).await.contains(&"prune_controls"));
+}
+
+async fn pending(pool: &PgPool) -> Vec<&'static str> {
+    migrations::pending_schema_patches(pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|patch| patch.name)
+        .collect()
+}
