@@ -32,8 +32,9 @@ updates:
       interval: weekly
     allow:
       - dependency-name: "opentelemetry*"
+      - dependency-name: "tracing-opentelemetry"
     groups:
       opentelemetry:
-        patterns: ["opentelemetry*"]
+        patterns: ["opentelemetry*", "tracing-opentelemetry"]
     labels: ["dependencies", "full-ci"]
     open-pull-requests-limit: 2
