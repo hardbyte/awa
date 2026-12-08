@@ -149,8 +149,13 @@ let provider = SdkMeterProvider::builder()
     .with_periodic_exporter(exporter)
     .build();
 
-opentelemetry::global::set_meter_provider(provider);
+let client = awa::Client::builder(pool)
+    .meter_provider(&provider)
+    // queues and workers as usual
+    .build()?;
 ```
+
+`meter_provider` hands awa your provider directly. If your `opentelemetry` is a different version from awa's, that line fails to compile, with rustc noting that there are multiple versions of `opentelemetry` in the dependency graph, instead of awa's metrics silently going to a provider with no exporter. Without it, the client records to the global provider: call `opentelemetry::global::set_meter_provider(provider.clone())` before building the client, as the admin UI server and the CLI also read the global provider.
 
 ### 2. Import the dashboard
 
@@ -189,7 +194,7 @@ curl -s "http://localhost:9090/api/v1/label/__name__/values" | grep awa
 
 Expected metrics: `awa_job_completed_total`, `awa_job_in_flight`, `awa_job_duration_seconds_*`, etc.
 
-If your own metrics arrive and awa's do not, check that the meter provider is set before the client is built, then check that your application and awa use the same copy of `opentelemetry`. Each 0.x version is a separate crate with its own global meter provider, and Cargo resolves awa's requirements to the newest versions they allow, not to the ones your application uses, unless your lock file already holds them: a fresh lock file or a plain `cargo update` gives awa the newest. `cargo tree -d` lists every crate with more than one version. If `opentelemetry` is among them, run `cargo tree -i opentelemetry@<version>` for each listed version: awa records to a provider your exporter never sees only when awa's crates sit under a different version from your application's own `opentelemetry`.
+If your own metrics arrive and awa's do not and you rely on the global provider, check that it is set before the client is built, or pass it with `meter_provider`; then check that your application and awa use the same copy of `opentelemetry`. Each 0.x version is a separate crate with its own global meter provider, and Cargo resolves awa's requirements to the newest versions they allow, not to the ones your application uses, unless your lock file already holds them: a fresh lock file or a plain `cargo update` gives awa the newest. `cargo tree -d` lists every crate with more than one version. If `opentelemetry` is among them, run `cargo tree -i opentelemetry@<version>` for each listed version: awa records to a provider your exporter never sees only when awa's crates sit under a different version from your application's own `opentelemetry`.
 
 `awa-worker` also depends on `tracing-opentelemetry`, and each of its releases requires one `opentelemetry` version, so move that to the release that matches yours: for `opentelemetry` 0.32, `cargo update -p tracing-opentelemetry --precise 0.33.0` (0.32.x for 0.31, 0.31.x for 0.30). awa's `opentelemetry` follows it. The command works only when every crate that depends on awa's copy accepts the older version; if another dependency requires the newer one, update that dependency or move your application up instead. A plain `cargo update` resolves to the newest versions again and splits them, so repeat the command after one, or move your application to the newest `opentelemetry` awa supports.
 
