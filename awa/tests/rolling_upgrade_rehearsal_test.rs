@@ -321,6 +321,28 @@ async fn spawn_released_worker_with(
     schema_already_current: bool,
     queue_rotate_interval: Option<Duration>,
 ) -> ReleasedWorker {
+    spawn_released_worker_with_env(
+        queue,
+        sleep_ms,
+        deadline_duration_ms,
+        schema_already_current,
+        queue_rotate_interval,
+        &[],
+    )
+    .await
+}
+
+/// [`spawn_released_worker_with`] plus extra helper settings, such as
+/// `MIXED_MAINTENANCE_LEADER`, `MIXED_HEARTBEAT_STALENESS_MS` and
+/// `MIXED_CLAIM_ROTATE_INTERVAL_MS` (see `mixed_fleet_helper.py`).
+async fn spawn_released_worker_with_env(
+    queue: &str,
+    sleep_ms: u64,
+    deadline_duration_ms: Option<u64>,
+    schema_already_current: bool,
+    queue_rotate_interval: Option<Duration>,
+    extra_env: &[(&str, &str)],
+) -> ReleasedWorker {
     let python = released_python();
     assert!(
         python.exists(),
@@ -357,6 +379,7 @@ async fn spawn_released_worker_with(
             deadline_duration_ms.to_string(),
         );
     }
+    command.envs(extra_env.iter().copied());
 
     let mut child = command.spawn().expect("spawn released 0.6 worker");
     let stdout = child.stdout.take().expect("released worker stdout");
@@ -1236,6 +1259,456 @@ async fn test_migrate_first_expired_deadline_claim_rescued_once_in_mixed_fleet()
     );
     report.fact("rescue_error", rescue_error);
     report.fact("claim_closures", closures);
+    report.finish();
+}
+
+/// `application_name` of the current runtime's connections in
+/// [`test_compat_rescue_after_released_leader_rotates_claim_ring`], so the
+/// cell can tell which runtime's session holds the maintenance leader lock.
+const CURRENT_RUNTIME_APPLICATION_NAME: &str = "awa_rehearsal_current";
+
+/// The maintenance leader's session advisory lock key ("AWA_MAIN"), the same
+/// in 0.6 and current runtimes. `pg_locks` shows a bigint advisory lock as
+/// `classid` (high 32 bits), `objid` (low 32 bits) and `objsubid = 1`.
+const MAINTENANCE_LEADER_LOCK_KEY: i64 = 0x4157_415f_4d41_494e;
+
+/// Mirrors awa-model's private `CLAIM_SLOT_PROOF_TTL`: how long rescue
+/// trusts a cached proof that a sealed claim slot's claims are all closed.
+const CLAIM_SLOT_PROOF_TTL: Duration = Duration::from_secs(30);
+
+async fn pool_named(application_name: &str) -> sqlx::PgPool {
+    let options = database_url()
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .expect("parse DATABASE_URL")
+        .application_name(application_name);
+    PgPoolOptions::new()
+        .max_connections(30)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect_with(options)
+        .await
+        .expect("connect named rehearsal pool")
+}
+
+/// The backend holding the maintenance leader lock in this database, and
+/// whether it is one of the current runtime's sessions.
+async fn maintenance_leader_backend(pool: &sqlx::PgPool) -> Option<(i32, bool)> {
+    sqlx::query_as::<_, (i32, bool)>(
+        "SELECT locks.pid, activity.application_name IS NOT DISTINCT FROM $3 \
+         FROM pg_locks AS locks \
+         JOIN pg_stat_activity AS activity ON activity.pid = locks.pid \
+         WHERE locks.locktype = 'advisory' AND locks.granted \
+           AND locks.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+           AND locks.classid::bigint = $1 AND locks.objid::bigint = $2 AND locks.objsubid = 1",
+    )
+    .bind(MAINTENANCE_LEADER_LOCK_KEY >> 32)
+    .bind(MAINTENANCE_LEADER_LOCK_KEY & 0xffff_ffff)
+    .bind(CURRENT_RUNTIME_APPLICATION_NAME)
+    .fetch_optional(pool)
+    .await
+    .expect("read maintenance leader lock holder")
+}
+
+/// Wait until a current (`to_current`) or released runtime holds the
+/// maintenance leader lock. While a current runtime holds it and a released
+/// one is wanted, terminate the current runtime's lock session: the current
+/// runtime keeps its process and its in-memory state, notices the loss
+/// within its leader check interval, and re-enters leader election. A
+/// released leader is stopped by killing its process instead, as a 0.6
+/// leader whose lock session is terminated keeps leading for a while.
+async fn move_maintenance_leadership(pool: &sqlx::PgPool, to_current: bool, timeout: Duration) {
+    let start = Instant::now();
+    loop {
+        match maintenance_leader_backend(pool).await {
+            Some((_, is_current)) if is_current == to_current => return,
+            Some((pid, true)) => {
+                sqlx::query("SELECT pg_terminate_backend($1)")
+                    .bind(pid)
+                    .execute(pool)
+                    .await
+                    .expect("terminate leader lock session");
+            }
+            Some((_, false)) | None => {}
+        }
+        assert!(
+            start.elapsed() < timeout,
+            "maintenance leadership did not move to the {} runtime",
+            if to_current { "current" } else { "released" }
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The claim slot of every claim taken for `job_id`, row-local or compact.
+async fn claim_slots_of(pool: &sqlx::PgPool, job_id: i64) -> Vec<i32> {
+    sqlx::query_scalar(
+        "SELECT claim_slot FROM awa.lease_claims WHERE job_id = $1 \
+         UNION ALL \
+         SELECT claim_slot FROM awa.lease_claim_batches WHERE $1 = ANY(job_ids)",
+    )
+    .bind(job_id)
+    .fetch_all(pool)
+    .await
+    .expect("read claim slots")
+}
+
+/// Wait until `job_id` leaves `running`, which a killed claimer's job does
+/// only through rescue, and return the row; `None` once `timeout` passes.
+async fn wait_for_rescue(
+    store: &QueueStorage,
+    pool: &sqlx::PgPool,
+    job_id: i64,
+    timeout: Duration,
+) -> Option<awa::model::JobRow> {
+    let start = Instant::now();
+    loop {
+        let job = store
+            .load_job(pool, job_id)
+            .await
+            .expect("load claimed job")
+            .expect("claimed job must remain visible");
+        if job.state != JobState::Running {
+            return Some(job);
+        }
+        if start.elapsed() >= timeout {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Wait until the claim ring's compat cursor satisfies `done`, and return it.
+async fn wait_for_claim_cursor(
+    pool: &sqlx::PgPool,
+    what: &str,
+    timeout: Duration,
+    done: impl Fn((i32, i64)) -> bool,
+) -> (i32, i64) {
+    let start = Instant::now();
+    loop {
+        let (columns, _) = ring_cursor_pair(pool, "claim").await;
+        if done(columns) {
+            return columns;
+        }
+        assert!(
+            start.elapsed() < timeout,
+            "claim ring never {what}: cursor {columns:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Compat claim-slot proofs across a released leader's claim rotations
+/// (#906). Rescue caches a proof that a sealed claim slot's claims are all
+/// closed on its `QueueStorage`, keyed by the slot's generation, for up to
+/// `CLAIM_SLOT_PROOF_TTL`. A released 0.6 rotator advances only
+/// `claim_ring_state`, so a key read from `claim_ring_slots.generation`
+/// stayed frozen while 0.6 rotated the ring into a slot and out again, and
+/// rescue skipped a dead claim taken there until the proof expired.
+///
+/// The current runtime leads first and proves the sealed slots closed. It
+/// loses leadership without restarting, so its proof cache survives, and a
+/// released runtime leads. The released leader rotates the claim ring into a
+/// slot, a released claimer takes a claim there and is killed, and the
+/// released leader rotates past the slot. Leadership returns to the same
+/// current process, which must rescue the dead claim well before any proof
+/// it made could expire. Every runtime here is a real binary: the 0.6
+/// rotation is the released artifact's own, not SQL that emulates it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires a released awa-pg 0.6.19 environment"]
+async fn test_compat_rescue_after_released_leader_rotates_claim_ring() {
+    const CANARY_SEQ: i64 = 900_001;
+    const DOOMED_SEQ: i64 = 900_002;
+    let _rehearsal_guard = REHEARSAL_LOCK.lock().await;
+    let mut report = RehearsalReport::new("compat_rescue_after_released_leader_rotates_claim_ring");
+    report.phase("start");
+    let pool = pool().await;
+    reset_database(&pool).await;
+    let run_id = Uuid::new_v4().simple().to_string();
+    let traffic_queue = format!("upgrade_proof_traffic_{run_id}");
+    let leader_queue = format!("upgrade_proof_leader_{run_id}");
+    let canary_queue = format!("upgrade_proof_canary_{run_id}");
+    let doomed_queue = format!("upgrade_proof_doomed_{run_id}");
+    let leadership_timeout = ci_timing::scaled_timeout(Duration::from_secs(15));
+
+    // A released runtime installs v040 and leads while the migration runs.
+    // Its own queue never gets a job.
+    let mut released_installer = spawn_released_worker(&leader_queue).await;
+    assert_eq!(schema_version(&pool).await, 40);
+    migrations::run(&pool)
+        .await
+        .expect("current migrations must accept a live 0.6.19 runtime");
+    assert_eq!(schema_version(&pool).await, migrations::CURRENT_VERSION);
+    let authority: String =
+        sqlx::query_scalar("SELECT authority FROM awa.ring_cursor_authority WHERE singleton")
+            .fetch_one(&pool)
+            .await
+            .expect("read ring authority");
+    assert_eq!(authority, "columns");
+    report.phase("migrated_to_current_columns_authority");
+
+    // Released claimers that never lead. Their handlers outlast the cell, so
+    // only a kill ends their claims.
+    let claimer_env: &[(&str, &str)] = &[("MIXED_MAINTENANCE_LEADER", "0")];
+    let mut canary_claimer =
+        spawn_released_worker_with_env(&canary_queue, 600_000, None, true, None, claimer_env).await;
+    let mut doomed_claimer =
+        spawn_released_worker_with_env(&doomed_queue, 600_000, None, true, None, claimer_env).await;
+
+    // The current runtime rescues every 100ms with a short staleness. Its
+    // claim rotation never fires, so every claim-ring rotation in this cell
+    // is the released leader's.
+    let store = QueueStorage::new(QueueStorageConfig {
+        schema: "awa".to_string(),
+        ..Default::default()
+    })
+    .expect("queue storage");
+    let current_completed = Arc::new(Mutex::new(HashSet::new()));
+    let current = current_builder(
+        pool_named(CURRENT_RUNTIME_APPLICATION_NAME).await,
+        &traffic_queue,
+        Duration::from_millis(100),
+    )
+    .claim_rotate_interval(Duration::from_secs(600))
+    .register_worker(RecordingWorker {
+        completed: current_completed.clone(),
+        delay: Duration::from_millis(80),
+    })
+    .build()
+    .expect("build current runtime");
+    // The current runtime proves claim slots only while it leads, so none of
+    // its proofs is older than this.
+    let current_started = Instant::now();
+    current.start().await.expect("start current runtime");
+    // Stop the installer to hand leadership over: a 0.6 leader whose lock
+    // session is terminated does not notice promptly and keeps rotating.
+    released_installer.shutdown().await;
+    move_maintenance_leadership(&pool, true, leadership_timeout).await;
+    let (claim_at_current_lead, ledger_at_current_lead) = ring_cursor_pair(&pool, "claim").await;
+    report.phase("current_runtime_leads");
+
+    // The released runtime that leads later waits as a follower. Its
+    // staleness outlasts the cell, so it never rescues: only the current
+    // runtime can rescue the dead claim.
+    let mut released_leader = spawn_released_worker_with_env(
+        &leader_queue,
+        80,
+        None,
+        true,
+        None,
+        &[
+            ("MIXED_HEARTBEAT_STALENESS_MS", "600000"),
+            ("MIXED_CLAIM_ROTATE_INTERVAL_MS", "500"),
+        ],
+    )
+    .await;
+
+    // Traffic in the current claim slot keeps the claim ring active, so the
+    // released leader's rotate_claims_if_active does not skip it later.
+    let mut accepted = HashSet::new();
+    for seq in 0..10 {
+        insert_with(
+            &pool,
+            &SimpleChaosJob { seq },
+            InsertOpts {
+                queue: traffic_queue.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("insert traffic");
+        accepted.insert(seq);
+    }
+    let start = Instant::now();
+    while *current_completed.lock().unwrap() != accepted {
+        assert!(
+            start.elapsed() < ci_timing::scaled_timeout(Duration::from_secs(20)),
+            "current runtime did not complete the traffic"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // A released claim killed under the current leader must be rescued. That
+    // shows the leader's rescue passes run, and each pass first proves the
+    // sealed claim slots closed: they are empty, as the ring has not left
+    // its current slot.
+    let canary = insert_with(
+        &pool,
+        &SimpleChaosJob { seq: CANARY_SEQ },
+        InsertOpts {
+            queue: canary_queue.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("insert canary");
+    wait_for_released_start(&canary_claimer, CANARY_SEQ, Duration::from_secs(20)).await;
+    canary_claimer.shutdown().await;
+    let canary_rescued = wait_for_rescue(
+        &store,
+        &pool,
+        canary.id,
+        ci_timing::scaled_timeout(Duration::from_secs(15)),
+    )
+    .await
+    .expect("current leader did not rescue the canary claim");
+    assert_eq!(canary_rescued.attempt, 1);
+    let (claim_before_handoff, ledger_before_handoff) = ring_cursor_pair(&pool, "claim").await;
+    assert_eq!(
+        (claim_before_handoff, ledger_before_handoff),
+        (claim_at_current_lead, ledger_at_current_lead),
+        "the current runtime must not rotate the claim ring"
+    );
+    report.fact("claim_cursor_under_current", claim_before_handoff.0);
+    report.phase("current_leader_rescue_ran");
+
+    // Take leadership from the current runtime without restarting it: kill
+    // its lock session until the released leader wins the election.
+    move_maintenance_leadership(&pool, false, leadership_timeout).await;
+    report.phase("released_runtime_leads");
+
+    // The released leader rotates the claim ring into a new slot, and only
+    // then does a released claimer take a claim, which lands in that slot.
+    let rotation_timeout = ci_timing::scaled_timeout(Duration::from_secs(10));
+    wait_for_claim_cursor(
+        &pool,
+        "rotated under the released leader",
+        rotation_timeout,
+        |c| c.1 > claim_before_handoff.1,
+    )
+    .await;
+    let doomed = insert_with(
+        &pool,
+        &SimpleChaosJob { seq: DOOMED_SEQ },
+        InsertOpts {
+            queue: doomed_queue.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("insert doomed job");
+    wait_for_released_start(&doomed_claimer, DOOMED_SEQ, Duration::from_secs(20)).await;
+    doomed_claimer.shutdown().await;
+    let killed_cursor = ring_cursor_pair(&pool, "claim").await.0;
+    let doomed_slots = claim_slots_of(&pool, doomed.id).await;
+    assert_eq!(doomed_slots.len(), 1, "one claim for the doomed job");
+    let doomed_slot = doomed_slots[0];
+    let slot_count = store.claim_slot_count() as i32;
+    let doomed_slot_generation =
+        killed_cursor.1 - i64::from((killed_cursor.0 - doomed_slot).rem_euclid(slot_count));
+    assert!(
+        doomed_slot_generation > claim_before_handoff.1,
+        "the dead claim's slot {doomed_slot} must be one the released leader opened \
+         (opened at generation {doomed_slot_generation}, handoff at {claim_before_handoff:?})"
+    );
+    assert!(
+        doomed_slot_generation < claim_before_handoff.1 + i64::from(slot_count),
+        "the claim ring wrapped before the claim, so the current leader may never \
+         have proven slot {doomed_slot} closed"
+    );
+    report.phase("released_claimer_killed_in_released_slot");
+
+    // The released leader rotates past the dead claim's slot, sealing it.
+    let sealed_cursor = wait_for_claim_cursor(
+        &pool,
+        "rotated past the dead claim's slot",
+        rotation_timeout,
+        |c| c.1 > killed_cursor.1 && c.0 != doomed_slot,
+    )
+    .await;
+    let (_, ledger_after_released) = ring_cursor_pair(&pool, "claim").await;
+    assert_eq!(
+        ledger_after_released, ledger_before_handoff,
+        "no current runtime rotated the claim ring under the released leader"
+    );
+    assert!(
+        sealed_cursor.1 > ledger_after_released.1,
+        "claim_ring_state must show the released leader's rotations"
+    );
+    let (_, leader_is_current) = maintenance_leader_backend(&pool)
+        .await
+        .expect("a runtime holds maintenance leadership");
+    assert!(
+        !leader_is_current,
+        "the released runtime must lead while it rotates"
+    );
+    let still_open = store
+        .load_job(&pool, doomed.id)
+        .await
+        .expect("load doomed job")
+        .expect("doomed job visible");
+    assert_eq!(
+        (still_open.state, still_open.attempt),
+        (JobState::Running, 1),
+        "nothing may rescue the dead claim before the current runtime leads again"
+    );
+    report.fact("dead_claim_slot", doomed_slot);
+    report.fact("dead_claim_slot_generation", doomed_slot_generation);
+    report.fact("claim_cursor_when_sealed", serde_json::json!(sealed_cursor));
+    report.fact("claim_ledger_generation", ledger_after_released.1);
+    report.phase("released_leader_sealed_dead_claim_slot");
+
+    // Hand leadership back to the same current process.
+    released_leader.shutdown().await;
+    move_maintenance_leadership(&pool, true, leadership_timeout).await;
+    let handback = Instant::now();
+    report.phase("current_runtime_leads_again");
+
+    // A fresh proof finds the dead claim within a few rescue passes after
+    // its staleness. A cached proof of the slot made while the current
+    // runtime first led would hide it until at least `current_started +
+    // CLAIM_SLOT_PROOF_TTL`, so the bound must end before that to tell the
+    // two apart.
+    let bound = ci_timing::scaled_timeout(Duration::from_secs(3));
+    let since_start = handback.duration_since(current_started);
+    assert!(
+        since_start + bound < CLAIM_SLOT_PROOF_TTL,
+        "leadership returned {since_start:?} after the current runtime started; with a \
+         {bound:?} bound the cell can no longer tell a fresh proof from an expired one"
+    );
+    let rescued = wait_for_rescue(&store, &pool, doomed.id, bound).await;
+    let rescue_latency = handback.elapsed();
+    let Some(rescued) = rescued else {
+        panic!(
+            "the current runtime did not rescue the dead claim in sealed slot {doomed_slot} \
+             within {bound:?} of leading again; a proof cached before the released leader \
+             rotated through the slot is hiding it"
+        );
+    };
+    assert_eq!(rescued.attempt, 1);
+    report.fact("bound_ms", bound.as_millis() as u64);
+    report.fact("handback_after_start_ms", since_start.as_millis() as u64);
+    report.fact("rescue_latency_ms", rescue_latency.as_millis() as u64);
+    report.phase("current_runtime_rescued_dead_claim");
+
+    // The rescued job completes exactly once, on a fresh released claimer.
+    let mut finisher =
+        spawn_released_worker_with_env(&doomed_queue, 80, None, true, None, claimer_env).await;
+    let finished = wait_for_job_states(
+        &store,
+        &pool,
+        &[doomed.id],
+        JobState::Completed,
+        ci_timing::scaled_timeout(Duration::from_secs(30)),
+    )
+    .await
+    .remove(0);
+    finisher.shutdown().await;
+    current.shutdown(Duration::from_secs(5)).await;
+    let errors = finished.errors.clone().unwrap_or_default();
+    assert_eq!(
+        finished.attempt, 2,
+        "the dead claim must be rescued exactly once"
+    );
+    assert_eq!(errors.len(), 1, "one rescue recorded: {errors:?}");
+    assert!(
+        !doomed_claimer.completed().contains(&DOOMED_SEQ),
+        "the killed claimer must not complete"
+    );
+    assert_eq!(finisher.completed(), HashSet::from([DOOMED_SEQ]));
+    let observed = current_completed.lock().unwrap().clone();
+    assert_eq!(observed, accepted, "accepted and observed traffic differ");
+    report.fact("traffic_accepted", accepted.len());
+    report.phase("reconciled_exact");
     report.finish();
 }
 

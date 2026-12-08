@@ -2157,8 +2157,11 @@ impl RingFamily {
         }
     }
 
-    /// Per-slot table holding the row-lock targets and (in compat mode) the
-    /// per-slot `generation` a 0.6 rotator stamps on each advance.
+    /// Per-slot table holding the row-lock targets and a per-slot
+    /// `generation`. A 0.6 rotator stamps that column only for the queue
+    /// ring; for the lease and claim rings it keeps its install value (0 for
+    /// slot 0, -1 for the rest), so under compat authority derive those
+    /// rings' slot generations from the cursor instead.
     fn slots_relname(self) -> &'static str {
         match self {
             RingFamily::Queue => "queue_ring_slots",
@@ -6676,9 +6679,11 @@ impl QueueStorage {
                     // Lost the CAS to an interleaved rotator (0.6 or 0.7).
                     return Ok(false);
                 }
-                // Stamp the incoming slot's per-slot generation, as 0.6 did,
-                // so a mixed-fleet 0.6 binary's sealed-slot logic stays
-                // consistent.
+                // Stamp the incoming slot's per-slot generation, as 0.6 does
+                // for the queue ring, so a mixed-fleet 0.6 binary's
+                // sealed-slot logic stays consistent. 0.6 does not stamp the
+                // lease and claim rings' column; stamping them here is
+                // harmless.
                 sqlx::query(audited_sql(format!(
                     "UPDATE {schema}.{slots} SET generation = $1 WHERE slot = $2"
                 )))
@@ -15601,27 +15606,38 @@ impl QueueStorage {
         // during this call, so it is never proven. Under ledger authority a
         // slot with no ledger row has never been current and takes
         // generation -1 until the ring first rotates into it.
+        //
+        // Under compat authority each slot's generation is derived from the
+        // column cursor read here. A 0.6 rotator advances only
+        // `claim_ring_state`, never `claim_ring_slots.generation`, so that
+        // column would keep a proof's key unchanged while the ring rotated
+        // into the slot and out again.
         let authority = self.ring_authority_tx(tx).await?;
         let (current_slot, current_generation) = self
             .ring_cursor_tx(tx, RingFamily::Claim, authority)
             .await?;
-        let generations_sql = match authority {
-            RingAuthority::Ledger => format!(
+        let generations: HashMap<i32, i64> = match authority {
+            RingAuthority::Ledger => sqlx::query_as::<_, (i32, i64)>(audited_sql(format!(
                 "SELECT slot, max(generation) FROM {schema}.claim_ring_rotations \
                  WHERE slot = ANY($1) GROUP BY slot"
-            ),
-            RingAuthority::Columns => format!(
-                "SELECT slot, generation FROM {schema}.claim_ring_slots WHERE slot = ANY($1)"
-            ),
+            )))
+            .bind(slots)
+            .fetch_all(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?
+            .into_iter()
+            .collect(),
+            RingAuthority::Columns => {
+                let slot_count = self.ring_slot_count_tx(tx, RingFamily::Claim).await?;
+                slots
+                    .iter()
+                    .filter_map(|&slot| {
+                        ring_slot_generation(current_slot, current_generation, slot_count, slot)
+                            .map(|generation| (slot, generation))
+                    })
+                    .collect()
+            }
         };
-        let generations: HashMap<i32, i64> =
-            sqlx::query_as::<_, (i32, i64)>(audited_sql(generations_sql))
-                .bind(slots)
-                .fetch_all(tx.as_mut())
-                .await
-                .map_err(map_sqlx_error)?
-                .into_iter()
-                .collect();
 
         let mut closed = HashSet::new();
         for &slot in slots {
