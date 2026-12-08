@@ -8,6 +8,8 @@ Run `awa migrate` as the schema owner. The schema stays at v40. External migrati
 
 Upgrade or fence every process that can become maintenance leader before relying on the control. Older binaries ignore it; they can become leader and resume reclamation. A compatible binary discovers installation without a restart or leadership change. Before installation it retains the existing reclamation policy while catalog observations remain fresh. Once installation is observed, a missing or unreadable row cannot restore permission.
 
+If the `maintenance.prune` row is deleted, pruning stays halted and each runtime logs `maintenance.prune control row is missing` once. `awa migrate` restores the row; `INSERT INTO awa.runtime_controls(scope) VALUES ('maintenance.prune') ON CONFLICT DO NOTHING;` as the schema owner does the same.
+
 Apply runtime grants before deploying compatible binaries to an installed database. The patch does not grant runtime access automatically. Between installation and the grants, compatible runtimes cannot read the control: newly started runtimes keep prune admission closed, and existing permission expires after five seconds. Other scopes continue. Finish the grants to restore control reads; do not interpret a stored resume as proof that pruning is running.
 
 Grant control reads and observation writes to runtime roles, and mutation only to an operator role. Replace these example role names with your own:
