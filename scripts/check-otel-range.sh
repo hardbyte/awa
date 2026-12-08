@@ -39,12 +39,20 @@ awa-metrics = { path = "$repo/awa-metrics" }
 awa-worker = { path = "$repo/awa-worker" }
 opentelemetry = { version = "$minor", features = ["metrics"] }
 opentelemetry_sdk = { version = "$minor", features = ["metrics", "testing"] }
+sqlx = { version = "0.8", default-features = false, features = ["postgres"] }
 
 [workspace]
 EOF
 cat > "$app/src/main.rs" <<'EOF'
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
 use std::time::Duration;
+
+// Passing the application's provider to the client builder only compiles
+// when awa and the application share one opentelemetry copy.
+#[allow(dead_code)]
+fn client_with_application_provider(pool: sqlx::PgPool, provider: &SdkMeterProvider) {
+    let _ = awa_worker::Client::builder(pool).meter_provider(provider);
+}
 
 fn main() {
     let exporter = InMemoryMetricExporter::default();

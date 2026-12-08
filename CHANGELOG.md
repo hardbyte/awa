@@ -2,9 +2,13 @@
 
 Notable changes between releases. Detailed migration notes for storage transitions live in [`docs/upgrade-0.5-to-0.6.md`](docs/upgrade-0.5-to-0.6.md).
 
-## [0.6.20] — 2026-12-07
+## [0.6.20] — 2026-12-08
 
-Recommended for everyone on 0.6.19 using queue storage. Rescue no longer cancels a healthy attempt that heartbeated while its rescue was resolving a unique-key conflict, and it no longer skips a dead worker's claim for up to 30 seconds after the claim ring rotates through its slot. The maintenance alerts and gauges added in 0.6.19 now report correctly when no runtime leads, when a queue drops out and when a runtime stops leading. awa now accepts OpenTelemetry 0.33, so an application on 0.33 shares one copy with awa instead of losing awa's metrics. The admin UI gets a round of fixes for phone widths, contrast, failed reads, missing pages and batch operation counts. There is no schema change: a rolling upgrade from 0.6.19 replaces binaries only, and `awa migrate` has nothing new to apply.
+Recommended for everyone on 0.6.19 using queue storage. Rescue no longer cancels a healthy attempt that heartbeated while its rescue was resolving a unique-key conflict, and it no longer skips a dead worker's claim for up to 30 seconds after the claim ring rotates through its slot. The maintenance alerts and gauges added in 0.6.19 now report correctly when no runtime leads, when a queue drops out and when a runtime stops leading. awa now accepts OpenTelemetry 0.33, and `ClientBuilder::meter_provider` lets an application hand awa its meter provider, so an OpenTelemetry version mismatch fails to compile instead of silently losing awa's metrics. The admin UI gets a round of fixes for phone widths, contrast, failed reads, missing pages and batch operation counts. There is no schema change: a rolling upgrade from 0.6.19 replaces binaries only, and `awa migrate` has nothing new to apply.
+
+### Added
+
+- **`ClientBuilder::meter_provider`** (#912). The client records awa's metrics with the provider the application passes, under the meter name `awa`, instead of the global provider. An application whose `opentelemetry` is a different 0.x version from awa's no longer loses awa's metrics silently: passing its provider fails to compile, and rustc names the two `opentelemetry` versions. The global provider stays the default when none is passed; the admin UI server and the CLI still read it. `scripts/check-otel-range.sh` type-checks the call at both ends of the supported range.
 
 ### Fixed
 

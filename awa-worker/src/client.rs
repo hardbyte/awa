@@ -164,6 +164,7 @@ pub struct ClientBuilder {
     cleanup_interval: Option<Duration>,
     queue_retention_overrides: HashMap<String, RetentionPolicy>,
     runtime_snapshot_interval: Duration,
+    meter: Option<opentelemetry::metrics::Meter>,
     queue_stats_interval: Option<Duration>,
     max_concurrent_claims: Option<usize>,
     max_concurrent_finalizes: Option<usize>,
@@ -227,6 +228,7 @@ impl ClientBuilder {
             cleanup_interval: None,
             queue_retention_overrides: HashMap::new(),
             runtime_snapshot_interval: Duration::from_secs(10),
+            meter: None,
             queue_stats_interval: None,
             max_concurrent_claims: None,
             max_concurrent_finalizes: None,
@@ -878,6 +880,21 @@ impl ClientBuilder {
         self
     }
 
+    /// Record awa's metrics with `provider`, under the meter name `awa`.
+    ///
+    /// Without this the client records to the global meter provider of the
+    /// `opentelemetry` crate awa is built against. If the application's
+    /// `opentelemetry` is a different 0.x version, that is a different
+    /// provider and awa's metrics never reach the application's exporter;
+    /// passing the provider here makes that mismatch a compile error instead.
+    pub fn meter_provider<P>(mut self, provider: &P) -> Self
+    where
+        P: opentelemetry::metrics::MeterProvider + ?Sized,
+    {
+        self.meter = Some(provider.meter("awa"));
+        self
+    }
+
     /// Set how often runtime observability snapshots are published (default: 10s).
     pub fn runtime_snapshot_interval(mut self, interval: Duration) -> Self {
         self.runtime_snapshot_interval = interval;
@@ -1156,7 +1173,10 @@ impl ClientBuilder {
             }
         }
 
-        let metrics = crate::metrics::AwaMetrics::from_global();
+        let metrics = match &self.meter {
+            Some(meter) => crate::metrics::AwaMetrics::new(meter),
+            None => crate::metrics::AwaMetrics::from_global(),
+        };
         let queue_in_flight = Arc::new(
             self.queues
                 .iter()
