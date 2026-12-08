@@ -257,6 +257,41 @@ async fn migrate_restores_a_deleted_control_row(pool: PgPool) {
     assert!(!pending(&pool).await.contains(&"prune_controls"));
 }
 
+#[sqlx::test(migrations = false)]
+async fn prune_controls_probe_needs_no_table_privilege(pool: PgPool) {
+    migrations::run(&pool).await.unwrap();
+    let probe = migrations::SCHEMA_PATCHES
+        .iter()
+        .find(|patch| patch.name == "prune_controls")
+        .unwrap()
+        .applied_probe;
+    let reader = format!("patch_reader_{}", Uuid::new_v4().simple());
+    pool.execute(sqlx::raw_sql(&format!(
+        "CREATE ROLE {reader}; GRANT USAGE ON SCHEMA awa TO {reader};"
+    )))
+    .await
+    .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    conn.execute(sqlx::raw_sql(&format!("SET ROLE {reader}")))
+        .await
+        .unwrap();
+    let applied: bool = sqlx::query_scalar(probe)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert!(
+        !applied,
+        "a role that cannot read the row sees the patch as pending"
+    );
+    conn.execute("RESET ROLE").await.unwrap();
+    drop(conn);
+    pool.execute(sqlx::raw_sql(&format!(
+        "DROP OWNED BY {reader}; DROP ROLE {reader};"
+    )))
+    .await
+    .unwrap();
+}
+
 async fn pending(pool: &PgPool) -> Vec<&'static str> {
     migrations::pending_schema_patches(pool)
         .await
