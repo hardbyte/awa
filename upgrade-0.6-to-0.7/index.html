@@ -1941,6 +1941,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#v065-runtime-attempt-lists" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v065: runtime attempt lists
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#tag-indexes-adr-049" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3053,6 +3064,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#v065-runtime-attempt-lists" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v065: runtime attempt lists
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#tag-indexes-adr-049" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3570,6 +3592,8 @@ workers report not ready until the migration runs, as for any version bump.</p>
 <h2 id="v064-bounded-claim-reads">v064: bounded claim reads<a class="headerlink" href="#v064-bounded-claim-reads" title="Permanent link">&para;</a></h2>
 <p>v064 rewrites <code>&lt;schema&gt;.claim_ready_runtime</code> and each <code>&lt;schema&gt;.claim_ready_slot_&lt;n&gt;</code> in the default and every discovered custom queue-storage schema from their own definitions, so signatures, owners, privileges and settings are unchanged. A claim now resolves its target slot again after taking the lane's head lock and reads the slot only below the first segment of another slot, looking at the nearest two segments for the first row and the nearest <code>max_batch + 1</code> for the batch (<a href="../adr/054-claim-target-bound/">ADR-054</a>). A function that already carries the change is left alone, so a replay and a fresh install are no-ops; a function whose body does not match the released text is left exactly as it is, and the migration raises a warning naming it. A function is rewritten only when every one of its changes applies. It reinstalls no table or trigger and takes no lock on any <code>awa</code> or queue-storage table; a claim in flight finishes on the old body.</p>
 <p>The old read was wrong for any lane whose unclaimed rows in its target slot were not one contiguous run. That is the layout behind <a href="https://github.com/hardbyte/awa/issues/847">#847</a>, where a producer above <code>READ COMMITTED</code> wrote a row into an older ring generation behind rows of a newer one and claims skipped it. v062 stops current binaries writing it, but binaries before v062 still can in a mixed fleet, and the bound is the claim-side fix for that layout. It is also a prerequisite for moving rows between slots (#779), which would produce the layout too. Binaries before v064 call the functions with the same arguments and results, so they run before or after the migration and rolling back binaries needs no schema change. An older <code>prepare_schema</code> can reinstall an older claim body and remove the bound, so anything that moves rows between slots must check that the installed functions carry it. <code>claim_target_bound_test</code> checks the rewrite against the installer's text and replays it. External migration runners apply the complete <code>awa migrate --sql --from 63 --to 64</code> bundle as the owner of the claim functions, or as a role that can <code>SET ROLE</code> to it.</p>
+<h2 id="v065-runtime-attempt-lists">v065: runtime attempt lists<a class="headerlink" href="#v065-runtime-attempt-lists" title="Permanent link">&para;</a></h2>
+<p>v065 creates <code>awa.runtime_attempts</code>, where each runtime will publish the long-running attempts it holds (<a href="../adr/055-attempt-instance/">ADR-055</a>), and adds a nullable <code>attempts_unpublished_since</code> column to <code>awa.runtime_instances</code>. The table is new, with no foreign key and no trigger. The column has no default, so adding it is a catalog change; it takes an <code>ACCESS EXCLUSIVE</code> lock on <code>runtime_instances</code> for that moment, which waits only for snapshot writes and admin reads of a table with one row per instance. Nothing is scanned or rewritten, and no job, queue-storage or claim function is touched. Binaries before v065 never read or write either, and their snapshot upserts name their columns, so they run before or after the migration and rolling back binaries needs no schema change. Admin reads treat a missing table or column as "not reported". The runtime role needs <code>SELECT, INSERT, UPDATE, DELETE</code> on the new table: the <a href="../security/database-roles/#runtime-grants">default privileges</a> granted to <code>awa_runtime</code> cover it; if you granted on <code>ALL TABLES</code> once instead, run that grant again after migrating. External migration runners apply <code>awa migrate --sql --from 64 --to 65</code>.</p>
 <h2 id="tag-indexes-adr-049">Tag indexes (ADR-049)<a class="headerlink" href="#tag-indexes-adr-049" title="Permanent link">&para;</a></h2>
 <p>Tags become the indexed way to find jobs on queue storage. There is no
 migration: new schemas, and the empty partitions of existing ones, get their
