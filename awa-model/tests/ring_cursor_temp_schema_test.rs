@@ -267,6 +267,11 @@ fn definer_call(schema: &str, name: &str) -> Option<String> {
         "ensure_claim_batch_job_index" => {
             format!("SELECT {schema}.ensure_claim_batch_job_index(0)")
         }
+        "assert_attempt" => format!(
+            "DO $$ BEGIN \
+               PERFORM {schema}.assert_attempt(-1, 1, 0, -1, NULL, NULL, NULL); \
+             EXCEPTION WHEN SQLSTATE 'WA001' THEN NULL; END $$"
+        ),
         _ => return None,
     })
 }

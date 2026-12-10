@@ -127,6 +127,8 @@ fn build_dispatch_job(
         ctx.follow_ups(),
         ctx.output_slot(),
         output_type,
+        ctx.attempt_token(),
+        ctx.attempt_guard_budget(),
     );
     Ok(Py::new(py, job)?.into_bound(py).into_any().unbind())
 }

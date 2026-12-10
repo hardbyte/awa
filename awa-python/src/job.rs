@@ -1,4 +1,4 @@
-use awa_model::{InsertOpts, JobRow, JobState, QueueStorage};
+use awa_model::{AttemptToken, InsertOpts, JobRow, JobState, QueueStorage};
 use awa_worker::context::ProgressState;
 use awa_worker::{FollowUps, OutputSlot};
 use chrono::{DateTime, Utc};
@@ -112,6 +112,9 @@ pub struct PyJob {
     /// The output type given to `task(..., output=...)`, which `set_output`
     /// checks values against (only set during dispatch).
     output_type: Option<Py<PyAny>>,
+    /// The attempt's guard token and budget (ADR-042; only set during dispatch).
+    guard_token: Option<AttemptToken>,
+    guard_budget: Option<std::time::Duration>,
     /// The completed attempt's output from the job row (for queried jobs).
     output_json: Option<serde_json::Value>,
     /// Progress JSON from the job row (for queried jobs).
@@ -146,6 +149,8 @@ impl Clone for PyJob {
             follow_ups: self.follow_ups.clone(),
             output_slot: self.output_slot.clone(),
             output_type: self.output_type.as_ref().map(|tp| tp.clone_ref(py)),
+            guard_token: self.guard_token,
+            guard_budget: self.guard_budget,
             output_json: self.output_json.clone(),
             progress_json: self.progress_json.clone(),
             errors_json: self.errors_json.clone(),
@@ -650,6 +655,55 @@ impl PyJob {
         })
     }
 
+    /// This attempt's identity for `<schema>.assert_attempt` (ADR-042), as a
+    /// dict of `job_id`, `run_lease`, `claim_slot`, `receipt_id`, `batch_id`
+    /// and `batch_index`; `None` outside a queue-storage dispatch.
+    #[getter]
+    fn attempt_token(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        let Some(token) = self.guard_token else {
+            return Ok(None);
+        };
+        let dict = pyo3::types::PyDict::new(py);
+        dict.set_item("job_id", token.job_id)?;
+        dict.set_item("run_lease", token.run_lease)?;
+        dict.set_item("claim_slot", token.claim_slot)?;
+        dict.set_item("receipt_id", token.receipt_id)?;
+        dict.set_item("batch_id", token.batch_id)?;
+        dict.set_item("batch_index", token.batch_index)?;
+        Ok(Some(dict.into_any().unbind()))
+    }
+
+    /// Guard this attempt for the rest of `tx` (ADR-042). Raises
+    /// `StaleAttempt` unless the attempt is still current; once it returns,
+    /// rescue and completion of the attempt wait or skip until `tx` ends.
+    /// Write only the rows that depend on the attempt in `tx`, and make
+    /// provider calls outside it.
+    fn assert_attempt<'py>(
+        &self,
+        py: Python<'py>,
+        tx: PyRef<'_, crate::transaction::PyTransaction>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let (store, attempt, budget) = self.attempt_guard()?;
+        let handle = tx.handle();
+        crate::async_bridge::future_into_py(py, async move {
+            assert_attempt_in(handle, store, attempt, budget).await
+        })
+    }
+
+    /// Synchronous variant of `assert_attempt` for sync handlers.
+    fn assert_attempt_sync(
+        &self,
+        py: Python<'_>,
+        tx: PyRef<'_, crate::transaction::PySyncTransaction>,
+    ) -> PyResult<PyJobState> {
+        let (store, attempt, budget) = self.attempt_guard()?;
+        let handle = tx.handle();
+        py.detach(|| {
+            pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(assert_attempt_in(handle, store, attempt, budget))
+        })
+    }
+
     /// Wait for an external callback to resolve, then resume with the payload.
     ///
     /// This enables sequential callbacks: register a callback, wait for it,
@@ -809,6 +863,8 @@ impl From<JobRow> for PyJob {
             follow_ups: None,
             output_slot: None,
             output_type: None,
+            guard_token: None,
+            guard_budget: None,
             output_json,
             progress_json,
             errors_json,
@@ -832,8 +888,12 @@ impl PyJob {
         follow_ups: FollowUps,
         output_slot: OutputSlot,
         output_type: Option<Py<PyAny>>,
+        attempt: AttemptToken,
+        guard_budget: Option<std::time::Duration>,
     ) -> Self {
         let mut job = Self::from(row);
+        job.guard_token = Some(attempt);
+        job.guard_budget = guard_budget;
         job.args_override = Some(args_override);
         job.cancelled = Some(cancelled);
         job.pool = Some(pool);
@@ -844,6 +904,36 @@ impl PyJob {
         job.output_type = output_type;
         job
     }
+
+    fn attempt_guard(&self) -> PyResult<(Arc<QueueStorage>, AttemptToken, std::time::Duration)> {
+        let (Some(store), Some(attempt)) = (self.queue_storage.clone(), self.guard_token) else {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "assert_attempt is only available while a queue-storage job runs",
+            ));
+        };
+        let budget = self.guard_budget.ok_or_else(|| {
+            crate::errors::validation_error(
+                "heartbeat_staleness leaves no attempt guard budget: it must exceed twice \
+                 heartbeat_interval plus a margin",
+            )
+        })?;
+        Ok((store, attempt, budget))
+    }
+}
+
+async fn assert_attempt_in(
+    tx: crate::transaction::TxHandle,
+    store: Arc<QueueStorage>,
+    attempt: AttemptToken,
+    budget: std::time::Duration,
+) -> PyResult<PyJobState> {
+    let mut guard = tx.lock().await;
+    let tx_ref = crate::transaction::tx_ref(&mut guard)?;
+    store
+        .assert_attempt_in_tx(tx_ref, &attempt, None, Some(budget))
+        .await
+        .map(PyJobState::from)
+        .map_err(crate::errors::map_awa_error)
 }
 
 /// Refuse a value that is not an instance of the declared output class.
