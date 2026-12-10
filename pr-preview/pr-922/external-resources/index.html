@@ -1412,15 +1412,15 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#the-five-cases" class="md-nav__link">
+  <a href="#the-cases" class="md-nav__link">
     <span class="md-ellipsis">
       
-        The five cases
+        The cases
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="The five cases">
+    <nav class="md-nav" aria-label="The cases">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -1472,6 +1472,17 @@
     <span class="md-ellipsis">
       
         5. Cleanup runs before the attempt saved its resource
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#6-a-releaser-crashes-before-the-teardown" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. A releaser crashes before the teardown
       
     </span>
   </a>
@@ -2564,15 +2575,15 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#the-five-cases" class="md-nav__link">
+  <a href="#the-cases" class="md-nav__link">
     <span class="md-ellipsis">
       
-        The five cases
+        The cases
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="The five cases">
+    <nav class="md-nav" aria-label="The cases">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -2630,6 +2641,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#6-a-releaser-crashes-before-the-teardown" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. A releaser crashes before the teardown
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2677,7 +2699,7 @@
 <h1 id="external-resources-across-a-parked-job">External resources across a parked job<a class="headerlink" href="#external-resources-across-a-parked-job" title="Permanent link">&para;</a></h1>
 <p>A job sometimes owns something outside Postgres for minutes or hours: a sandbox, a VM, a checkout volume. It provisions the resource, parks on an <a href="../http-callbacks/">external callback</a> while a person or another system replies, and must release the resource when the attempt ends, however it ends.</p>
 <p>awa already fences its own state transitions by attempt. Each claim gives the attempt a new <code>run_lease</code>, and completion, retry, <code>register_callback</code> and the <code>_external</code> callback functions accept a <code>run_lease</code> and reject a stale one. Heartbeat, deadline and callback-timeout rescue move a dead or expired attempt to a new lease. This recipe extends that fencing to the application's own record of the resource.</p>
-<p>The five cases below are executable: each is a test in <a href="https://github.com/hardbyte/awa/blob/main/awa/tests/external_resource_recipe_test.rs"><code>awa/tests/external_resource_recipe_test.rs</code></a>, which also contains the ledger code this page describes.</p>
+<p>The five cases below, and a crash between a release and its teardown, are executable: each is a test in <a href="https://github.com/hardbyte/awa/blob/main/awa/tests/external_resource_recipe_test.rs"><code>awa/tests/external_resource_recipe_test.rs</code></a>, which also contains the ledger code this page describes.</p>
 <h2 id="the-ledger">The ledger<a class="headerlink" href="#the-ledger" title="Permanent link">&para;</a></h2>
 <p>Keep one row per job in an application table:</p>
 <table>
@@ -2708,23 +2730,28 @@
 <td><code>instance</code></td>
 <td>Which provider-side instance is live, bumped on each provision.</td>
 </tr>
+<tr>
+<td><code>lost</code></td>
+<td>Set when the provider reports the instance gone; cleared when a new one is provisioned.</td>
+</tr>
 </tbody>
 </table>
-<p>Every write is a compare-and-set on <code>holder_lease</code>, and on <code>epoch</code> where the writer acted on an earlier read. No lock is held across a call to the provider: the ledger records intent first, the provider call runs, and a later compare-and-set records the outcome or fails because someone else moved first.</p>
+<p>and a second table of teardowns that are owed, keyed by <code>(job_id, instance)</code>.</p>
+<p>Every write is a compare-and-set on <code>holder_lease</code>, and on <code>epoch</code> where the writer acted on an earlier read. No lock is held across a call to the provider: the ledger records intent first, the provider call runs, and a later compare-and-set records the outcome or fails because someone else moved first. Any transition that gives up an instance, whether a release, a takeover or the start of a suspend, records the teardown as owed in the same transaction, and the row is deleted only after the provider confirms. A crash between the two leaves the owed row for the reaper, so the provider's delete must be idempotent.</p>
 <ul>
-<li><strong>Claim</strong> before calling the provider: insert or take over the row with the attempt's <code>run_lease</code>. Only a higher lease can take over. If the previous holder left an instance <code>active</code>, the new holder tears it down.</li>
-<li><strong>Ensure active</strong> before each use: if the row is held by this lease and is not <code>active</code> or <code>released</code>, provision a new instance and bump <code>instance</code>. If the row is <code>released</code> or held by another lease, the attempt has lost the resource and must stop.</li>
+<li><strong>Claim</strong> before calling the provider: insert or take over the row with the attempt's <code>run_lease</code>. Only a higher lease can take over. If the previous holder left an instance <code>active</code>, the takeover records its teardown as owed and the new holder tears it down.</li>
+<li><strong>Ensure active</strong> before each use: if the row is held by this lease and is not <code>active</code> or <code>released</code>, provision a new instance, bump <code>instance</code> and clear <code>lost</code>. If the row is <code>released</code> or held by another lease, the attempt has lost the resource and must stop.</li>
 <li><strong>Suspend</strong> in two steps: <code>active</code> → <code>suspending</code> with a compare-and-set on the observed epoch, then the teardown, then <code>suspending</code> → <code>suspended</code> with a compare-and-set on the epoch the first step wrote.</li>
-<li><strong>Release</strong> with a compare-and-set on the holder's lease, then tear down the returned instance.</li>
+<li><strong>Release</strong> with a compare-and-set on the holder's lease, recording the teardown as owed, then tear down the returned instance and clear the owed row.</li>
 </ul>
 <p>Provisioning is the one step the ledger cannot make atomic: an attempt can crash after the provider created an instance and before <code>ensure active</code> recorded it. Pass <code>(job_id, run_lease)</code> to the provider as an idempotency key or a label, so a reaper can find instances the ledger never recorded.</p>
 <h2 id="who-releases">Who releases<a class="headerlink" href="#who-releases" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>The handler</strong>, on the success path, releases before it returns.</li>
 <li><strong>A <code>Rescued</code> <a href="../lifecycle-hooks/">lifecycle hook</a></strong> releases under <code>job.run_lease</code>, which is the rescued attempt's lease. Hooks are in-process and best-effort: one is skipped if the process that rescued the job exits first, and a backlog can drop events.</li>
-<li><strong>A reaper</strong>, run as a <a href="../architecture/#cron">periodic job</a>, is the backstop. It releases any entry whose holder is not the job's current attempt, meaning the job is not <code>running</code> or <code>waiting_external</code> on <code>holder_lease</code>, or no longer exists. Cron enqueues one reaper job per tick across the fleet.</li>
+<li><strong>A reaper</strong>, run as a <a href="../architecture/#cron">periodic job</a>, is the backstop. It releases any entry whose holder is not the job's current attempt, meaning the job is not <code>running</code> or <code>waiting_external</code> on <code>holder_lease</code>, or no longer exists. It then finishes every teardown still owed. Cron enqueues one reaper job per tick across the fleet.</li>
 </ul>
-<h2 id="the-five-cases">The five cases<a class="headerlink" href="#the-five-cases" title="Permanent link">&para;</a></h2>
+<h2 id="the-cases">The cases<a class="headerlink" href="#the-cases" title="Permanent link">&para;</a></h2>
 <h3 id="1-the-worker-crashes-after-a-resume">1. The worker crashes after a resume<a class="headerlink" href="#1-the-worker-crashes-after-a-resume" title="Permanent link">&para;</a></h3>
 <p>Rescue moves the attempt to <code>retryable</code>, and the next claim gives the job a new lease. The <code>Rescued</code> hook, or failing that the reaper, releases under the rescued lease. The crashed handler may still be running: its next <code>ensure active</code> finds the row <code>released</code> and stops, and its completion is rejected by awa's own lease check.</p>
 <h3 id="2-a-resume-arrives-during-teardown">2. A resume arrives during teardown<a class="headerlink" href="#2-a-resume-arrives-during-teardown" title="Permanent link">&para;</a></h3>
@@ -2732,9 +2759,11 @@
 <h3 id="3-two-replicas-both-decide-to-suspend">3. Two replicas both decide to suspend<a class="headerlink" href="#3-two-replicas-both-decide-to-suspend" title="Permanent link">&para;</a></h3>
 <p>Both read the same epoch; one <code>active</code> → <code>suspending</code> compare-and-set wins and the other updates no row. The resource is torn down once. Running the reaper as a periodic job, rather than as a loop on every replica, also keeps the number of concurrent deciders low.</p>
 <h3 id="4-the-resource-dies-while-the-job-is-parked">4. The resource dies while the job is parked<a class="headerlink" href="#4-the-resource-dies-while-the-job-is-parked" title="Permanent link">&para;</a></h3>
-<p>A parked attempt's resource is expected to be idle, so the reaper must not reap a <code>waiting_external</code> job for idleness. When it learns the resource is gone, it calls <code>retry_external(callback_id, run_lease)</code> under the parked attempt's lease, then releases. If the retried attempt claims first, its takeover tears the lost instance down instead; either way it happens once. A late callback for the old wait is rejected, because the retry cleared it. Use <code>fail_external</code> instead when a lost resource should end the job.</p>
+<p>A parked attempt's resource is expected to be idle, so the reaper must not reap a <code>waiting_external</code> job for idleness. When it learns the resource is gone, it calls <code>retry_external(callback_id, run_lease)</code> under the parked attempt's lease, then releases. If the retried attempt claims first, its takeover tears the lost instance down instead; either way it happens once. Provisioning the replacement clears <code>lost</code>, so later reaper passes leave the healthy replacement alone. A late callback for the old wait is rejected, because the retry cleared it. Use <code>fail_external</code> instead when a lost resource should end the job.</p>
 <h3 id="5-cleanup-runs-before-the-attempt-saved-its-resource">5. Cleanup runs before the attempt saved its resource<a class="headerlink" href="#5-cleanup-runs-before-the-attempt-saved-its-resource" title="Permanent link">&para;</a></h3>
 <p>The attempt claims the ledger row before it calls the provider, so a reaper that runs mid-provision sees an entry held by the job's current attempt and skips it. An entry left by a job that no longer exists is still reaped.</p>
+<h3 id="6-a-releaser-crashes-before-the-teardown">6. A releaser crashes before the teardown<a class="headerlink" href="#6-a-releaser-crashes-before-the-teardown" title="Permanent link">&para;</a></h3>
+<p>The release committed the owed teardown with it, so the next reaper pass tears the instance down and clears the row, and a later pass finds nothing to do.</p>
 <h2 id="limits-of-this-recipe">Limits of this recipe<a class="headerlink" href="#limits-of-this-recipe" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Suspending while still waiting is application code here. awa keeps the job <code>waiting_external</code> throughout, and the ordering against <code>resume_external</code> comes only from the ledger's compare-and-set.</li>
