@@ -260,7 +260,6 @@ enum Step {
         run_lease: i64,
     },
     Parked {
-        job_id: i64,
         run_lease: i64,
         callback_id: uuid::Uuid,
         instance: i32,
@@ -377,7 +376,6 @@ impl Worker for ParkingWorker {
             .await
             .map_err(JobError::retryable)?;
         let _ = self.steps.send(Step::Parked {
-            job_id,
             run_lease,
             callback_id: callback.id(),
             instance,
@@ -416,7 +414,6 @@ impl Worker for ResumingWorker {
             .await
             .map_err(JobError::retryable)?;
         let _ = self.steps.send(Step::Parked {
-            job_id,
             run_lease,
             callback_id: callback.id(),
             instance,
