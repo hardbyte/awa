@@ -392,3 +392,57 @@ async fn a_handler_guards_its_own_attempt() {
     assert_eq!(effect.0, 1);
     assert_eq!(effect.1, "Running");
 }
+
+/// Run the guard with `budget` in a transaction that already set
+/// `transaction_timeout` to `earlier`, then sleep past the shorter of the two.
+async fn guarded_sleep(
+    pool: &PgPool,
+    store: &QueueStorage,
+    claimed: &ClaimedRuntimeJob,
+    earlier: &str,
+    budget: Duration,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(audited_sql(format!(
+        "SET LOCAL transaction_timeout = '{earlier}'"
+    )))
+    .execute(tx.as_mut())
+    .await?;
+    let token =
+        awa::AttemptToken::from_claim(claimed.job.id, claimed.job.run_lease, &claimed.claim);
+    store
+        .assert_attempt_in_tx(&mut tx, &token, None, Some(budget))
+        .await
+        .expect("the attempt is current");
+    sqlx::query("SELECT pg_sleep(2)")
+        .execute(tx.as_mut())
+        .await?;
+    tx.rollback().await
+}
+
+#[tokio::test]
+async fn the_budget_bounds_a_transaction_that_already_has_a_timeout() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool();
+    let store = store(pool, "guard_budget", true).await;
+    let claimed = claim_one(pool, &store).await;
+
+    assert!(
+        guarded_sleep(pool, &store, &claimed, "10min", Duration::from_millis(500))
+            .await
+            .is_err(),
+        "a running 10min timer must not outlast a 500ms guard budget"
+    );
+    assert!(
+        guarded_sleep(pool, &store, &claimed, "500ms", Duration::from_secs(60))
+            .await
+            .is_err(),
+        "a 60s guard budget must not extend an earlier 500ms deadline"
+    );
+    assert!(
+        guarded_sleep(pool, &store, &claimed, "0", Duration::from_secs(60))
+            .await
+            .is_ok(),
+        "a guard within its budget completes"
+    );
+}

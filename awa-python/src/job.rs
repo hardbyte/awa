@@ -892,7 +892,7 @@ impl PyJob {
         guard_budget: Option<std::time::Duration>,
     ) -> Self {
         let mut job = Self::from(row);
-        job.guard_token = Some(attempt);
+        job.guard_token = queue_storage.is_some().then_some(attempt);
         job.guard_budget = guard_budget;
         job.args_override = Some(args_override);
         job.cancelled = Some(cancelled);

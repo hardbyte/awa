@@ -18329,10 +18329,12 @@ impl QueueStorage {
     /// Guard the attempt `token` names for the rest of `tx` (ADR-042): fail
     /// with [`AwaError::StaleAttempt`] unless it is the current attempt, and
     /// otherwise hold it so rescue and completion wait or skip until `tx`
-    /// ends. With `callback_id`, the attempt must also be parked on that
-    /// callback. `budget` sets the transaction's `transaction_timeout`, so a
-    /// guard cannot outlast it; the caller's later statements count against
-    /// it too. `tx` must be READ COMMITTED. A materialized attempt whose
+    /// ends. With `callback_id`, that must be the attempt's current callback;
+    /// a callback registered but not yet waited on matches, so this does not
+    /// prove the attempt is parked. `budget` bounds the rest of `tx` with
+    /// `transaction_timeout`, keeping any earlier deadline `tx` already has;
+    /// the caller's later statements count against it too. It needs
+    /// PostgreSQL 17 or later. `tx` must be READ COMMITTED. A materialized attempt whose
     /// `leases` row a closer holds fails with SQLSTATE `55P03` rather than
     /// waiting; run the transaction again.
     pub async fn assert_attempt_in_tx(
@@ -18343,11 +18345,7 @@ impl QueueStorage {
         budget: Option<Duration>,
     ) -> Result<JobState, AwaError> {
         if let Some(budget) = budget {
-            sqlx::query("SELECT pg_catalog.set_config('transaction_timeout', $1, true)")
-                .bind(format!("{}ms", budget.as_millis().max(1)))
-                .execute(tx.as_mut())
-                .await
-                .map_err(map_sqlx_error)?;
+            self.bound_transaction(tx, budget).await?;
         }
         sqlx::query_scalar::<_, JobState>(audited_sql(format!(
             "SELECT {}.assert_attempt($1, $2, $3, $4, $5, $6, $7)",
@@ -18379,6 +18377,47 @@ impl QueueStorage {
                 _ => map_sqlx_error(err),
             }
         })
+    }
+
+    /// End `tx` at most `budget` from now, or sooner if a `transaction_timeout`
+    /// it already runs under expires first.
+    async fn bound_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        budget: Duration,
+    ) -> Result<(), AwaError> {
+        let timer: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT s.setting::bigint,
+                    floor(extract(epoch FROM clock_timestamp() - transaction_timestamp()) * 1000)::bigint
+             FROM pg_catalog.pg_settings s
+             WHERE s.name = 'transaction_timeout'",
+        )
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        let Some((current_ms, elapsed_ms)) = timer else {
+            return Err(AwaError::Validation(
+                "the attempt guard's budget needs transaction_timeout, from PostgreSQL 17".into(),
+            ));
+        };
+        let mut timeout_ms = i64::try_from(budget.as_millis())
+            .unwrap_or(i64::MAX)
+            .clamp(1, i64::from(i32::MAX));
+        if current_ms > 0 {
+            timeout_ms = timeout_ms.min((current_ms - elapsed_ms).max(1));
+        }
+        // PostgreSQL does not re-arm a running transaction timer when the
+        // setting changes, so disarm it before setting the new bound.
+        sqlx::query("SELECT pg_catalog.set_config('transaction_timeout', '0', true)")
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        sqlx::query("SELECT pg_catalog.set_config('transaction_timeout', $1, true)")
+            .bind(format!("{timeout_ms}ms"))
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        Ok(())
     }
 
     /// Transaction-aware variant of [`Self::enter_callback_wait`] (ADR-029).

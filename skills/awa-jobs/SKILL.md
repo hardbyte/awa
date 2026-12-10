@@ -299,7 +299,9 @@ next to the retry's. For rows that must only land while the attempt is current
   nothing. `55P03` means a closer held the attempt's row: run the transaction
   again.
 - Keep provider calls outside the guarded transaction; it is bounded by
-  `transaction_timeout` (staleness less two heartbeat intervals, at most 120 s).
+  `transaction_timeout` set to `min(staleness - 2 × heartbeat_interval - 2s,
+  118s)`, 28 s with the defaults. When that is not positive the guard is
+  refused. The bound needs PostgreSQL 17 or later.
 
 ## Progress And Lifecycle Hooks
 

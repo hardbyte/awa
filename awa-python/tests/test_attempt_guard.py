@@ -17,22 +17,24 @@ QUEUE = "attempt_guard_py"
 @pytest.fixture
 async def client():
     c = awa.AsyncClient(DATABASE_URL)
-    await c.migrate()
-    await c.install_queue_storage(reset=True)
-    tx = await c.transaction()
-    await tx.execute("DROP TABLE IF EXISTS public.py_guarded_effects")
-    await tx.execute(
-        "CREATE TABLE public.py_guarded_effects (job_id BIGINT, run_lease BIGINT, state TEXT)"
-    )
-    await tx.commit()
     try:
-        yield c
-    finally:
-        await c.shutdown()
+        await c.migrate()
+        await c.install_queue_storage(reset=True)
         tx = await c.transaction()
         await tx.execute("DROP TABLE IF EXISTS public.py_guarded_effects")
+        await tx.execute(
+            "CREATE TABLE public.py_guarded_effects (job_id BIGINT, run_lease BIGINT, state TEXT)"
+        )
         await tx.commit()
-        await c.close()
+        yield c
+    finally:
+        try:
+            await c.shutdown()
+            tx = await c.transaction()
+            await tx.execute("DROP TABLE IF EXISTS public.py_guarded_effects")
+            await tx.commit()
+        finally:
+            await c.close()
 
 
 @dataclass
@@ -66,13 +68,14 @@ async def test_handler_guards_its_attempt_then_the_token_goes_stale(client):
         promote_interval_ms=100,
         queue_storage_queue_rotate_interval_ms=60_000,
     )
-    for _ in range(100):
-        if handled:
+    for _ in range(200):
+        if handled and (await client.get_job(inserted.id)).state == awa.JobState.Completed:
             break
         await asyncio.sleep(0.1)
     await client.shutdown()
 
     assert len(handled) == 1
+    assert (await client.get_job(inserted.id)).state == awa.JobState.Completed
     job = handled[0]
     token = job.attempt_token
     assert token["job_id"] == inserted.id
