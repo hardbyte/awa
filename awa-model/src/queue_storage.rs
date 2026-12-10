@@ -18329,9 +18329,10 @@ impl QueueStorage {
     /// Guard the attempt `token` names for the rest of `tx` (ADR-042): fail
     /// with [`AwaError::StaleAttempt`] unless it is the current attempt, and
     /// otherwise hold it so rescue and completion wait or skip until `tx`
-    /// ends. With `callback_id`, that must be the attempt's current callback;
-    /// a callback registered but not yet waited on matches, so this does not
-    /// prove the attempt is parked. `budget` bounds the rest of `tx` with
+    /// ends. With `callback_id`, that must be the attempt's current callback,
+    /// and resuming or cancelling it waits until `tx` ends; a callback
+    /// registered but not yet waited on matches, so this does not prove the
+    /// attempt is parked. `budget` bounds the rest of `tx` with
     /// `transaction_timeout`, keeping any earlier deadline `tx` already has;
     /// the caller's later statements count against it too. It needs
     /// PostgreSQL 17 or later. `tx` must be READ COMMITTED. A materialized attempt whose

@@ -302,6 +302,85 @@ async fn guard_checks_the_callback_and_the_isolation_level() {
     repeatable.rollback().await.unwrap();
 }
 
+#[tokio::test]
+async fn a_callback_guard_and_resume_exclude_each_other() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool();
+    let store = std::sync::Arc::new(store(pool, "guard_resume", false).await);
+    let claimed = claim_one(pool, &store).await;
+    let callback_id = store
+        .register_callback(
+            pool,
+            claimed.job.id,
+            claimed.job.run_lease,
+            Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    assert!(store
+        .enter_callback_wait_in_tx(&mut tx, claimed.job.id, claimed.job.run_lease, callback_id)
+        .await
+        .unwrap());
+    tx.commit().await.unwrap();
+
+    // An open callback guard holds off resume until it commits.
+    let mut guarded = pool.begin().await.unwrap();
+    assert_eq!(
+        guard(&mut guarded, &store, &claimed, Some(callback_id)).await,
+        Ok("waiting_external".into())
+    );
+    let resume = tokio::spawn({
+        let pool = pool.clone();
+        let store = store.clone();
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            let row = store
+                .complete_external_in_tx(&mut tx, callback_id, None, None, true)
+                .await;
+            tx.commit().await.unwrap();
+            row
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!resume.is_finished(), "resume must wait for the guard");
+    guarded.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), resume)
+        .await
+        .expect("resume proceeds once the guard commits")
+        .unwrap()
+        .unwrap();
+
+    // A resume in flight makes the guard fail rather than wait, and once
+    // it commits the callback no longer matches.
+    let second = store
+        .register_callback(
+            pool,
+            claimed.job.id,
+            claimed.job.run_lease,
+            Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+    let mut resuming = pool.begin().await.unwrap();
+    store
+        .complete_external_in_tx(&mut resuming, second, None, None, true)
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        guard_once(pool, &store, &claimed, Some(second)),
+    )
+    .await
+    .expect("the guard must not wait on the row");
+    assert_eq!(result, Err("55P03".into()));
+    resuming.commit().await.unwrap();
+    assert_eq!(
+        guard_once(pool, &store, &claimed, Some(second)).await,
+        Err("WA001".into())
+    );
+}
+
 struct GuardedWriteWorker;
 
 #[async_trait::async_trait]

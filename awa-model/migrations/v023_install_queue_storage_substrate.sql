@@ -1268,12 +1268,21 @@ BEGIN
                 pg_catalog.format('awa.receipt.complete:%%s:%%s', v_job_id, v_run_lease), 0
             ));
 
-            SELECT lease.state, lease.callback_id INTO v_state, v_current_callback
-            FROM %1$I.leases AS lease
-            WHERE lease.job_id = v_job_id
-              AND lease.run_lease = v_run_lease
-              AND lease.state IN ('running', 'waiting_external')
-            FOR KEY SHARE OF lease NOWAIT;
+            IF v_callback_id IS NULL THEN
+                SELECT lease.state, lease.callback_id INTO v_state, v_current_callback
+                FROM %1$I.leases AS lease
+                WHERE lease.job_id = v_job_id
+                  AND lease.run_lease = v_run_lease
+                  AND lease.state IN ('running', 'waiting_external')
+                FOR KEY SHARE OF lease NOWAIT;
+            ELSE
+                SELECT lease.state, lease.callback_id INTO v_state, v_current_callback
+                FROM %1$I.leases AS lease
+                WHERE lease.job_id = v_job_id
+                  AND lease.run_lease = v_run_lease
+                  AND lease.state IN ('running', 'waiting_external')
+                FOR SHARE OF lease NOWAIT;
+            END IF;
 
             IF v_state IS NULL THEN
                 IF v_claim_slot IS NOT NULL AND v_receipt_id IS NOT NULL AND v_batch_id IS NULL THEN
