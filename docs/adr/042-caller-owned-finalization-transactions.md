@@ -8,6 +8,8 @@ The 0.7 implementation scope includes the narrow ADR-043 substrate required by t
 bounded execution owner, its exact `complete_job` manifest/ACL entry, ownership transfer, and strict
 `awa doctor` checks. The broader ordinary-runtime capability split remains deferred under #452.
 
+Amended for 0.7: a non-terminal attempt guard shares the token and its resolver, and ships first (see [Amendment: attempt guard](#amendment-attempt-guard)).
+
 ## Context
 
 Transactional enqueue makes creation of business state and future work atomic, but the consumer
@@ -420,3 +422,63 @@ does not introduce a distributed transaction coordinator.
 - **ADR-036/041:** the Rust and SQL surfaces are versioned public contracts delivered through an
   additive, capability-gated rollout; `docs/security.md` defines the definer-function grant
   boundary and keeps the application role out of `awa_runtime`.
+
+## Amendment: attempt guard
+
+Tracked in [#920](https://github.com/hardbyte/awa/issues/920). A job that holds a resource outside Postgres, such as a sandbox or VM across a parked callback wait, writes application rows about that resource from the handler, from a `Rescued` hook and from a periodic reaper. Those writes need the stale-writer protection of ADR-013 without completing the attempt. Today an application can only read the job and then write, which races with rescue.
+
+### Decision
+
+Add a non-terminal sibling of `complete_job` to the SQL worker contract:
+
+```sql
+SELECT <queue_storage_schema>.assert_attempt(
+    job_id      => $1,
+    run_lease   => $2,
+    claim_slot  => $3,
+    receipt_id  => $4,
+    batch_id    => $5,
+    batch_index => $6,
+    callback_id => $7  -- NULL accepts any callback
+);
+```
+
+It takes the same portable token as `complete_job`, resolves it with the same representation-aware resolver, writes nothing, and returns the attempt's state (`running` or `waiting_external`). A token that no longer names the current attempt, or a non-NULL `callback_id` that is not the attempt's current callback, raises the stale-token SQLSTATE that `complete_job` raises, for the same reason: a boolean result lets a caller commit writes it should have abandoned.
+
+The guard holds the attempt until the caller's transaction ends, taking the lock each rescue path already tries and skips:
+
+| Authority | Guard takes | Rescue path | Effect while the guard is held |
+| --- | --- | --- | --- |
+| Receipt claim | `pg_advisory_xact_lock` on the per-attempt key `awa.receipt.complete:<job_id>:<run_lease>` (ADR-023) | `pg_try_advisory_xact_lock` on the same key | Rescue skips the attempt and retries next pass |
+| Materialized `leases` row, `running` or `waiting_external` | `FOR KEY SHARE` on the row | `FOR UPDATE OF lease SKIP LOCKED` | Rescue skips the attempt and retries next pass |
+
+`FOR KEY SHARE` rather than `FOR SHARE`, because heartbeats and other non-key updates of the `leases` row take `FOR NO KEY UPDATE`, which `FOR KEY SHARE` does not block. A held guard therefore never stalls a heartbeat batch. The guard takes nothing that blocks enqueue, claim or the hot-path triggers.
+
+### Waits this adds, and why they cannot cycle
+
+ADR-053 requires an argument for any new wait on a job transition. The guard adds two:
+
+- **The attempt's own completion.** Completion takes the per-attempt advisory lock, or deletes the `leases` row, and both wait for an open guard on that attempt. A single-job completion waiting behind its own attempt's guard is the intended order. A batched completion (ADR-013) must not let one guarded attempt hold back the others, so the batch takes per-attempt locks with `pg_try_advisory_xact_lock`, completes the attempts it locked, and defers the rest to the next flush with their local capacity still held. This is the one runtime code change the guard requires.
+- **Callback resolution of a parked attempt.** `resume_external`, `complete_external`, `fail_external` and `retry_external` change the `leases` row. Whichever of them changes a key column or deletes the row waits for an open guard. This is bounded by the caller's transaction, and it cannot cycle unless the guarding transaction itself waits on the resolving one. The supported shapes never do that: a caller that resolves the callback in the same transaction already holds the lock.
+
+Neither wait is on the claim or enqueue path, and maintenance never waits.
+
+### Liveness
+
+While a guard is held, the attempt cannot be rescued. The transaction discipline above applies unchanged: guard, write the application rows, and commit, with provider calls outside the transaction. Deployments that run the guard set `idle_in_transaction_session_timeout` on the application role, so an abandoned transaction releases the attempt. A guard held past `heartbeat_staleness` delays rescue by at most one rescue pass after it ends.
+
+### Surfaces and order
+
+- The function is a hardened `SECURITY DEFINER` capability with the same ownership, `search_path`, `PUBLIC` revocation, manifest entry and exact grant as `complete_job` (ADR-043). It is installed in every queue-storage schema.
+- Rust exposes the attempt token on `JobContext` and an `assert_attempt_in_tx` helper that calls the function; Python exposes the token on the job object and a thin helper over any driver's connection, as for `complete_job`.
+- The token resolver, the guard and the batched-completion change ship first. `complete_job` reuses the resolver when #401 lands.
+- The suspend-while-waiting transition in #920 follows the same pattern: a SQL capability that compares and sets an epoch on the `leases` row, with no lock held across the provider call.
+
+### Validation
+
+- Interleavings of the guard against heartbeat, deadline and callback-timeout rescue, for both representations: rescue skips while the guard is held and rescues after it ends, and a guard that starts after rescue commits raises.
+- A held guard does not delay heartbeats; a completion batch containing a guarded attempt completes the others and defers that attempt.
+- Callback resolution waits for the guard and then commits; a guard and a resolution in the same transaction do not wait.
+- The search-path and definer-call coverage that `complete_job` has, and a TLA+ extension of the attempt lock order with the guard as a reader.
+- `docs/stability.md` lists the function, its signature and its SQLSTATE.
+
