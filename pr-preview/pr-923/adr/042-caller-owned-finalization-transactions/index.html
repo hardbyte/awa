@@ -3076,7 +3076,7 @@ does not introduce a distributed transaction coordinator.</p>
 </span><span id="__span-2-9"><a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a><span class="p">);</span>
 </span></code></pre></div>
 <p>It takes the same portable token as <code>complete_job</code>, resolves it with the same representation-aware resolver, writes nothing, and returns the attempt's state (<code>running</code> or <code>waiting_external</code>). A token that no longer names the current attempt, or a non-NULL <code>callback_id</code> that is not the attempt's current callback, raises the stale-token SQLSTATE that <code>complete_job</code> raises, for the same reason: a boolean result lets a caller commit writes it should have abandoned.</p>
-<p>The guard holds the attempt until the caller's transaction ends, taking the lock each rescue path already tries and skips:</p>
+<p>The guard holds the attempt until the caller's transaction ends. It always takes the per-attempt advisory key <code>awa.receipt.complete:&lt;job_id&gt;:&lt;run_lease&gt;</code> (ADR-023) with <code>pg_advisory_xact_lock</code>, whatever the representation, and for a materialized attempt it also takes the row lock that row-locking rescue skips:</p>
 <table>
 <thead>
 <tr>
@@ -3089,23 +3089,24 @@ does not introduce a distributed transaction coordinator.</p>
 <tbody>
 <tr>
 <td>Receipt claim</td>
-<td><code>pg_advisory_xact_lock</code> on the per-attempt key <code>awa.receipt.complete:&lt;job_id&gt;:&lt;run_lease&gt;</code> (ADR-023)</td>
+<td>The advisory key</td>
 <td><code>pg_try_advisory_xact_lock</code> on the same key</td>
 <td>Rescue skips the attempt and retries next pass</td>
 </tr>
 <tr>
 <td>Materialized <code>leases</code> row, <code>running</code> or <code>waiting_external</code></td>
-<td><code>FOR KEY SHARE</code> on the row</td>
+<td>The advisory key, then <code>FOR KEY SHARE</code> on the row</td>
 <td><code>FOR UPDATE OF lease SKIP LOCKED</code></td>
 <td>Rescue skips the attempt and retries next pass</td>
 </tr>
 </tbody>
 </table>
+<p>Advisory locks and row locks do not conflict, so the advisory key is what lets every runtime path detect a guard with one non-blocking check, and the row lock is what row-locking rescue sees.</p>
 <p><code>FOR KEY SHARE</code> rather than <code>FOR SHARE</code>, because heartbeats and other non-key updates of the <code>leases</code> row take <code>FOR NO KEY UPDATE</code>, which <code>FOR KEY SHARE</code> does not block. A held guard therefore never stalls a heartbeat batch. The guard takes nothing that blocks enqueue, claim or the hot-path triggers.</p>
 <h3 id="waits-this-adds-and-why-they-cannot-cycle">Waits this adds, and why they cannot cycle<a class="headerlink" href="#waits-this-adds-and-why-they-cannot-cycle" title="Permanent link">&para;</a></h3>
 <p>ADR-053 requires an argument for any new wait on a job transition. The guard adds two:</p>
 <ul>
-<li><strong>The attempt's own completion.</strong> Completion takes the per-attempt advisory lock, or deletes the <code>leases</code> row, and both wait for an open guard on that attempt. A single-job completion waiting behind its own attempt's guard is the intended order. A batched completion (ADR-013) must not let one guarded attempt hold back the others, so the batch takes per-attempt locks with <code>pg_try_advisory_xact_lock</code>, completes the attempts it locked, and defers the rest to the next flush with their local capacity still held. This is the one runtime code change the guard requires.</li>
+<li><strong>The attempt's own completion.</strong> Completion takes the per-attempt advisory lock, or deletes the <code>leases</code> row, and both wait for an open guard on that attempt. A single-job completion waiting behind its own attempt's guard is the intended order. A batched completion (ADR-013) must not let one guarded attempt hold back the others, so the batch takes the per-attempt advisory key with <code>pg_try_advisory_xact_lock</code> before it touches any attempt, for both representations, completes the attempts it locked, and defers the rest to the next flush with their local capacity still held. Because the guard always holds the advisory key, a materialized attempt is deferred before the batch reaches the blocking <code>DELETE</code> of its <code>leases</code> row. This is the one runtime code change the guard requires.</li>
 <li><strong>Callback resolution of a parked attempt.</strong> <code>resume_external</code>, <code>complete_external</code>, <code>fail_external</code> and <code>retry_external</code> change the <code>leases</code> row. Whichever of them changes a key column or deletes the row waits for an open guard. This is bounded by the caller's transaction, and it cannot cycle unless the guarding transaction itself waits on the resolving one. The supported shapes never do that: a caller that resolves the callback in the same transaction already holds the lock.</li>
 </ul>
 <p>Neither wait is on the claim or enqueue path, and maintenance never waits.</p>
@@ -3121,7 +3122,7 @@ does not introduce a distributed transaction coordinator.</p>
 <h3 id="validation_1">Validation<a class="headerlink" href="#validation_1" title="Permanent link">&para;</a></h3>
 <ul>
 <li>Interleavings of the guard against heartbeat, deadline and callback-timeout rescue, for both representations: rescue skips while the guard is held and rescues after it ends, and a guard that starts after rescue commits raises.</li>
-<li>A held guard does not delay heartbeats; a completion batch containing a guarded attempt completes the others and defers that attempt.</li>
+<li>A held guard does not delay heartbeats; a completion batch containing a guarded attempt completes the others and defers that attempt, tested separately for a receipt-backed and a materialized attempt.</li>
 <li>Callback resolution waits for the guard and then commits; a guard and a resolution in the same transaction do not wait.</li>
 <li>The search-path and definer-call coverage that <code>complete_job</code> has, and a TLA+ extension of the attempt lock order with the guard as a reader.</li>
 <li><code>docs/stability.md</code> lists the function, its signature and its SQLSTATE.</li>
