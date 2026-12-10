@@ -1,0 +1,3289 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Postgres-native background jobs for Rust and Python">
+      
+      
+      
+        <link rel="canonical" href="https://hardbyte.github.io/awa/adr/055-attempt-instance/">
+      
+      
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/logo.svg">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.7">
+    
+    
+      
+        <title>ADR-055: Runtimes report the long-running attempts they hold - AWA</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.ec1eaa64.min.css">
+      
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.ab4e12ef.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Inter:300,300i,400,400i,700,700i%7CGeist+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Inter";--md-code-font:"Geist Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../../stylesheets/extra.css">
+    
+      <link rel="stylesheet" href="../../stylesheets/reference.css">
+    
+      <link rel="stylesheet" href="../../stylesheets/language-switch.css">
+    
+      <link rel="stylesheet" href="../../stylesheets/agent-docs.css">
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  
+  
+  
+  
+  <meta name="theme-color" content="#17633e">
+  <meta property="og:title" content="ADR-055: Runtimes report the long-running attempts they hold — AWA">
+  <meta property="og:description" content="Postgres-native background jobs for Rust and Python">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://hardbyte.github.io/awa/adr/055-attempt-instance/">
+  
+    <link rel="alternate" type="text/markdown" href="index.md">
+  
+  <link rel="help" type="text/plain" href="../../llms.txt" title="AWA documentation index for AI agents">
+
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="awa-light" data-md-color-primary="custom" data-md-color-accent="custom">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#adr-055-runtimes-report-the-long-running-attempts-they-hold" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+        <aside class="md-banner">
+          <div class="md-banner__inner md-grid md-typeset">
+            
+            
+  <span class="awa-version-note">
+    These docs track <strong>main / 0.7 development</strong>.
+    See <a href="https://github.com/hardbyte/awa/releases">releases</a> for stable versions.
+  </span>
+
+          </div>
+          
+        </aside>
+      
+    </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="AWA" class="md-header__button md-logo" aria-label="AWA" data-md-component="logo">
+      
+  <img src="../../assets/logo.svg" alt="logo">
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            AWA
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              ADR-055: Runtimes report the long-running attempts they hold
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="awa-light" data-md-color-primary="custom" data-md-color-accent="custom"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m17.75 4.09-2.53 1.94.91 3.06-2.63-1.81-2.63 1.81.91-3.06-2.53-1.94L12.44 4l1.06-3 1.06 3zm3.5 6.91-1.64 1.25.59 1.98-1.7-1.17-1.7 1.17.59-1.98L15.75 11l2.06-.05L18.5 9l.69 1.95zm-2.28 4.95c.83-.08 1.72 1.1 1.19 1.85-.32.45-.66.87-1.08 1.27C15.17 23 8.84 23 4.94 19.07c-3.91-3.9-3.91-10.24 0-14.14.4-.4.82-.76 1.27-1.08.75-.53 1.93.36 1.85 1.19-.27 2.86.69 5.83 2.89 8.02a9.96 9.96 0 0 0 8.02 2.89m-1.64 2.02a12.08 12.08 0 0 1-7.8-3.47c-2.17-2.19-3.33-5-3.49-7.82-2.81 3.14-2.7 7.96.31 10.98 3.02 3.01 7.84 3.12 10.98.31"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="custom" data-md-color-accent="custom"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 7a5 5 0 0 1 5 5 5 5 0 0 1-5 5 5 5 0 0 1-5-5 5 5 0 0 1 5-5m0 2a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3m0-7 2.39 3.42C13.65 5.15 12.84 5 12 5s-1.65.15-2.39.42zM3.34 7l4.16-.35A7.2 7.2 0 0 0 5.94 8.5c-.44.74-.69 1.5-.83 2.29zm.02 10 1.76-3.77a7.131 7.131 0 0 0 2.38 4.14zM20.65 7l-1.77 3.79a7.02 7.02 0 0 0-2.38-4.15zm-.01 10-4.14.36c.59-.51 1.12-1.14 1.54-1.86.42-.73.69-1.5.83-2.29zM12 22l-2.41-3.44c.74.27 1.55.44 2.41.44.82 0 1.63-.17 2.37-.44z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/hardbyte/awa" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+  </div>
+  <div class="md-source__repository">
+    hardbyte/awa
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../.." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Home
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../start/" class="md-tabs__link">
+          
+  
+  
+    
+  
+  Start
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../concepts/" class="md-tabs__link">
+          
+  
+  
+    
+  
+  Concepts
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../guides/" class="md-tabs__link">
+          
+  
+  
+    
+  
+  Guides
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../operations/" class="md-tabs__link">
+          
+  
+  
+    
+  
+  Operations
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../security/" class="md-tabs__link">
+          
+  
+  
+    
+  
+  Security
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../reference/" class="md-tabs__link">
+          
+  
+  
+    
+  
+  Reference
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../contributing/" class="md-tabs__link">
+          
+  
+  
+    
+  
+  Contributing
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="AWA" class="md-nav__button md-logo" aria-label="AWA" data-md-component="logo">
+      
+  <img src="../../assets/logo.svg" alt="logo">
+
+    </a>
+    AWA
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/hardbyte/awa" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+  </div>
+  <div class="md-source__repository">
+    hardbyte/awa
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../../start/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Start
+  
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2" id="__nav_2_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Start
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../getting-started-rust/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Rust
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../getting-started-python/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Python
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../start/cli/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    CLI
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../../concepts/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Concepts
+  
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_3" id="__nav_3_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Concepts
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../concepts/queues-lanes-and-splitting-work/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Queues, lanes and splitting work
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../concepts/lanes-and-claiming/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lanes and claiming
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../concepts/claims-receipts-and-leases/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Claims, receipts and leases
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../concepts/rings/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Rings: rotation and prune
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../concepts/batching/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Batching
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../concepts/scaling-a-hot-queue/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scaling a hot queue
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../concepts/job-lifecycle/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Job lifecycle
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../concepts/transactional-enqueue/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Transactional enqueue
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../concepts/failure-lab/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Interactive failure lab
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../queue-storage-substrate/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Queue storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../../guides/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Guides
+  
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_4" id="__nav_4_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Guides
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../bridge-adapters/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Bridge adapters
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../lifecycle-hooks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lifecycle hooks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../job-output/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Job output
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../finding-jobs/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Finding jobs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../http-callbacks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    HTTP callbacks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../callback-receivers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Callback receivers
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../external-resources/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    External resources
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../dead-letter-queue/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Dead-letter queue
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../../operations/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Operations
+  
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_5" id="__nav_5_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Operations
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../deployment/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Deployment
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../deploying-on-managed-postgres/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Managed Postgres
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_5_5" id="__nav_5_5_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Migrations
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Migrations
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../migrations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Migration overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../upgrade-0.5-to-0.6/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Upgrade 0.5 to 0.6
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../upgrade-0.6-to-0.7/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Upgrade 0.6 to 0.7
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../grafana/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Observability
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../admin-observation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Admin dashboard observation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../troubleshooting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" >
+        
+          
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Security
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Security
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../security/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Security overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../security/database-roles/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Database roles
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../security/deployable-surfaces/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Deployable surfaces
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../security/callback-security/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Callback security
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_7" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../../reference/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reference
+  
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_7" id="__nav_7_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_7">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Reference
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/cli/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    CLI commands
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/rust/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Rust crates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/python/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Python API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../stability/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Stability policy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture decisions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../incidents/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Incident reports
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../../contributing/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Contributing
+  
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_8" id="__nav_8_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Contributing
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Development
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../benchmarking/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Benchmarking
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#status" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Status
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#context" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Context
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#decision" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Decision
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Decision">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#storage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Storage
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#publishing" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Publishing
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#reading" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reading
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#admin-api" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Admin API
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#ui" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        UI
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#migration-and-mixed-fleets" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Migration and mixed fleets
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#cost" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Cost
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Cost">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#workload-model" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Workload model
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#method" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Method
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#measured-what-the-job-paths-already-write" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Measured: what the job paths already write
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#measured-one-write-of-the-table" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Measured: one write of the table
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#measured-fleets-in-real-time" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Measured: fleets in real time
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#measured-runtime-and-read-cost" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Measured: runtime and read cost
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#bound" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Bound
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#mitigations" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Mitigations
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-is-left-unbounded" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What is left unbounded
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#consequences" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Consequences
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#alternatives-considered" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Alternatives considered
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Alternatives considered">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#every-in-flight-attempt-capped-the-earlier-draft" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Every in-flight attempt, capped (the earlier draft)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#instance-id-on-the-claim-rows" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Instance id on the claim rows
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#a-small-numeric-instance-slot-on-the-claim-rows" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        A small numeric instance slot on the claim rows
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#instance-id-written-by-heartbeats" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Instance id written by heartbeats
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#in-flight-identities-inside-the-runtime-snapshot" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        In-flight identities inside the runtime snapshot
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#one-row-per-in-flight-attempt" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        One row per in-flight attempt
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#writing-on-each-change-instead-of-on-a-cadence" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Writing on each change instead of on a cadence
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#a-smaller-cap-or-a-custom-encoding" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        A smaller cap, or a custom encoding
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#status-quo" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Status quo
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#decisions-on-the-review-questions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Decisions on the review questions
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+  <div class="awa-language-switch" data-awa-language-switch hidden>
+    <span class="awa-language-switch__label" id="awa-language-switch-label">Language</span>
+    <div class="awa-language-switch__options" role="group" aria-labelledby="awa-language-switch-label">
+      <button type="button" data-awa-language="rust" aria-pressed="false">Rust</button>
+      <button type="button" data-awa-language="python" aria-pressed="false">Python</button>
+    </div>
+  </div>
+  
+                  
+
+
+  
+  
+
+
+<h1 id="adr-055-runtimes-report-the-long-running-attempts-they-hold">ADR-055: Runtimes report the long-running attempts they hold<a class="headerlink" href="#adr-055-runtimes-report-the-long-running-attempts-they-hold" title="Permanent link">&para;</a></h1>
+<h2 id="status">Status<a class="headerlink" href="#status" title="Permanent link">&para;</a></h2>
+<p>Accepted. Not yet implemented. The admin UI wants to show which runtime instance is executing a running job, link the job to that instance, and list an instance's in-flight jobs on its <code>/runtime/:id</code> page. The design bounds its cost for runtimes that process tens of thousands of jobs per second by publishing only attempts that have outlived a snapshot interval; <a href="#cost">Cost</a> gives the bound and the measurements behind it.</p>
+<h2 id="context">Context<a class="headerlink" href="#context" title="Permanent link">&para;</a></h2>
+<p>Two records exist today and nothing joins them.</p>
+<p><strong>Runtime instances.</strong> Each runtime generates its <code>instance_id</code> (a UUID) when the client is built and upserts one <code>awa.runtime_instances</code> row per snapshot interval, 10 s by default. The row carries health flags, version, and a <code>queues</code> JSONB array whose entries hold a per-queue <code>in_flight</code> count (<code>QueueRuntimeSnapshot</code>), but no attempt identities. An instance is shown as stale when its <code>last_seen_at</code> is older than three snapshot intervals or 30 s, whichever is longer, and long-stale rows are deleted by <code>cleanup_runtime_snapshots</code>. The snapshot is written in a transaction that first takes the cron protocol lock, and a statement trigger on <code>runtime_instances</code> takes the same cluster-wide advisory lock on every write (<code>cron_lock_evidence</code>, migration v045), so every instance's snapshot write is serialised with every other.</p>
+<p><strong>Claims.</strong> Under queue storage (<a href="../019-queue-storage-redesign/">ADR-019</a>, <a href="../023-receipt-plane-ring-partitioning/">ADR-023</a>) with receipts on, the default, one <code>claim_ready_runtime</code> call writes one <code>lease_claim_batches</code> row per <code>(ready slot, generation, queue, priority, shard)</code> group, holding arrays of job ids, run leases, receipt ids, lane positions, attempts and max attempts, plus one <code>ready_claim_attempt_batches</code> row. It writes no <code>lease_claims</code> row and no <code>leases</code> row. Row-local <code>lease_claims</code> rows exist for legacy in-flight claims and materialisation paths; <code>leases</code> rows are written when an attempt materialises for a callback or other mutable lease state, or for every claim when <code>lease_claim_receipts</code> is off. All four tables are partitioned by ring slot and reclaimed by <code>TRUNCATE</code> once every claim in the slot has closure evidence. <code>run_lease</code> is the per-attempt identity (<a href="../013-run-lease-and-guarded-finalization/">ADR-013</a>): every finalize matches <code>(job_id, run_lease)</code>, and the runtime keys its local in-flight registry by the same pair.</p>
+<p><strong>Heartbeats.</strong> The heartbeat loop sends, every heartbeat interval (30 s by default), a heartbeat for every attempt in the in-flight registry. For a compact receipt claim it upserts <code>attempt_state (job_id, run_lease, heartbeat_at)</code>; for a materialised lease it updates <code>leases.heartbeat_at</code>. A receipt attempt therefore has no stored heartbeat until the first heartbeat pass after its claim, and admin reads report <code>heartbeat_at</code> as null for it until then. That covers every job shorter than the heartbeat interval and the first part of every longer one, not only zero-deadline jobs.</p>
+<p><strong>What the claim knows.</strong> The dispatcher calls <code>claim_runtime_batch_with_aging_for_instance</code> with a <code>claimer_owner_id</code>, which is the runtime's <code>instance_id</code> for the first dispatcher of a queue and a random UUID for each further one (bounded-claimer lease tokens in <code>queue_claimer_leases</code>). The runtime's <code>instance_id</code> is in scope at the call, but <code>claim_ready_runtime(p_queue, p_max_batch, p_deadline_secs, p_aging_secs)</code> and the per-slot <code>claim_ready_slot_N</code> functions take no instance argument. Recording the instance in the claim means a new argument on those functions.</p>
+<p><strong>Constraints on the claim path.</strong> <a href="../053-coordination-off-the-commit-path/">ADR-053</a> requires that a job transition not wait on coordination work and that coordination that changes nothing writes nothing. <a href="../054-claim-target-bound/">ADR-054</a> changed the claim bodies without changing signatures, owners or grants precisely so that N-1 binaries keep calling the same functions, and notes that an older <code>prepare_schema</code> can reinstall an older claim body. <a href="../041-rolling-upgrade-policy/">ADR-041</a> requires every release's schema change to work with N-1 binaries on the N schema, N binaries on the N-1 schema, and mixed fleets.</p>
+<p><strong>What the admin reads have.</strong> Admin reads of running queue-storage jobs already collect the open claims, slot by slot, as <code>(job_id, run_lease, queue)</code> (<code>queue_storage_open_claims</code>, <code>open_receipt_running_claims_sql</code>). <code>JobRow</code> is <code>#[non_exhaustive]</code> and the UI receives it flattened into <code>JobResponse</code>, which already carries computed fields that are not stored in the database. The UI's <code>/runtime/:id</code> page has no endpoint of its own: it fetches the fleet overview from <code>/api/runtime</code> and picks the instance. The queue overview lists the instances serving a queue, which is the only job-to-instance link the UI has today.</p>
+<p><strong>What a busy runtime holds.</strong> A runtime's in-flight count is its throughput times its mean attempt duration, limited by its worker capacity: 20,000 jobs/s at 50 ms is about 1,000 attempts in flight, and at 2 s it is about 40,000. Between two snapshots 10 s apart nearly all of them are different attempts (every one, at 50 ms; 99% at a 2 s mean), so a published list of everything in flight changes on every snapshot and names attempts that have finished before anyone reads it.</p>
+<p><strong>What already finds stuck jobs.</strong> <code>GET /api/stats/attention</code> counts running jobs that are past their deadline or whose heartbeat is older than three heartbeat intervals, with up to five example job ids each, from storage alone; each runtime's snapshot now carries its <code>heartbeat_interval_ms</code> for that. It says that jobs are stuck and which, not where they run: attempts do not record their runtime, which is also why it has to measure every attempt against the longest heartbeat interval in the fleet. A stale heartbeat is at least 90 s old by default, so every job flagged for one is long-running. A job past a deadline shorter than a snapshot interval can be flagged before it is old enough to be published, and gains an instance within two snapshot intervals if it is still running.</p>
+<h2 id="decision">Decision<a class="headerlink" href="#decision" title="Permanent link">&para;</a></h2>
+<p>Each runtime publishes the identities of the long-running attempts it holds, off every job path, and admin reads join them to running jobs by <code>(job_id, run_lease)</code>. Claim, heartbeat and finalize rows are not changed. An attempt is long-running once the runtime has held it for a full snapshot interval. Shorter attempts are never published: they are what makes the set large and fast-changing on a busy runtime, and they are gone before an operator can look.</p>
+<h3 id="storage">Storage<a class="headerlink" href="#storage" title="Permanent link">&para;</a></h3>
+<p>A new table in the <code>awa</code> schema, one row per runtime instance:</p>
+<div class="language-sql highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="k">CREATE</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">runtime_attempts</span><span class="w"> </span><span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="w">    </span><span class="n">instance_id</span><span class="w">    </span><span class="n">UUID</span><span class="w"> </span><span class="k">PRIMARY</span><span class="w"> </span><span class="k">KEY</span><span class="p">,</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="w">    </span><span class="n">storage_schema</span><span class="w"> </span><span class="nb">TEXT</span><span class="p">,</span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="w">    </span><span class="n">published_at</span><span class="w">   </span><span class="n">TIMESTAMPTZ</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="p">,</span>
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="w">    </span><span class="n">held_total</span><span class="w">     </span><span class="nb">INTEGER</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="p">,</span>
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="w">    </span><span class="n">job_ids</span><span class="w">        </span><span class="nb">BIGINT</span><span class="p">[]</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="p">,</span>
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="w">    </span><span class="n">run_leases</span><span class="w">     </span><span class="nb">BIGINT</span><span class="p">[]</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="p">,</span>
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="w">    </span><span class="k">CHECK</span><span class="w"> </span><span class="p">(</span><span class="k">cardinality</span><span class="p">(</span><span class="n">job_ids</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">cardinality</span><span class="p">(</span><span class="n">run_leases</span><span class="p">))</span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="p">)</span><span class="w"> </span><span class="k">WITH</span><span class="w"> </span><span class="p">(</span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="w">    </span><span class="n">fillfactor</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">50</span><span class="p">,</span>
+</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="w">    </span><span class="n">autovacuum_vacuum_scale_factor</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span>
+</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="w">    </span><span class="n">autovacuum_vacuum_threshold</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">50</span><span class="p">,</span>
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="w">    </span><span class="k">toast</span><span class="p">.</span><span class="n">autovacuum_vacuum_scale_factor</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span>
+</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="w">    </span><span class="k">toast</span><span class="p">.</span><span class="n">autovacuum_vacuum_threshold</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">200</span>
+</span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a><span class="p">);</span>
+</span></code></pre></div>
+<ul>
+<li><code>held_total</code> is the number of long-running attempts the instance holds; the arrays list at most 1,000 of them. The instance's whole in-flight count is not stored here: it changes on every snapshot and is already in the runtime snapshot, per queue.</li>
+<li><code>storage_schema</code> is the queue-storage schema the runtime claims from, null on canonical storage. Job ids are per schema and most run leases are 1, so two schemas in one database would otherwise produce matching pairs; a reader ignores rows for another schema.</li>
+<li>The arrays are plain <code>BIGINT[]</code> with the default compression. A list of up to about 120 attempts stays in the heap row, under 2 KB; a longer one is compressed and moved to TOAST. The storage parameters keep updates of short lists on their page (every update in the measured run with these parameters was a HOT update) and make autovacuum act on a fixed number of dead rows and TOAST chunks instead of a fraction of a table this small.</li>
+<li>It has no foreign key to <code>runtime_instances</code> and no trigger, so writing it takes no lock on <code>runtime_instances</code> and not the cron protocol lock. It is not a hot-path table under ADR-053: no job transition reads or writes it.</li>
+</ul>
+<h3 id="publishing">Publishing<a class="headerlink" href="#publishing" title="Permanent link">&para;</a></h3>
+<ul>
+<li>The reporter scans the in-flight registry (<code>InFlightRegistry</code>, the same set the heartbeat loop sends) once per snapshot interval and numbers its scans. The registry stamps each attempt with the current scan number when it registers it, which costs one atomic load and no clock read. A scan selects the attempts stamped at least two scans ago, so an attempt is first selected when it is between one and two snapshot intervals old, 10 to 20 s by default.</li>
+<li>It lists the 1,000 oldest of them, by stamp and then job id, and records how many there are in <code>held_total</code>. Oldest first keeps a stuck attempt listed however many newer ones the instance holds.</li>
+<li>It writes its row, in its own transaction, separate from the runtime snapshot, only when the list or <code>held_total</code> differs from what it last wrote, and so at most once per snapshot interval. There is no keepalive. A runtime whose attempts all finish within a snapshot interval writes its row once, empty, when it starts, and never again. The row is written only by its own instance, so the upsert meets no other writer. If cleanup removed the instance's rows while its snapshots were long stale, its next snapshot upsert inserts rather than updates (<code>xmax = 0</code> in its <code>RETURNING</code>), and on that tick it rewrites its attempts row even when the list is unchanged.</li>
+<li>The cap, the age rule and the cadence are fixed, not configuration. The cost bound in <a href="#cost">Cost</a> depends on the cap and on the snapshot interval, which is already an operator setting.</li>
+<li>On clean shutdown the runtime deletes its row once its in-flight registry is empty. A shutdown that gives up on attempts still running, when the drain times out, leaves the row in place, so those attempts stay attributed while they wait for rescue; cleanup removes the row with the instance's snapshot. <code>cleanup_runtime_snapshots</code> deletes the <code>runtime_attempts</code> rows that have no <code>runtime_instances</code> row and whose <code>published_at</code> is older than the age at which it deletes snapshots, so a dead instance's list lasts as long as its snapshot does and a live instance's unchanged row is kept.</li>
+<li>An attempt leaves the set when the registry drops it, which is after its finalize is acknowledged, so the set includes attempts whose handler has returned and whose completion is still in flight.</li>
+<li>A failed write is logged and counted and retried on the next scan. The runtime records the time of the first failure since its last successful write and reports it in its next runtime snapshot as <code>attempts_unpublished_since</code>, cleared by the next successful write, so a list that is out of date is marked as such rather than read as unchanged. It does not affect <code>healthy</code>: a runtime that cannot publish attributions still runs its jobs.</li>
+</ul>
+<h3 id="reading">Reading<a class="headerlink" href="#reading" title="Permanent link">&para;</a></h3>
+<p>An attribution is the instance whose row lists <code>(job_id, run_lease)</code> for the reader's schema. A <code>waiting_external</code> job is attributed only while a handler holds it in <code>ctx.wait_for_callback</code>. A handler that returned <code>JobResult::WaitForCallback</code> has finalised its attempt, which leaves the registry, so a job parked that way is held by no runtime and has no attribution. Keying by <code>run_lease</code> means an old row can never attribute a newer attempt of the same job: a rescued and reclaimed job has a new <code>run_lease</code>. Admin reads show an attribution only for a job whose current stored state is <code>running</code> or <code>waiting_external</code> with that <code>run_lease</code>, so a published attempt that has since completed, failed or been rescued is not shown on the job.</p>
+<p>The row's age does not decide whether an attribution is shown. While storage still has the attempt open under that <code>run_lease</code>, no other runtime can hold it, so the instance that listed it is its holder, or was its last holder if the instance has died. This keeps the attribution through the case that most needs it: an instance that died, whose attempts wait for heartbeat rescue. The read returns <code>published_at</code> and the UI takes the instance's liveness from its snapshot.</p>
+<p>The table holds one row per instance, so lookups scan it without an index: a job page reads every row whose <code>job_ids</code> contains the job; a job list does the same for the running ids on the page.</p>
+<h3 id="admin-api">Admin API<a class="headerlink" href="#admin-api" title="Permanent link">&para;</a></h3>
+<ul>
+<li><code>JobResponse</code> gains <code>instance_id: Option&lt;Uuid&gt;</code> and <code>instance_reported_at: Option&lt;DateTime&lt;Utc&gt;&gt;</code>, filled for running and <code>waiting_external</code> jobs on the job detail and job list endpoints. The field goes on the API response rather than on <code>JobRow</code> because it is an observation with a freshness, not stored job state, and <code>JobRow</code> is also what handlers and the Python bindings receive. The JSON name is <code>instance_id</code>, as the UI plan uses. A model helper, <code>admin::attempt_instances(pool, &amp;[(job_id, run_lease)])</code>, serves both endpoints and Rust callers of the admin API. The Python admin bindings do not expose it in the first version; they can call the same helper later without a schema change.</li>
+<li>A new <code>GET /api/runtime/{instance_id}</code> returns the <code>RuntimeInstance</code> and a <code>long_running</code> object: <code>reported_at</code>, <code>total</code> (<code>held_total</code>), <code>truncated</code>, and the listed attempts, each with <code>job_id</code>, <code>run_lease</code>, <code>queue</code> and <code>kind</code> from storage and <code>current: bool</code>, false when storage no longer has that attempt running (it was rescued, cancelled or finalised while the runtime still held it). It returns 404 for an unknown instance and a <code>long_running</code> of <code>null</code> for an instance that has no row.</li>
+<li><code>GET /api/stats/attention</code> returns, beside each example job id, the instance that lists it, or null. The counts do not change: each attempt's heartbeat is still measured against the longest heartbeat interval in the fleet, because attempts younger than the age rule, past the cap or held by N-1 runtimes have no instance and would otherwise be measured by a different rule.</li>
+<li><code>RuntimeInstance</code> gains <code>attempts_unpublished_since: Option&lt;DateTime&lt;Utc&gt;&gt;</code>, null when the last write succeeded and for runtimes that do not report it.</li>
+<li>The job list gets no <code>?instance=</code> filter. It could return only the listed long-running attempts, which is the runtime page's card, and as a job filter it would look complete when it is not.</li>
+</ul>
+<h3 id="ui">UI<a class="headerlink" href="#ui" title="Permanent link">&para;</a></h3>
+<ul>
+<li>Job detail, for a running or waiting job: an "Instance" row linking to <code>/runtime/:id</code> with the instance label and how long ago it reported, marked when that instance's snapshot is stale or it reports <code>attempts_unpublished_since</code>. With no attribution it says why: "Waiting for its callback, not held by a runtime" for a <code>waiting_external</code> job that no instance lists; "Not reported yet" when the attempt started less than two snapshot intervals ago; "Not published" when a live instance serving the queue reports <code>attempts_unpublished_since</code>; "Not reported by this version" when every live instance serving the queue has no row and reports no publication failure; "Not listed" when a live instance serving the queue reports more long-running attempts than it lists; otherwise "Unknown".</li>
+<li>Runtime instance page: switch from the fleet overview to <code>GET /api/runtime/{instance_id}</code> and add a "Long-running jobs" card listing the attempts, oldest first, with job links, queue, kind and run lease; attempts with <code>current: false</code> are marked as held after rescue or finalisation, which is a useful sign of a stuck handler; "Showing 1,000 of N" when truncated, beside the in-flight count the snapshot already gives; an empty state that tells "none" from "this version does not report"; and, when <code>attempts_unpublished_since</code> is set, a note that the list has not been updated since then.</li>
+<li>The Overview's stuck-job examples from <code>GET /api/stats/attention</code> link to job pages and to the instance that holds each one. The attention counts find the stuck jobs; this decision adds where they run.</li>
+<li>The job list may show the short instance id for running jobs; it is not required by this decision.</li>
+</ul>
+<h3 id="migration-and-mixed-fleets">Migration and mixed fleets<a class="headerlink" href="#migration-and-mixed-fleets" title="Permanent link">&para;</a></h3>
+<p>One additive migration (v065 or the next free number) creates <code>awa.runtime_attempts</code> and adds a nullable <code>attempts_unpublished_since TIMESTAMPTZ</code> column to <code>awa.runtime_instances</code>. The column has no default, so adding it is a catalog change; it takes <code>ACCESS EXCLUSIVE</code> on <code>runtime_instances</code> for that moment, which waits only for snapshot writes and admin reads of a table with one row per instance. It scans nothing and needs no runtime version floor. It does not touch the claim, heartbeat or finalize functions, their signatures, owners or grants.</p>
+<ul>
+<li><strong>N-1 runtimes on the N schema</strong> do not know the table and do not publish. Their snapshot upserts name their columns, so they leave <code>attempts_unpublished_since</code> null. Their jobs show no instance and their runtime pages show the "does not report" state, decided from the absence of a row. Nothing else changes for them.</li>
+<li><strong>N runtimes on the N-1 schema</strong>, while the migration is pending, find the table missing (<code>to_regclass</code>) and skip publishing; they check again on each scan, so they write their row once the migration commits. The same check covers the <code>attempts_unpublished_since</code> column: the snapshot upsert names its columns, so an N runtime names that column only after it has seen it, and until then writes the snapshot it writes today. Naming a missing column would fail the whole snapshot write, which runs under the cron protocol lock, and the instance would go stale.</li>
+<li><strong>Mixed fleets</strong> show attributions for jobs held by N runtimes and none for jobs held by N-1 runtimes. No reader treats a missing attribution as evidence of anything.</li>
+<li><strong>N admin on the N-1 schema</strong> treats the missing table as no data. <strong>Rolling back</strong> binaries leaves the table in place and unused.</li>
+</ul>
+<h2 id="cost">Cost<a class="headerlink" href="#cost" title="Permanent link">&para;</a></h2>
+<h3 id="workload-model">Workload model<a class="headerlink" href="#workload-model" title="Permanent link">&para;</a></h3>
+<p>For one runtime with throughput λ and attempt durations D, the in-flight count is λ·E[D]. The attempts older than an age a number λ·E[(D − a)⁺], and attempts cross that age at a rate of λ·P(D &gt; a). The table gives those for a = 10 s, the youngest an attempt can be when first selected, under an exponential duration distribution and under a heavy-tailed one (lognormal, σ = 1.5) with the same mean. These are computed, not measured.</p>
+<table>
+<thead>
+<tr>
+<th>Runtime</th>
+<th style="text-align: right;">In flight</th>
+<th style="text-align: right;">Replaced between snapshots</th>
+<th style="text-align: right;">Long-running, exponential</th>
+<th style="text-align: right;">Long-running, heavy tail</th>
+<th style="text-align: right;">Crossing 10 s per second</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>17 jobs/s, 1 s mean (one of three small runtimes)</td>
+<td style="text-align: right;">17</td>
+<td style="text-align: right;">100%</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">2</td>
+<td style="text-align: right;">0 to 0.2</td>
+</tr>
+<tr>
+<td>100 jobs/s, 3 s mean (one of 20)</td>
+<td style="text-align: right;">300</td>
+<td style="text-align: right;">96%</td>
+<td style="text-align: right;">11</td>
+<td style="text-align: right;">83</td>
+<td style="text-align: right;">3.6 to 6</td>
+</tr>
+<tr>
+<td>10 jobs/s, 30 s mean (one of 20)</td>
+<td style="text-align: right;">300</td>
+<td style="text-align: right;">28%</td>
+<td style="text-align: right;">215</td>
+<td style="text-align: right;">230</td>
+<td style="text-align: right;">5 to 7</td>
+</tr>
+<tr>
+<td>10,000 jobs/s, 50 ms mean</td>
+<td style="text-align: right;">500</td>
+<td style="text-align: right;">100%</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0.4</td>
+<td style="text-align: right;">0 to 0.1</td>
+</tr>
+<tr>
+<td>20,000 jobs/s, 50 ms mean</td>
+<td style="text-align: right;">1,000</td>
+<td style="text-align: right;">100%</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0.8</td>
+<td style="text-align: right;">0 to 0.2</td>
+</tr>
+<tr>
+<td>50,000 jobs/s, 50 ms mean</td>
+<td style="text-align: right;">2,500</td>
+<td style="text-align: right;">100%</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">2</td>
+<td style="text-align: right;">0 to 0.5</td>
+</tr>
+<tr>
+<td>10,000 jobs/s, 2 s mean</td>
+<td style="text-align: right;">20,000</td>
+<td style="text-align: right;">99%</td>
+<td style="text-align: right;">135</td>
+<td style="text-align: right;">4,050</td>
+<td style="text-align: right;">67 to 340</td>
+</tr>
+<tr>
+<td>20,000 jobs/s, 2 s mean</td>
+<td style="text-align: right;">40,000</td>
+<td style="text-align: right;">99%</td>
+<td style="text-align: right;">270</td>
+<td style="text-align: right;">8,100</td>
+<td style="text-align: right;">135 to 680</td>
+</tr>
+<tr>
+<td>50,000 jobs/s, 2 s mean</td>
+<td style="text-align: right;">100,000</td>
+<td style="text-align: right;">99%</td>
+<td style="text-align: right;">670</td>
+<td style="text-align: right;">20,300</td>
+<td style="text-align: right;">340 to 1,700</td>
+</tr>
+<tr>
+<td>667 jobs/s, 60 s mean</td>
+<td style="text-align: right;">40,000</td>
+<td style="text-align: right;">15%</td>
+<td style="text-align: right;">33,900</td>
+<td style="text-align: right;">34,500</td>
+<td style="text-align: right;">450 to 560</td>
+</tr>
+</tbody>
+</table>
+<p>Three things follow. A high-throughput runtime with short jobs has no long-running attempts, or a handful, and writes nothing. The age rule alone does not bound the set: a heavy tail at 2 s, or 40,000 minute-long attempts, leaves thousands, and they cross the threshold hundreds of times a second, so the cap and the once-per-interval write are what bound the cost, and writing on each crossing instead would not be bounded. And publishing everything in flight, as the earlier draft of this ADR proposed, has every runtime in the table rewrite its list on every snapshot, because part or nearly all of it is replaced; "write only when the set changes" saves nothing on a busy runtime.</p>
+<h3 id="method">Method<a class="headerlink" href="#method" title="Permanent link">&para;</a></h3>
+<p>PostgreSQL 18.7 in a container on a 4-vCPU, 15 GB virtual machine with a virtual disk: <code>shared_buffers</code> 128 MB, <code>checkpoint_timeout</code> 5 min, <code>max_wal_size</code> 1 GB, <code>full_page_writes</code> on, <code>wal_compression</code> off, <code>fsync</code> on, autovacuum on with its defaults (<code>autovacuum_naptime</code> 1 min), pglz TOAST compression. WAL is the difference of <code>pg_current_wal_insert_lsn()</code> around a run; other, idle databases shared the cluster. The numbers are bytes and row counts, which carry over to other hardware; times and rates on this machine do not.</p>
+<ul>
+<li><strong>Table writes.</strong> A scratch database held the table above and variants. <code>pgbench</code> custom scripts ran the upsert with server-generated lists: job ids near 5×10⁹ drawn from a 40,000-wide window (a set that turns over) or a 5,000,000-wide window (long-running attempts claimed over minutes), run leases all 1 or 1 to 3. Ranges below run from the first kind to the second. "Per write" is 300 consecutive writes over 20 rows after a <code>CHECKPOINT</code>; "after a checkpoint" is 20 writes with a <code>CHECKPOINT</code> before each, so each pays its full-page images (and about 0.2 KB of checkpoint record).</li>
+<li><strong>Fleets in real time.</strong> <code>pgbench -R</code> at one write per instance per 10 s for 330 s, one scenario at a time, sampling <code>pg_stat_user_tables</code>, <code>pg_stat_all_tables</code> for the TOAST table, and relation sizes every 30 s.</li>
+<li><strong>Job paths.</strong> A scratch test on <code>main</code> at <code>e425808d</code>, debug build, default queue-storage configuration with receipts on: 200,000 no-op jobs enqueued in batches of 1,000 and run by one runtime with 256 workers; and 10,000 jobs claimed in batches of 16 and heartbeated in the heartbeat service's 500-attempt chunks.</li>
+<li><strong>Runtime CPU.</strong> A standalone release-build stand-in for the registry (64 <code>RwLock&lt;HashMap&gt;</code> shards with entries of the registry's size), 200 scans per size.</li>
+</ul>
+<h3 id="measured-what-the-job-paths-already-write">Measured: what the job paths already write<a class="headerlink" href="#measured-what-the-job-paths-already-write" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Path</th>
+<th style="text-align: right;">WAL</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Enqueue, batches of 1,000</td>
+<td style="text-align: right;">394 B per job</td>
+</tr>
+<tr>
+<td>Claim and complete through a runtime, at about 5,000 jobs/s</td>
+<td style="text-align: right;">451 B per job (350 to 380 B in undisturbed 5 s windows)</td>
+</tr>
+<tr>
+<td>Claim alone, batches of 16</td>
+<td style="text-align: right;">446 B per job</td>
+</tr>
+<tr>
+<td>First heartbeat pass over an attempt (inserts its <code>attempt_state</code> row)</td>
+<td style="text-align: right;">237 B per attempt</td>
+</tr>
+<tr>
+<td>Later heartbeat passes</td>
+<td style="text-align: right;">206 to 274 B per attempt, 411 B on the first pass after a checkpoint</td>
+</tr>
+</tbody>
+</table>
+<p>Scaled linearly, which is an estimate: a runtime at 20,000 jobs/s writes about 9 MB/s of WAL to claim and complete, about 17 MB/s with the enqueues, and one with 40,000 attempts in flight writes about 320 KB/s of heartbeats at the default 30 s interval.</p>
+<h3 id="measured-one-write-of-the-table">Measured: one write of the table<a class="headerlink" href="#measured-one-write-of-the-table" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: right;">Listed attempts</th>
+<th style="text-align: right;">Stored size of the two arrays</th>
+<th style="text-align: right;">WAL per write</th>
+<th style="text-align: right;">WAL for a write after a checkpoint</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">26 B</td>
+<td style="text-align: right;">0.2 KB</td>
+<td style="text-align: right;"></td>
+</tr>
+<tr>
+<td style="text-align: right;">10</td>
+<td style="text-align: right;">0.2 KB</td>
+<td style="text-align: right;">0.3 to 0.4 KB</td>
+<td style="text-align: right;">4.9 KB</td>
+</tr>
+<tr>
+<td style="text-align: right;">100</td>
+<td style="text-align: right;">1.6 KB, in the heap row, uncompressed</td>
+<td style="text-align: right;">1.2 to 2.1 KB</td>
+<td style="text-align: right;">11.6 KB</td>
+</tr>
+<tr>
+<td style="text-align: right;">250</td>
+<td style="text-align: right;">1.0 to 1.4 KB</td>
+<td style="text-align: right;">1.4 to 1.9 KB</td>
+<td style="text-align: right;"></td>
+</tr>
+<tr>
+<td style="text-align: right;">500</td>
+<td style="text-align: right;">1.8 to 2.7 KB</td>
+<td style="text-align: right;">2.3 to 3.7 KB</td>
+<td style="text-align: right;"></td>
+</tr>
+<tr>
+<td style="text-align: right;">1,000</td>
+<td style="text-align: right;">3.4 to 5.2 KB</td>
+<td style="text-align: right;">4.3 to 6.6 KB</td>
+<td style="text-align: right;">25 to 28 KB</td>
+</tr>
+<tr>
+<td style="text-align: right;">5,000</td>
+<td style="text-align: right;">15.8 KB</td>
+<td style="text-align: right;">23 KB</td>
+<td style="text-align: right;"></td>
+</tr>
+<tr>
+<td style="text-align: right;">40,000</td>
+<td style="text-align: right;">89 to 133 KB</td>
+<td style="text-align: right;">128 to 188 KB</td>
+<td style="text-align: right;">218 KB</td>
+</tr>
+</tbody>
+</table>
+<p>Job ids and near-constant run leases compress to between a fifth and a third of their 16 bytes per attempt under pglz. The 40,000 row is the uncapped case: several hundred times the write of a ten-attempt list.</p>
+<h3 id="measured-fleets-in-real-time">Measured: fleets in real time<a class="headerlink" href="#measured-fleets-in-real-time" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Scenario, one write per instance per 10 s</th>
+<th style="text-align: right;">Writes</th>
+<th style="text-align: right;">WAL per write</th>
+<th style="text-align: right;">WAL per runtime</th>
+<th style="text-align: right;">Heap</th>
+<th style="text-align: right;">TOAST, range over the run</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>20 instances, 1,000 attempts replaced on each write (earlier draft)</td>
+<td style="text-align: right;">597</td>
+<td style="text-align: right;">4.9 KB</td>
+<td style="text-align: right;">0.49 KB/s</td>
+<td style="text-align: right;">8 KB</td>
+<td style="text-align: right;">0.3 to 0.6 MB</td>
+</tr>
+<tr>
+<td>200 instances, the same</td>
+<td style="text-align: right;">6,656</td>
+<td style="text-align: right;">4.5 KB</td>
+<td style="text-align: right;">0.45 KB/s</td>
+<td style="text-align: right;">49 KB</td>
+<td style="text-align: right;">3.4 to 5.9 MB</td>
+</tr>
+<tr>
+<td>5 instances, 40,000 attempts each, uncapped</td>
+<td style="text-align: right;">153</td>
+<td style="text-align: right;">187 KB</td>
+<td style="text-align: right;">17.3 KB/s</td>
+<td style="text-align: right;">8 KB</td>
+<td style="text-align: right;">2.7 to 5.2 MB</td>
+</tr>
+<tr>
+<td>200 instances, 1,000 long-running attempts, storage parameters as above (this decision's worst case)</td>
+<td style="text-align: right;">6,632</td>
+<td style="text-align: right;">6.9 KB</td>
+<td style="text-align: right;">0.69 KB/s</td>
+<td style="text-align: right;">0.4 MB</td>
+<td style="text-align: right;">4.4 to 7.9 MB</td>
+</tr>
+</tbody>
+</table>
+<p>These totals include the checkpoint's full-page images and autovacuum's own WAL. The first row is the last 300 s of its run: its first 30 s contained 14.6 MB of WAL that the 60 writes in it cannot account for and that no other run showed, so it is excluded. All but 9 of 15,400 heap updates were HOT updates and no sample showed more than 57 dead heap rows. Autovacuum reached each TOAST table once a minute, which is the naptime; between passes dead chunks reached about 2,900 and the TOAST table of the 200-instance runs sat at four to eight times its live size (0.7 to 1.0 MB), without growing over the run.</p>
+<h3 id="measured-runtime-and-read-cost">Measured: runtime and read cost<a class="headerlink" href="#measured-runtime-and-read-cost" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: right;">In flight</th>
+<th style="text-align: right;">Scan, collect and sort every attempt</th>
+<th style="text-align: right;">Scan and select long-running, none</th>
+<th style="text-align: right;">Scan and select long-running, all</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">1,000</td>
+<td style="text-align: right;">0.02 ms</td>
+<td style="text-align: right;">0.002 ms</td>
+<td style="text-align: right;">0.02 ms</td>
+</tr>
+<tr>
+<td style="text-align: right;">10,000</td>
+<td style="text-align: right;">0.25 ms</td>
+<td style="text-align: right;">0.02 ms</td>
+<td style="text-align: right;">0.11 ms</td>
+</tr>
+<tr>
+<td style="text-align: right;">40,000</td>
+<td style="text-align: right;">1.4 ms</td>
+<td style="text-align: right;">0.15 ms</td>
+<td style="text-align: right;">0.47 ms</td>
+</tr>
+<tr>
+<td style="text-align: right;">100,000</td>
+<td style="text-align: right;">3.7 ms</td>
+<td style="text-align: right;">0.4 ms</td>
+<td style="text-align: right;">1.3 ms</td>
+</tr>
+</tbody>
+</table>
+<p>Collecting every attempt allocates 16 B each, 0.6 MB at 40,000; selecting allocates only for the long-running ones. Once per 10 s, either is under 0.05% of a core. The scan takes each shard's read lock in turn, as the heartbeat pass does every 30 s. Reading all 200 rows of 1,000 attempts, with detoasting, took 8 ms, and finding the rows that contain given job ids 12 ms; 20 rows took 2 to 3 ms.</p>
+<h3 id="bound">Bound<a class="headerlink" href="#bound" title="Permanent link">&para;</a></h3>
+<p>Per runtime, whatever its throughput, in-flight count or duration distribution:</p>
+<ul>
+<li>at most one row write per snapshot interval, of at most 1,000 attempts, and none while its list is unchanged;</li>
+<li>about 0.7 KB/s of WAL per runtime on average at the default 10 s interval (6.9 KB per write, measured at the cap over 330 s with checkpoints and autovacuum included). A single capped write just after a checkpoint is 25 to 28 KB, so the worst 10 s interval is about 2.8 KB/s. About 1.7 KB/s on average if the ids did not compress at all (estimated from 16 KB of array data plus TOAST and record overhead);</li>
+<li>at most one dead heap row and nine dead TOAST chunks per write;</li>
+<li>one scan of its registry per interval, measured at 0.15 to 1.3 ms for 40,000 to 100,000 attempts.</li>
+</ul>
+<p>At 20,000 jobs/s the average is under 0.01% of what the runtime writes to claim and complete its jobs, and the worst 10 s interval under 0.05%; with jobs under 10 s it writes nothing after its first, empty row. A fleet multiplies it: 200 runtimes all at the cap wrote 139 KB/s.</p>
+<p>The earlier draft's cap bounded its bytes to much the same figure, 0.45 to 0.49 KB/s per runtime measured. What it did not do was stay quiet on a busy runtime, or publish attempts that still existed when read. Without a cap the same design costs 17 KB/s per runtime at 40,000 in flight and grows with throughput.</p>
+<h3 id="mitigations">Mitigations<a class="headerlink" href="#mitigations" title="Permanent link">&para;</a></h3>
+<ul>
+<li>The age rule removes the write entirely for runtimes whose jobs are short, which is where throughput is highest.</li>
+<li>The cap and the once-per-interval write bound everything else.</li>
+<li>Dropping the keepalive and the in-flight count from the row leaves nothing that changes on every snapshot.</li>
+<li><code>fillfactor</code> and the per-table autovacuum thresholds keep the heap at a few pages and TOAST within a small multiple of its live size.</li>
+</ul>
+<p>Tried and not adopted: lz4 instead of pglz stored the 1,000-attempt list larger (4.1 to 5.1 KB against 3.3 to 4.4 KB for <code>job_ids</code>). A custom sorted, delta-encoded <code>bytea</code> was sized, not implemented (random bytes of the estimated encoded length, 3 to 5 bytes per attempt): 0.7 KB per write against 1.2 to 2.1 KB at 100 attempts, and 4.0 to 6.3 KB against 4.3 to 6.6 KB at 1,000, where pglz already does the same work. It would save about 0.1 KB/s per runtime and make the row unreadable from <code>psql</code>. Lowering <code>toast_tuple_target</code> does not compress rows under 2 KB, and raising it to keep 1,000 attempts in the heap row saved about a tenth (5.3 KB per write against 6.0 KB) while putting one row on each heap page.</p>
+<h3 id="what-is-left-unbounded">What is left unbounded<a class="headerlink" href="#what-is-left-unbounded" title="Permanent link">&para;</a></h3>
+<ul>
+<li>The total grows linearly with the number of runtimes, and with the inverse of the snapshot interval if an operator shortens it.</li>
+<li>The registry scan is linear in the in-flight count. It is cheaper than the heartbeat pass's scan of the same registry.</li>
+<li>An admin read of the table is linear in instances times listed attempts; it is served through the admin cache.</li>
+<li>TOAST bloat between autovacuum passes depends on autovacuum reaching the table; the measurements had it at the default naptime.</li>
+<li>Not measured: a runtime actually running at 10,000 to 50,000 jobs/s (the job-path figures are bytes per job from a 5,000 jobs/s debug-build run, scaled), PostgreSQL 17 and 19, a replica or WAL archive downstream, and the reporter's code itself, which does not exist yet.</li>
+</ul>
+<h2 id="consequences">Consequences<a class="headerlink" href="#consequences" title="Permanent link">&para;</a></h2>
+<ul>
+<li>No cost on the claim, heartbeat, finalize, rescue or prune paths, and no change to any claim-ring or lease-ring table, so ADR-053 and ADR-054 are untouched and no TLA+ model changes.</li>
+<li>The write cost is bounded per runtime independent of throughput, as <a href="#cost">Cost</a> states, and a runtime whose jobs finish within a snapshot interval writes only its first, empty row. The registry scan is not bounded by the cap: it grows with the in-flight count, at 0.15 to 1.3 ms per interval for 40,000 to 100,000 attempts. The write stays outside the cron protocol lock.</li>
+<li>A job becomes eligible for attribution once its attempt is between one and two snapshot intervals old (10 to 20 s by default), plus the admin cache. Jobs shorter than that are never attributed, which includes the receipt short-job case that also lacks a heartbeat. The UI's purpose, finding where a long-running or stuck job runs, is served. Age makes an attempt eligible, not certain to be listed: an instance at the 1,000 cap leaves out its newer long-running attempts, so a job the attention counts flag, such as one past a short deadline, can still show no instance.</li>
+<li>An instance holding more than 1,000 long-running attempts lists its oldest 1,000. Its other long-running jobs show no instance, and the runtime page says how many it holds. An instance of 40,000 minute-long attempts is therefore mostly unattributed; its stuck attempts, being the oldest, are still listed.</li>
+<li>After an instance dies its row lasts until its snapshot row is deleted, so its attempts stay attributed until they are rescued or, if rescue has not run by then, until cleanup deletes the instance's rows. Who held a rescued attempt is not recorded durably.</li>
+<li>Nothing refreshes an unchanged row. A reporter that cannot write is reported through the runtime snapshot's <code>attempts_unpublished_since</code>; if the snapshot cannot be written either, the instance goes stale, which the UI already shows.</li>
+<li>Canonical-storage runtimes publish too, since the registry is storage-independent, but canonical storage is deprecated (<a href="../037-canonical-engine-deprecation/">ADR-037</a>) and the admin join is only required for queue storage.</li>
+</ul>
+<h2 id="alternatives-considered">Alternatives considered<a class="headerlink" href="#alternatives-considered" title="Permanent link">&para;</a></h2>
+<h3 id="every-in-flight-attempt-capped-the-earlier-draft">Every in-flight attempt, capped (the earlier draft)<a class="headerlink" href="#every-in-flight-attempt-capped-the-earlier-draft" title="Permanent link">&para;</a></h3>
+<p>Publish up to 1,000 of everything in flight on every snapshot, with a keepalive and an <code>in_flight_total</code>. Measured, it costs 4.5 to 4.9 KB per write and 0.45 to 0.49 KB/s per runtime, which is not much. It was dropped for what it publishes: on a runtime at 20,000 jobs/s the list names attempts that will nearly all have finished within the next snapshot interval (all of the 1,000 in flight at 50 ms, or 2.5% of the 40,000 at 2 s), and every busy runtime rewrites it every 10 s, so the fleet pays the worst-case write constantly for a list that is out of date when read. Without the cap it does not hold up at all (187 KB per write at 40,000 in flight).</p>
+<h3 id="instance-id-on-the-claim-rows">Instance id on the claim rows<a class="headerlink" href="#instance-id-on-the-claim-rows" title="Permanent link">&para;</a></h3>
+<p>Add <code>instance_id UUID</code> to <code>lease_claim_batches</code>, <code>lease_claims</code> and <code>leases</code>, written by the claim. Attribution is then exact, immediate, covers short jobs, and survives the instance's death until the claim slot is pruned.</p>
+<ul>
+<li>Bytes are not the problem, at any throughput. A batch row measured 958 B for 16 jobs and 1,789 B for 100, and 16 B more with the column, so the claim grows by 1 B per job at 16 per batch and 0.16 B at 100, against 446 B. At 20,000 jobs/s that is 3 to 20 KB/s, which grows with throughput but stays under 0.3% of the claim's own WAL. On row-local <code>lease_claims</code> and <code>leases</code> rows it adds roughly 15%. Prune and rescue would ignore the column, and the slot's <code>TRUNCATE</code> reclaims it. Reading by job uses the existing claim-batch <code>job_ids</code> GIN path; listing by instance filters the open-claim read the admin already does, whose cost follows the in-flight count.</li>
+<li>The claim functions need a new argument. The old <code>claim_ready_runtime</code> and <code>claim_ready_slot_N</code> signatures must stay for N-1 binaries, so every claim body exists twice until a contract release, ADR-054's "no signature changes" property is lost for this change, and an older <code>prepare_schema</code> reinstalling older bodies must not drop the new overload. With <a href="../043-postgresql-capability-functions/">ADR-043</a> it is also a new capability entry point.</li>
+<li><code>ALTER TABLE ... ADD COLUMN</code> on the partitioned parents is catalog-only but takes <code>ACCESS EXCLUSIVE</code> on the parent and every partition, which every claim conflicts with; it needs a bounded <code>lock_timeout</code> and retries on a live fleet, and at tens of thousands of claims per second there is no quiet moment to take it in.</li>
+<li>The dispatcher passes a lease token, not the instance id, for its extra claimers, so the call has to pass the runtime's <code>instance_id</code> separately.</li>
+</ul>
+<p>This is the path to take if exact attribution of short jobs becomes a requirement. It does not belong in an observability feature.</p>
+<h3 id="a-small-numeric-instance-slot-on-the-claim-rows">A small numeric instance slot on the claim rows<a class="headerlink" href="#a-small-numeric-instance-slot-on-the-claim-rows" title="Permanent link">&para;</a></h3>
+<p>The same as above with a <code>SMALLINT</code> mapped to instances through a registry. It saves 14 bytes per batch row, under 1 B per job, and adds an allocator whose slots cannot be reused until every claim naming the slot has been pruned, coupling the instance registry to claim-ring prune. <code>queue_claimer_leases.claimer_slot</code> is not usable: it is per queue, held only while claiming, and owned by a lease token. It keeps every cost of the claim-row option.</p>
+<h3 id="instance-id-written-by-heartbeats">Instance id written by heartbeats<a class="headerlink" href="#instance-id-written-by-heartbeats" title="Permanent link">&para;</a></h3>
+<p>Add <code>instance_id</code> to <code>attempt_state</code> and <code>leases</code> and set it in each heartbeat write, which already rewrites the row. This is the strongest alternative under the same workload. It attributes every attempt that lives to its first heartbeat, with no cap, and keeps the attribution until rescue. It publishes the same population as this decision, attempts older than some tens of seconds, so the earlier objection that its answer is staler (up to 30 s against 10 s) no longer separates them. Measured on a table of <code>attempt_state</code>'s shape, the column adds 16 B to the pass that inserts the row (224 to 240 B per attempt) and 5 B to each later pass (180.5 to 185.6 B), so with 40,000 attempts in flight it adds about 7 KB/s to 320 KB/s of heartbeats: more than this decision's bound, growing with the in-flight count, and still small.</p>
+<p>It is not chosen because of where the change goes. The heartbeat is what keeps a live attempt from being rescued and run twice, and this would change four heartbeat write paths (compact claims, legacy leases, progress, callback heartbeats) for an observability feature. An N binary would have to detect the column before every one of those writes while the migration is pending, where a mistake fails heartbeats. <code>attempt_state</code> is unpartitioned and written by every heartbeat pass and every completion, so adding the column needs <code>ACCESS EXCLUSIVE</code> against all of them. And listing an instance's attempts reads <code>attempt_state</code>, which is as large as the fleet's in-flight count, or needs an index that every heartbeat then maintains. If listing only the oldest 1,000 per instance proves too little, this is the next step, not the claim rows.</p>
+<h3 id="in-flight-identities-inside-the-runtime-snapshot">In-flight identities inside the runtime snapshot<a class="headerlink" href="#in-flight-identities-inside-the-runtime-snapshot" title="Permanent link">&para;</a></h3>
+<p>Put the attempt list in the existing <code>runtime_instances</code> row, for instance in the <code>queues</code> JSON. It needs no new table, but it lengthens a write that holds the cluster-wide cron protocol lock and rewrites a wider row on every snapshot whether or not the list changed. A separate table keeps that write as it is.</p>
+<h3 id="one-row-per-in-flight-attempt">One row per in-flight attempt<a class="headerlink" href="#one-row-per-in-flight-attempt" title="Permanent link">&para;</a></h3>
+<p>A table keyed by <code>(instance_id, job_id, run_lease)</code>, inserted at start and deleted at finish. It gives an indexable, exact set, but it is per-attempt insert and delete churn, the MVCC source ADR-023 removed when it retired <code>open_receipt_claims</code>, and it puts a write on every attempt's start and finish: at 20,000 jobs/s, 40,000 row writes per second.</p>
+<h3 id="writing-on-each-change-instead-of-on-a-cadence">Writing on each change instead of on a cadence<a class="headerlink" href="#writing-on-each-change-instead-of-on-a-cadence" title="Permanent link">&para;</a></h3>
+<p>Write the row when an attempt becomes long-running or a listed one finishes. It attributes sooner, but the workload model has attempts crossing the threshold up to 1,700 times a second on one runtime, so the write rate would follow throughput. The scan coalesces any number of changes into one write.</p>
+<h3 id="a-smaller-cap-or-a-custom-encoding">A smaller cap, or a custom encoding<a class="headerlink" href="#a-smaller-cap-or-a-custom-encoding" title="Permanent link">&para;</a></h3>
+<p>A cap near 100 keeps every row in the heap and out of TOAST and lowers the bound to about 0.2 KB/s. The saving is 0.5 KB/s per runtime at most, and it would leave the middle of the range, an instance with a few hundred long-running attempts, unattributed in part where full attribution costs 1.4 to 3.7 KB per write. The <code>bytea</code> encoding is covered under <a href="#mitigations">Mitigations</a>.</p>
+<h3 id="status-quo">Status quo<a class="headerlink" href="#status-quo" title="Permanent link">&para;</a></h3>
+<p>The UI shows the instances serving a job's queue, as the queue overview does, and the attention counts name stuck jobs. It costs nothing and answers "where could this run" and "what is stuck" but not "where is it running", and the runtime page cannot list jobs.</p>
+<h2 id="decisions-on-the-review-questions">Decisions on the review questions<a class="headerlink" href="#decisions-on-the-review-questions" title="Permanent link">&para;</a></h2>
+<ul>
+<li>The cap stays at 1,000, oldest first, and is not configurable. Recording the instance in heartbeat writes is the next step if instances holding more than 1,000 long-running attempts need full attribution.</li>
+<li>The age rule follows the snapshot interval, so a long-running attempt becomes eligible 10 to 20 s after its claim by default; the cap can leave it out after that.</li>
+<li><code>GET /api/stats/attention</code> returns the instance beside each example job id. It keeps measuring every attempt against the fleet's longest heartbeat interval; measuring each against its own runtime's interval is revisited if fleets with mixed heartbeat intervals need it.</li>
+<li>A runtime that cannot write its row reports <code>attempts_unpublished_since</code> in its snapshot, rather than restoring a keepalive.</li>
+<li>The row records the queue-storage schema; the Python admin bindings do not expose the attribution in the first version; the job list gets no instance filter.</li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+
+              </article>
+            </div>
+          
+          
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      Copyright &copy; AWA contributors · MIT OR Apache-2.0
+    </div>
+  
+  
+</div>
+      
+        
+<div class="md-social">
+  
+    
+    
+    
+    
+      
+      
+    
+    <a href="https://github.com/hardbyte/awa" target="_blank" rel="noopener" title="github.com" class="md-social__link">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+      <div class="md-progress" data-md-component="progress" role="progressbar"></div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["content.code.annotate", "content.code.copy", "content.tabs.link", "content.tooltips", "navigation.footer", "navigation.indexes", "navigation.instant", "navigation.instant.progress", "navigation.sections", "navigation.tabs", "navigation.top", "search.highlight", "search.suggest", "toc.follow"], "search": "../../assets/javascripts/workers/search.2c215733.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.d7400e89.min.js"></script>
+      
+        <script src="../../javascripts/language-switch.js"></script>
+      
+        <script src="../../javascripts/agent-docs.js"></script>
+      
+    
+  </body>
+</html>
