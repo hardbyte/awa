@@ -270,6 +270,11 @@ handler when it arrives.
   `resolve_callback(id, payload, default_action)`, or `complete_external` /
   `fail_external` / `retry_external` / `resume_external`. Resolving through the
   bare admin/CLI path transitions the job correctly but fires no hooks.
+- If the job holds an external resource (sandbox, VM, volume) while parked,
+  follow `docs/external-resources.md`: record the holder's `run_lease` in an
+  application ledger, compare-and-set every write on it, release from the
+  handler, a `Rescued` hook and a periodic reaper, and never reap a
+  `waiting_external` job for idleness.
 
 **Webhook callbacks** (Rust `http-worker` feature) dispatch a job to a serverless
 function over HTTP and park it for an async callback. The receiver exposes
