@@ -429,6 +429,8 @@ does not introduce a distributed transaction coordinator.
 
 Tracked in [#920](https://github.com/hardbyte/awa/issues/920). A job that holds a resource outside Postgres, such as a sandbox or VM across a parked callback wait, writes application rows about that resource from the handler, from a `Rescued` hook and from a periodic reaper. Those writes need the stale-writer protection of ADR-013 without completing the attempt. Today an application can only read the job and then write, which races with rescue.
 
+The guard covers writes made while the attempt is current: from the handler, and from an observer such as a reaper that acts only if the attempt is still current. A `Rescued` hook runs after rescue has committed and receives the post-rescue row, so its attempt is no longer current and the guard would raise. Its writes need no attempt lock: they compare and set on the rescued attempt's `run_lease`, which every later attempt exceeds, so a hook write that loses the race to a newer attempt matches nothing.
+
 ### Decision
 
 Add a non-terminal sibling of `complete_job` to the SQL worker contract:
@@ -456,20 +458,26 @@ The guard holds the attempt until the caller's transaction ends. It always takes
 
 Advisory locks and row locks do not conflict, so the advisory key is what lets every runtime path detect a guard with one non-blocking check, and the row lock is what row-locking rescue sees.
 
-`FOR KEY SHARE` rather than `FOR SHARE`, because heartbeats and other non-key updates of the `leases` row take `FOR NO KEY UPDATE`, which `FOR KEY SHARE` does not block. A held guard therefore never stalls a heartbeat batch. The guard takes nothing that blocks enqueue, claim or the hot-path triggers.
+`FOR KEY SHARE` rather than `FOR SHARE`, so that non-key updates of the `leases` row are not blocked. The guard takes nothing that blocks enqueue, claim or the hot-path triggers.
+
+Every path that takes both locks on an attempt takes the advisory key first and the row second. The guard, completion, receipt heartbeats and rescue already do. Callback resolution does not: `resolve_callback_in_tx` locks the `leases` row `FOR UPDATE` to read the job and only then takes the advisory key, so a guard taken between those steps would deadlock with it. The guard change moves resolution to the shared order: read the parked attempt's `run_lease` without a lock, take its advisory key, then lock the row and recheck the `run_lease`.
+
+Heartbeats skip a guarded attempt. Receipt heartbeats take the advisory key with a try-lock and skip on failure, and materialized heartbeats lock the row `FOR UPDATE SKIP LOCKED`. A guard is therefore a short critical section, not a hold for the length of a provider call: see [Liveness](#liveness).
 
 ### Waits this adds, and why they cannot cycle
 
 ADR-053 requires an argument for any new wait on a job transition. The guard adds two:
 
-- **The attempt's own completion.** Completion takes the per-attempt advisory lock, or deletes the `leases` row, and both wait for an open guard on that attempt. A single-job completion waiting behind its own attempt's guard is the intended order. A batched completion (ADR-013) must not let one guarded attempt hold back the others, so the batch takes the per-attempt advisory key with `pg_try_advisory_xact_lock` before it touches any attempt, for both representations, completes the attempts it locked, and defers the rest to the next flush with their local capacity still held. Because the guard always holds the advisory key, a materialized attempt is deferred before the batch reaches the blocking `DELETE` of its `leases` row. This is the one runtime code change the guard requires.
-- **Callback resolution of a parked attempt.** `resume_external`, `complete_external`, `fail_external` and `retry_external` change the `leases` row. Whichever of them changes a key column or deletes the row waits for an open guard. This is bounded by the caller's transaction, and it cannot cycle unless the guarding transaction itself waits on the resolving one. The supported shapes never do that: a caller that resolves the callback in the same transaction already holds the lock.
+- **The attempt's own completion.** Completion takes the per-attempt advisory lock, or deletes the `leases` row, and both wait for an open guard on that attempt. A single-job completion waiting behind its own attempt's guard is the intended order. A batched completion (ADR-013) must not let one guarded attempt hold back the others, so the batch takes the per-attempt advisory key with `pg_try_advisory_xact_lock` before it touches any attempt, for both representations, completes the attempts it locked, and defers the rest to the next flush with their local capacity still held. Because the guard always holds the advisory key, a materialized attempt is deferred before the batch reaches the blocking `DELETE` of its `leases` row. A deferred completion retries under the executor's existing finalization deadline (`COMPLETION_RECONNECT_WINDOW`, 120 s). The guard's time bound sits well inside that window, so a deferred completion is retried after the guard ends. If the deadline passes anyway, the executor behaves as it does today for an unacknowledged finalization: it stops heartbeating the attempt, rescue closes it, and the job retries. That is a duplicate run, not a lost job.
+- **Callback resolution of a parked attempt.** `resume_external`, `complete_external`, `fail_external` and `retry_external` change the `leases` row. Whichever of them changes a key column or deletes the row waits for an open guard. This is bounded by the guard's time bound. With the shared lock order it cannot cycle unless the guarding transaction itself waits on the resolving one. The supported shapes never do that: a caller that resolves the callback in the same transaction already holds both locks.
 
 Neither wait is on the claim or enqueue path, and maintenance never waits.
 
 ### Liveness
 
-While a guard is held, the attempt cannot be rescued. The transaction discipline above applies unchanged: guard, write the application rows, and commit, with provider calls outside the transaction. Deployments that run the guard set `idle_in_transaction_session_timeout` on the application role, so an abandoned transaction releases the attempt. A guard held past `heartbeat_staleness` delays rescue by at most one rescue pass after it ends.
+While a guard is held, the attempt can be neither rescued nor heartbeated. The transaction discipline above applies unchanged: guard, write the application rows, and commit, with provider calls outside the transaction. The helpers bound the guarded transaction: they set `transaction_timeout` on PostgreSQL 17 and later, and `statement_timeout` with `idle_in_transaction_session_timeout` before that, to a default well below both `heartbeat_staleness` and the finalization deadline. Deployments that call the SQL function directly set the same bounds on the application role.
+
+A guard that outlives `heartbeat_staleness` anyway costs liveness, not safety. Its attempt missed heartbeats, so rescue may close it after the guard ends, and the attempt's later writes and completion fail as stale. Rescue of an attempt whose guard ended is not bounded by a number of passes: each pass has a time and row budget and takes the stalest leases first, so a backlog of older eligible attempts can delay it.
 
 ### Surfaces and order
 
@@ -481,7 +489,9 @@ While a guard is held, the attempt cannot be rescued. The transaction discipline
 ### Validation
 
 - Interleavings of the guard against heartbeat, deadline and callback-timeout rescue, for both representations: rescue skips while the guard is held and rescues after it ends, and a guard that starts after rescue commits raises.
-- A held guard does not delay heartbeats; a completion batch containing a guarded attempt completes the others and defers that attempt, tested separately for a receipt-backed and a materialized attempt.
+- A guard held within its bound leaves the attempt live: heartbeats resume after it ends and rescue does not close it. A guard held past `heartbeat_staleness` leads to rescue and a stale-token failure, never a duplicate completion.
+- Callback resolution takes the advisory key before the row: a guard and a concurrent resolution of the same attempt complete in either order without a deadlock, and a resolution that finds the `run_lease` changed after taking the key rechecks rather than resolving the wrong attempt.
+- A deferred completion that waits on a guard is retried and acknowledged within the finalization deadline; a completion batch containing a guarded attempt completes the others and defers that attempt, tested separately for a receipt-backed and a materialized attempt.
 - Callback resolution waits for the guard and then commits; a guard and a resolution in the same transaction do not wait.
 - The search-path and definer-call coverage that `complete_job` has, and a TLA+ extension of the attempt lock order with the guard as a reader.
 - `docs/stability.md` lists the function, its signature and its SQLSTATE.
