@@ -1090,6 +1090,7 @@ mod tests {
             CancellationToken::new(),
             1,
             4,
+            None,
         ));
         let config = QueueConfig {
             max_workers: 1,
@@ -1508,6 +1509,7 @@ mod tests {
             CancellationToken::new(),
             jobs as u32,
             4,
+            None,
         ));
         let config = QueueConfig {
             max_workers: jobs as u32,

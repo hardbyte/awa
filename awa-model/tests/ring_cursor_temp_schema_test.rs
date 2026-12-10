@@ -3,8 +3,11 @@
 //! (v062) and every other `SECURITY DEFINER` function, with everything they
 //! call.
 
-use awa_model::{audited_sql, migrations, QueueStorage, QueueStorageConfig};
+use awa_model::{
+    audited_sql, migrations, InsertOpts, InsertParams, QueueStorage, QueueStorageConfig,
+};
 use sqlx::{Connection, PgConnection, PgPool};
+use std::time::Duration;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -31,17 +34,47 @@ macro_rules! ensure_eq {
 const CUSTOM: &str = "ring_cursor_custom";
 const PASSWORD: &str = "ring_cursor_test";
 
-async fn install_custom(pool: &PgPool) -> TestResult {
-    QueueStorage::new(QueueStorageConfig {
+async fn install_custom(pool: &PgPool) -> Result<QueueStorage, Box<dyn std::error::Error>> {
+    let store = QueueStorage::new(QueueStorageConfig {
         schema: CUSTOM.into(),
         queue_slot_count: 4,
         lease_slot_count: 2,
         claim_slot_count: 2,
         ..Default::default()
-    })?
-    .install(pool)
-    .await?;
-    Ok(())
+    })?;
+    store.install(pool).await?;
+    Ok(store)
+}
+
+/// The `assert_attempt` arguments of an attempt claimed in `store`, which the
+/// guard holds rather than rejects, so the probe follows its whole read path.
+async fn current_attempt(
+    pool: &PgPool,
+    store: &QueueStorage,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let job = InsertParams {
+        kind: "shadow_probe".into(),
+        args: serde_json::json!({}),
+        opts: InsertOpts {
+            queue: "shadow_probe".into(),
+            ..Default::default()
+        },
+    };
+    store.enqueue_params_batch(pool, &[job]).await?;
+    let claimed = store
+        .claim_runtime_batch(pool, "shadow_probe", 1, Duration::from_secs(300))
+        .await?;
+    let attempt = claimed.first().ok_or("claimed nothing to guard")?;
+    let sql = |value: Option<i64>| value.map_or_else(|| "NULL".to_string(), |v| v.to_string());
+    Ok(format!(
+        "{}, {}, {}, {}, {}, {}, NULL",
+        attempt.job.id,
+        attempt.job.run_lease,
+        attempt.claim.claim_slot,
+        sql(attempt.claim.receipt_id),
+        sql(attempt.claim.claim_batch_id),
+        sql(attempt.claim.claim_batch_index.map(i64::from)),
+    ))
 }
 
 /// A login role with only `USAGE` on each schema: what any runtime role has.
@@ -254,8 +287,9 @@ async fn a_migration_step_pins_older_search_paths(pool: PgPool) -> TestResult {
 }
 
 /// The call that exercises each `SECURITY DEFINER` function a runtime role may
-/// execute, in `schema`. A new definer function must be added here.
-fn definer_call(schema: &str, name: &str) -> Option<String> {
+/// execute, in `schema`. `attempt` holds the arguments of a current attempt in
+/// [`CUSTOM`]. A new definer function must be added here.
+fn definer_call(schema: &str, name: &str, attempt: &str) -> Option<String> {
     Some(match name {
         "enqueue_ring_cursor" => format!("SELECT * FROM {schema}.enqueue_ring_cursor()"),
         "provision_lane" => {
@@ -266,6 +300,9 @@ fn definer_call(schema: &str, name: &str) -> Option<String> {
         ),
         "ensure_claim_batch_job_index" => {
             format!("SELECT {schema}.ensure_claim_batch_job_index(0)")
+        }
+        "assert_attempt" if schema == CUSTOM => {
+            format!("SELECT {schema}.assert_attempt({attempt})")
         }
         _ => return None,
     })
@@ -279,9 +316,17 @@ fn definer_call(schema: &str, name: &str) -> Option<String> {
 #[sqlx::test(migrations = false)]
 async fn definer_functions_never_read_a_callers_temporary_relation(pool: PgPool) -> TestResult {
     migrations::run(&pool).await?;
-    install_custom(&pool).await?;
+    let store = install_custom(&pool).await?;
+    let attempt = current_attempt(&pool, &store).await?;
     let caller = create_caller(&pool, &["awa", CUSTOM]).await?;
     let result = async {
+        // A runtime role gets EXECUTE on the guard from UPDATE on `leases`;
+        // grant it directly so the caller needs no table privilege.
+        sqlx::raw_sql(audited_sql(format!(
+            "GRANT EXECUTE ON FUNCTION {CUSTOM}.assert_attempt(BIGINT, BIGINT, INTEGER, BIGINT, BIGINT, INTEGER, UUID) TO {caller}"
+        )))
+        .execute(&pool)
+        .await?;
         // One shadow per relation name, with that relation's columns, so a
         // query that reached it would plan and read it. Each column depends
         // on the read, so the planner cannot fold a filter on it to a
@@ -327,7 +372,10 @@ async fn definer_functions_never_read_a_callers_temporary_relation(pool: PgPool)
         .fetch_all(&pool)
         .await?;
         ensure!(
-            definers.iter().any(|(_, name)| name == "enqueue_ring_cursor"),
+            definers.iter().any(|(_, name)| name == "enqueue_ring_cursor")
+                && definers
+                    .iter()
+                    .any(|(schema, name)| schema == CUSTOM && name == "assert_attempt"),
             "found the definer functions: {definers:?}"
         );
 
@@ -348,7 +396,7 @@ async fn definer_functions_never_read_a_callers_temporary_relation(pool: PgPool)
 
         let mut findings = Vec::new();
         for (schema, name) in &definers {
-            let Some(call) = definer_call(schema, name) else {
+            let Some(call) = definer_call(schema, name, &attempt) else {
                 findings.push(format!(
                     "{schema}.{name} is SECURITY DEFINER and executable by a runtime role; \
                      add a call for it to definer_call"

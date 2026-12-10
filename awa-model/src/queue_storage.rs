@@ -331,6 +331,49 @@ impl ClaimHeartbeatRef {
     }
 }
 
+/// The portable identity of one attempt (ADR-042): what
+/// `<schema>.assert_attempt` takes to decide whether the attempt is still
+/// current. The claim fields are `None` for an attempt claimed without a
+/// receipt, which only its materialized `leases` row identifies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct AttemptToken {
+    pub job_id: i64,
+    pub run_lease: i64,
+    pub claim_slot: Option<i32>,
+    pub receipt_id: Option<i64>,
+    pub batch_id: Option<i64>,
+    pub batch_index: Option<i32>,
+}
+
+impl AttemptToken {
+    /// The token of an attempt claimed as `claim`.
+    pub fn from_claim(job_id: i64, run_lease: i64, claim: &ClaimedEntry) -> Self {
+        let receipt = claim.lease_claim_receipt;
+        Self {
+            job_id,
+            run_lease,
+            claim_slot: receipt.then_some(claim.claim_slot),
+            receipt_id: claim.receipt_id.filter(|_| receipt),
+            batch_id: claim.claim_batch_id.filter(|_| receipt),
+            batch_index: claim.claim_batch_index.filter(|_| receipt),
+        }
+    }
+
+    /// The token of an attempt known only by its job and run lease, which
+    /// matches it while its `leases` row is materialized.
+    pub fn materialized(job_id: i64, run_lease: i64) -> Self {
+        Self {
+            job_id,
+            run_lease,
+            claim_slot: None,
+            receipt_id: None,
+            batch_id: None,
+            batch_index: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
 pub struct QueueClaimerLease {
     pub claimer_slot: i16,
@@ -9990,7 +10033,7 @@ impl QueueStorage {
     /// and returned in [`RuntimeBatchCompletion::contended`] instead of
     /// holding up the rest of the batch. `admin::cancel_tx` run inside an
     /// application's transaction, for example, holds that lock until the
-    /// application commits. With receipts off the batch still waits.
+    /// application commits, and so does an attempt guard.
     #[tracing::instrument(
         skip(self, pool, claimed),
         name = "queue_storage.complete_runtime_batch_isolating"
@@ -10057,17 +10100,18 @@ impl QueueStorage {
         // With `Try`, the attempts this transaction could lock stay locked to
         // commit; the slow path's own `lock_receipt_attempts_tx` then takes
         // them again, which does not wait on this transaction's own locks.
+        // Stores without receipts try the keys too: an attempt guard holds a
+        // materialized attempt's key, and this defers it rather than letting
+        // the batch wait on its leases row.
         let (claimed, contended) = match locks {
-            AttemptLocks::Try if self.lease_claim_receipts() => {
-                match self.try_lock_runtime_attempts_tx(&mut tx, claimed).await {
-                    Ok(split) => split,
-                    Err(err) => {
-                        let _ = tx.rollback().await;
-                        return Err(err);
-                    }
+            AttemptLocks::Try => match self.try_lock_runtime_attempts_tx(&mut tx, claimed).await {
+                Ok(split) => split,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(err);
                 }
-            }
-            AttemptLocks::Wait | AttemptLocks::Try => (claimed.to_vec(), Vec::new()),
+            },
+            AttemptLocks::Wait => (claimed.to_vec(), Vec::new()),
         };
         if claimed.is_empty() {
             let _ = tx.rollback().await;
@@ -18279,6 +18323,101 @@ impl QueueStorage {
         .execute(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
+        Ok(())
+    }
+
+    /// Guard the attempt `token` names for the rest of `tx` (ADR-042): fail
+    /// with [`AwaError::StaleAttempt`] unless it is the current attempt, and
+    /// otherwise hold it so rescue and completion wait or skip until `tx`
+    /// ends. With `callback_id`, that must be the attempt's current callback,
+    /// and resuming or cancelling it waits until `tx` ends; a callback
+    /// registered but not yet waited on matches, so this does not prove the
+    /// attempt is parked. `budget` bounds the rest of `tx` with
+    /// `transaction_timeout`, keeping any earlier deadline `tx` already has;
+    /// the caller's later statements count against it too. It needs
+    /// PostgreSQL 17 or later. `tx` must be READ COMMITTED. A materialized attempt whose
+    /// `leases` row a closer holds fails with SQLSTATE `55P03` rather than
+    /// waiting; run the transaction again.
+    pub async fn assert_attempt_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        token: &AttemptToken,
+        callback_id: Option<Uuid>,
+        budget: Option<Duration>,
+    ) -> Result<JobState, AwaError> {
+        if let Some(budget) = budget {
+            self.bound_transaction(tx, budget).await?;
+        }
+        sqlx::query_scalar::<_, JobState>(audited_sql(format!(
+            "SELECT {}.assert_attempt($1, $2, $3, $4, $5, $6, $7)",
+            self.schema()
+        )))
+        .bind(token.job_id)
+        .bind(token.run_lease)
+        .bind(token.claim_slot)
+        .bind(token.receipt_id)
+        .bind(token.batch_id)
+        .bind(token.batch_index)
+        .bind(callback_id)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(|err| {
+            let code = err
+                .as_database_error()
+                .and_then(|db| db.code())
+                .map(|code| code.into_owned());
+            match code.as_deref() {
+                Some("WA001") => AwaError::StaleAttempt {
+                    job_id: token.job_id,
+                    run_lease: token.run_lease,
+                },
+                Some("42883") => AwaError::Validation(format!(
+                    "{}.assert_attempt is not installed; it needs schema version 66",
+                    self.schema()
+                )),
+                _ => map_sqlx_error(err),
+            }
+        })
+    }
+
+    /// End `tx` at most `budget` from now, or sooner if a `transaction_timeout`
+    /// it already runs under expires first.
+    async fn bound_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        budget: Duration,
+    ) -> Result<(), AwaError> {
+        let timer: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT s.setting::bigint,
+                    floor(extract(epoch FROM clock_timestamp() - transaction_timestamp()) * 1000)::bigint
+             FROM pg_catalog.pg_settings s
+             WHERE s.name = 'transaction_timeout'",
+        )
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        let Some((current_ms, elapsed_ms)) = timer else {
+            return Err(AwaError::Validation(
+                "the attempt guard's budget needs transaction_timeout, from PostgreSQL 17".into(),
+            ));
+        };
+        let mut timeout_ms = i64::try_from(budget.as_millis())
+            .unwrap_or(i64::MAX)
+            .clamp(1, i64::from(i32::MAX));
+        if current_ms > 0 {
+            timeout_ms = timeout_ms.min((current_ms - elapsed_ms).max(1));
+        }
+        // PostgreSQL does not re-arm a running transaction timer when the
+        // setting changes, so disarm it before setting the new bound.
+        sqlx::query("SELECT pg_catalog.set_config('transaction_timeout', '0', true)")
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        sqlx::query("SELECT pg_catalog.set_config('transaction_timeout', $1, true)")
+            .bind(format!("{timeout_ms}ms"))
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
         Ok(())
     }
 

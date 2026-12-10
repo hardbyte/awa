@@ -17,11 +17,17 @@ pub struct PyTransaction {
     tx: Arc<Mutex<Option<Transaction<'static, Postgres>>>>,
 }
 
+pub(crate) type TxHandle = Arc<Mutex<Option<Transaction<'static, Postgres>>>>;
+
 impl PyTransaction {
     pub fn new(tx: Transaction<'static, Postgres>) -> Self {
         Self {
             tx: Arc::new(Mutex::new(Some(tx))),
         }
+    }
+
+    pub(crate) fn handle(&self) -> TxHandle {
+        self.tx.clone()
     }
 }
 
@@ -413,7 +419,7 @@ fn python_ambient_traceparent(py: Python<'_>) -> Option<String> {
         .ok()?
 }
 
-fn tx_ref<'a>(
+pub(crate) fn tx_ref<'a>(
     guard: &'a mut Option<Transaction<'static, Postgres>>,
 ) -> PyResult<&'a mut Transaction<'static, Postgres>> {
     guard
@@ -605,6 +611,10 @@ pub struct PySyncTransaction {
 }
 
 impl PySyncTransaction {
+    pub(crate) fn handle(&self) -> TxHandle {
+        self.tx.clone()
+    }
+
     pub fn new(tx: Transaction<'static, Postgres>) -> Self {
         Self {
             tx: Arc::new(Mutex::new(Some(tx))),

@@ -2002,6 +2002,12 @@ impl Client {
             runtime_worker_capacity,
         );
 
+        let attempt_guard_budget = attempt_guard_budget(
+            self.heartbeat_staleness
+                .unwrap_or(crate::maintenance::DEFAULT_HEARTBEAT_STALENESS),
+            self.heartbeat_interval,
+        );
+
         // Create executor with metrics
         let executor = Arc::new(JobExecutor::new(
             self.pool.clone(),
@@ -2021,6 +2027,7 @@ impl Client {
             self.max_concurrent_finalizes.unwrap_or_else(|| {
                 (self.pool.options().get_max_connections() as usize / 4).clamp(4, 64)
             }),
+            attempt_guard_budget,
         ));
 
         // Admin cancellation listener: fires the in-flight cancel flag
@@ -3078,6 +3085,18 @@ impl RuntimeReporterState {
     }
 }
 
+/// Longest an attempt guard may hold its transaction open before a live
+/// attempt could look stale to rescue: the staleness window less two missed
+/// heartbeats and a margin, capped by the finalization deadline.
+fn attempt_guard_budget(staleness: Duration, heartbeat_interval: Duration) -> Option<Duration> {
+    const MARGIN: Duration = Duration::from_secs(2);
+    let budget = staleness
+        .checked_sub(heartbeat_interval * 2)?
+        .checked_sub(MARGIN)?
+        .min(crate::executor::COMPLETION_RECONNECT_WINDOW - MARGIN);
+    (!budget.is_zero()).then_some(budget)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3101,6 +3120,14 @@ mod tests {
             .expect("lazy pool should build")
     }
 
+    #[test]
+    fn attempt_guard_budget_leaves_room_for_two_missed_heartbeats() {
+        let secs = Duration::from_secs;
+        assert_eq!(attempt_guard_budget(secs(90), secs(30)), Some(secs(28)));
+        assert_eq!(attempt_guard_budget(secs(600), secs(30)), Some(secs(118)));
+        assert_eq!(attempt_guard_budget(secs(60), secs(30)), None);
+        assert_eq!(attempt_guard_budget(secs(62), secs(30)), None);
+    }
     #[test]
     fn queue_config_defaults_use_throughput_oriented_claim_batch() {
         let config = QueueConfig::default();

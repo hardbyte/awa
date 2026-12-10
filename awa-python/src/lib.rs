@@ -28,6 +28,7 @@ pyo3::create_exception!(_awa, StagingError, TerminalError);
 pyo3::create_exception!(_awa, OutputError, TerminalError);
 pyo3::create_exception!(_awa, DatabaseError, AwaError);
 pyo3::create_exception!(_awa, CallbackNotFound, AwaError);
+pyo3::create_exception!(_awa, StaleAttempt, AwaError);
 
 /// Derive a kind string from a CamelCase class name.
 #[pyfunction]
@@ -174,6 +175,7 @@ fn _awa(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(job::decode_output_py, m)?)?;
     m.add("DatabaseError", m.py().get_type::<DatabaseError>())?;
     m.add("CallbackNotFound", m.py().get_type::<CallbackNotFound>())?;
+    m.add("StaleAttempt", m.py().get_type::<StaleAttempt>())?;
 
     Ok(())
 }
