@@ -47,4 +47,24 @@ Request ==
 
 Spec == Init /\ [][Request]_vars
 RetiredWithinBudget == attempt = Budget => retired
+
+\* With a free segment, NOWAIT samples a periodic child reader without
+\* changing its phase. Here remaining is time until its next start.
+ChildInit ==
+    /\ hold \in Holds
+    /\ remaining \in 1..BetweenCalls
+    /\ attempt = 0
+    /\ retired = FALSE
+
+ChildRequest ==
+    LET idx == 1 + (attempt % Requests)
+        gap == IF idx = Requests THEN BetweenCalls ELSE Gaps[idx]
+    IN /\ ~retired
+       /\ attempt < Budget
+       /\ UNCHANGED hold
+       /\ attempt' = attempt + 1
+       /\ retired' = (remaining <= BetweenCalls - hold)
+       /\ remaining' = 1 + ((remaining - 1 - gap) % BetweenCalls)
+
+ChildSpec == ChildInit /\ [][ChildRequest]_vars
 ====

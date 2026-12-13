@@ -1058,9 +1058,10 @@ impl ClientBuilder {
     /// (default 10 ms). Queue prune doubles the exclusive wait up to 310 ms
     /// and claim prune up to 320 ms. A longer base takes precedence. If the
     /// base is below 310 ms, queue prune can retry twice at the ceiling
-    /// after lock timeouts, with reader gaps of 310 and 450 ms. Queue prune
-    /// waits only on the segment partition and takes the remaining
-    /// partitions with `NOWAIT`.
+    /// with reader gaps of 310 and 450 ms. Queue prune waits only on the
+    /// segment and takes the remaining partitions with `NOWAIT`. A segment
+    /// timeout or busy child during the upgrade releases the exclusive
+    /// locks before retrying from the segment.
     ///
     /// Each acquisition gets its own timeout. A claim prune statement can
     /// wait for four partitions. [`Self::start`] warns if a single wait can

@@ -412,9 +412,11 @@ cause `backed_off`.
 sets the first wait (10 ms by default). Queue prune doubles the exclusive
 wait up to 310 ms and claim prune up to 320 ms. A longer base takes
 precedence. If the base is below 310 ms, queue prune can retry twice at
-the ceiling after lock timeouts, with reader gaps of 310 and 450 ms. The
-writer freeze stays in place between attempts. Queue prune waits on
-`ready_segments` and takes the other partitions with `NOWAIT`.
+the ceiling with reader gaps of 310 and 450 ms. Queue prune waits on
+`ready_segments` and takes the other partitions with `NOWAIT`. A busy
+child during the writer freeze ends the prune. During the exclusive
+upgrade a segment timeout or busy child releases all exclusive locks
+before retrying from the segment. The writer freeze stays in place.
 Keep the longest wait below `deadlock_timeout`. Allow for four waits in a
 claim prune statement (1,280 ms by default) under any enabled
 `statement_timeout`. Startup warns if either budget reaches its limit.

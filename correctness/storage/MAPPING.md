@@ -217,7 +217,7 @@ The spec's PruneReadySegment transition also captures the analogous concern in `
 
 1. Serialize with rotation and lock the sealed queue slot row. Skip slots with active leases, pending ready rows or unclosed receipts.
 2. Freeze writes to the eight queue children with `SHARE ROW EXCLUSIVE`. Repeat all three checks, carry failed jobs and compute terminal counts while readers can still proceed.
-3. Upgrade to `ACCESS EXCLUSIVE`. Both phases lock the segment first and abandon the transaction on a conflict on any later child. Only the exclusive segment upgrade retries with increasing waits.
+3. Upgrade to `ACCESS EXCLUSIVE`. Both phases wait only on the segment. A busy child aborts the freeze. During upgrade, `RetryQueueUpgrade` rolls back the exclusive locks to the savepoint, preserving the freeze and proofs. Each retry starts at the segment. The lock-order model permits any number of retries and an abort. The timing model separately limits the number of requests.
 4. Recheck leases and pending rows. A receipt claim must write a frozen attempt partition. A direct lease can commit while the upgrade waits for a reader. On a late veto, roll back the carry and counts with the rest of the transaction.
 
 [`AwaQueuePruneTwoPhase`](AwaQueuePruneTwoPhase.tla) checks this distinction. Without the last check TLC finds a lease surviving truncation. The lock-order model checks cycles separately. Neither model guarantees a lock opportunity under sustained traffic.

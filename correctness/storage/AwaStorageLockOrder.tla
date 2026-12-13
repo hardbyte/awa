@@ -1194,8 +1194,26 @@ AcquireNext(t) ==
        /\ txNextStep' = [txNextStep EXCEPT ![t] = txNextStep[t] + 1]
     /\ UNCHANGED <<txState, txPlan, authority, txMode>>
 
-\* NOWAIT failure rolls the entire prune transaction back, including
-\* its segment lock and all previously acquired tail locks.
+\* Roll back just the exclusive upgrade to the savepoint. Retain the
+\* writer freeze and all locks preceding the segment upgrade.
+RetryQueueUpgrade(t) ==
+    /\ txState[t] = "running"
+    /\ txNextStep[t] \in 1..Len(txPlan[t])
+    /\ LET step == txPlan[t][txNextStep[t]]
+       IN /\ ~step.wait
+          /\ step.mode = ModeExclusive
+          /\ Blocked(t, step.res, step.mode)
+    /\ \E start \in 1..(txNextStep[t] - 1) :
+        /\ txPlan[t][start].res \in ReadySegmentChildResources
+        /\ txPlan[t][start].mode = ModeExclusive
+        /\ LET upgraded == {txPlan[t][i].res : i \in start..(txNextStep[t] - 1)}
+           IN heldLocks' = [r \in Resources |->
+                IF r \in upgraded THEN heldLocks[r] \ {<<t, ModeExclusive>>}
+                ELSE heldLocks[r]]
+        /\ txNextStep' = [txNextStep EXCEPT ![t] = start]
+    /\ UNCHANGED <<txState, txPlan, authority, txMode>>
+
+\* A freeze conflict or exhausted retry budget releases every lock.
 AbortUnavailable(t) ==
     /\ txState[t] = "running"
     /\ txNextStep[t] > 0
@@ -1611,6 +1629,7 @@ NextQueuePrune(blocking) ==
     \/ \E t \in TxIds, rs \in ReadySlots :
          IF blocking THEN StartPruneReadyBlocking(t, rs) ELSE StartPruneReady(t, rs)
     \/ \E t \in TxIds : AcquireNext(t)
+    \/ \E t \in TxIds : RetryQueueUpgrade(t)
     \/ \E t \in TxIds : AbortUnavailable(t)
     \/ \E t \in TxIds : Commit(t)
     \/ \E t \in TxIds : Recycle(t)

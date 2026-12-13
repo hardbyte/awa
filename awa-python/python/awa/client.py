@@ -1094,9 +1094,11 @@ class AsyncClient:
         ring prune (default 10 ms, must be positive). Queue prune doubles the
         exclusive wait up to 310 ms and claim prune up to 320 ms. A longer
         base takes precedence. If the base is below 310 ms, queue prune can
-        retry twice at the ceiling after lock timeouts, with reader gaps of
-        310 and 450 ms. Queue prune waits on ``ready_segments`` and takes the
-        other partitions with ``NOWAIT``. Claim prune can wait for four
+        retry twice at the ceiling with reader gaps of 310 and 450 ms.
+        Queue prune waits on ``ready_segments`` and takes other partitions
+        with ``NOWAIT``. On a segment timeout or busy child during upgrade,
+        it releases the exclusive locks before retrying from the segment.
+        Claim prune can wait for four
         partitions in one statement. Startup warns if one wait reaches
         ``deadlock_timeout`` or the statement's lock waits can reach
         ``statement_timeout``. Neither limit bounds the entire prune.

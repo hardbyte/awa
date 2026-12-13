@@ -59,6 +59,8 @@ AwaSegmentedStorageTrace.tla   ;; AwaSegmentedStorageTraceRescueToTerminal.cfg ;
 AwaSegmentedStorageTrace.tla   ;; AwaSegmentedStorageTraceCallbackTimeoutToTerminal.cfg ;; CallbackTimeoutToTerminalTraceIncomplete is violated ;; exhausted callback timeout without a DLQ fails trace consumed
 AwaSegmentedStorageTrace.tla   ;; AwaSegmentedStorageTraceBroken.cfg      ;; Deadlock reached ;; broken trace rejected
 AwaStorageLockOrder.tla        ;; AwaClaimPruneLockOrderBatchFirst.cfg    ;; NoDeadlock is violated ;; compact-first rescue versus claim prune
+AwaQueuePruneTiming.tla       ;; AwaQueuePruneTimingChild.cfg            ;; pass ;; retry a periodic child reader within one call
+AwaQueuePruneTiming.tla       ;; AwaQueuePruneTimingChildOnce.cfg        ;; RetiredWithinBudget is violated ;; one NOWAIT per tick repeats the same collision
 AwaQueuePruneTiming.tla       ;; -                                       ;; pass ;; queue upgrade with arbitrary initial phases
 AwaQueuePruneTiming.tla       ;; AwaQueuePruneTimingPrevious.cfg         ;; RetiredWithinBudget is violated ;; six waits miss 550 ms readers
 AwaQueuePruneTiming.tla       ;; AwaQueuePruneTimingDelayed.cfg          ;; RetiredWithinBudget is violated ;; seven waits miss 550 ms readers across ticks

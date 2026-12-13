@@ -20278,6 +20278,58 @@ async fn test_queue_prune_releases_segment_lock_on_every_tail_conflict() {
     assert_eq!(store.queue_counts(&pool, "q").await.unwrap().terminal, 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_queue_prune_retries_a_busy_done_child_without_pinning_claims() {
+    let (_guard, pool) = setup_pool(8).await;
+    let schema = "awa_qs_prune_retry_done";
+    let store = sealed_prune_store(&pool, schema).await;
+    let mut reader = pool.begin().await.unwrap();
+    sqlx::query(audited_sql(format!(
+        "LOCK TABLE {schema}.done_entries_0 IN ACCESS SHARE MODE"
+    )))
+    .execute(reader.as_mut())
+    .await
+    .unwrap();
+
+    let prune_pool = pool.clone();
+    let prune = tokio::spawn(async move { store.prune_oldest(&prune_pool, Duration::ZERO).await });
+    let deadline = Instant::now() + ci_timing::scaled_timeout(Duration::from_secs(10));
+    loop {
+        let between_attempts: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM pg_locks JOIN pg_stat_activity USING (pid)
+                WHERE relation = $1::regclass AND mode = 'ShareRowExclusiveLock'
+                  AND granted AND state = 'idle in transaction'
+                  AND query LIKE 'ROLLBACK TO SAVEPOINT%'
+            )",
+        )
+        .bind(format!("{schema}.ready_segments_0"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if between_attempts {
+            break;
+        }
+        assert!(
+            !prune.is_finished() && Instant::now() < deadline,
+            "no retry after a busy done child"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    sqlx::query(audited_sql(format!(
+        "LOCK TABLE {schema}.ready_segments_0, {schema}.ready_entries_0,
+                    {schema}.ready_claim_attempt_batches_0 IN ACCESS SHARE MODE"
+    )))
+    .execute(reader.as_mut())
+    .await
+    .expect("a reader must be able to finish before the upgrade retries");
+    reader.commit().await.unwrap();
+    assert!(matches!(
+        prune.await.unwrap().unwrap(),
+        PruneOutcome::Pruned { slot: 0, .. }
+    ));
+}
+
 async fn sealed_prune_store(pool: &sqlx::PgPool, schema: &str) -> QueueStorage {
     let store = create_store_with_config(
         pool,
@@ -20414,9 +20466,8 @@ async fn prune_with_overlapping_claims(hold: Duration) {
     .expect("bounded queue prune");
     traffic.abort_all();
     while let Some(result) = traffic.join_next().await {
-        if let Err(error) = result {
-            assert!(error.is_cancelled(), "traffic failed: {error}");
-        }
+        let error = result.expect_err("traffic runs until cancelled");
+        assert!(error.is_cancelled(), "traffic failed: {error}");
     }
     assert!(
         matches!(outcomes.last(), Some(PruneOutcome::Pruned { slot: 0, .. })),

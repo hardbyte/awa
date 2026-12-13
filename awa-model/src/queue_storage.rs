@@ -973,21 +973,35 @@ fn is_prune_contention(err: &sqlx::Error) -> bool {
     is_lock_contention_error(err) || pg_session_lock::is_deadlock(err)
 }
 
+enum PruneUpgrade<'a> {
+    Queue {
+        segment: &'a str,
+        remaining: &'a str,
+    },
+    Claim {
+        partitions: &'a str,
+    },
+}
+
 // A queued ACCESS EXCLUSIVE request blocks new readers. Roll back the
 // whole request (including any earlier partitions it locked) and let
 // readers run between attempts, retaining the outer transaction's locks.
 async fn acquire_prune_exclusive_tx(
     tx: &mut sqlx::Transaction<'_, Postgres>,
-    tables: &str,
-    ring: RingFamily,
+    upgrade: PruneUpgrade<'_>,
     base: Duration,
 ) -> Result<(), AwaError> {
-    let ceiling = match ring {
-        RingFamily::Queue => QUEUE_PRUNE_UPGRADE_CEILING,
-        RingFamily::Claim => PRUNE_UPGRADE_CEILING,
-        RingFamily::Lease => base,
+    let (tables, nowait, ceiling) = match upgrade {
+        PruneUpgrade::Queue { segment, remaining } => (
+            segment,
+            Some(format!(
+                "LOCK TABLE {remaining} IN ACCESS EXCLUSIVE MODE NOWAIT"
+            )),
+            QUEUE_PRUNE_UPGRADE_CEILING,
+        ),
+        PruneUpgrade::Claim { partitions } => (partitions, None, PRUNE_UPGRADE_CEILING),
     };
-    let mut retry_gaps = if ring == RingFamily::Queue && base < ceiling {
+    let mut retry_gaps = if nowait.is_some() && base < ceiling {
         QUEUE_PRUNE_RETRY_GAPS.as_slice()
     } else {
         &[]
@@ -1000,10 +1014,16 @@ async fn acquire_prune_exclusive_tx(
         if wait > base {
             set_lock_timeout_tx(&mut attempt, wait).await?;
         }
-        let result = sqlx::query(audited_sql(&sql))
+        let mut result = sqlx::query(audited_sql(&sql))
             .persistent(false)
             .execute(attempt.as_mut())
             .await;
+        if let (Ok(_), Some(remaining)) = (&result, &nowait) {
+            result = sqlx::query(audited_sql(remaining))
+                .persistent(false)
+                .execute(attempt.as_mut())
+                .await;
+        }
         match result {
             Ok(_) => {
                 attempt.commit().await.map_err(map_sqlx_error)?;
@@ -5047,9 +5067,10 @@ impl QueueStorage {
     /// delta rollup. Queue prune doubles the exclusive wait up to 310 ms
     /// and claim prune up to 320 ms. A longer base takes precedence. If the
     /// base is below 310 ms, queue prune can retry twice at the ceiling
-    /// after lock timeouts, with reader gaps of 310 and 450 ms. Queue prune
-    /// waits only on the segment partition and takes the remaining
-    /// partitions with `NOWAIT`.
+    /// with reader gaps of 310 and 450 ms. Queue prune waits only on the
+    /// segment and takes the remaining partitions with `NOWAIT`. A segment
+    /// timeout or busy child during the upgrade releases the exclusive
+    /// locks before retrying from the segment.
     ///
     /// Each acquisition gets its own timeout, with a minimum of 1 ms.
     /// After the final attempt, contention rolls back the prune and reports
@@ -23822,14 +23843,11 @@ impl QueueStorage {
                 .map_err(map_sqlx_error)?;
 
             let upgrade_started = Instant::now();
-            acquire_prune_exclusive_tx(&mut tx, &segment_child, RingFamily::Queue, self.prune_lock_timeout).await?;
-            sqlx::query(audited_sql(format!(
-                "LOCK TABLE {remaining} IN ACCESS EXCLUSIVE MODE NOWAIT"
-            )))
-            .persistent(false)
-            .execute(tx.as_mut())
-            .await
-            .map_err(map_sqlx_error)?;
+            acquire_prune_exclusive_tx(
+                &mut tx,
+                PruneUpgrade::Queue { segment: &segment_child, remaining: &remaining },
+                self.prune_lock_timeout,
+            ).await?;
             let lock_duration = freeze_duration + upgrade_started.elapsed();
 
             // Receipt claims write the frozen attempt partition and closures
@@ -24488,8 +24506,9 @@ impl QueueStorage {
             );
             acquire_prune_exclusive_tx(
                 &mut tx,
-                &partitions,
-                RingFamily::Claim,
+                PruneUpgrade::Claim {
+                    partitions: &partitions,
+                },
                 self.prune_lock_timeout,
             )
             .await?;
