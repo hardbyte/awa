@@ -420,6 +420,8 @@ ADR-054 states the obligations these leave on a mover.
 
 The model assumes three single-position reservations and a batch large enough to take them all. It abstracts away priority, locks, evidence replay, tombstones, moves and retirement. The PostgreSQL lock test checks physical child access separately.
 
+[`AwaClaimRuns`](AwaClaimRuns.tla) checks the [compact directory](../../awa-model/tests/fixtures/compact_claim_routes.sql) in one snapshot. `Append` resolves one reservation and atomically changes the directory when the target changes. `SamePrefix` compares the selected child's bounded positions to the exact lane prefix for every cursor with visible rows. TLC checks four positions and three target labels. The inferred-end counterexample routes a cursor in a gap to an exhausted child. Empty polls, retirement, lock waits and timestamp ordering are outside this invariant.
+
 ## Cursor folding and mixed versions (#513 / v048)
 
 `AwaClaimCursorFold` refines the lane cursor independently of lifecycle ownership: a single claim-head owner selects a prefix of the visible lane, commits receipt evidence or a legacy lease, and queues a guarded advance after every commit; a later claim folds committed attempt evidence whenever that advance never ran. A fold can survive a later transaction abort because it uses prior committed evidence. The bounded model includes permanent reservation gaps, tombstones, segment generation changes, closure, prune and stale post-claim replays. The non-prefix configuration is an expected skip counterexample: `max(next_lane_seq)` is not a proof for arbitrary ranges.

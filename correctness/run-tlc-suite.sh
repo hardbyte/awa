@@ -23,6 +23,8 @@ AwaClaimTargetBound.tla        ;; -                                      ;; pass
 AwaClaimRoutePublication.tla   ;; -                                      ;; pass ;; atomic segment and route publication
 AwaClaimRoutePublication.tla   ;; AwaClaimRoutePublicationLagging.cfg     ;; NoSkippedRow is violated ;; an ordered route prefix can miss an intervening slot
 AwaClaimRoutePublication.tla   ;; AwaClaimRoutePublicationFenced.cfg      ;; pass ;; bound reads at a contiguous publication watermark
+AwaClaimRuns.tla               ;; -                                      ;; pass ;; compact runs preserve the visible lane prefix
+AwaClaimRuns.tla               ;; AwaClaimRunsInferredEnd.cfg            ;; SamePrefix is violated ;; using the next start strands a claim at a rollback gap
 AwaClaimTargetBound.tla        ;; AwaClaimTargetBoundUnbounded.cfg        ;; NoSkippedRow is violated ;; interleaved lane: claim cursor passes rows of another slot
 AwaClaimTargetBound.tla        ;; AwaClaimTargetBoundUnboundedPrefixMoves.cfg ;; NoSkippedRow is violated ;; stale target after a prefix move
 AwaClaimTargetBound.tla        ;; AwaClaimTargetBoundUnboundedWholeMoves.cfg ;; NoSkippedRow is violated ;; whole-range move, then a new row lands in the source slot

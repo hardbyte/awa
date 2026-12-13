@@ -92,13 +92,72 @@ copies under the truncate lock scales with slot depth and leaves dead
 tuples under pinned snapshots. This makes the mirror unsuitable for a
 release.
 
-A lower-cost design should keep the authoritative slot-local segments and
-test whether a directory of consecutive runs of the same slot and generation
-can bound a claim. It must preserve exact run-time ordering within a run,
-handle A/B/A interleaving and avoid a hot row updated on each enqueue.
-Reclamation must stay bounded while the exclusive lock is held.
+## Compact directory experiment (#928)
 
-The fixture assumes a quiescent backfill, append-only writers and whole-child
-truncation. It provides no rolling cutover, mover support, trigger trust
-registration or privilege rollout. It covers receipt-mode claims only.
-Lifecycle operations and retirement still need independent lock checks.
+The [second fixture](../../awa-model/tests/fixtures/compact_claim_routes.sql)
+keeps the original slot-local segments authoritative. Its statement trigger
+orders inserted segments within each lane and records a run whenever the
+slot or generation changes. A/B/A needs three runs. Appends to the same
+run leave its directory row unchanged even across statements. The trigger
+relies on the lane reservation lock and ordered appends through the parent.
+
+The last run has an open upper bound. On a change of target, the trigger
+reads the previous child's actual exclusive end, closes that run and
+opens the next in the inserting transaction. Consider A at position 1,
+an abort at 2 and B at 3. Giving A an exclusive end of 3 would point a
+cursor at 2 back to A, which has no eligible rows. The correct end is 2.
+[AwaClaimRuns](AwaClaimRuns.tla) checks this distinction against the exact
+visible prefix. The SQL test holds A exclusively while claiming B from
+the gap.
+
+Lane selection still needs the exact timestamp at the cursor. A
+`STABLE` helper reads the selected segment child in the calling snapshot.
+The aging test advances inside one run and checks that a competing
+priority wins as soon as its head is older.
+
+The same eight-job timing probe on `94e15a7b` plus the compact fixture
+gave these medians in milliseconds. The three test clusters ran in
+parallel on the same host. Compare each variant to its own stock control.
+
+| PostgreSQL | Cold stock | Cold compact | Warm stock | Warm compact |
+| --- | ---: | ---: | ---: | ---: |
+| 17.12 | 18.17 | 15.90 | 1.007 | 0.788 |
+| 18.7 | 18.48 | 16.91 | 1.016 | 0.818 |
+| 19.0 | 17.52 | 17.20 | 1.018 | 0.821 |
+
+### Retirement and cost
+
+Each slot has an epoch. Truncation increments one epoch transactionally
+and hides that slot's old runs. A separate sweep deletes at most the
+requested number of expired runs. The test aborts a truncation, commits
+another, reuses the slot and sweeps one row at a time. The epoch is local
+to this experiment and independent of the ring generation.
+
+On PG18 at `94e15a7b` plus these fixtures, the 50,000-segment insert
+produced one directory row. Both stock and compact insert WAL rounded
+to 390 bytes per segment. Truncation took 3.30 ms on stock and 3.34 ms
+with the epoch trigger in one run. This measures one bulk insert and
+one truncation. It excludes deferred cleanup. Across 1,000 individual
+inserts in one transaction, a steady target produced one run and an
+alternating target produced 1,000. Measure the distribution of run lengths
+under concurrent rotation before projecting storage or throughput savings.
+
+### Outstanding conflicts
+
+- A drained lane with an aborted reservation after its last committed
+  segment still has an open run. Until another target publishes a run,
+  an empty poll can lock the old segment child. `compact_gap_at_rotation`
+  reproduces that timeout before checking the live claim after publication.
+- The first enqueue into a different target reads the old child to close
+  its run. This can wait behind prune. If a truncate wins between the
+  directory lookup and that read, the strict lookup can also fail. The
+  handoff needs a separate concurrency protocol and tests before rollout.
+- A slot epoch bounds the change made by the truncate trigger. The sweep
+  still needs scheduling, backlog and pinned-snapshot measurements. A
+  highly fragmented lane can approach one directory row per segment.
+
+Both fixtures assume a quiescent backfill, append-only writers and
+whole-child truncation. Neither provides a rolling cutover, mover support,
+trigger trust registration or privilege rollout. The probes cover
+receipt-mode claims. Lifecycle operations and retirement need independent
+lock checks.
