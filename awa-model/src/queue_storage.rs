@@ -9751,14 +9751,10 @@ impl QueueStorage {
             }
         }
         for (claim_slot_index, group) in groups {
-            let claim_rel = claim_child_name(schema, claim_slot_index);
             let claim_batch_rel = claim_batch_child_name(schema, claim_slot_index);
             let closure_rel = closure_child_name(schema, claim_slot_index);
             let closure_batch_rel = claim_closure_batch_child_name(schema, claim_slot_index);
             let receipt_batch_rel = format!("{schema}.receipt_completion_batches");
-            let closed_evidence =
-                receipt_closed_evidence_sql(schema, &closure_rel, &closure_batch_rel, "claims");
-
             let claim_slots: Vec<i32> = group.iter().map(|entry| entry.claim.claim_slot).collect();
             let ready_slots: Vec<i32> = group.iter().map(|entry| entry.claim.ready_slot).collect();
             let ready_generations: Vec<i64> = group
@@ -9820,6 +9816,35 @@ impl QueueStorage {
                 ("", "", "", "")
             };
 
+            // Planning the row-receipt branch locks every done partition
+            // even when the input contains only batch receipts.
+            let row_claim_refs = if claim_batch_ids.iter().any(Option::is_none) {
+                let claim_rel = claim_child_name(schema, claim_slot_index);
+                let closed_evidence =
+                    receipt_closed_evidence_sql(schema, &closure_rel, &closure_batch_rel, "claims");
+                format!(
+                    r#"
+                    SELECT claims.claim_slot, claims.job_id, claims.run_lease, claims.receipt_id
+                    FROM {claim_rel} AS claims
+                    JOIN completed
+                      ON completed.claim_slot = claims.claim_slot
+                     AND completed.job_id = claims.job_id
+                     AND completed.run_lease = claims.run_lease
+                     AND completed.receipt_id = claims.receipt_id
+                     AND completed.claim_batch_id IS NULL
+                    WHERE NOT {closed_evidence}
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM {schema}.leases AS lease
+                          WHERE lease.job_id = claims.job_id
+                            AND lease.run_lease = claims.run_lease
+                      )
+                    UNION ALL"#
+                )
+            } else {
+                String::new()
+            };
+
             let query = sqlx::query_as(audited_sql(format!(
                 r#"
                 WITH completed(
@@ -9857,23 +9882,6 @@ impl QueueStorage {
                         $14::timestamptz[],
                         $15::timestamptz[]{output_unnest}
                     )
-                ),
-                row_claim_refs AS (
-                    SELECT claims.claim_slot, claims.job_id, claims.run_lease, claims.receipt_id
-                    FROM {claim_rel} AS claims
-                    JOIN completed
-                      ON completed.claim_slot = claims.claim_slot
-                     AND completed.job_id = claims.job_id
-                     AND completed.run_lease = claims.run_lease
-                     AND completed.receipt_id = claims.receipt_id
-                     AND completed.claim_batch_id IS NULL
-                    WHERE NOT {closed_evidence}
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM {schema}.leases AS lease
-                        WHERE lease.job_id = claims.job_id
-                            AND lease.run_lease = claims.run_lease
-                      )
                 ),
                 batch_claim_refs AS (
                     SELECT
@@ -9922,8 +9930,7 @@ impl QueueStorage {
                       )
                 ),
                 claim_refs AS (
-                    SELECT claim_slot, job_id, run_lease, receipt_id FROM row_claim_refs
-                    UNION ALL
+                    {row_claim_refs}
                     SELECT claim_slot, job_id, run_lease, receipt_id FROM batch_claim_refs
                 ),
                 deleted_attempts AS (
