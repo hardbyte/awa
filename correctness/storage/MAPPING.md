@@ -414,6 +414,12 @@ Not modelled:
 
 ADR-054 states the obligations these leave on a mover.
 
+## Experimental route publication (#721)
+
+[`AwaClaimRoutePublication`](AwaClaimRoutePublication.tla) isolates the snapshot used by the slot function. `Finish` resolves a lane reservation through commit into either slot or rollback. `Atomic` makes the [test trigger](../../awa-model/tests/fixtures/claim_routes.sql) publish the segment with its ready rows. With delayed publication, `Publish` exposes one more resolved position in order. `Claim` bounds the target child by the first visible route in another slot. `Fence` also stops at the first unpublished position. Only the atomic variant is implemented by the [experiment](claim-routing.md). The lagging configuration is an expected counterexample replayed by `route_publication_witness`.
+
+The model assumes three single-position reservations and a batch large enough to take them all. It abstracts away priority, locks, evidence replay, tombstones, moves and retirement. The PostgreSQL lock test checks physical child access separately.
+
 ## Cursor folding and mixed versions (#513 / v048)
 
 `AwaClaimCursorFold` refines the lane cursor independently of lifecycle ownership: a single claim-head owner selects a prefix of the visible lane, commits receipt evidence or a legacy lease, and queues a guarded advance after every commit; a later claim folds committed attempt evidence whenever that advance never ran. A fold can survive a later transaction abort because it uses prior committed evidence. The bounded model includes permanent reservation gaps, tombstones, segment generation changes, closure, prune and stale post-claim replays. The non-prefix configuration is an expected skip counterexample: `max(next_lane_seq)` is not a proof for arbitrary ranges.

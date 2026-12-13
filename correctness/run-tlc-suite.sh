@@ -20,6 +20,9 @@ SUITE='
 AwaClaimCursorFold.tla         ;; -                                      ;; pass ;; mixed-version cursor folding and prefix ranges
 AwaClaimCursorFold.tla         ;; AwaClaimCursorFoldNonPrefix.cfg         ;; NoSkippedLive is violated ;; non-prefix evidence cannot justify max cursor
 AwaClaimTargetBound.tla        ;; -                                      ;; pass ;; bounded, re-resolved claim read with prefix moves, interleaved enqueues and prune
+AwaClaimRoutePublication.tla   ;; -                                      ;; pass ;; atomic segment and route publication
+AwaClaimRoutePublication.tla   ;; AwaClaimRoutePublicationLagging.cfg     ;; NoSkippedRow is violated ;; an ordered route prefix can miss an intervening slot
+AwaClaimRoutePublication.tla   ;; AwaClaimRoutePublicationFenced.cfg      ;; pass ;; bound reads at a contiguous publication watermark
 AwaClaimTargetBound.tla        ;; AwaClaimTargetBoundUnbounded.cfg        ;; NoSkippedRow is violated ;; interleaved lane: claim cursor passes rows of another slot
 AwaClaimTargetBound.tla        ;; AwaClaimTargetBoundUnboundedPrefixMoves.cfg ;; NoSkippedRow is violated ;; stale target after a prefix move
 AwaClaimTargetBound.tla        ;; AwaClaimTargetBoundUnboundedWholeMoves.cfg ;; NoSkippedRow is violated ;; whole-range move, then a new row lands in the source slot
