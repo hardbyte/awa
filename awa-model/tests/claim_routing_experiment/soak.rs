@@ -36,20 +36,32 @@ async fn maintain(
     let mut blocked = 0;
     let mut deferred = 0;
     let mut last_pruned = None;
+    let mut seals = Vec::new();
+    let mut prune_times = Vec::new();
     while ticks.tick().await < end {
         if let RotateOutcome::Rotated { generation, .. } = store.rotate(&pool).await.unwrap() {
             rotations += 1;
             if compact {
-                while !seal_runs(&pool, generation - 1).await.unwrap() {
+                let before = Instant::now();
+                if !seal_runs(&pool, generation - 1).await.unwrap() {
                     deferred += 1;
-                    assert!(Instant::now() < end + Duration::from_secs(10));
-                    sleep(Duration::from_millis(10)).await;
                 }
+                seals.push(before.elapsed());
             }
         }
         if rotations < SLOTS - 1 {
             continue;
         }
+        if compact {
+            // Recheck the oldest generation independently of the rotation
+            // callback. A restart or a deferred seal can leave it open.
+            let generation = rotations as i64 + 1 - SLOTS as i64;
+            if !seal_runs(&pool, generation).await.unwrap() {
+                deferred += 1;
+                continue;
+            }
+        }
+        let before = Instant::now();
         match store.prune_oldest(&pool, Duration::ZERO).await.unwrap() {
             PruneOutcome::Pruned {
                 slot, generation, ..
@@ -57,6 +69,7 @@ async fn maintain(
                 assert_ne!(last_pruned, Some(generation));
                 last_pruned = Some(generation);
                 prunes += 1;
+                prune_times.push(before.elapsed());
                 if compact {
                     sqlx::query("SELECT routing.sweep_runs($1,256)")
                         .bind(slot)
@@ -75,6 +88,8 @@ async fn maintain(
             );
         }
     }
+    report("seal", seals);
+    report("prune", prune_times);
     eprintln!("end rotations={rotations} prunes={prunes} blocked={blocked} deferred={deferred}");
     if end.duration_since(start) >= ROTATION * (SLOTS as u32 + 1) {
         assert!(rotations >= SLOTS && prunes > 0, "ring failed to wrap");
@@ -88,9 +103,16 @@ async fn rotation_soak(pool: PgPool) -> TestResult {
     let seconds = std::env::var("AWA_ROUTE_SECONDS")
         .unwrap_or_else(|_| "300".into())
         .parse::<u64>()?;
+    let lanes = std::env::var("AWA_ROUTE_LANES")
+        .unwrap_or_else(|_| "4".into())
+        .parse::<u32>()?;
+    let writers = std::env::var("AWA_ROUTE_WRITERS")
+        .unwrap_or_else(|_| "1".into())
+        .parse::<u32>()?;
+    assert!(lanes > 0 && writers > 0 && seconds > 0);
     let compact = std::env::var("AWA_ROUTE_STOCK").is_err();
     let pool = PgPoolOptions::new()
-        .max_connections(20)
+        .max_connections((lanes * (writers + 1) + 4).max(20))
         .connect_with((*pool.connect_options()).clone())
         .await?;
     let store = Arc::new(install(&pool).await?);
@@ -107,27 +129,29 @@ async fn rotation_soak(pool: PgPool) -> TestResult {
     let start = Instant::now();
     let end = start + Duration::from_secs(seconds);
     let batches = seconds * 1000 / PERIOD.as_millis() as u64;
-    let per_lane = batches as i64 * BATCH;
-    eprintln!("compact={compact} duration={seconds}s jobs_per_lane={per_lane}");
+    let per_lane = batches as i64 * BATCH * i64::from(writers);
+    eprintln!("compact={compact} duration={seconds}s lanes={lanes} writers={writers} jobs_per_lane={per_lane}");
     let maintenance = tokio::spawn(maintain(store.clone(), pool.clone(), compact, start, end));
     let mut producers = Vec::new();
     let mut workers = Vec::new();
-    for lane in 0..4 {
+    for lane in 0..lanes {
         let name = format!("soak{lane}");
-        let (client, db, queue) = (store.clone(), pool.clone(), name.clone());
-        producers.push(tokio::spawn(async move {
-            let mut writes = Vec::new();
-            for index in 0..batches {
-                sleep_until(start + PERIOD * index as u32).await;
-                let before = Instant::now();
-                assert_eq!(
-                    client.enqueue_batch(&db, &queue, 2, BATCH).await.unwrap(),
-                    BATCH
-                );
-                writes.push(before.elapsed());
-            }
-            writes
-        }));
+        for _ in 0..writers {
+            let (client, db, queue) = (store.clone(), pool.clone(), name.clone());
+            producers.push(tokio::spawn(async move {
+                let mut writes = Vec::new();
+                for index in 0..batches {
+                    sleep_until(start + PERIOD * index as u32).await;
+                    let before = Instant::now();
+                    assert_eq!(
+                        client.enqueue_batch(&db, &queue, 2, BATCH).await.unwrap(),
+                        BATCH
+                    );
+                    writes.push(before.elapsed());
+                }
+                writes
+            }));
+        }
         let (client, db) = (store.clone(), pool.clone());
         workers.push(tokio::spawn(async move {
             let mut hits = Vec::new();
@@ -177,11 +201,24 @@ async fn rotation_soak(pool: PgPool) -> TestResult {
         misses.extend(idle);
     }
     maintenance.await?;
+    for lane in 0..lanes {
+        let remaining = store
+            .claim_runtime_batch(&pool, &format!("soak{lane}"), BATCH, Duration::ZERO)
+            .await?;
+        assert!(
+            remaining.is_empty(),
+            "extra claims after draining lane {lane}"
+        );
+    }
     pin.rollback().await?;
     report("enqueue", writes);
     report("claim", hits);
     report("empty", misses);
-    eprintln!("completed={} elapsed={:?}", per_lane * 4, start.elapsed());
+    eprintln!(
+        "completed={} elapsed={:?}",
+        per_lane * i64::from(lanes),
+        start.elapsed()
+    );
     pool.close().await;
     Ok(())
 }

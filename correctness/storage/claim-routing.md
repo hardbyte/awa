@@ -1,16 +1,18 @@
 # Claim routing experiment for #721
 
-The [opt-in PostgreSQL test](../../awa-model/tests/claim_routing_experiment.rs)
+The [PostgreSQL test](../../awa-model/tests/claim_routing_experiment.rs)
 starts from the installed receipt-mode functions on 16 queue slots. It
 rewrites only a disposable sqlx database. No migration or runtime option
 installs this layout.
 
-Use a quiet, disposable PostgreSQL cluster with database creation privileges.
-The WAL counters are cluster-wide. Run one test at a time.
+The correctness tests run in the regular Rust suite. For the additional
+timing, memory and WAL diagnostics, use a quiet disposable PostgreSQL
+cluster with database creation privileges and access to
+`pg_backend_memory_contexts`. WAL counters are cluster-wide.
 
 ```sh
 SQLX_OFFLINE=true cargo test -p awa-model --test claim_routing_experiment \
-    -- --ignored --skip rotation_soak --nocapture --test-threads=1
+    -- --include-ignored --skip rotation_soak --nocapture --test-threads=1
 ```
 
 ## Isolating the lock
@@ -96,7 +98,8 @@ release.
 
 The [second fixture](../../awa-model/tests/fixtures/compact_claim_routes.sql)
 keeps exact segments and aging timestamps in the slot children. Its
-statement trigger orders the newly inserted segments by lane and position.
+statement trigger groups inserted segments by lane. A mixed-target
+statement also orders each affected lane by position.
 A change of slot or generation publishes a run start in the same transaction
 as the rows. A/B/A needs three starts. Ordinary appends within a run leave
 the directory untouched. This relies on ordered reservations and inserts
@@ -119,12 +122,16 @@ protocol moves that read to maintenance.
    Current writers can extend an open run concurrently across lanes. A
    producer that misses the lock or observes an older target publishes a
    separate, closed run using only its inserted segments. It never reads
-   the previous child or updates the previous run.
+   the previous child or updates the previous run. Writers above READ
+   COMMITTED always publish a closed run because their snapshot can
+   predate earlier lane appends.
 2. After rotation raises the floor, maintenance tries the exclusive
    advisory lock for the old generation. An unfinished extender causes
    maintenance to defer. On success, a fresh READ COMMITTED statement
    reads the last real segment in each open run, bounded by the next
-   start, and records the exclusive end. A retry can skip closed runs.
+   start, and records the exclusive end. Each transaction seals at most
+   256 runs by default. A busy permit or remaining work returns false.
+   Retry in a new transaction so each batch commits independently.
 3. Commit the seal **before** attempting exclusive retirement locks.
    A poll that sees the sealed end can skip A at position 2 even when B
    has no rows. A poll that still needs position 1 must read A.
@@ -134,12 +141,12 @@ taking the permit would let a stalled producer extend a run after
 maintenance had sealed it. [AwaClaimRunSeal](AwaClaimRunSeal.tla) checks
 coverage after commit, rollback and retry, and checks that the permit
 never forces a producer to wait. Its negative controls leave the end
-open, omit the writer
-fence, allow late extension, cache the floor too early or block the writer.
+open, omit the writer fence, allow late extension, cache the floor too
+early or block the writer.
 
 `compact_gap_at_rotation` rejects a seal on the active generation and
-one using a stale transaction snapshot. Rolling back the seal reproduces
-the empty-poll lock timeout. After a committed seal and retry, the test
+one using a stale transaction snapshot. It rolls back a seal and opens
+a reader before retrying. After a committed seal and retry, the test
 holds every old child exclusively through fresh and warm empty polls in
 all three plan modes, a real batch enqueue and the claim of position 3.
 Other tests hold an extending transaction open across rotation, write a
@@ -159,10 +166,35 @@ the *second* A before B. Both [AwaClaimRuns](AwaClaimRuns.tla) and
 after locking the lane and after folding evidence. The batch still stops
 before the next different target in its own snapshot.
 
-Truncation advances one slot epoch transactionally. This hides retired
-runs immediately. A separate sweep deletes at most the requested number
-of expired rows. A test rolls truncation back, commits it, reuses the
-slot and sweeps one row at a time.
+When a pre-seal snapshot still shows an open predecessor and the floor
+has advanced, a probe past its start takes an access-share lock with
+`NOWAIT`. If the child is busy, the probe returns no work. It cannot
+treat a lock failure as evidence of a gap. A regression test leaves a
+live row behind that lock and checks the next two claims in order.
+
+`compact_move_during_claim` holds a claim between its snapshot and the
+head lock, then moves whole segments under both lane locks. The mover
+rebuilds the affected directory in the transaction that moves the rows.
+The claim must recover a B/A/B/A prefix before newly enqueued work.
+This covers a lane without outstanding evidence. See the additional
+[mover obligations](../../docs/adr/054-claim-target-bound.md#mover-obligations).
+
+### Slot reuse
+
+The first version copied an epoch from the writer's snapshot. With a
+REPEATABLE READ snapshot from before a full ring wrap, the new row
+committed in slot 0, generation 16, with the old epoch. The worker saw
+an empty lane. `compact_producer_snapshot_before_reuse` reproduces that
+case with the real ring cursor, rotation and prune.
+
+Every new run now receives an identity value after the writer holds a
+lock on its segment child. Under the exclusive truncate lock the trigger
+records the latest allocated ID for that slot. The sequence is shared
+and must use `CACHE 1`. Other slots can advance it harmlessly. The slot's
+next insert must get a larger ID, even under a stale transaction snapshot.
+Rolling back the truncate rolls back the boundary. A separate sweep
+deletes expired runs in bounded batches. [AwaClaimRunReuse](AwaClaimRunReuse.tla)
+checks both the old epoch failure and premature ID allocation.
 
 ### Measurements
 
@@ -172,16 +204,29 @@ with the rotation comparison. Compare each variant to its own control.
 
 | PostgreSQL | Cold stock | Cold compact | Warm stock | Warm compact |
 | --- | ---: | ---: | ---: | ---: |
-| 17.12 | 22.28 | 19.36 | 1.188 | 1.006 |
-| 18.7 | 21.47 | 18.73 | 1.246 | 1.015 |
-| 19.0 | 21.30 | 17.64 | 1.210 | 1.006 |
+| 17.12 | 24.03 | 18.16 | 1.418 | 1.116 |
+| 18.7 | 23.14 | 18.20 | 1.429 | 1.143 |
+| 19.0 | 23.76 | 17.88 | 1.445 | 1.066 |
 
 On PostgreSQL 18 the 50,000-segment bulk insert produced one run.
 Both stock and compact insert WAL rounded to 390 bytes per segment.
-Truncation took 2.87 ms on stock and 3.43 ms with the epoch trigger.
+Truncation took 3.87 ms on stock and 5.18 ms with the retirement trigger.
 These figures exclude sealing and sweeping. Across 1,000 individual
 inserts in one transaction a steady target produced one run and
 alternating targets produced 1,000.
+
+A separate test sealed 1,025 lanes containing nine segments each in
+batches of 256, 256, 256, 256 and 1. It checked every exclusive end
+before truncating and sweeping the same number of runs per batch.
+
+`compact_plan_memory` rolls a claim back in each slot three times on a
+fresh connection per variant. After three passes on PostgreSQL 18,
+`pg_backend_memory_contexts` reported 11.02 MiB of used memory for
+stock and 12.81 MiB for compact. Cached plans accounted for 5.21 and
+6.17 MiB respectively. The first version repeated the dispatcher's
+control flow for every slot and used 13.65 MiB. Specializing only the
+child reads saves about 0.84 MiB. This is one backend with every slot
+warm. It excludes other connections and shared buffers.
 
 ### Pinned-snapshot rotation soak
 
@@ -202,52 +247,66 @@ three seconds and prunes with zero retention once the ring fills.
 A read-only repeatable-read transaction pins a snapshot throughout.
 Timings cover the Rust enqueue and claim calls, excluding completion.
 
-Three PostgreSQL 18.7 instances on tmpfs ran in parallel for five
-minutes on the same host, overlapping other test workloads. The previous
-draft used the same harness without the maintenance seal. All three
-completed 192,000 jobs in order, with 99 rotations, 85 prunes and zero
-blocked prunes each. The revised seal never deferred in this workload.
+Set `AWA_ROUTE_LANES` and `AWA_ROUTE_WRITERS` to change the number of
+queues and producers per queue. A single worker per queue checks for
+gaps and duplicates, then polls once more after the expected last row.
+The harness retries deferred seals before pruning the oldest generation.
 
-Times are p50 / p95 / p99 in milliseconds.
+The following PostgreSQL 18.7 trials ran on separate tmpfs clusters on
+one host. Other test and compiler workloads shared the CPU, so compare
+within a trial. The ten-minute trial captured the retirement protocol
+before the final change to share dispatcher control flow. All variants
+completed 384,000 jobs in order. Times are p50 / p95 / p99 in milliseconds.
 
-| PG18.7 | Enqueue | Live claim | Empty poll |
-| --- | ---: | ---: | ---: |
-| Stock | 3.31 / 4.45 / 5.57 | 5.59 / 9.04 / 13.51 | 1.07 / 1.94 / 3.31 |
-| Previous compact (`cb26e405`) | 3.47 / 4.76 / 5.95 | 3.99 / 5.96 / 7.63 | 0.95 / 1.90 / 2.63 |
-| Revised compact | 3.52 / 4.89 / 6.37 | 3.96 / 5.72 / 7.31 | 0.91 / 1.90 / 2.67 |
+| Variant | Enqueue | Live claim | Empty poll | Rotations / prunes |
+| --- | ---: | ---: | ---: | ---: |
+| Stock | 3.81 / 8.30 / 22.22 | 6.90 / 14.19 / 27.19 | 1.30 / 3.15 / 5.53 | 199 / 185 |
+| Previous compact (`b10674e7`) | 4.20 / 8.86 / 21.32 | 5.18 / 10.14 / 18.50 | 1.14 / 2.79 / 4.68 | 198 / 184 |
+| Revised retirement | 4.41 / 9.52 / 23.48 | 4.68 / 9.09 / 17.70 | 1.10 / 2.91 / 4.89 | 198 / 184 |
 
-Live claims were faster at all three percentiles in this run. Empty
-poll p99 was 0.04 ms higher than the previous draft. Enqueue p99 was
-0.80 ms above stock and 0.42 ms above the previous draft. The held-lock
-tests rule out the specific wait on the previous child. They cannot
-establish zero producer overhead. The single shared-host comparison
-also cannot establish a latency guarantee.
+Both compact trials returned one blocked prune and made progress on
+retry. Revised maintenance deferred twice. Seal p99 was 5.83 ms. Prune
+p99 was 85.76 ms on stock and 97.64 ms on revised retirement. The
+server logs showed internal lock retries on `done_entries` in all three
+trials. See [#930](https://github.com/hardbyte/awa/pull/930) for the
+separate batch-completion change.
 
-Over roughly 101 seconds late in the soak, cluster WAL per inserted job
-was about 1,518 bytes for stock, 1,491 for the earlier draft and 1,497
-for the revision. These are deltas of `pg_current_wal_insert_lsn()`
-divided by the change in the entry children's `n_tup_ins`. Statistics
-can lag. The figures include other work on each dedicated cluster. Both
-compact directories had 60 visible runs and no expired rows awaiting
-sweep at both samples. Estimated dead tuples in each directory rose
-from 392 to 656 while the snapshot stayed pinned.
+A three-minute trial with eight lanes and two writers per lane offered
+2,560 jobs/s. Both variants completed 460,800 jobs with 59 rotations,
+45 prunes and no blocked prunes. Live claim p99 fell from 24.72 to
+16.78 ms. Enqueue p99 rose from 25.07 to 25.53 ms. Passing the held-lock
+test does not eliminate the trigger's CPU and lock-manager costs.
 
-### What remains for #928
+Over 425 seconds of the ten-minute trial, the change in cluster WAL
+insert position divided by the change in `n_tup_ins` on the ready entry
+children gave approximately 1,498 bytes per job for stock, 1,501 for the
+earlier draft and 1,503 for the revision. These estimates include other
+work on each cluster. Statistics can lag. At the two samples the revised
+directory had 60 visible runs. The estimate of dead tuples increased
+from 220 to 1,346 under the pin. Deletion bounds visible directory size,
+but vacuum needs old snapshots to end before reclaiming dead tuples.
 
-- Every retirement path, including recovery after a crash, must enforce
-  the committed seal before exclusive locking. A reader with a pre-seal
-  snapshot can still touch the old child. The pinned transaction in the
-  soak retains tuples and does not itself issue claims.
-- The permit removes the need to wait for maintenance on enqueue. It
-  does not remove per-lane serialization, the trigger's CPU cost or
-  possible pressure on the advisory lock manager at high concurrency.
-  Long transactions can defer sealing. Bound seal work across many
-  lanes and track the sweep backlog and dead tuples over longer pins.
-- The soak covers steady traffic in four lanes. Repeat with bursts,
-  same-lane writers, larger backlogs, fragmented targets and many cold
-  clients. Measure memory and prune duration under the release workload.
-- Both fixtures assume ordered parent inserts, a quiescent backfill and
-  whole-child truncation. Moving rows, trigger trust, runtime privileges,
-  mixed versions, backfill verification and a rolling cutover remain open.
-  Lifecycle operations, legacy claims and claim-ring locks need separate
-  checks.
+### Production prerequisites
+
+The tests run only in disposable databases. The compact fixture has no
+production installer, release migration or runtime switch.
+
+- Under ADR-041, keep the existing segment map authoritative during
+  expansion. Register exact trigger definitions, check runtime grants
+  and protected search paths, and test the default and custom schemas.
+  Direct child writes bypass a parent statement trigger. Inventory and
+  fence those writers before relying on the directory.
+- Reconcile under the writer locks and check exact lane equivalence
+  before switching readers. Rehearse old/new binaries, rollback and
+  restart across rotation. Backfill in this fixture assumes quiescence.
+- Integrate sealing with every retirement path under the ring serializer,
+  including retries after a crash. The harness owns the only rotator.
+  Test interrupted batches, a stalled writer and multiple maintainers
+  before relying on background progress.
+- Measure the memory and latency costs at fleet scale, including cold
+  workers and many fragmented lanes. The sweep must keep up with the
+  run creation rate. Test longer pins and post-pin vacuum recovery.
+- Row moves require an atomic directory rebuild or equivalent maintenance
+  alongside the segment changes. The synthetic move does not implement
+  the lifecycle and evidence transfers in #779. Legacy claims, lifecycle
+  reads and claim-ring locks remain separate concerns.

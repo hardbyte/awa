@@ -4,7 +4,7 @@ EXTENDS Naturals, FiniteSets, TLC
 \* Atomic publication in one snapshot. Labels are (slot, generation)
 \* pairs. Each position is its own segment. Exact cached ends simply
 \* short-circuit the existence probe checked here.
-CONSTANTS InferEnd, BoundProbe
+CONSTANTS InferEnd, BoundProbe, SkipBusy
 VARIABLES lane, next, starts
 vars == <<lane, next, starts>>
 Labels == {"A", "B", "C"}
@@ -31,14 +31,16 @@ Append(label) ==
 \* Probe at most the predecessor and successor. A later run of the
 \* same target must never satisfy the predecessor probe across a gap.
 SamePrefix ==
-    \A cursor \in Positions :
+    \A cursor \in Positions, conflict \in BOOLEAN :
         LET pending == {p \in Rows : p >= cursor}
             before == Max({p \in starts : p <= cursor} \cup {0})
             after == Min({p \in starts : p > cursor} \cup {Open})
             matched == before # 0 /\
                 (InferEnd \/ \E p \in pending : lane[p] = lane[before] /\ (~BoundProbe \/ p < after))
-            pick == IF matched THEN before ELSE after
-        IN pending # {} =>
+            busy == conflict /\ before # 0 /\ before < cursor
+            pick == IF busy THEN (IF SkipBusy THEN after ELSE Open)
+                    ELSE IF matched THEN before ELSE after
+        IN pending # {} /\ ~(busy /\ pick = Open) =>
            /\ pick \in starts
            /\ LET other == {p \in pending : lane[p] # lane[Min(pending)]}
                   bound == Min({p \in starts : p >= cursor /\ lane[p] # lane[pick]} \cup {Open})
