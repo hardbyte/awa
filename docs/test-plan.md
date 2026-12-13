@@ -392,6 +392,30 @@ The report records the engine, server version, `max_connections`, connections at
 
 After-exit retained-session findings require a successful `CLOSED` acknowledgement and a valid final session observation. Forced or unproven exits remain incomplete evidence. Pool-budget and idle-transaction checks after readiness remain independent.
 
+### Investigating a memory growth failure
+
+The gate measures the resident set of the whole Rust process. That includes
+the producers, the oracle's job ledger, pooled connection buffers and pages
+that the allocator can reuse. A rising slope warrants investigation even
+when all jobs drain.
+
+Compare `memory.csv` with the burst times in the run log. Priya starts a
+large `insert_many` about 10 seconds in and repeats it every 180 seconds.
+With the default warm-up, the second burst falls inside the measurement
+window. Compare the levels between successive bursts of similar size.
+
+Priya runs its producer on the test thread using a Tokio local task. This
+lets successive bursts reuse the same allocator arena on glibc. The worker
+runtimes still process jobs concurrently. Record the seed, scale, build
+profile and allocator settings when replaying a run. A fixed seed reproduces
+the workload mix, but thread scheduling and allocator behavior can vary.
+
+If RSS rises in steps, compare it with live heap allocations after each
+batch drops. On glibc, a separate replay with `MALLOC_ARENA_MAX=2` can help
+isolate arena retention. Keep the original run and thresholds. Changing the
+allocator can change contention, and a passing replay alone cannot rule out
+a leak.
+
 ### Optional completion proof and metric capture
 
 `AWA_SOAK_GATE_PROOF=1` installs audit triggers in the disposable soak database.

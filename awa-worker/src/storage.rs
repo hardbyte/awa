@@ -166,7 +166,7 @@ mod tests {
         assert_eq!(
             prune_lock_timeout_risks(
                 Duration::from_millis(320),
-                Duration::from_millis(2560),
+                Duration::from_millis(2480),
                 Some(1000),
                 Some(2000)
             ),

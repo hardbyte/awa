@@ -2,6 +2,12 @@
 
 Notable changes between releases. Detailed migration notes for storage transitions live in [`docs/upgrade-0.5-to-0.6.md`](docs/upgrade-0.5-to-0.6.md).
 
+## [Unreleased]
+
+### Fixed
+
+- **Ring prune under overlapping claims** ([#721](https://github.com/hardbyte/awa/issues/721)). After a lock timeout, queue prune can give readers two more opportunities to run between capped requests without raising the maximum single wait. Stale receipt rescue now locks row claims before compact batches, matching claim prune. No migration is required.
+
 ## [0.6.20] — 2026-12-08
 
 Recommended for everyone on 0.6.19 using queue storage. Rescue no longer cancels a healthy attempt that heartbeated while its rescue was resolving a unique-key conflict, and it no longer skips a dead worker's claim for up to 30 seconds after the claim ring rotates through its slot. The maintenance alerts and gauges added in 0.6.19 now report correctly when no runtime leads, when a queue drops out and when a runtime stops leading. awa now accepts OpenTelemetry 0.33, and `ClientBuilder::meter_provider` lets an application hand awa its meter provider, so an OpenTelemetry version mismatch fails to compile instead of silently losing awa's metrics. The admin UI gets a round of fixes for phone widths, contrast, failed reads, missing pages and batch operation counts. `awa migrate` now restores the prune control row if it has been deleted; a missing row halts pruning across the fleet. There is no schema change: a rolling upgrade from 0.6.19 replaces binaries only, and `awa migrate` applies nothing on a database that still has the row.
