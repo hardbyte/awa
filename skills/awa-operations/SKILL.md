@@ -399,33 +399,28 @@ A lane nobody claims also pins the queue ring: queue prune skips the oldest seal
 
 ## Prune Lock Timeout
 
-Ring prune installs its `lock_timeout` after the initial slot-row locks and
-pre-lock checks. From then on, each lock acquisition has its own timeout of
-10 ms by default; this does not bound the whole prune. A lock timeout rolls it
-back and counts `blocked` in
-`awa_maintenance_prune_attempts_total{awa_ring,awa_ring_outcome}`. Sustained
-`increase()` of `blocked` (or `error`) warrants checking `pruned` outcomes,
-ring generations and accumulating rows; successful prunes can occur between
-blocked attempts. Raise
-`ClientBuilder::prune_lock_timeout` (Python
-`queue_storage_prune_lock_timeout_ms`) in small steps (`50ms`, `100ms`, `250ms`) when short readers of the ring
-partitions are the cause, and keep it well below `deadlock_timeout` (default 1 s)
-and any enabled `statement_timeout`. Startup warns when it is at or above either
-enabled limit. Of its initial partition locks, queue-ring prune waits under the
-timeout only on `ready_segments` and takes its other partitions with `NOWAIT`.
-`backed_off` means prune was skipped for a few ticks
-after repeated `skipped_active`.
+Compare `awa_maintenance_prune_attempts_total` by ring and outcome with
+`awa.ring.generation`. A `blocked` prune rolls back and retries on a later
+tick. If `pruned` and generation stop advancing, [sample lock holders](../../docs/troubleshooting.md#ring-prune-stays-blocked-under-claim-load).
+Check long transactions and overlapping claimers. Bound or move reporting
+queries and check claim p99 before adjusting the timeout. Lengthening the
+rotation interval does not resolve lock contention. The pinned-ready gauge
+can be stale while prune is blocked. Repeated `skipped_active` outcomes can
+cause `backed_off`.
 
-Prune that stays `blocked` (reason `none`) while `awa.ring.generation` stays
-flat, whatever `pinned_ready_age` shows (the leader leaves it unchanged on
-`blocked`), has two known causes, neither fixed on this
-release: overlapping claims from several runtimes that always hold the oldest
-sealed slot's partitions (#721), and long readers such as monitoring counts
-over `leases`, `lease_claims` or `done_entries` through the parent table, which
-lock every partition for as long as they run. Find the holders with the lock
-queries in [ring prune stays blocked under claim load](../../docs/troubleshooting.md#ring-prune-stays-blocked-under-claim-load).
-Bound or move long readers; serve queues from fewer runtimes; raise
-`prune_lock_timeout` modestly; do not lengthen the rotation interval for it.
+`ClientBuilder::prune_lock_timeout` (Python `queue_storage_prune_lock_timeout_ms`)
+sets the first wait (10 ms by default). Queue prune doubles the exclusive
+wait up to 310 ms and claim prune up to 320 ms. A longer base takes
+precedence. If the base is below 310 ms, queue prune can retry twice at
+the ceiling with reader gaps of 310 and 450 ms. Queue prune waits on
+`ready_segments` and takes the other partitions with `NOWAIT`. A busy
+child during the writer freeze ends the prune. During the exclusive
+upgrade a segment timeout or busy child releases all exclusive locks
+before retrying from the segment. The writer freeze stays in place.
+Keep the longest wait below `deadlock_timeout`. Allow for four waits in a
+claim prune statement (1,280 ms by default) under any enabled
+`statement_timeout`. Startup warns if either budget reaches its limit.
+Neither bounds the whole prune.
 
 Every queue in a database shares one queue ring, one claim ring and one
 maintenance leader, so one stuck lane or a claim-heavy workload stalls
