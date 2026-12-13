@@ -94,7 +94,7 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 - **A cancel heard before its handler starts now stops the handler from running.** A cancel notification that reached the runtime between the job's claim and the start of its handler was missed, so the handler ran in full with `is_cancelled()` false and its side effects happened, though its result was discarded. The runtime now keeps such a cancel for its attempt, for up to five minutes and at most 256 per registry shard, and skips the handler, logging `Skipping a handler whose attempt was cancelled before it started`. Cancellation stays cooperative: a notification that arrives after the handler starts, is dropped from that cache, or is lost with the listener connection does not stop it.
 - **Claimed jobs are no longer left for rescue when a claimer lease refresh fails.** A pool timeout or dropped connection right after a queue-storage claim committed made the dispatcher log `Failed to claim queue storage jobs` and leave the claimed jobs until rescue ran them; they now run immediately, and the cached lease is dropped so the next claim reads it again.
-- [Ring prune stays blocked under claim load](docs/troubleshooting.md#ring-prune-stays-blocked-under-claim-load) covers queue and claim ring prunes that overlapping claims keep `blocked` (#721): symptoms, how to tell it from a lane pinning the queue ring or abandoned claims, a lock query for both rings that works under either ring cursor authority, and mitigations. 0.7 does not fix it yet. The section also covers long readers of the queue-storage tables, such as monitoring queries, which stall prune for as long as they run, with a query that lists them for every ring.
+- [Ring prune stays blocked under claim load](docs/troubleshooting.md#ring-prune-stays-blocked-under-claim-load) covers queue and claim ring prunes that overlapping claims keep `blocked` (#721): symptoms, how to tell it from a lane pinning the queue ring or abandoned claims, a lock query for both rings that works under either ring cursor authority, and mitigations. The section also covers long readers of the queue-storage tables, such as monitoring queries, which stall prune for as long as they run, with a query that lists them for every ring.
 - [Storage isolation](docs/deployment.md#storage-isolation) recommends a separate database for queues likely to sit paused, unserved or starved under strict priority, since every queue in a database shares one queue ring, one claim ring and one maintenance leader (#779, #721). It covers what the boundary contains, setup for producers and runtimes, costs, and why a separate queue-storage schema in the same database is not a boundary.
 - **`drain_queue` no longer leaves a drained lane pinning the queue ring** when 1,000 or more rolled-back inserts preceded its jobs. Drain steps each lane's claim cursor past rows it has cancelled, but its window started at the cursor, so a run of rolled-back enqueue reservations wider than one window left the window empty and the cursor behind the gap, and the lane kept its ready rows in the oldest sealed slot until something claimed from it. Each window now starts at the lane's first committed row at or after the cursor.
 - **A retry storm no longer floods the connection pool with finalize transactions.** On queue storage, every finalize other than a batched completion opens its own transaction: retries, snoozes, cancels, callback waits, failures and DLQ moves, completions with registered or handler-staged follow-up enqueues, and completions written directly after a completion batch fails. Nothing bounded how many ran at once, so a thousand jobs returning a retryable error together could queue a thousand transactions on a small pool while claims, heartbeats and the completion batcher waited behind them. These transactions now pass a runtime-wide finalize gate, sized by the new `ClientBuilder::max_concurrent_finalizes` (default: a quarter of the pool, clamped to `4..=64`), separate from the claim gate. A finalize waiting for the gate keeps its heartbeat, and the wait does not count toward its two-minute retry budget. Batched completions and canonical storage are not gated. No schema or SQL change.
@@ -189,22 +189,14 @@ Notable changes between releases. Detailed migration notes for storage transitio
 - **Alert rules for ring maintenance, the DLQ and long transactions** ([#376](https://github.com/hardbyte/awa/issues/376)). The Prometheus rule set adds `awa_ring_rotation_stalled` (a ring has skipped every rotation as busy for 15 minutes), `awa_ring_prune_blocked` (every prune of a ring for 30 minutes was blocked by a lock), `awa_maintenance_branch_overrunning` and `awa_dlq_growing`. The Postgres rule set adds `awa_pg_long_transaction`, which fires on a transaction older than 5 minutes. `validate-grafana.sh` now evaluates every rule's query against the live Prometheus and Postgres, and fails on a rule with an incomplete query.
 - **Per-queue worker utilization metrics (#733).** Every runtime samples `awa.queue.worker.in_use` (worker slots held by a running handler or one waiting for finalizer capacity) and `awa.queue.worker.capacity` (`max_workers`, or in weighted mode `min_workers` plus the overflow pool) for each queue on each runtime snapshot, so a dashboard can plot utilization as in-use ÷ capacity. Waits grow steeply once utilization stays above about 0.8; see [sizing workers from utilization](docs/configuration.md#sizing-workers-from-utilization). The overview Grafana dashboard has a **Worker utilization by queue** panel.
 - **The queue-storage prune `lock_timeout` is configurable, and prune
-  attempts are counted by outcome for every ring.** Prune (queue, lease and
-  claim rings) and terminal-delta rollup take their exclusive locks under a
-  10 ms `lock_timeout` that could only be changed through the hidden
-  `QueueStorage::with_prune_lock_timeout`. When short readers of the ring
-  partitions held a conflicting lock at that instant, prune reported
-  `blocked` every tick and the rings stopped recycling. Set it with
-  `ClientBuilder::prune_lock_timeout` (Rust) or
-  `queue_storage_prune_lock_timeout_ms` on `client.start()` (Python); the
-  timeout applies separately to each lock acquisition, not to the whole prune;
-  queue prune takes its other initial partition locks with `NOWAIT`. Later
-  statements also run under the timeout. The
-  default stays 10 ms and zero or a value above PostgreSQL's `lock_timeout`
-  maximum is rejected. Start logs a warning when the value is at or above the
-  connection's `deadlock_timeout` (prune waiting that long can make deadlock
-  detection cancel a claim instead) or `statement_timeout`. `with_prune_lock_timeout` is now
-  public, with `set_prune_lock_timeout` and `prune_lock_timeout()`.
+  attempts are counted by outcome for every ring.** Set the base lock
+  wait with `ClientBuilder::prune_lock_timeout` (Rust) or
+  `queue_storage_prune_lock_timeout_ms` on `client.start()` (Python).
+  The default is 10 ms. Zero and values above PostgreSQL's maximum are
+  rejected. Startup warns if a single wait can reach `deadlock_timeout`
+  or a lock statement can reach `statement_timeout`.
+  `QueueStorage::with_prune_lock_timeout` is now public, with
+  `set_prune_lock_timeout` and `prune_lock_timeout()`.
   `awa_maintenance_prune_attempts_total{awa_ring,awa_ring_outcome,awa_ring_reason}`
   gains `backed_off` (prune skipped by the post-`skipped_active` backoff) and
   `error` (prune failed with a database error) alongside the existing
@@ -242,6 +234,8 @@ Notable changes between releases. Detailed migration notes for storage transitio
 - **`GET /api/stats/timeseries` is deprecated.** It counts jobs by the minute they were created and their current state, and the admin UI no longer reads it. It keeps working; use `GET /api/stats/outcomes` for outcomes over time.
 
 ### Fixed
+
+- **Ring prune under overlapping claims** ([#721](https://github.com/hardbyte/awa/issues/721)). Queue prune checks receipt closures and computes terminal counts while readers can continue. After a lock timeout, queue prune can give readers two more opportunities to run between capped requests without raising the maximum single wait. Claim prune and receipt rescue lock row claims before compact batches and partitions before the rescue cursor. No migration is required.
 
 - **awa accepts OpenTelemetry 0.33.** The `opentelemetry` and `opentelemetry_sdk` range is now `>=0.30, <0.34` and `tracing-opentelemetry` `>=0.31, <0.35`. Each 0.x version is a separate crate with its own global meter provider, so an application whose `opentelemetry` differs from awa's records awa's metrics to a provider with no exporter. Before, an application on 0.33 could not share a copy with awa at all. Cargo resolves `tracing-opentelemetry`, and through it awa's `opentelemetry`, to the newest version the range allows unless the application's lock file already holds them, so an application on 0.33 shares one copy by default, and an application on 0.30 to 0.32 needs one `cargo update --precise` to share it, which a later plain `cargo update` undoes; [the dashboard guide](docs/grafana/README.md#3-verify-metrics-are-flowing) gives the commands. awa's own lock file, the test exporter and the Python extension move to 0.33.
 
