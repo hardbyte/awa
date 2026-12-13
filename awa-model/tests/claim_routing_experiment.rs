@@ -2,6 +2,9 @@
 use awa_model::{audited_sql, migrations, QueueStorage, QueueStorageConfig};
 use sqlx::{Connection, PgConnection, PgPool};
 
+#[path = "claim_routing_experiment/soak.rs"]
+mod soak;
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 const SLOTS: usize = 16;
 const CLAIM: &str = "SELECT ready_slot, lane_seq FROM routing.claim_ready_runtime($1, 8, 0, 0)";
@@ -40,7 +43,7 @@ enum Routes {
 fn segment_time_function() -> String {
     let mut sql = String::from(
         "CREATE FUNCTION routing.segment_time(slot integer, generation bigint, lane text,
-             pri smallint, shard smallint, pos bigint) RETURNS timestamptz
+             pri smallint, shard smallint, pos bigint, stop bigint) RETURNS timestamptz
          LANGUAGE plpgsql STABLE AS $$
          BEGIN
              CASE slot\n",
@@ -50,13 +53,66 @@ fn segment_time_function() -> String {
             "WHEN {slot} THEN RETURN (
                 SELECT first_run_at FROM routing.ready_segments_{slot}
                 WHERE queue = lane AND priority = pri AND enqueue_shard = shard
-                  AND ready_generation = generation AND next_lane_seq > pos
+                  AND ready_generation = generation AND next_lane_seq > pos AND first_lane_seq < stop
                 ORDER BY next_lane_seq LIMIT 1
              );\n"
         ));
     }
     sql.push_str("END CASE; END $$;\n");
     sql
+}
+
+fn replace_block(body: &mut String, start: &str, end: &str, replacement: &str) {
+    let first = body.find(start).expect(start);
+    let last = first + body[first..].find(end).expect(end);
+    body.replace_range(first..last, replacement);
+}
+
+fn apply_run_probes(body: &mut String, name: &str) {
+    if name == "claim_ready_runtime" {
+        replace_block(
+            body,
+            "WITH first_segment AS MATERIALIZED",
+            ") AS segment_candidate ON TRUE",
+            "SELECT r.*, NULL::bigint AS next_lane_seq
+             FROM routing.next_run(p_queue, claims.priority, claims.enqueue_shard, cursors.claim_seq) r");
+        let resolve =
+            "SELECT r.ready_slot, r.ready_generation INTO v_target_slot, v_target_generation
+            FROM routing.next_run(p_queue, v_lane_priority, v_lane_shard, v_lane_claim_seq) r;
+            ";
+        replace_block(
+            body,
+            "SELECT segment.ready_slot, segment.ready_generation",
+            "-- No committed ready segment",
+            &format!("{resolve}IF v_target_slot IS NULL THEN\n                "),
+        );
+        replace_block(
+            body,
+            "v_target_slot := NULL;",
+            "IF v_target_slot IS NULL THEN",
+            resolve,
+        );
+        replace_block(
+            body,
+            "AND other.next_lane_seq > v_lane_claim_seq",
+            "AND (other.ready_slot",
+            "AND other.first_lane_seq > v_lane_claim_seq AND other.first_lane_seq <= max(spent_prefix.lane_seq) ");
+    }
+    let prefix = if name == "claim_ready_runtime" {
+        "v"
+    } else {
+        "p"
+    };
+    replace_block(
+        body,
+        "SELECT min(bounding.first_lane_seq)",
+        "), 9223372036854775807)",
+        &format!("SELECT min(b.first_lane_seq) FROM routing.routes b
+            WHERE (b.queue, b.priority, b.enqueue_shard) = (p_queue, {prefix}_lane_priority, {prefix}_lane_shard)
+              AND b.first_lane_seq >= {prefix}_lane_claim_seq
+              AND (b.ready_slot, b.ready_generation) IS DISTINCT FROM ({prefix}_target_slot, {prefix}_target_generation)"));
+    *body = body.replace("routing.ready_segments AS other", "routing.routes AS other");
+    assert!(!body.contains("routing.ready_segments AS"));
 }
 
 async fn route(pool: &PgPool, layout: Routes) -> TestResult {
@@ -76,21 +132,14 @@ async fn route(pool: &PgPool, layout: Routes) -> TestResult {
         .chain((0..SLOTS).map(|slot| (format!("claim_ready_slot_{slot}"), 1)))
     {
         let mut body = definition(pool, &name).await?;
-        if layout == Routes::Runs && name == "claim_ready_runtime" {
-            let timestamp = "segment.first_run_at";
-            assert!(body.contains(timestamp));
-            body = body.replacen(
-                timestamp,
-                "routing.segment_time(segment.ready_slot, segment.ready_generation, p_queue,
-                 claims.priority, claims.enqueue_shard, cursors.claim_seq) AS first_run_at",
-                1,
-            );
-        }
         assert_eq!(
             body.matches("routing.ready_segments AS").count(),
             probes,
             "{name}"
         );
+        if layout == Routes::Runs {
+            apply_run_probes(&mut body, &name);
+        }
         sql.push_str(&body.replace("routing.ready_segments AS", "routing.routes AS"));
         sql.push_str(";\n");
     }
@@ -337,21 +386,14 @@ async fn check_late_commit(pool: PgPool, layout: Routes) -> TestResult {
         .execute(&pool)
         .await?;
     let mut producer = pool.begin().await?;
-    sqlx::raw_sql(
-        "WITH reserved AS (
-             SELECT routing.reserve_enqueue_seq('late',2::smallint,0::smallint,1) AS pos
-         ), inserted AS (
-             INSERT INTO routing.ready_entries
-                 (ready_slot,ready_generation,queue,priority,lane_seq,job_id,kind)
-             SELECT slot,generation,'late',2,pos,nextval('routing.job_id_seq'),'bench_job'
-             FROM reserved CROSS JOIN routing.ring_cursor('queue')
-             RETURNING *
-         )
-         INSERT INTO routing.ready_segments
-             (ready_slot,ready_generation,queue,priority,first_lane_seq,next_lane_seq,first_run_at)
-         SELECT ready_slot,ready_generation,queue,priority,lane_seq,lane_seq+1,run_at FROM inserted"
-    ).execute(&mut *producer).await?;
+    insert_late(&mut producer, 0, 0).await?;
     store.rotate(&pool).await?;
+    if layout == Routes::Runs {
+        assert!(
+            !seal_runs(&pool, 0).await?,
+            "producer can still extend the run"
+        );
+    }
     let mut worker = pool.acquire().await?;
     assert!(claim(&mut worker, "late").await?.is_empty());
     let cursor: i64 = sqlx::query_scalar(
@@ -359,6 +401,9 @@ async fn check_late_commit(pool: PgPool, layout: Routes) -> TestResult {
     ).fetch_one(&mut *worker).await?;
     assert_eq!(cursor, 1);
     producer.commit().await?;
+    if layout == Routes::Runs {
+        assert!(seal_runs(&pool, 0).await?);
+    }
     store.enqueue_batch(&pool, "late", 2, 2).await?;
     // No post-commit advance. The second claim must re-target after
     // reading committed attempt evidence from slot zero.
@@ -563,19 +608,54 @@ async fn compact_gap_at_rotation(pool: PgPool) -> TestResult {
         .claim_runtime_batch(&pool, "current", 8, std::time::Duration::ZERO)
         .await?;
     assert_eq!(store.complete_runtime_batch(&pool, &old).await?.len(), 1);
+    let error = seal_runs(&pool, 0).await.unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().message(),
+        "generation is still writable"
+    );
     store.rotate(&pool).await?;
     leave_gap(&pool, "current").await?;
 
-    // An open run with only an aborted reservation beyond its last row
-    // still consults its old segment child until the next run is visible.
-    expect_blocked(
-        &pool,
-        "LOCK TABLE routing.ready_segments_0 IN ACCESS EXCLUSIVE MODE",
-    )
-    .await?;
-    store.enqueue_batch(&pool, "current", 2, 1).await?;
+    let mut stale = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *stale)
+        .await?;
+    let error = sqlx::query("SELECT routing.seal_runs(0,0)")
+        .execute(&mut *stale)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().message(),
+        "sealing requires READ COMMITTED"
+    );
+    stale.rollback().await?;
+
+    let mut aborted = pool.begin().await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT routing.seal_runs(0,0)")
+            .fetch_one(&mut *aborted)
+            .await?
+    );
+    aborted.rollback().await?;
+    expect_blocked(&pool, SEAL).await?;
+    assert!(seal_runs(&pool, 0).await?);
+    assert!(seal_runs(&pool, 0).await?);
     let mut seal = pool.begin().await?;
     sqlx::query(SEAL).execute(&mut *seal).await?;
+    for mode in MODES {
+        let mut worker = PgConnection::connect_with(&pool.connect_options()).await?;
+        for _ in 0..2 {
+            let mut tx = worker.begin().await?;
+            set_mode(&mut tx, mode).await?;
+            assert!(claim(&mut tx, "current").await?.is_empty());
+            tx.rollback().await?;
+        }
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        store.enqueue_batch(&pool, "current", 2, 1),
+    )
+    .await??;
     let mut tx = pool.begin().await?;
     set_mode(&mut tx, "force_generic_plan").await?;
     assert_eq!(claim(&mut tx, "current").await?, [(1, 3)]);
@@ -689,5 +769,117 @@ async fn compact_fragmentation(pool: PgPool) -> TestResult {
         assert_eq!(runs, expected);
         eprintln!("{queue} 1000 inserts, directory rows={runs}, {elapsed:?}");
     }
+    Ok(())
+}
+
+async fn seal_runs(pool: &PgPool, generation: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT routing.seal_runs($1,$2)")
+        .bind((generation % SLOTS as i64) as i32)
+        .bind(generation)
+        .fetch_one(pool)
+        .await
+}
+
+async fn insert_late(producer: &mut PgConnection, slot: i32, generation: i64) -> TestResult {
+    sqlx::query(
+        "WITH reserved AS (
+             SELECT routing.reserve_enqueue_seq('late',2::smallint,0::smallint,1) AS pos
+         ), inserted AS (
+             INSERT INTO routing.ready_entries
+                 (ready_slot,ready_generation,queue,priority,lane_seq,job_id,kind)
+             SELECT $1,$2,'late',2,pos,nextval('routing.job_id_seq'),'bench_job' FROM reserved
+             RETURNING *
+         )
+         INSERT INTO routing.ready_segments
+             (ready_slot,ready_generation,queue,priority,first_lane_seq,next_lane_seq,first_run_at)
+         SELECT ready_slot,ready_generation,queue,priority,lane_seq,lane_seq+1,run_at FROM inserted"
+    )
+    .bind(slot)
+    .bind(generation)
+    .execute(producer)
+    .await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "experimental claim routing"]
+async fn compact_stale_target_after_seal(pool: PgPool) -> TestResult {
+    let store = install(&pool).await?;
+    route(&pool, Routes::Runs).await?;
+    specialize(&pool).await?;
+    store.enqueue_batch(&pool, "late", 2, 1).await?;
+    let mut writer = pool.begin().await?;
+    let (slot, generation): (i32, i64) =
+        sqlx::query_as("SELECT slot,generation FROM routing.ring_cursor('queue')")
+            .fetch_one(&mut *writer)
+            .await?;
+    store.rotate(&pool).await?;
+    assert!(seal_runs(&pool, generation).await?);
+    insert_late(&mut writer, slot, generation).await?;
+    writer.commit().await?;
+    let ends: Vec<(i64, Option<i64>)> = sqlx::query_as(
+        "SELECT first_lane_seq,next_lane_seq FROM routing.routes WHERE queue='late' ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(ends, [(1, Some(2)), (2, Some(3))]);
+    store.enqueue_batch(&pool, "late", 2, 1).await?;
+    let mut worker = pool.acquire().await?;
+    assert_eq!(claim(&mut worker, "late").await?, [(0, 1), (0, 2)]);
+    assert_eq!(claim(&mut worker, "late").await?, [(1, 3)]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "experimental claim routing"]
+async fn compact_unsealed_gap(pool: PgPool) -> TestResult {
+    let store = install(&pool).await?;
+    route(&pool, Routes::Runs).await?;
+    specialize(&pool).await?;
+    store.enqueue_batch(&pool, "late", 2, 1).await?;
+    let mut worker = pool.acquire().await?;
+    assert_eq!(claim(&mut worker, "late").await?, [(0, 1)]);
+    leave_gap(&pool, "late").await?;
+    store.rotate(&pool).await?;
+    store.enqueue_batch(&pool, "late", 2, 1).await?;
+    insert_late(&mut worker, 0, 0).await?;
+    // Recovery moves to position 2. The later A segment at 4 must not
+    // satisfy the probe for A's first run ahead of position 3 in B.
+    assert_eq!(claim(&mut worker, "late").await?, [(1, 3)]);
+    assert_eq!(claim(&mut worker, "late").await?, [(0, 4)]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "experimental claim routing"]
+async fn compact_writer_during_seal(pool: PgPool) -> TestResult {
+    let store = install(&pool).await?;
+    route(&pool, Routes::Runs).await?;
+    specialize(&pool).await?;
+    store.enqueue_batch(&pool, "late", 2, 1).await?;
+    store.rotate(&pool).await?;
+
+    let mut maintenance = pool.begin().await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT routing.seal_runs(0,0)")
+            .fetch_one(&mut *maintenance)
+            .await?
+    );
+
+    // Maintenance still holds both the exclusive permit and the row
+    // update. A late writer must be able to finish before either releases.
+    let mut writer = pool.begin().await?;
+    set_mode(&mut writer, "force_generic_plan").await?;
+    insert_late(&mut writer, 0, 0).await?;
+    writer.commit().await?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        store.enqueue_batch(&pool, "late", 2, 1),
+    )
+    .await??;
+    maintenance.commit().await?;
+    let mut worker = pool.acquire().await?;
+    assert_eq!(claim(&mut worker, "late").await?, [(0, 1), (0, 2)]);
+    assert_eq!(claim(&mut worker, "late").await?, [(1, 3)]);
     Ok(())
 }

@@ -25,6 +25,13 @@ AwaClaimRoutePublication.tla   ;; AwaClaimRoutePublicationLagging.cfg     ;; NoS
 AwaClaimRoutePublication.tla   ;; AwaClaimRoutePublicationFenced.cfg      ;; pass ;; bound reads at a contiguous publication watermark
 AwaClaimRuns.tla               ;; -                                      ;; pass ;; compact runs preserve the visible lane prefix
 AwaClaimRuns.tla               ;; AwaClaimRunsInferredEnd.cfg            ;; SamePrefix is violated ;; using the next start strands a claim at a rollback gap
+AwaClaimRuns.tla               ;; AwaClaimRunsUnbounded.cfg              ;; SamePrefix is violated ;; a later A run satisfies a probe across a gap before B
+AwaClaimRunSeal.tla            ;; -                                      ;; pass ;; sealing covers old writers and late inserts
+AwaClaimRunSeal.tla            ;; AwaClaimRunSealOpen.cfg                ;; ExactCoverage is violated ;; a drained open run sends an empty poll to the old child
+AwaClaimRunSeal.tla            ;; AwaClaimRunSealNoWait.cfg              ;; ExactCoverage is violated ;; sealing ahead of an extending writer misses its commit
+AwaClaimRunSeal.tla            ;; AwaClaimRunSealNoSplit.cfg             ;; ExactCoverage is violated ;; a stale producer extends a sealed run
+AwaClaimRunSeal.tla            ;; AwaClaimRunSealEarlySample.cfg         ;; ExactCoverage is violated ;; sampling the floor before the shared permit races sealing
+AwaClaimRunSeal.tla            ;; AwaClaimRunSealBlocking.cfg            ;; WriterCanProceed is violated ;; waiting for the shared permit stalls a late producer
 AwaClaimTargetBound.tla        ;; AwaClaimTargetBoundUnbounded.cfg        ;; NoSkippedRow is violated ;; interleaved lane: claim cursor passes rows of another slot
 AwaClaimTargetBound.tla        ;; AwaClaimTargetBoundUnboundedPrefixMoves.cfg ;; NoSkippedRow is violated ;; stale target after a prefix move
 AwaClaimTargetBound.tla        ;; AwaClaimTargetBoundUnboundedWholeMoves.cfg ;; NoSkippedRow is violated ;; whole-range move, then a new row lands in the source slot
