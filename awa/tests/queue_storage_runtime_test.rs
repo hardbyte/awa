@@ -17205,6 +17205,201 @@ async fn assert_prune_waits_for_configured_lock_timeout(
     );
 }
 
+async fn sealed_prune_store(pool: &sqlx::PgPool, schema: &str) -> QueueStorage {
+    let store = create_store_with_config(
+        pool,
+        QueueStorageConfig {
+            schema: schema.to_owned(),
+            queue_slot_count: 4,
+            lease_slot_count: 2,
+            claim_slot_count: 4,
+            lease_claim_receipts: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    store.enqueue_batch(pool, "sealed", 2, 2).await.unwrap();
+    let sealed = store
+        .claim_runtime_batch(pool, "sealed", 2, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .complete_runtime_batch(pool, &sealed)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(matches!(
+        store.rotate(pool).await.unwrap(),
+        RotateOutcome::Rotated { slot: 1, .. }
+    ));
+    assert!(matches!(
+        store.rotate_claims(pool).await.unwrap(),
+        RotateOutcome::Rotated { slot: 1, .. }
+    ));
+    store
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_prune_wins_against_overlapping_claim_transactions() {
+    for millis in [400, 500, 550] {
+        prune_with_overlapping_claims(Duration::from_millis(millis)).await;
+    }
+}
+
+async fn prune_with_overlapping_claims(hold: Duration) {
+    let (_guard, pool) = setup_pool(12).await;
+    let schema = "awa_qs_prune_overlap";
+    let store = Arc::new(sealed_prune_store(&pool, schema).await);
+    let held_queues = ["held_a", "held_b", "held_c", "held_d"];
+    for queue in held_queues {
+        store.enqueue_batch(&pool, queue, 2, 1).await.unwrap();
+    }
+    store.enqueue_batch(&pool, "live", 2, 2_000).await.unwrap();
+
+    // Independent lanes ensure every holder really claims a row. Each
+    // transaction outlasts the longest single upgrade request.
+    let mut traffic = tokio::task::JoinSet::new();
+    let (started, mut ready) = tokio::sync::mpsc::channel(held_queues.len());
+    for (index, queue) in held_queues.into_iter().enumerate() {
+        let pool = pool.clone();
+        let started = started.clone();
+        traffic.spawn(async move {
+            tokio::time::sleep(hold / 4 * index as u32).await;
+            let mut first = true;
+            loop {
+                let mut tx = pool.begin().await.unwrap();
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM awa_qs_prune_overlap.claim_ready_runtime($1, 1, 0, 0)",
+                )
+                .bind(queue)
+                .fetch_one(tx.as_mut())
+                .await
+                .unwrap();
+                assert_eq!(count, 1);
+                if first {
+                    started.send(()).await.unwrap();
+                    first = false;
+                }
+                tokio::time::sleep(hold).await;
+                tx.rollback().await.unwrap();
+            }
+        });
+    }
+    drop(started);
+    let progress = Arc::new(AtomicUsize::new(0));
+    for deadline in [Duration::ZERO, Duration::from_secs(30)] {
+        let store = store.clone();
+        let pool = pool.clone();
+        let progress = progress.clone();
+        traffic.spawn(async move {
+            loop {
+                let claimed = store
+                    .claim_runtime_batch(&pool, "live", 2, deadline)
+                    .await
+                    .unwrap();
+                let jobs: Vec<_> = claimed
+                    .iter()
+                    .map(|entry| (entry.job.id, entry.job.run_lease))
+                    .collect();
+                if !jobs.is_empty() {
+                    assert_eq!(
+                        store.heartbeat_batch(&pool, &jobs).await.unwrap(),
+                        jobs.len()
+                    );
+                    let completed = store.complete_runtime_batch(&pool, &claimed).await.unwrap();
+                    assert_eq!(completed.len(), jobs.len());
+                    progress.fetch_add(completed.len(), Ordering::Relaxed);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+    }
+
+    let outcomes =
+        tokio::time::timeout(ci_timing::scaled_timeout(Duration::from_secs(15)), async {
+            for _ in held_queues {
+                ready.recv().await.expect("every holder claimed a job");
+            }
+            let before = progress.load(Ordering::Relaxed);
+            let mut outcomes = Vec::new();
+            for _ in 0..2 {
+                let outcome = store.prune_oldest(&pool, Duration::ZERO).await.unwrap();
+                outcomes.push(outcome);
+                if matches!(outcome, PruneOutcome::Pruned { slot: 0, .. }) {
+                    break;
+                }
+            }
+            assert!(
+                progress.load(Ordering::Relaxed) > before,
+                "live queue stalled during {outcomes:?}"
+            );
+            outcomes
+        })
+        .await
+        .expect("bounded queue prune");
+    traffic.abort_all();
+    while let Some(result) = traffic.join_next().await {
+        if let Err(error) = result {
+            assert!(error.is_cancelled(), "traffic failed: {error}");
+        }
+    }
+    assert!(
+        matches!(outcomes.last(), Some(PruneOutcome::Pruned { slot: 0, .. })),
+        "hold={hold:?}: {outcomes:?}"
+    );
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM awa_qs_prune_overlap.ready_entries_0")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
+    assert!(matches!(
+        store.rotate(&pool).await.unwrap(),
+        RotateOutcome::Rotated { slot: 2, .. }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_claim_prune_rescue_locks_row_local_before_compact() {
+    let (_guard, pool) = setup_pool(6).await;
+    let store = sealed_prune_store(&pool, "awa_qs_deadline_order").await;
+    let cursor = "rescue_cursor_claimed_at";
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE awa_qs_deadline_order.lease_claim_batches_1 IN ACCESS EXCLUSIVE MODE")
+        .execute(blocker.as_mut())
+        .await
+        .unwrap();
+    let release = async {
+        wait_for_lock_waiter(&pool, cursor).await;
+        let locked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_locks AS waiting JOIN pg_locks AS held USING (pid, database)
+                 WHERE waiting.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                   AND waiting.relation = 'awa_qs_deadline_order.lease_claim_batches_1'::regclass
+                   AND NOT waiting.granted
+                   AND held.relation = 'awa_qs_deadline_order.lease_claims_1'::regclass
+                   AND held.granted
+             )",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        blocker.commit().await.unwrap();
+        assert!(
+            locked,
+            "rescue of {cursor} must follow claim prune's partition order"
+        );
+    };
+    let (result, ()) = tokio::join!(
+        store.rescue_stale_heartbeats(&pool, Duration::from_secs(60)),
+        release
+    );
+    result.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_queue_prune_lock_timeout_is_configurable() {
     let (_db_guard, pool) = setup_pool(8).await;

@@ -57,8 +57,13 @@ AwaDeadTupleContract.tla       ;; AwaDeadTupleContract.cfg                ;; pas
 AwaStorageTransition.tla       ;; -                                       ;; pass ;; transition control plane + #456 reschedule drain
 AwaQuiescedTransition.tla      ;; -                                       ;; pass ;; quiesced routing flip serializes snapshot evidence
 AwaQuiescedTransition.tla      ;; AwaQuiescedTransitionUnlocked.cfg       ;; QuiescedAtFlip is violated ;; unlocked liveness check race
+AwaStorageLockOrder.tla        ;; AwaClaimPruneLockOrderBatchFirst.cfg    ;; NoDeadlock is violated ;; compact-first rescue versus claim prune
+AwaQueuePruneTiming.tla       ;; -                                       ;; pass ;; queue upgrade with arbitrary initial phases
+AwaQueuePruneTiming.tla       ;; AwaQueuePruneTimingPrevious.cfg         ;; RetiredWithinBudget is violated ;; six waits miss 550 ms readers
+AwaQueuePruneTiming.tla       ;; AwaQueuePruneTimingDelayed.cfg          ;; RetiredWithinBudget is violated ;; seven waits miss 550 ms readers across ticks
+AwaQueuePruneTiming.tla       ;; AwaQueuePruneTimingLongReaders.cfg      ;; RetiredWithinBudget is violated ;; longer readers can outlast one prune call
 AwaQueuePruneTwoPhase.tla      ;; -                                       ;; pass ;; two-phase queue prune against a lease claim
-AwaQueuePruneTwoPhase.tla      ;; AwaQueuePruneTwoPhaseReceiptBarrier.cfg ;; pass ;; receipt claims are fenced by the writer freeze alone
+AwaQueuePruneTwoPhase.tla      ;; AwaQueuePruneTwoPhaseReceiptBarrier.cfg ;; pass ;; receipt gates and writer freeze suffice without the late lease check
 AwaQueuePruneTwoPhase.tla      ;; AwaQueuePruneTwoPhaseNoRecheck.cfg      ;; TruncatedSlotIsFinished is violated ;; lease claim committing during the upgrade witness
 AwaStorageTransition.tla       ;; AwaStorageTransitionCurrentGate.cfg     ;; MixedHasQueueExecutor is violated ;; pre-v014 capability-gate witness
 AwaStorageTransition.tla       ;; AwaStorageTransitionRescheduleStaysCanonical.cfg ;; MixedTransitionCanReduceCanonicalBacklog is violated ;; pre-#456 canonical re-schedule wedge witness

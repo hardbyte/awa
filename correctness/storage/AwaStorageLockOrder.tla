@@ -439,6 +439,8 @@ CloseReceiptPlan(claimSlot) ==
 \* PostgreSQL takes every relation lock of a statement when it plans it,
 \* before the executor takes any row lock. The cursor row's FOR UPDATE is
 \* written first in the statement but is therefore acquired last.
+\* Rescue explicitly locks the row-local partition before its compact
+\* batch bound. Relation locks precede the cursor's SELECT FOR UPDATE.
 RescueReceiptsPlan(claimSlot) ==
     << Step(ClaimChildResource(claimSlot), ModeShared),
        Step(ClaimBatchChildResource(claimSlot), ModeShared),
@@ -1301,6 +1303,27 @@ NextOldClaimPruneSlotRowDeadlockDemo ==
 
 SpecOldClaimPruneSlotRowDeadlockDemo ==
     ConfigOK /\ Init /\ [][NextOldClaimPruneSlotRowDeadlockDemo]_vars
+
+\* Without the row-local prelock the batch bound in the rescue query
+\* acquires the compact relation before the row-local one.
+StartBatchFirstRescue(t, slot) ==
+    LET plan == RescueReceiptsPlan(slot)
+    IN /\ txState[t] = "idle"
+       /\ txState' = [txState EXCEPT ![t] = "running"]
+       /\ txPlan' = [txPlan EXCEPT ![t] =
+             <<plan[2], plan[1]>> \o SubSeq(plan, 3, Len(plan))]
+       /\ txNextStep' = [txNextStep EXCEPT ![t] = 1]
+       /\ UNCHANGED heldLocks
+
+NextClaimPruneBatchFirst ==
+    \/ \E t \in TxIds, cs \in ClaimSlots : StartBatchFirstRescue(t, cs)
+    \/ \E t \in TxIds, cs \in ClaimSlots : StartPruneClaims(t, cs)
+    \/ \E t \in TxIds : AcquireNext(t)
+    \/ \E t \in TxIds : Commit(t)
+    \/ \E t \in TxIds : Recycle(t)
+    \/ Stutter
+
+SpecClaimPruneBatchFirst == ConfigOK /\ Init /\ [][NextClaimPruneBatchFirst]_vars
 
 \* ---- Invariants ----
 
