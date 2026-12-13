@@ -17342,9 +17342,8 @@ async fn prune_with_overlapping_claims(hold: Duration) {
         .expect("bounded queue prune");
     traffic.abort_all();
     while let Some(result) = traffic.join_next().await {
-        if let Err(error) = result {
-            assert!(error.is_cancelled(), "traffic failed: {error}");
-        }
+        let error = result.expect_err("traffic runs until cancelled");
+        assert!(error.is_cancelled(), "traffic failed: {error}");
     }
     assert!(
         matches!(outcomes.last(), Some(PruneOutcome::Pruned { slot: 0, .. })),
