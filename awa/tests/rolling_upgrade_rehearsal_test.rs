@@ -2545,3 +2545,79 @@ async fn futures_join<F: std::future::Future<Output = i64>>(
     }
     ids
 }
+
+#[tokio::test]
+#[ignore = "requires a released awa-pg environment"]
+async fn test_released_producer_across_claim_route_activation() {
+    let _guard = REHEARSAL_LOCK.lock().await;
+    let mut report = RehearsalReport::new("released_producer_claim_routes");
+    let pool = pool().await;
+    reset_database(&pool).await;
+    let queue = format!("routes_{}", Uuid::new_v4().simple());
+    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
+    let mut installer = spawn_released_worker(&queue).await;
+    installer.shutdown().await;
+    sqlx::query("UPDATE awa.runtime_instances SET last_seen_at = now() - interval '10 minutes'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut seen = HashSet::new();
+    for phase in ["released", "compact", "rollback"] {
+        if phase == "compact" {
+            assert_eq!(schema_version(&pool).await, 40);
+            migrations::run(&pool).await.unwrap();
+            sqlx::query("SELECT awa.configure_claim_routes('awa',true)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            store.rotate(&pool).await.unwrap();
+        } else if phase == "rollback" {
+            sqlx::query("SELECT awa.configure_claim_routes('awa',false)")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let mut command = Command::new(released_python());
+        command
+            .arg(mixed_fleet_helper())
+            .env("DATABASE_URL", database_url())
+            .env("MIXED_MODE", "insert_chaos_probe_batch")
+            .env("MIXED_QUEUE", &queue)
+            .env("MIXED_PREFIX", phase)
+            .env("MIXED_COUNT", "8");
+        command.env("MIXED_SKIP_MIGRATE", "1");
+        let output = command.output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        report.phase(phase);
+        if phase == "released" {
+            continue;
+        }
+        loop {
+            let batch = store
+                .claim_runtime_batch(&pool, &queue, 8, Duration::ZERO)
+                .await
+                .unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            for job in &batch {
+                assert!(seen.insert(job.job.id));
+            }
+            assert_eq!(
+                store
+                    .complete_runtime_batch(&pool, &batch)
+                    .await
+                    .unwrap()
+                    .len(),
+                batch.len()
+            );
+        }
+        assert_eq!(seen.len(), if phase == "compact" { 16 } else { 24 });
+    }
+    report.fact("unique_completed", seen.len());
+    report.finish();
+}

@@ -4,18 +4,28 @@
 CREATE OR REPLACE FUNCTION awa.queue_storage_canonical_triggers(p_schema TEXT)
 RETURNS SETOF TEXT
 LANGUAGE sql
-IMMUTABLE
+STABLE
 SET search_path = pg_catalog, pg_temp
 SET quote_all_identifiers = off
 AS $canonical$
     SELECT format(template.definition, p_schema)
     FROM (VALUES
+        ($def$CREATE TRIGGER append_runs AFTER INSERT ON %1$I.ready_segments REFERENCING NEW TABLE AS added FOR EACH STATEMENT EXECUTE FUNCTION %1$I.append_runs()$def$),
+        ($def$CREATE TRIGGER guard_segment_parent BEFORE DELETE OR UPDATE ON %1$I.ready_segments FOR EACH STATEMENT EXECUTE FUNCTION %1$I.reject_segment_change()$def$),
         ($def$CREATE TRIGGER queue_claim_heads_sequence_sync BEFORE INSERT OR UPDATE OF claim_seq ON %1$I.queue_claim_heads FOR EACH ROW EXECUTE FUNCTION %1$I.queue_claim_head_sequence_sync()$def$),
         ($def$CREATE TRIGGER queue_enqueue_heads_sequence_sync BEFORE INSERT OR UPDATE OF next_seq ON %1$I.queue_enqueue_heads FOR EACH ROW EXECUTE FUNCTION %1$I.queue_enqueue_head_sequence_sync()$def$),
         ($def$CREATE TRIGGER reject_compat_ring_cursor_update_after_flip BEFORE UPDATE OF current_slot, generation ON %1$I.claim_ring_state FOR EACH ROW EXECUTE FUNCTION %1$I.reject_compat_ring_cursor_update_after_flip()$def$),
         ($def$CREATE TRIGGER reject_compat_ring_cursor_update_after_flip BEFORE UPDATE OF current_slot, generation ON %1$I.lease_ring_state FOR EACH ROW EXECUTE FUNCTION %1$I.reject_compat_ring_cursor_update_after_flip()$def$),
         ($def$CREATE TRIGGER reject_compat_ring_cursor_update_after_flip BEFORE UPDATE OF current_slot, generation ON %1$I.queue_ring_state FOR EACH ROW EXECUTE FUNCTION %1$I.reject_compat_ring_cursor_update_after_flip()$def$)
     ) AS template(definition)
+    UNION ALL
+    SELECT format(template.definition, p_schema, child.relname, substr(child.relname, 16))
+    FROM pg_class child JOIN pg_namespace n ON n.oid = child.relnamespace
+    CROSS JOIN (VALUES
+        ($def$CREATE TRIGGER guard_segment_child BEFORE INSERT OR DELETE OR UPDATE ON %1$I.%2$I FOR EACH STATEMENT EXECUTE FUNCTION %1$I.reject_segment_change()$def$),
+        ($def$CREATE TRIGGER retire_routes AFTER TRUNCATE ON %1$I.%2$I FOR EACH STATEMENT EXECUTE FUNCTION %1$I.retire_routes(%3$L)$def$)
+    ) AS template(definition)
+    WHERE n.nspname = p_schema AND child.relname ~ '^ready_segments_(0|[1-9][0-9]*)$'
     UNION ALL
     SELECT canonical.definition
     FROM (VALUES

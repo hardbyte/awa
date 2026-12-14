@@ -1,9 +1,9 @@
-# Claim routing experiment for #721
+# Claim routing for #721 and #928
 
 The [PostgreSQL test](../../awa-model/tests/claim_routing_experiment.rs)
 starts from the installed receipt-mode functions on 16 queue slots. It
-rewrites only a disposable sqlx database. No migration or runtime option
-installs this layout.
+uses the v066 owner operation for compact routing. Only the full mirror
+control uses a test-only installer.
 
 The correctness tests run in the regular Rust suite. For the additional
 timing, memory and WAL diagnostics, use a quiet disposable PostgreSQL
@@ -94,9 +94,9 @@ copies under the truncate lock scales with slot depth and leaves dead
 tuples under pinned snapshots. This makes the mirror unsuitable for a
 release.
 
-## Compact directory experiment (#928)
+## Compact directory (#928)
 
-The [second fixture](../../awa-model/tests/fixtures/compact_claim_routes.sql)
+The [v066 directory](../../awa-model/migrations/v066_claim_routes.sql)
 keeps exact segments and aging timestamps in the slot children. Its
 statement trigger groups inserted segments by lane. A mixed-target
 statement also orders each affected lane by position.
@@ -219,8 +219,8 @@ A separate test sealed 1,025 lanes containing nine segments each in
 batches of 256, 256, 256, 256 and 1. It checked every exclusive end
 before truncating and sweeping the same number of runs per batch.
 
-`compact_plan_memory` rolls a claim back in each slot three times on a
-fresh connection per variant. After three passes on PostgreSQL 18,
+The prototype memory test rolled a claim back three times in each slot
+on a fresh connection per variant. After three passes on PostgreSQL 18,
 `pg_backend_memory_contexts` reported 11.02 MiB of used memory for
 stock and 12.81 MiB for compact. Cached plans accounted for 5.21 and
 6.17 MiB respectively. The first version repeated the dispatcher's
@@ -231,8 +231,9 @@ warm. It excludes other connections and shared buffers.
 ### Pinned-snapshot rotation soak
 
 Run the [timed test](../../awa-model/tests/claim_routing_experiment/soak.rs)
-on a disposable cluster. Set `AWA_ROUTE_STOCK=1` to measure the installed
-functions. Leave the variable unset for the revised directory.
+on a disposable cluster. Set `AWA_ROUTE_STOCK=1` to measure the default
+functions. Leave the variable unset to activate compact routing. Both
+variants use the Rust rotator and pruner without test-side maintenance.
 
 ```sh
 SQLX_OFFLINE=true AWA_ROUTE_SECONDS=300 cargo test -p awa-model \
@@ -286,27 +287,69 @@ directory had 60 visible runs. The estimate of dead tuples increased
 from 220 to 1,346 under the pin. Deletion bounds visible directory size,
 but vacuum needs old snapshots to end before reclaiming dead tuples.
 
-### Production prerequisites
+### Production integration
 
-The tests run only in disposable databases. The compact fixture has no
-production installer, release migration or runtime switch.
+The [owner operation](../../docs/upgrade-0.6-to-0.7.md#optional-compact-claim-routing-v066)
+installs the parent transition trigger and guards direct child writes.
+Initial backfill finds islands using row-number differences. An independent
+check numbers adjacent target changes, compares both directions including
+multiplicities and rejects overlapping segments. Reinstalling a substrate
+keeps its chosen dispatcher. The physical segments remain authoritative.
 
-- Under ADR-041, keep the existing segment map authoritative during
-  expansion. Register exact trigger definitions, check runtime grants
-  and protected search paths, and test the default and custom schemas.
-  Direct child writes bypass a parent statement trigger. Inventory and
-  fence those writers before relying on the directory.
-- Reconcile under the writer locks and check exact lane equivalence
-  before switching readers. Rehearse old/new binaries, rollback and
-  restart across rotation. Backfill in this fixture assumes quiescence.
-- Integrate sealing with every retirement path under the ring serializer,
-  including retries after a crash. The harness owns the only rotator.
-  Test interrupted batches, a stalled writer and multiple maintainers
-  before relying on background progress.
-- Measure the memory and latency costs at fleet scale, including cold
-  workers and many fragmented lanes. The sweep must keep up with the
-  run creation rate. Test longer pins and post-pin vacuum recovery.
-- Row moves require an atomic directory rebuild or equivalent maintenance
-  alongside the segment changes. The synthetic move does not implement
-  the lifecycle and evidence transfers in #779. Legacy claims, lifecycle
-  reads and claim-ring locks remain separate concerns.
+The Rust rotator raises the floor after commit and tries to reacquire the
+ring serializer for one batch of seals. Prune checks the oldest slot again
+under the same serializer. If it finds open runs it commits a batch and
+returns blocked, so a later transaction can see the bounds before taking
+the exclusive child locks. Truncation updates a slot watermark. Cleanup of
+retired markers runs on later ticks. A synthetic mover in the tests
+temporarily disables the parent guard under exclusive locks, then rebuilds
+the affected queue in the same transaction. This is not a shipped mover
+for #779.
+
+### Integrated measurements
+
+The current `compact_plan_memory` test runs 12 passes to include generic
+plans. Each pass visits all 16 children in a fresh transaction per claim
+on a single backend per variant. The compact dispatcher combines head,
+tombstone and prior attempt checks, shares the bound lookup between
+slots, and plans the timestamp and spent-prefix queries on demand.
+Replanning the whole head query on each claim reduced memory further,
+but raised PG18 median warm time from 1.01 to 1.30 ms, so that variant
+was discarded.
+
+Local diagnostics below show default / compact. Times are median SQL
+round trips for eight jobs. Memory is used backend context space in MiB.
+These clusters shared a host with other tests. In particular, differences
+smaller than a few percent need repeated measurements.
+
+| PG | Cold ms | Warm ms | Pass 3 MiB | Pass 12 MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 17 | 19.88 / 14.13 | 1.04 / 0.91 | 10.43 / 10.56 | 13.94 / 13.32 |
+| 18 | 19.66 / 13.57 | 1.07 / 0.91 | 11.02 / 11.32 | 14.62 / 14.23 |
+| 19 | 18.95 / 13.29 | 1.03 / 1.03 | 10.73 / 11.02 | 14.34 / 13.95 |
+
+The ten-minute PG18 comparison against `0d3f2aa3` used four lanes with
+one producer each. Both variants completed all 384,000 jobs in order,
+rotated 199 times and pruned 185 times with no blocked prunes. The
+integrated trial preceded the final change to check the generation
+permit even when prune sees no open marker. Times in ms are p50 / p95 / p99.
+
+| Operation | Main | Compact |
+| --- | ---: | ---: |
+| Enqueue | 3.46 / 4.58 / 8.01 | 3.56 / 4.77 / 8.04 |
+| Live claim | 5.65 / 9.33 / 15.13 | 4.10 / 5.95 / 8.21 |
+| Empty poll | 1.04 / 1.94 / 3.55 | 0.90 / 1.93 / 2.79 |
+| Prune | 20.72 / 29.69 / 43.60 | 21.49 / 28.64 / 40.78 |
+
+Over 373 seconds, cluster WAL divided by inserted job count was
+approximately 1,497 / 1,501 bytes per job. The directory held 60 live
+and four retired markers at both samples. The dead tuple estimate rose
+from 260 to 1,252 under the pin. Bounded deletion still depends on vacuum.
+
+There is producer work even when the directory gets no new row. A local
+PG17 SQL loop alternated the insert trigger off and on in one rolled-back
+transaction. Median time over three 500-statement blocks for one segment
+rose from 38 to 82 microseconds and for eight segments from 101 to 155
+microseconds. The loop isolates segment insertion, excluding job payloads,
+sequence reservations, network and commits. The `compact_producer_cost`
+diagnostic measures the full enqueue path at batch sizes 1, 8 and 64.

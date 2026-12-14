@@ -148,6 +148,47 @@ async fn exercise(options: PgConnectOptions, owner: &str, runtime: &str) -> Test
         assert_eq!(before, after);
     }
     assert_no_head_table_ddl_locks(&owner_pool).await?;
+    owner_pool
+        .execute(sqlx::raw_sql(awa_model::audited_sql(format!(
+            "BEGIN;
+         SELECT awa.configure_claim_routes('custom_lanes',true);
+         GRANT SELECT, INSERT, UPDATE, DELETE ON custom_lanes.route_runs TO {runtime};
+         GRANT SELECT, UPDATE ON custom_lanes.route_retirements TO {runtime};
+         GRANT SELECT ON custom_lanes.routes TO {runtime};
+         GRANT SELECT ON SEQUENCE custom_lanes.route_runs_run_id_seq,
+             custom_lanes.queue_ring_generation_floor TO {runtime};
+         COMMIT;"
+        ))))
+        .await?;
+    let store = QueueStorage::new(QueueStorageConfig {
+        schema: "custom_lanes".into(),
+        queue_slot_count: 6,
+        lease_slot_count: 4,
+        claim_slot_count: 3,
+        lease_claim_receipts: true,
+        ..Default::default()
+    })?;
+    store.enqueue_batch(&runtime_pool, "routed", 2, 2).await?;
+    let jobs = store
+        .claim_runtime_batch(&runtime_pool, "routed", 2, Duration::ZERO)
+        .await?;
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(
+        store
+            .complete_runtime_batch(&runtime_pool, &jobs)
+            .await?
+            .len(),
+        2
+    );
+    store.rotate(&runtime_pool).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT next_lane_seq FROM custom_lanes.routes WHERE queue='routed'"
+        )
+        .fetch_one(&runtime_pool)
+        .await?,
+        3
+    );
     runtime_pool.close().await;
     owner_pool.close().await;
     Ok(())

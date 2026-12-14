@@ -6635,6 +6635,42 @@ impl QueueStorage {
         .map_err(map_sqlx_error)
     }
 
+    async fn queue_ring_layout_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<(i32, bool), AwaError> {
+        let schema = self.schema();
+        sqlx::query_as(audited_sql(format!(
+            "SELECT slot_count, to_regclass('{schema}.claim_route_state') IS NOT NULL
+             FROM {schema}.queue_ring_state WHERE singleton"
+        )))
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)
+    }
+
+    async fn seal_rotated_routes(
+        &self,
+        pool: &PgPool,
+        slot: i32,
+        generation: i64,
+    ) -> Result<(), AwaError> {
+        let schema = self.schema();
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let (_, acquired) = self
+            .acquire_ring_serializer_tx(&mut tx, RingFamily::Queue)
+            .await?;
+        if acquired {
+            sqlx::query(audited_sql(format!("SELECT {schema}.seal_runs($1, $2)")))
+                .bind(slot)
+                .bind(generation)
+                .execute(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
+        }
+        tx.commit().await.map_err(map_sqlx_error)
+    }
+
     /// Wait for the per-ring rotation advisory locks, in a fixed ring order.
     /// Whole-schema operations (reset, counter rebuild) take these before any
     /// row or table lock, so in ledger authority, where rotate, prune and the
@@ -22423,7 +22459,7 @@ impl QueueStorage {
         let (current_slot, generation) = self
             .ring_cursor_tx(&mut tx, RingFamily::Queue, authority)
             .await?;
-        let slot_count = self.ring_slot_count_tx(&mut tx, RingFamily::Queue).await?;
+        let (slot_count, has_routes) = self.queue_ring_layout_tx(&mut tx).await?;
         let state = (current_slot, generation, slot_count);
 
         let current_children = [
@@ -22609,6 +22645,14 @@ impl QueueStorage {
                 error = %err,
                 "Failed to check for the queue-ring generation floor after rotation"
             ),
+        }
+        if has_routes {
+            if let Err(error) = self
+                .seal_rotated_routes(pool, current_slot, generation)
+                .await
+            {
+                tracing::warn!(schema, generation, %error, "Deferring claim route sealing to prune");
+            }
         }
         Ok(RotateOutcome::Rotated {
             slot: next_slot,
@@ -23527,7 +23571,7 @@ impl QueueStorage {
         let (current_slot, current_generation) = self
             .ring_cursor_tx(&mut tx, RingFamily::Queue, authority)
             .await?;
-        let slot_count = self.ring_slot_count_tx(&mut tx, RingFamily::Queue).await?;
+        let (slot_count, has_routes) = self.queue_ring_layout_tx(&mut tx).await?;
         let state = (current_slot,);
 
         let Some((slot, generation)) =
@@ -23539,6 +23583,23 @@ impl QueueStorage {
 
         tracing::Span::current().record("slot", slot);
         tracing::Span::current().record("generation", generation);
+
+        if has_routes {
+            // A crash after rotation or a late writer can leave open runs.
+            // Commit their bounds before a different transaction can truncate.
+            let sealed: bool = sqlx::query_scalar(audited_sql(format!(
+                "SELECT {schema}.prepare_route_prune($1, $2)"
+            )))
+            .bind(slot)
+            .bind(generation)
+            .fetch_one(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+            if !sealed {
+                tx.commit().await.map_err(map_sqlx_error)?;
+                return Ok(PruneOutcome::Blocked { slot });
+            }
+        }
 
         // Slot row lock: second resource in the queue-ring lock order
         // (ring advisory lock → slot row → child ACCESS EXCLUSIVE).

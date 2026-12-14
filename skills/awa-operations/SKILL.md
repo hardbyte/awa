@@ -87,6 +87,11 @@ already exists. The Rust migrator does this automatically. Cron evaluation
 pauses until commit; the lock prevents a released enqueue from deadlocking with
 earlier storage DDL. See the 0.6→0.7 upgrade guide for the rollout boundary.
 
+Leave v066 compact claim routing off during rolling upgrades. Activation
+is a separate owner operation for receipt-mode schemas. Check the fleet
+gate, writer-lock window, grants and cleanup budget in the 0.6→0.7 upgrade
+guide before enabling it. Rolling back readers keeps the writer trigger.
+
 Do not skip a major version. 0.5 → 0.7 is unsupported; step through 0.6.
 
 ## Restricted Database Roles

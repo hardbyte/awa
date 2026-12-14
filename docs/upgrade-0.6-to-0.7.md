@@ -3,6 +3,76 @@
 The 0.6 → 0.7 upgrade is short: **the storage step is "be finalized."** Everything else in
 0.7 is additive.
 
+## Optional compact claim routing (v066)
+
+No change is required during rollout. Both the built-in and exported v066
+migration install the configuration functions. They leave every existing
+claim function and writer on its current path. Keep already-applied files
+unchanged in checksum-based migration systems. Apply the new bundle as
+a unit, including its discovery bootstrap and search-path epilogue.
+
+This is an opt-in for receipt-mode schemas. The directory indexes
+`ready_segments`, which remains authoritative. It adds a statement trigger
+to segment inserts and can save locks and planning time when claims and
+queue pruning overlap. It does not address legacy leases, lifecycle
+queries or claim-ring locks. Rehearse on a copy of the deployment before
+enabling it. Include the largest live segment map and actual producer
+batch sizes.
+
+Run as the schema owner after completing the fleet rollout. The function
+checks all runtime heartbeats from the last 90 seconds. A missing version
+on a live row, a prerelease, malformed version or version below
+`awa.claim_routes_min_version()` (0.7.0) blocks activation. An empty
+fleet can initialize a fresh database. Runtime registration and snapshot
+updates are excluded briefly at cutover. The normal job and lease
+heartbeat tables are independent.
+
+**Choose a quiet period.** The separate activation transaction takes a
+nonwaiting writer lock on the segment map, rebuilds it and independently
+compares the complete sets of lane runs. Segment inserts arriving during
+that scan can wait. Trigger installation requires a brief nonwaiting
+exclusive lock. Use a statement timeout appropriate for the deployment.
+On contention or timeout roll back the entire transaction and retry later.
+Use the actual storage schema in place of `awa` and grant each runtime role
+the additional access before committing. A single-role deployment can
+omit the grants.
+
+```sql
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT awa.configure_claim_routes('awa', true);
+GRANT SELECT, INSERT, UPDATE, DELETE ON awa.route_runs TO awa_runtime;
+GRANT SELECT, UPDATE ON awa.route_retirements TO awa_runtime;
+GRANT SELECT ON awa.routes TO awa_runtime;
+GRANT SELECT ON SEQUENCE awa.route_runs_run_id_seq,
+    awa.queue_ring_generation_floor TO awa_runtime;
+COMMIT;
+```
+
+Check `SELECT enabled FROM awa.claim_route_state`. The state table is
+absent before the first activation. Use only the normal parent insert
+paths. Child writes and in-place segment changes are rejected. Keep the
+run identity sequence at `CACHE 1` and never reset it. Do not change the
+slot count under an installed directory.
+
+To switch readers back, run
+`SELECT awa.configure_claim_routes('awa', false)` as the owner. Publication,
+sealing and cleanup continue so an already running claim can finish.
+This rolls back the read strategy only. Re-enabling rebuilds the directory.
+
+Watch enqueue latency and compare `count(*)` on `awa.route_runs` and
+`awa.routes` to see how many retired runs await cleanup. Each prune tick
+can reclaim up to 256 retired markers. Large numbers of lanes, frequent
+target changes or fixed-snapshot producers can exceed that rate. Long
+snapshots also hold dead tuples after deletion. Check
+`pg_stat_user_tables.n_dead_tup` for `route_runs` and observe vacuum
+after the snapshot ends. Keep the default path if the backlog grows.
+
+The [released-artifact rehearsal](https://github.com/hardbyte/awa/blob/main/awa/tests/rolling_upgrade_rehearsal_test.rs)
+covers the mixed fleet on the default read path. Its separate producer
+case uses the released Python client before activation, after rotation
+with compact reads, and after reader rollback. It exercises compatibility
+of the old insert path, not mixed maintenance leadership with routing enabled.
+
 ## Restricted runtime roles and v049
 
 v049 refreshes lane-sequence helpers in the default and existing custom

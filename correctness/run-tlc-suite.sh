@@ -27,6 +27,10 @@ AwaClaimRuns.tla               ;; -                                      ;; pass
 AwaClaimRuns.tla               ;; AwaClaimRunsInferredEnd.cfg            ;; SamePrefix is violated ;; using the next start strands a claim at a rollback gap
 AwaClaimRuns.tla               ;; AwaClaimRunsUnbounded.cfg              ;; SamePrefix is violated ;; a later A run satisfies a probe across a gap before B
 AwaClaimRuns.tla               ;; AwaClaimRunsSkipBusy.cfg               ;; SamePrefix is violated ;; treating a lock miss as a gap skips live work
+AwaClaimRouteActivation.tla    ;; -                                      ;; pass ;; locked backfill, child fence, reader rollback
+AwaClaimRouteActivation.tla    ;; AwaClaimRouteActivationNoExcludeWriters.cfg ;; ExactProjection is violated ;; old writer commits after verification
+AwaClaimRouteActivation.tla    ;; AwaClaimRouteActivationNoFenceChildren.cfg ;; ExactProjection is violated ;; child insert bypasses publication
+AwaClaimRouteActivation.tla    ;; AwaClaimRouteActivationNoKeepPublishing.cfg ;; ExactProjection is violated ;; in-flight reader loses writes during rollback
 AwaClaimRunSeal.tla            ;; -                                      ;; pass ;; sealing covers old writers and late inserts
 AwaClaimRunSeal.tla            ;; AwaClaimRunSealOpen.cfg                ;; ExactCoverage is violated ;; a drained open run sends an empty poll to the old child
 AwaClaimRunSeal.tla            ;; AwaClaimRunSealNoWait.cfg              ;; ExactCoverage is violated ;; sealing ahead of an extending writer misses its commit
