@@ -20,6 +20,22 @@ SUITE='
 AwaClaimCursorFold.tla         ;; -                                      ;; pass ;; mixed-version cursor folding and prefix ranges
 AwaClaimCursorFold.tla         ;; AwaClaimCursorFoldNonPrefix.cfg         ;; NoSkippedLive is violated ;; non-prefix evidence cannot justify max cursor
 AwaClaimTargetBound.tla        ;; -                                      ;; pass ;; bounded, re-resolved claim read with prefix moves, interleaved enqueues and prune
+AwaClaimRoutePublication.tla   ;; -                                      ;; pass ;; atomic segment and route publication
+AwaClaimRoutePublication.tla   ;; AwaClaimRoutePublicationLagging.cfg     ;; NoSkippedRow is violated ;; an ordered route prefix can miss an intervening slot
+AwaClaimRoutePublication.tla   ;; AwaClaimRoutePublicationFenced.cfg      ;; pass ;; bound reads at a contiguous publication watermark
+AwaClaimRuns.tla               ;; -                                      ;; pass ;; compact runs preserve the visible lane prefix
+AwaClaimRuns.tla               ;; AwaClaimRunsInferredEnd.cfg            ;; SamePrefix is violated ;; using the next start strands a claim at a rollback gap
+AwaClaimRuns.tla               ;; AwaClaimRunsUnbounded.cfg              ;; SamePrefix is violated ;; a later A run satisfies a probe across a gap before B
+AwaClaimRuns.tla               ;; AwaClaimRunsSkipBusy.cfg               ;; SamePrefix is violated ;; treating a lock miss as a gap skips live work
+AwaClaimRunSeal.tla            ;; -                                      ;; pass ;; sealing covers old writers and late inserts
+AwaClaimRunSeal.tla            ;; AwaClaimRunSealOpen.cfg                ;; ExactCoverage is violated ;; a drained open run sends an empty poll to the old child
+AwaClaimRunSeal.tla            ;; AwaClaimRunSealNoWait.cfg              ;; ExactCoverage is violated ;; sealing ahead of an extending writer misses its commit
+AwaClaimRunSeal.tla            ;; AwaClaimRunSealNoSplit.cfg             ;; ExactCoverage is violated ;; a stale producer extends a sealed run
+AwaClaimRunSeal.tla            ;; AwaClaimRunSealEarlySample.cfg         ;; ExactCoverage is violated ;; sampling the floor before the shared permit races sealing
+AwaClaimRunSeal.tla            ;; AwaClaimRunSealBlocking.cfg            ;; WriterCanProceed is violated ;; waiting for the shared permit stalls a late producer
+AwaClaimRunReuse.tla           ;; -                                      ;; pass ;; noncached run IDs survive slot reuse and bounded cleanup
+AwaClaimRunReuse.tla           ;; AwaClaimRunReuseStale.cfg              ;; ExactRoutes is violated ;; a stale writer snapshot hides a new run after reuse
+AwaClaimRunReuse.tla           ;; AwaClaimRunReuseCached.cfg             ;; ExactRoutes is violated ;; a cached run ID predates retirement
 AwaClaimTargetBound.tla        ;; AwaClaimTargetBoundUnbounded.cfg        ;; NoSkippedRow is violated ;; interleaved lane: claim cursor passes rows of another slot
 AwaClaimTargetBound.tla        ;; AwaClaimTargetBoundUnboundedPrefixMoves.cfg ;; NoSkippedRow is violated ;; stale target after a prefix move
 AwaClaimTargetBound.tla        ;; AwaClaimTargetBoundUnboundedWholeMoves.cfg ;; NoSkippedRow is violated ;; whole-range move, then a new row lands in the source slot
