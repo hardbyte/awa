@@ -26687,6 +26687,71 @@ async fn receipt_admin_ids(pool: &sqlx::PgPool, filter: admin::ListJobsFilter) -
         .collect()
 }
 
+#[tokio::test]
+async fn test_compact_completion_ignores_unrelated_queue_slot(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (_guard, pool) = setup_pool(4).await;
+    let store = create_store_with_config(&pool, unique_cancel_store_config("completion")).await;
+    store.enqueue_batch(&pool, "old", 2, 1).await?;
+    store.rotate(&pool).await?;
+    store.enqueue_batch(&pool, "live", 2, 8).await?;
+    let jobs = store
+        .claim_runtime_batch(&pool, "live", 8, Duration::ZERO)
+        .await?;
+    assert_eq!(jobs.len(), 8);
+    assert!(jobs
+        .iter()
+        .all(|job| job.claim.ready_slot == 1 && job.claim.claim_batch_id.is_some()));
+    let mut retirement = pool.begin().await?;
+    sqlx::query("LOCK TABLE completion.ready_segments_0, completion.ready_entries_0,
+        completion.ready_claim_attempt_batches_0, completion.done_entries_0, completion.ready_tombstones_0,
+        completion.receipt_completion_batches_0, completion.receipt_completion_tombstones_0,
+        completion.queue_terminal_count_deltas_0 IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *retirement).await?;
+    let completed = tokio::time::timeout(
+        scaled_timeout(Duration::from_secs(5)),
+        store.complete_runtime_batch(&pool, &jobs),
+    )
+    .await??;
+    assert_eq!(completed.len(), jobs.len());
+    retirement.rollback().await?;
+    assert!(store.complete_runtime_batch(&pool, &jobs).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_compact_completion_preserves_mixed_receipts() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (_guard, pool) = setup_pool(4).await;
+    let schema = "mixed_completion";
+    let store = create_store_with_config(&pool, unique_cancel_store_config(schema)).await;
+    store.enqueue_batch(&pool, "mixed", 2, 3).await?;
+    let mut old = store
+        .claim_runtime_batch(&pool, "mixed", 1, Duration::ZERO)
+        .await?;
+    assert_eq!(old.len(), 1);
+    rewrite_as_row_local_claims(&pool, schema, &mut old, Duration::from_secs(60)).await;
+    let mut jobs = store
+        .claim_runtime_batch(&pool, "mixed", 2, Duration::ZERO)
+        .await?;
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs
+        .iter()
+        .all(|job| job.claim.claim_slot == old[0].claim.claim_slot
+            && job.claim.claim_batch_id.is_some()));
+    jobs.extend(old);
+    let mut completed = store.complete_runtime_batch(&pool, &jobs).await?;
+    let mut expected: Vec<_> = jobs
+        .iter()
+        .map(|job| (job.job.id, job.job.run_lease))
+        .collect();
+    completed.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(completed, expected);
+    assert!(store.complete_runtime_batch(&pool, &jobs).await?.is_empty());
+    Ok(())
+}
+
 /// A per-slot receipt read touches only that slot's claim-ring partitions, so a
 /// lock held on another slot's closure evidence, as claim-ring prune takes, does
 /// not hold it up.
