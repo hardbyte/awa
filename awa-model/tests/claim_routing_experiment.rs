@@ -1113,6 +1113,19 @@ async fn compact_rollout(pool: PgPool) -> TestResult {
     .fetch_all(&pool)
     .await?;
     assert!(violations.is_empty(), "{violations:?}");
+    let mut altered = pool.begin().await?;
+    sqlx::raw_sql(
+        "DROP TRIGGER retire_routes ON routing.ready_segments_0;
+         CREATE TRIGGER retire_routes AFTER TRUNCATE ON routing.ready_segments_0
+         FOR EACH STATEMENT EXECUTE FUNCTION routing.retire_routes('1');",
+    )
+    .execute(&mut *altered)
+    .await?;
+    let trusted: bool = sqlx::query_scalar("SELECT awa.queue_storage_schema_is_trusted('routing')")
+        .fetch_one(&mut *altered)
+        .await?;
+    assert!(!trusted, "retirement must target the truncated child");
+    altered.rollback().await?;
     store.prepare_schema(&pool).await?;
     assert!(definition(&pool, "claim_ready_runtime")
         .await?

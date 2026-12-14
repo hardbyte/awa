@@ -133,7 +133,7 @@ AS $violations$
     JOIN pg_trigger AS trigger ON trigger.tgrelid = relation.oid
     WHERE NOT trigger.tgisinternal
       AND pg_get_triggerdef(trigger.oid) NOT IN (
-          SELECT awa.queue_storage_canonical_triggers(target.nspname)
+          SELECT awa.queue_storage_canonical_triggers(p_schema)
       )
 $violations$;
 
