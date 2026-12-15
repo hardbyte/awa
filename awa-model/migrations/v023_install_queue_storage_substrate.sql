@@ -1164,6 +1164,256 @@ $refresh$;
 
 REVOKE EXECUTE ON FUNCTION awa.refresh_claim_batch_job_index_helper(TEXT) FROM PUBLIC;
 
+-- <schema>.assert_attempt: the attempt guard of ADR-042 (#920). It raises
+-- SQLSTATE WA001 unless the token names the current attempt, and holds that
+-- attempt until the caller's transaction ends: it waits for the attempt's
+-- advisory key, then takes FOR KEY SHARE NOWAIT on a materialized leases row.
+-- It never waits on a row; a closer holding the row makes it fail with 55P03.
+-- It requires READ COMMITTED, so its checks see every closer that held the key
+-- before it.
+--
+-- SECURITY DEFINER, owned by the owner of leases. PUBLIC cannot execute it;
+-- the refresh grants EXECUTE to the roles holding UPDATE on leases and keeps
+-- other grants, so an operator grants it to an application role once. If the
+-- owner cannot read the tables it checks, it is dropped with a warning.
+CREATE OR REPLACE FUNCTION awa.refresh_attempt_guard_helper(p_schema TEXT)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+AS $refresh$
+DECLARE
+    v_table_owner OID;
+    v_table_acl ACLITEM[];
+    v_function REGPROCEDURE;
+    v_function_owner OID;
+    v_grantee TEXT;
+    v_previous_role TEXT;
+    v_relation TEXT;
+    v_readable BOOLEAN := TRUE;
+    v_set_mode TEXT := CASE WHEN current_setting('server_version_num')::int >= 160000
+                            THEN 'SET' ELSE 'MEMBER' END;
+BEGIN
+    IF p_schema IS NULL OR p_schema !~ '^[a-z_][a-z0-9_]*$' THEN
+        RAISE EXCEPTION 'refresh_attempt_guard_helper: schema name must match ^[a-z_][a-z0-9_]*$; got %',
+            p_schema
+            USING ERRCODE = '22023';
+    END IF;
+
+    SELECT leases.relowner, leases.relacl INTO v_table_owner, v_table_acl
+    FROM pg_class AS leases
+    WHERE leases.oid = to_regclass(format('%I.leases', p_schema));
+    IF v_table_owner IS NULL THEN
+        RAISE EXCEPTION 'refresh_attempt_guard_helper: schema % has no leases table',
+            p_schema
+            USING ERRCODE = '22023';
+    END IF;
+
+    -- Create and replace as the leases owner when the migration role may SET
+    -- ROLE to it, so the function belongs to that owner from the start.
+    IF v_table_owner <> (SELECT oid FROM pg_roles WHERE rolname = current_user)
+       AND pg_has_role(current_user, v_table_owner, v_set_mode)
+       AND has_schema_privilege(v_table_owner, to_regnamespace(quote_ident(p_schema)), 'CREATE')
+       AND COALESCE(
+           (SELECT routine.proowner FROM pg_proc AS routine
+            WHERE routine.oid = to_regprocedure(format(
+                '%I.assert_attempt(bigint,bigint,integer,bigint,bigint,integer,uuid)', p_schema))),
+           v_table_owner
+       ) = v_table_owner THEN
+        v_previous_role := current_setting('role');
+        PERFORM set_config('role', pg_get_userbyid(v_table_owner), true);
+    END IF;
+
+    EXECUTE format(
+        $ddl$
+        CREATE OR REPLACE FUNCTION %1$I.assert_attempt(
+            job_id      BIGINT,
+            run_lease   BIGINT,
+            claim_slot  INTEGER DEFAULT NULL,
+            receipt_id  BIGINT DEFAULT NULL,
+            batch_id    BIGINT DEFAULT NULL,
+            batch_index INTEGER DEFAULT NULL,
+            callback_id UUID DEFAULT NULL
+        )
+        RETURNS awa.job_state
+        LANGUAGE plpgsql
+        VOLATILE
+        SECURITY DEFINER
+        SET search_path = pg_catalog, pg_temp
+        AS $func$
+        DECLARE
+            v_job_id BIGINT := assert_attempt.job_id;
+            v_run_lease BIGINT := assert_attempt.run_lease;
+            v_claim_slot INTEGER := assert_attempt.claim_slot;
+            v_receipt_id BIGINT := assert_attempt.receipt_id;
+            v_batch_id BIGINT := assert_attempt.batch_id;
+            v_batch_index INTEGER := assert_attempt.batch_index;
+            v_callback_id UUID := assert_attempt.callback_id;
+            v_state awa.job_state;
+            v_current_callback UUID;
+            v_open BOOLEAN := FALSE;
+        BEGIN
+            IF v_job_id IS NULL OR v_run_lease IS NULL THEN
+                RAISE EXCEPTION 'assert_attempt: job_id and run_lease are required'
+                    USING ERRCODE = '22004';
+            END IF;
+            IF current_setting('transaction_isolation') <> 'read committed' THEN
+                RAISE EXCEPTION 'assert_attempt: requires READ COMMITTED; got %%',
+                    current_setting('transaction_isolation')
+                    USING ERRCODE = '0A000',
+                          HINT = 'A REPEATABLE READ or SERIALIZABLE snapshot can predate the wait for the attempt lock.';
+            END IF;
+
+            PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
+                pg_catalog.format('awa.receipt.complete:%%s:%%s', v_job_id, v_run_lease), 0
+            ));
+
+            IF v_callback_id IS NULL THEN
+                SELECT lease.state, lease.callback_id INTO v_state, v_current_callback
+                FROM %1$I.leases AS lease
+                WHERE lease.job_id = v_job_id
+                  AND lease.run_lease = v_run_lease
+                  AND lease.state IN ('running', 'waiting_external')
+                FOR KEY SHARE OF lease NOWAIT;
+            ELSE
+                SELECT lease.state, lease.callback_id INTO v_state, v_current_callback
+                FROM %1$I.leases AS lease
+                WHERE lease.job_id = v_job_id
+                  AND lease.run_lease = v_run_lease
+                  AND lease.state IN ('running', 'waiting_external')
+                FOR SHARE OF lease NOWAIT;
+            END IF;
+
+            IF v_state IS NULL THEN
+                IF v_claim_slot IS NOT NULL AND v_receipt_id IS NOT NULL AND v_batch_id IS NULL THEN
+                    SELECT TRUE INTO v_open
+                    FROM %1$I.lease_claims AS claims
+                    WHERE claims.claim_slot = v_claim_slot
+                      AND claims.job_id = v_job_id
+                      AND claims.run_lease = v_run_lease
+                      AND claims.receipt_id = v_receipt_id
+                      AND claims.closed_at IS NULL;
+                ELSIF v_claim_slot IS NOT NULL AND v_batch_id IS NOT NULL AND v_batch_index IS NOT NULL THEN
+                    SELECT batches.receipt_ids[v_batch_index] INTO v_receipt_id
+                    FROM %1$I.lease_claim_batches AS batches
+                    WHERE batches.claim_slot = v_claim_slot
+                      AND batches.batch_id = v_batch_id
+                      AND v_batch_index BETWEEN 1 AND batches.claimed_count
+                      AND batches.job_ids[v_batch_index] = v_job_id
+                      AND batches.run_leases[v_batch_index] = v_run_lease
+                      AND (assert_attempt.receipt_id IS NULL
+                           OR batches.receipt_ids[v_batch_index] = assert_attempt.receipt_id);
+                    v_open := v_receipt_id IS NOT NULL;
+                END IF;
+
+                IF v_open THEN
+                    v_open := NOT EXISTS (
+                        SELECT 1 FROM %1$I.lease_claim_closures AS closures
+                        WHERE closures.claim_slot = v_claim_slot
+                          AND closures.job_id = v_job_id
+                          AND closures.run_lease = v_run_lease
+                    ) AND NOT EXISTS (
+                        SELECT 1 FROM %1$I.lease_claim_closure_batches AS closure_batches
+                        WHERE closure_batches.claim_slot = v_claim_slot
+                          AND closure_batches.receipt_ranges @> v_receipt_id
+                    ) AND NOT EXISTS (
+                        SELECT 1 FROM %1$I.done_entries AS done
+                        WHERE done.job_id = v_job_id AND done.run_lease = v_run_lease
+                    ) AND NOT EXISTS (
+                        SELECT 1 FROM %1$I.deferred_jobs AS deferred
+                        WHERE deferred.job_id = v_job_id AND deferred.run_lease = v_run_lease
+                    ) AND NOT EXISTS (
+                        SELECT 1 FROM %1$I.dlq_entries AS dlq
+                        WHERE dlq.job_id = v_job_id AND dlq.run_lease = v_run_lease
+                    );
+                END IF;
+
+                IF v_open THEN
+                    v_state := 'running';
+                END IF;
+            END IF;
+
+            IF v_state IS NULL
+               OR (v_callback_id IS NOT NULL
+                   AND v_current_callback IS DISTINCT FROM v_callback_id) THEN
+                RAISE EXCEPTION 'assert_attempt: attempt (%%, %%) is not current', v_job_id, v_run_lease
+                    USING ERRCODE = 'WA001';
+            END IF;
+            RETURN v_state;
+        END;
+        $func$
+        $ddl$,
+        p_schema
+    );
+
+    v_function := format(
+        '%I.assert_attempt(bigint,bigint,integer,bigint,bigint,integer,uuid)', p_schema
+    )::regprocedure;
+
+    SELECT routine.proowner INTO v_function_owner
+    FROM pg_proc AS routine
+    WHERE routine.oid = v_function;
+    IF v_function_owner <> v_table_owner THEN
+        IF pg_has_role(current_user, v_function_owner, 'USAGE')
+           AND pg_has_role(current_user, v_table_owner, v_set_mode)
+           AND has_schema_privilege(v_table_owner, to_regnamespace(quote_ident(p_schema)), 'CREATE') THEN
+            EXECUTE format('ALTER FUNCTION %s OWNER TO %I', v_function, pg_get_userbyid(v_table_owner));
+            v_function_owner := v_table_owner;
+        ELSE
+            RAISE WARNING '% is owned by %, not the owner % of %.leases',
+                v_function, pg_get_userbyid(v_function_owner), pg_get_userbyid(v_table_owner), p_schema
+                USING HINT = format(
+                    'Run awa migrate as a role that can SET ROLE to %s, or as %s itself.',
+                    quote_ident(pg_get_userbyid(v_table_owner)),
+                    quote_ident(pg_get_userbyid(v_table_owner))
+                );
+        END IF;
+    END IF;
+
+    FOREACH v_relation IN ARRAY ARRAY[
+        'lease_claims', 'lease_claim_batches', 'lease_claim_closures',
+        'lease_claim_closure_batches', 'done_entries', 'deferred_jobs', 'dlq_entries'
+    ] LOOP
+        v_readable := v_readable
+            AND has_table_privilege(v_function_owner, format('%I.%I', p_schema, v_relation), 'SELECT');
+    END LOOP;
+    IF NOT (v_readable
+            AND has_table_privilege(v_function_owner, format('%I.leases', p_schema), 'SELECT')
+            AND has_table_privilege(v_function_owner, format('%I.leases', p_schema), 'UPDATE')) THEN
+        EXECUTE format('DROP FUNCTION %s', v_function);
+        RAISE WARNING '% cannot read the attempts of schema %, so %.assert_attempt is not installed',
+            pg_get_userbyid(v_function_owner), p_schema, p_schema
+            USING HINT = format(
+                'Run awa migrate as a role that can SET ROLE to %s, or as %s itself.',
+                quote_ident(pg_get_userbyid(v_table_owner)),
+                quote_ident(pg_get_userbyid(v_table_owner))
+            );
+    ELSE
+        IF NOT pg_has_role(current_user, v_function_owner, 'USAGE')
+           AND v_previous_role IS NULL THEN
+            v_previous_role := current_setting('role');
+            PERFORM set_config('role', pg_get_userbyid(v_function_owner), true);
+        END IF;
+        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', v_function);
+        FOR v_grantee IN
+            SELECT DISTINCT quote_ident(pg_get_userbyid(acl.grantee))
+            FROM aclexplode(COALESCE(v_table_acl, acldefault('r', v_table_owner))) AS acl
+            WHERE acl.privilege_type = 'UPDATE'
+              AND acl.grantee <> 0
+              AND acl.grantee <> v_function_owner
+        LOOP
+            EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %s', v_function, v_grantee);
+        END LOOP;
+    END IF;
+
+    IF v_previous_role IS NOT NULL THEN
+        PERFORM set_config('role', v_previous_role, true);
+    END IF;
+END;
+$refresh$;
+
+REVOKE EXECUTE ON FUNCTION awa.refresh_attempt_guard_helper(TEXT) FROM PUBLIC;
+
 -- The queue-ring generation floor (#847). A producer reserves its lane
 -- positions under the lane's reservation lock and then reads the queue-ring
 -- cursor. Under REPEATABLE READ or SERIALIZABLE the cursor comes from a
@@ -5692,6 +5942,7 @@ BEGIN
     END LOOP;
 
     PERFORM awa.refresh_ring_generation_floor_helper(p_schema);
+    PERFORM awa.refresh_attempt_guard_helper(p_schema);
     PERFORM awa.pin_function_search_paths(p_schema);
 END;
 $install$;

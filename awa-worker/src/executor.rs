@@ -5,7 +5,9 @@ use crate::runtime::{InFlightMap, InFlightState, ProgressState};
 use crate::storage::{QueueStorageRuntime, RuntimeStorage};
 use awa_model::isolation::BeginReadCommitted;
 use awa_model::reschedule::{Reschedule, RescheduleOutcome};
-use awa_model::{AwaError, ClaimedEntry, ClaimedRuntimeJob, JobRow, JobState, PreparedJobInsert};
+use awa_model::{
+    AttemptToken, AwaError, ClaimedEntry, ClaimedRuntimeJob, JobRow, JobState, PreparedJobInsert,
+};
 use sqlx::PgPool;
 use std::any::Any;
 use std::collections::HashMap;
@@ -305,6 +307,7 @@ pub struct JobExecutor {
     finalize_cancel: CancellationToken,
     finalize_capacity: Arc<Semaphore>,
     finalize_gate: FinalizeGate,
+    attempt_guard_budget: Option<Duration>,
 }
 
 impl JobExecutor {
@@ -330,6 +333,7 @@ impl JobExecutor {
         finalize_cancel: CancellationToken,
         runtime_worker_capacity: u32,
         max_concurrent_finalizes: usize,
+        attempt_guard_budget: Option<Duration>,
     ) -> Self {
         let finalize_capacity = Arc::new(Semaphore::new(
             completion_batcher.finalizer_capacity(runtime_worker_capacity),
@@ -351,6 +355,7 @@ impl JobExecutor {
             finalize_cancel,
             finalize_capacity,
             finalize_gate,
+            attempt_guard_budget,
         }
     }
 
@@ -381,6 +386,7 @@ impl JobExecutor {
         let finalize_cancel = self.finalize_cancel.clone();
         let finalize_capacity = self.finalize_capacity.clone();
         let finalize_gate = self.finalize_gate.clone();
+        let attempt_guard_budget = self.attempt_guard_budget;
         let job_id = job.id;
         let job_run_lease = job.run_lease;
         let job_kind = job.kind.clone();
@@ -463,6 +469,10 @@ impl JobExecutor {
             let start = std::time::Instant::now();
             // ADR-048: the dispatch row carries no failed outputs, so an
             // attempt cannot resume from the previous attempt's output.
+            let attempt_token = queue_storage_claim.as_ref().map_or(
+                AttemptToken::materialized(job_id, job_run_lease),
+                |claim| AttemptToken::from_claim(job_id, job_run_lease, claim),
+            );
             let ctx = JobContext::new(
                 crate::output::without_outputs(&job).into_owned(),
                 cancel,
@@ -470,7 +480,8 @@ impl JobExecutor {
                 pool.clone(),
                 storage.clone(),
                 progress_state.clone(),
-            );
+            )
+            .with_attempt_guard(attempt_token, attempt_guard_budget);
 
             let mut started_event = None;
             let result = match workers.get(&job.kind) {
@@ -1149,7 +1160,7 @@ fn is_completion_lock_contention(error: &AwaError) -> bool {
 
 /// Finalization retry budget measured from the first finalize attempt. Rescue
 /// can win before this expires; the lease guard then rejects the old result.
-const COMPLETION_RECONNECT_WINDOW: Duration = Duration::from_secs(120);
+pub(crate) const COMPLETION_RECONNECT_WINDOW: Duration = Duration::from_secs(120);
 
 /// Equal jitter between half and all of an exponentially increasing delay,
 /// capped at four seconds.
@@ -4186,6 +4197,7 @@ mod tests {
                 cancel.clone(),
                 1,
                 4,
+                None,
             );
             executor
                 .execute_task(
@@ -5126,6 +5138,7 @@ false,
             cancel,
             1,
             4,
+            None,
         );
         executor.finalize_capacity = Arc::new(Semaphore::new(1));
         let dispatched = |job| DispatchedJob {
@@ -5218,6 +5231,7 @@ false,
             cancel.clone(),
             1,
             4,
+            None,
         );
         executor.finalize_capacity = Arc::new(Semaphore::new(1));
         let dispatched = |job| DispatchedJob {
@@ -5315,6 +5329,7 @@ false,
             cancel.clone(),
             1,
             4,
+            None,
         );
         let dispatched = |job| DispatchedJob {
             job,

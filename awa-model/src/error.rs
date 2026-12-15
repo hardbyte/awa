@@ -63,6 +63,11 @@ pub enum AwaError {
     #[error("unknown job kind: {kind}")]
     UnknownJobKind { kind: String },
 
+    /// The attempt guard (`assert_attempt`) found that `(job_id, run_lease)`
+    /// no longer names the current attempt (SQLSTATE `WA001`).
+    #[error("attempt ({job_id}, {run_lease}) is no longer current")]
+    StaleAttempt { job_id: i64, run_lease: i64 },
+
     #[error("validation error: {0}")]
     Validation(String),
 
@@ -147,6 +152,7 @@ impl AwaError {
             AwaError::RuntimeVersionFloorNotMet { .. } => "runtime_version_floor_not_met",
             AwaError::StorageNotFinalized { .. } => "storage_not_finalized",
             AwaError::UnknownJobKind { .. } => "unknown_job_kind",
+            AwaError::StaleAttempt { .. } => "stale_attempt",
             AwaError::Validation(_) => "validation",
             AwaError::Serialization(_) => "serialization",
             AwaError::Database(err) => sqlx_error_type(err),

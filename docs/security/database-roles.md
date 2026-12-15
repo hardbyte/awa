@@ -128,6 +128,17 @@ FROM awa.lane_sequence_problems('awa') \gexec
 
 From schema v054 each queue-storage schema has `ensure_claim_batch_job_index(slot)`. Claim prune calls it right after truncating a claim slot to give that `lease_claim_batches` partition its GIN index on `job_ids`. It is `SECURITY DEFINER`, owned by the owner of `lease_claim_batches` (creating an index needs table ownership), with a pinned `search_path`. It only creates that one index, and only on a partition that is empty and unlocked. From v056 only a valid, non-partial GIN index on `job_ids` counts; a different index or relation already named `lease_claim_batches_<slot>_job_ids_idx` is left in place with a warning naming it, and that slot keeps scanning until it is dropped or renamed. `PUBLIC` cannot execute it. Each time the migration or installer runs, `EXECUTE` is reset to exactly the roles that then hold `TRUNCATE` on `lease_claim_batches`: a runtime role given `TRUNCATE` later gets it on the next run (or from `GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA` above until then), and a role that has lost `TRUNCATE` loses it. A runtime that cannot execute it skips the step and claims keep working.
 
+## Attempt guard
+
+From schema v066 each queue-storage schema has `assert_attempt(...)`, the attempt guard of [ADR-042](../adr/042-caller-owned-finalization-transactions.md). It is `SECURITY DEFINER`, owned by the owner of `leases`, with a pinned `search_path` and every table it reads schema-qualified. `PUBLIC` cannot execute it. Each time the migration or installer runs, `EXECUTE` is granted to every role that then holds `UPDATE` on `leases`, which includes `awa_runtime`; grants made by hand are kept. If the owner of `leases` cannot read the receipt and closure tables, the installer warns and leaves the function out.
+
+A handler calls the guard on its worker's pool, so the runtime role needs nothing more. A separate application role that guards attempts from its own connections needs `EXECUTE` on the function in each queue-storage schema it guards (the default is `awa`):
+
+```sql
+GRANT USAGE ON SCHEMA awa TO app_writer;
+GRANT EXECUTE ON FUNCTION awa.assert_attempt(BIGINT, BIGINT, INTEGER, BIGINT, BIGINT, INTEGER, UUID) TO app_writer;
+```
+
 ## Custom queue-storage schemas
 
 From schema v062 each queue-storage schema has `enqueue_ring_cursor()` and the sequence `queue_ring_generation_floor` (#847). Enqueues call the function to choose the queue-ring generation they write into; it raises the floor to the generation its caller can see and returns the newer of the two. It is `SECURITY DEFINER`, owned by the owner of `queue_ring_state`, with a pinned `search_path` and every table it reads schema-qualified, and `PUBLIC` may execute it, so the runtime needs no grant on the function or the sequence. It returns only the ring cursor and cannot move the floor past a committed generation. If the migration role can neither give the function to that owner nor read the ring itself, the installer warns and leaves the function out, and enqueues read the cursor directly as before v062.

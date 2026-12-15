@@ -3,7 +3,9 @@ use crate::follow_ups::{FollowUps, StageError};
 use crate::output::{OutputError, OutputSlot, TypedOutputSlot};
 pub use crate::runtime::ProgressState;
 use crate::storage::RuntimeStorage;
-use awa_model::{AwaError, CallbackConfig, JobArgs, JobOutput, JobRow, QueueStorage};
+use awa_model::{
+    AttemptToken, AwaError, CallbackConfig, JobArgs, JobOutput, JobRow, JobState, QueueStorage,
+};
 use sqlx::PgPool;
 use std::any::Any;
 use std::collections::HashMap;
@@ -62,6 +64,11 @@ pub struct JobContext {
     follow_ups: FollowUps,
     /// The output this attempt records (ADR-048).
     output: OutputSlot,
+    /// This attempt's portable identity (ADR-042).
+    attempt: AttemptToken,
+    /// How long an attempt guard may hold this attempt; `None` when the
+    /// heartbeat settings leave no room for one.
+    guard_budget: Option<Duration>,
 }
 
 impl JobContext {
@@ -73,7 +80,10 @@ impl JobContext {
         storage: RuntimeStorage,
         progress: Arc<std::sync::Mutex<ProgressState>>,
     ) -> Self {
+        let attempt = AttemptToken::materialized(job.id, job.run_lease);
         Self {
+            attempt,
+            guard_budget: None,
             job,
             cancelled,
             state,
@@ -246,6 +256,59 @@ impl JobContext {
     /// Get the active queue-storage backend for this job, if any.
     pub fn queue_storage_store(&self) -> Option<Arc<QueueStorage>> {
         self.storage.queue_storage_store()
+    }
+
+    pub(crate) fn with_attempt_guard(
+        mut self,
+        attempt: AttemptToken,
+        guard_budget: Option<Duration>,
+    ) -> Self {
+        self.attempt = attempt;
+        self.guard_budget = guard_budget;
+        self
+    }
+
+    /// This attempt's portable identity (ADR-042), for
+    /// `<schema>.assert_attempt` or for a process that guards the attempt
+    /// outside this handler.
+    pub fn attempt_token(&self) -> AttemptToken {
+        self.attempt
+    }
+
+    /// The `transaction_timeout` [`Self::assert_attempt_in_tx`] applies, or
+    /// `None` when `heartbeat_staleness` leaves no room for a guard.
+    pub fn attempt_guard_budget(&self) -> Option<Duration> {
+        self.guard_budget
+    }
+
+    /// Guard this attempt for the rest of `tx` (ADR-042): fail with
+    /// [`AwaError::StaleAttempt`] unless it is still the current attempt, and
+    /// hold it so rescue and completion wait or skip until `tx` ends.
+    ///
+    /// Write the rows that must only land while the attempt is current in
+    /// `tx`, then commit; make provider calls outside it. The whole
+    /// transaction is bounded by `transaction_timeout`, set to the guard
+    /// budget: `heartbeat_staleness` minus twice `heartbeat_interval`, less a
+    /// margin, and at most the finalization deadline. `tx` must be READ
+    /// COMMITTED. A `55P03` error means a closer held the attempt's row;
+    /// run the transaction again.
+    pub async fn assert_attempt_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<JobState, AwaError> {
+        let store = self.queue_storage_store().ok_or_else(|| {
+            AwaError::Validation("the attempt guard needs the queue-storage backend".into())
+        })?;
+        let budget = self.guard_budget.ok_or_else(|| {
+            AwaError::Validation(
+                "heartbeat_staleness leaves no attempt guard budget: it must exceed twice \
+                 heartbeat_interval plus a margin"
+                    .into(),
+            )
+        })?;
+        store
+            .assert_attempt_in_tx(tx, &self.attempt, None, Some(budget))
+            .await
     }
 
     /// Register a callback for this job, writing the callback_id to the database

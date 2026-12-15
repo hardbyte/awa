@@ -1,7 +1,7 @@
 use crate::{
     AwaError as PyAwaError, CallbackNotFound, DatabaseError, LiveRuntimesRequireExclusiveWindow,
-    RuntimeVersionFloorNotMet, SchemaNotMigrated, SerializationError, StorageNotFinalized,
-    UniqueConflict, UnknownJobKind, ValidationError,
+    RuntimeVersionFloorNotMet, SchemaNotMigrated, SerializationError, StaleAttempt,
+    StorageNotFinalized, UniqueConflict, UnknownJobKind, ValidationError,
 };
 use pyo3::PyErr;
 
@@ -55,6 +55,7 @@ pub fn map_awa_error(err: awa_model::AwaError) -> PyErr {
         awa_model::AwaError::UnknownJobKind { kind } => {
             UnknownJobKind::new_err(format!("unknown job kind: {kind}"))
         }
+        err @ awa_model::AwaError::StaleAttempt { .. } => StaleAttempt::new_err(err.to_string()),
         awa_model::AwaError::Validation(msg) => ValidationError::new_err(msg),
         awa_model::AwaError::Serialization(err) => SerializationError::new_err(err.to_string()),
         awa_model::AwaError::Database(err) => map_sqlx_error(err),
