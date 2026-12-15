@@ -19,18 +19,18 @@ Keep one row per job in an application table:
 | `state` | `provisioning`, `active`, `suspending`, `suspended` or `released`. |
 | `epoch` | Bumped by every transition. |
 | `instance` | Which provider-side instance is live, bumped on each provision. |
-| `lost` | Set when the provider reports the instance gone; cleared when a new one is provisioned. |
+| `lost` | Set when the provider reports this holder's current instance gone; cleared when a new one is provisioned. |
 
 and a second table of teardowns that are owed, keyed by `(job_id, instance)`.
 
 Every write is a compare-and-set on `holder_lease`, and on `epoch` where the writer acted on an earlier read. No lock is held across a call to the provider: the ledger records intent first, the provider call runs, and a later compare-and-set records the outcome or fails because someone else moved first. Any transition that gives up an instance, whether a release, a takeover or the start of a suspend, records the teardown as owed in the same transaction, and the row is deleted only after the provider confirms. A crash between the two leaves the owed row for the reaper, so the provider's delete must be idempotent.
 
-- **Claim** before calling the provider: insert or take over the row with the attempt's `run_lease`. Only a higher lease can take over. If the previous holder left an instance `active`, the takeover records its teardown as owed and the new holder tears it down.
-- **Ensure active** before each use: if the row is held by this lease and is not `active` or `released`, provision a new instance, bump `instance` and clear `lost`. If the row is `released` or held by another lease, the attempt has lost the resource and must stop.
+- **Claim** before calling the provider: insert the row with the attempt's `run_lease` if there is none, otherwise lock it and take it over. Only a higher lease can take over. Inserting first makes a claim wait for a concurrent insert to commit, so a takeover always sees the state it replaces. If the previous holder left an instance `active`, the takeover records its teardown as owed and the new holder tears it down.
+- **Ensure active** before each use: if the row is held by this lease and is not `active` or `released`, provision a new instance, bump `instance` and clear `lost`. Bump the epoch in either case, including when the instance is already `active`, so a suspender that read the row earlier fails its compare-and-set. If the row is `released` or held by another lease, the attempt has lost the resource and must stop, and must not report success.
 - **Suspend** in two steps: `active` → `suspending` with a compare-and-set on the observed epoch, then the teardown, then `suspending` → `suspended` with a compare-and-set on the epoch the first step wrote.
-- **Release** with a compare-and-set on the holder's lease, recording the teardown as owed, then tear down the returned instance and clear the owed row.
+- **Release** with a compare-and-set on the holder's lease. Releasing an `active` row records its instance's teardown as owed; tear it down and clear the owed row. A `suspending` row already owes its teardown, and a `provisioning` or `suspended` row has no live instance.
 
-Provisioning is the one step the ledger cannot make atomic: an attempt can crash after the provider created an instance and before `ensure active` recorded it. Pass `(job_id, run_lease)` to the provider as an idempotency key or a label, so a reaper can find instances the ledger never recorded.
+Provisioning is the one step the ledger cannot make atomic: an attempt can crash after the provider created an instance and before `ensure active` recorded it. Pass `(job_id, run_lease, instance)` to the provider as an idempotency key or a label, so a reaper can find instances the ledger never recorded. `ensure active` commits the new `instance` number before the provider call, so a retry of one create reuses the key and a replacement under the same lease, as in case 2, gets a new one. `(job_id, run_lease)` alone is not enough: a provider that deduplicates on it returns the instance being torn down to the replacement.
 
 ## Who releases
 
@@ -46,7 +46,7 @@ Rescue moves the attempt to `retryable`, and the next claim gives the job a new 
 
 ### 2. A resume arrives during teardown
 
-The suspender commits `suspending` before it calls the provider. A handler resumed by `resume_external` then sees `suspending`, provisions a new instance and bumps the epoch. The suspender tears down only the instance it recorded, and its final compare-and-set fails, so it cannot mark the new instance suspended. Neither side waits for the other.
+The suspender commits `suspending` before it calls the provider. A handler resumed by `resume_external` then sees `suspending`, provisions a new instance and bumps the epoch. The suspender tears down only the instance it recorded, and its final compare-and-set fails, so it cannot mark the new instance suspended. If the resumed handler reacquires the `active` instance first, its epoch bump makes the suspender's first compare-and-set fail, and nothing is torn down. Neither side waits for the other.
 
 ### 3. Two replicas both decide to suspend
 
@@ -54,7 +54,7 @@ Both read the same epoch; one `active` → `suspending` compare-and-set wins and
 
 ### 4. The resource dies while the job is parked
 
-A parked attempt's resource is expected to be idle, so the reaper must not reap a `waiting_external` job for idleness. When it learns the resource is gone, it calls `retry_external(callback_id, run_lease)` under the parked attempt's lease, then releases. If the retried attempt claims first, its takeover tears the lost instance down instead; either way it happens once. Provisioning the replacement clears `lost`, so later reaper passes leave the healthy replacement alone. A late callback for the old wait is rejected, because the retry cleared it. Use `fail_external` instead when a lost resource should end the job.
+A parked attempt's resource is expected to be idle, so the reaper must not reap a `waiting_external` job for idleness. When it learns the resource is gone, it calls `retry_external(callback_id, run_lease)` under the parked attempt's lease, and releases only if that call ended the wait. If a resume won the race, `retry_external` finds no wait and the reaper leaves the entry for its next pass. If the retried attempt claims first, its takeover tears the lost instance down instead; either way it happens once. Provisioning the replacement clears `lost`, and a loss report names the holder and instance it describes, so later reaper passes and late reports for the old instance leave the healthy replacement alone. A late callback for the old wait is rejected, because the retry cleared it. Use `fail_external` instead when a lost resource should end the job.
 
 ### 5. Cleanup runs before the attempt saved its resource
 
