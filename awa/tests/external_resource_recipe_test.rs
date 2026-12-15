@@ -481,7 +481,9 @@ impl Worker for ParkingWorker {
 }
 
 /// Provisions the resource and waits on a callback inside the handler, then
-/// re-acquires the resource under the same attempt once resumed.
+/// re-acquires the resource under the same attempt once resumed. With
+/// `hang_after_resume`, only the first attempt runs, so a retry after the
+/// rescue cannot change the ledger or the steps case 1 observes.
 struct ResumingWorker {
     steps: mpsc::UnboundedSender<Step>,
     hang_after_resume: Option<Arc<Notify>>,
@@ -494,6 +496,9 @@ impl Worker for ResumingWorker {
     }
 
     async fn perform(&self, ctx: &JobContext) -> Result<JobResult, JobError> {
+        if self.hang_after_resume.is_some() && ctx.job.attempt > 1 {
+            return Err(JobError::terminal("case 1 observes only the first attempt"));
+        }
         let pool = ctx.pool();
         let (job_id, run_lease) = (ctx.job.id, ctx.job.run_lease);
         let orphaned = ledger::claim(pool, job_id, run_lease)
@@ -589,7 +594,6 @@ async fn crash_after_resume_releases_the_resource_and_fences_the_old_handler() {
 
     backdate_running_heartbeat(&pool, job.id).await;
     let rescued_job = next(&mut rescued).await;
-    admin::cancel(&pool, job.id).await.unwrap();
     assert_eq!(rescued_job.id, job.id);
     assert_eq!(
         rescued_job.run_lease, run_lease,
