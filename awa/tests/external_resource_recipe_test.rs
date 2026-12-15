@@ -1,4 +1,4 @@
-//! The external-resource recipe in `docs/guides/external-resources.md`, as
+//! The external-resource recipe in `docs/external-resources.md`, as
 //! executable cases (#920).
 //!
 //! A job owns an external resource (a sandbox, a VM, a volume) across a parked
@@ -50,8 +50,7 @@ mod ledger {
              );
              CREATE TABLE resource_teardowns (
                  job_id bigint NOT NULL,
-                 instance integer NOT NULL,
-                 PRIMARY KEY (job_id, instance)
+                 instance integer NOT NULL
              );",
         )
         .execute(pool)
@@ -98,54 +97,61 @@ mod ledger {
     /// teardown is now owed; an older attempt gets `None`.
     pub async fn claim(pool: &PgPool, job_id: i64, run_lease: i64) -> Option<Option<i32>> {
         let mut tx = pool.begin().await.expect("begin claim");
-        let prior: Option<(String, i32)> = sqlx::query_as(
-            "SELECT state, instance FROM resource_ledger WHERE job_id = $1 FOR UPDATE",
-        )
-        .bind(job_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .expect("lock ledger entry");
-        let taken = sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO resource_ledger (job_id, holder_lease, state) \
              VALUES ($1, $2, 'provisioning') \
-             ON CONFLICT (job_id) DO UPDATE \
-                 SET holder_lease = EXCLUDED.holder_lease, \
-                     state = 'provisioning', \
-                     epoch = resource_ledger.epoch + 1, \
-                     lost = false \
-                 WHERE resource_ledger.holder_lease < EXCLUDED.holder_lease",
+             ON CONFLICT (job_id) DO NOTHING",
         )
         .bind(job_id)
         .bind(run_lease)
         .execute(&mut *tx)
         .await
-        .expect("claim ledger entry")
+        .expect("insert ledger entry")
         .rows_affected()
             == 1;
-        let orphaned = prior.and_then(|(state, instance)| (state == "active").then_some(instance));
-        if let (true, Some(instance)) = (taken, orphaned) {
+        if inserted {
+            tx.commit().await.expect("commit claim");
+            return Some(None);
+        }
+        let prior: Option<(String, i32)> = sqlx::query_as(
+            "UPDATE resource_ledger AS next \
+             SET holder_lease = $2, state = 'provisioning', epoch = prior.epoch + 1, lost = false \
+             FROM (SELECT job_id, state, instance, epoch FROM resource_ledger \
+                   WHERE job_id = $1 AND holder_lease < $2 FOR UPDATE) AS prior \
+             WHERE next.job_id = prior.job_id \
+             RETURNING prior.state, prior.instance",
+        )
+        .bind(job_id)
+        .bind(run_lease)
+        .fetch_optional(&mut *tx)
+        .await
+        .expect("take over ledger entry");
+        let Some((state, instance)) = prior else {
+            tx.commit().await.expect("commit claim");
+            return None;
+        };
+        let orphaned = (state == "active").then_some(instance);
+        if let Some(instance) = orphaned {
             owe_teardown(&mut tx, job_id, instance).await;
         }
         tx.commit().await.expect("commit claim");
-        taken.then_some(orphaned)
+        Some(orphaned)
     }
 
     /// Return the live instance for attempt `run_lease`, provisioning a new
-    /// one if the entry is not active. `None` means the attempt no longer
-    /// holds the resource and must not touch it.
+    /// one if the entry is not active. Reacquiring an active instance bumps
+    /// the epoch too, so a suspender that observed the entry earlier fails
+    /// its compare-and-set. `None` means the attempt no longer holds the
+    /// resource and must not touch it.
     pub async fn ensure_active(pool: &PgPool, job_id: i64, run_lease: i64) -> Option<i32> {
         sqlx::query_scalar(
-            "WITH provisioned AS ( \
-                 UPDATE resource_ledger \
-                 SET state = 'active', instance = instance + 1, epoch = epoch + 1, lost = false \
-                 WHERE job_id = $1 AND holder_lease = $2 \
-                   AND state IN ('provisioning', 'suspending', 'suspended') \
-                 RETURNING instance) \
-             SELECT instance FROM provisioned \
-             UNION ALL \
-             SELECT instance FROM resource_ledger \
-             WHERE job_id = $1 AND holder_lease = $2 AND state = 'active' \
-               AND NOT EXISTS (SELECT 1 FROM provisioned)",
+            "UPDATE resource_ledger \
+             SET instance = CASE WHEN state = 'active' THEN instance ELSE instance + 1 END, \
+                 lost = CASE WHEN state = 'active' THEN lost ELSE false END, \
+                 state = 'active', \
+                 epoch = epoch + 1 \
+             WHERE job_id = $1 AND holder_lease = $2 AND state <> 'released' \
+             RETURNING instance",
         )
         .bind(job_id)
         .bind(run_lease)
@@ -197,40 +203,47 @@ mod ledger {
             == 1
     }
 
-    /// Release the resource held by attempt `run_lease`, recording its
-    /// teardown as owed in the same transaction, and return the instance.
-    pub async fn release(pool: &PgPool, job_id: i64, run_lease: i64) -> Option<i32> {
+    /// Release the resource held by attempt `run_lease`. The outer `None`
+    /// means this lease no longer held it. The inner value is the instance
+    /// to tear down, owed in the same transaction: only an `active` entry
+    /// has one, since a `suspending` entry already owes its teardown and a
+    /// `provisioning` or `suspended` entry has no live instance.
+    pub async fn release(pool: &PgPool, job_id: i64, run_lease: i64) -> Option<Option<i32>> {
         let mut tx = pool.begin().await.expect("begin release");
-        let instance: Option<i32> = sqlx::query_scalar(
-            "UPDATE resource_ledger SET state = 'released', epoch = epoch + 1 \
-             WHERE job_id = $1 AND holder_lease = $2 AND state <> 'released' \
-             RETURNING instance",
+        let prior: Option<(String, i32)> = sqlx::query_as(
+            "UPDATE resource_ledger AS next \
+             SET state = 'released', epoch = prior.epoch + 1 \
+             FROM (SELECT job_id, state, instance, epoch FROM resource_ledger \
+                   WHERE job_id = $1 AND holder_lease = $2 AND state <> 'released' \
+                   FOR UPDATE) AS prior \
+             WHERE next.job_id = prior.job_id \
+             RETURNING prior.state, prior.instance",
         )
         .bind(job_id)
         .bind(run_lease)
         .fetch_optional(&mut *tx)
         .await
         .expect("release ledger entry");
-        if let Some(instance) = instance {
+        let owed = prior
+            .as_ref()
+            .and_then(|(state, instance)| (state == "active").then_some(*instance));
+        if let Some(instance) = owed {
             owe_teardown(&mut tx, job_id, instance).await;
         }
         tx.commit().await.expect("commit release");
-        instance
+        prior.map(|_| owed)
     }
 
     /// The provider call: destroy `instance`, then clear the owed record.
     /// The provider delete must be idempotent, because a crash after it and
     /// before the clear makes the reaper repeat it.
     pub async fn teardown(pool: &PgPool, job_id: i64, instance: i32) {
-        sqlx::query(
-            "INSERT INTO resource_teardowns (job_id, instance) VALUES ($1, $2) \
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(job_id)
-        .bind(instance)
-        .execute(pool)
-        .await
-        .expect("record teardown");
+        sqlx::query("INSERT INTO resource_teardowns (job_id, instance) VALUES ($1, $2)")
+            .bind(job_id)
+            .bind(instance)
+            .execute(pool)
+            .await
+            .expect("record teardown");
         sqlx::query("DELETE FROM resource_pending_teardowns WHERE job_id = $1 AND instance = $2")
             .bind(job_id)
             .bind(instance)
@@ -259,19 +272,29 @@ mod ledger {
         .expect("read owed teardowns")
     }
 
-    pub async fn mark_lost(pool: &PgPool, job_id: i64) {
-        sqlx::query("UPDATE resource_ledger SET lost = true WHERE job_id = $1")
-            .bind(job_id)
-            .execute(pool)
-            .await
-            .expect("mark resource lost");
+    /// Record a provider report that `instance`, provisioned under
+    /// `holder_lease`, is gone. A late report for an instance that has
+    /// since been replaced matches no row.
+    pub async fn mark_lost(pool: &PgPool, job_id: i64, holder_lease: i64, instance: i32) {
+        sqlx::query(
+            "UPDATE resource_ledger SET lost = true \
+             WHERE job_id = $1 AND holder_lease = $2 AND instance = $3 AND state = 'active'",
+        )
+        .bind(job_id)
+        .bind(holder_lease)
+        .bind(instance)
+        .execute(pool)
+        .await
+        .expect("mark resource lost");
     }
 
     /// One pass of the reaper, which the application runs as a periodic job.
     /// An entry whose holder is not the job's current attempt is released.
     /// An entry held by a parked attempt is expected to be idle; if its
     /// resource is lost, the wait is ended with `retry_external` so a fresh
-    /// attempt provisions a new one. Last, it finishes every teardown that
+    /// attempt provisions a new one, and the entry is released only if that
+    /// call ended the wait. If a resume won the race, the next pass looks
+    /// at the entry again. Last, it finishes every teardown that
     /// is still owed, including ones whose caller crashed before the
     /// provider call. Returns the job ids it released.
     pub async fn reap(pool: &PgPool) -> Vec<i64> {
@@ -297,7 +320,8 @@ mod ledger {
                 Some(job) if lost && job.state == JobState::WaitingExternal => {
                     let callback_id = job.callback_id.expect("parked job has a callback");
                     match admin::retry_external(pool, callback_id, Some(holder_lease)).await {
-                        Ok(_) | Err(AwaError::CallbackNotFound { .. }) => {}
+                        Ok(_) => {}
+                        Err(AwaError::CallbackNotFound { .. }) => continue,
                         Err(err) => panic!("retry_external failed: {err}"),
                     }
                 }
@@ -504,6 +528,7 @@ impl Worker for ResumingWorker {
 
         let instance = ledger::ensure_active(pool, job_id, run_lease).await;
         let _ = self.steps.send(Step::Resumed { instance });
+        instance.ok_or_else(|| JobError::terminal("resource taken over"))?;
         Ok(JobResult::Completed)
     }
 }
@@ -533,7 +558,9 @@ async fn crash_after_resume_releases_the_resource_and_fences_the_old_handler() {
             let rescued_tx = rescued_tx.clone();
             async move {
                 if let JobEvent::Rescued { job, .. } = event {
-                    if let Some(instance) = ledger::release(&pool, job.id, job.run_lease).await {
+                    if let Some(Some(instance)) =
+                        ledger::release(&pool, job.id, job.run_lease).await
+                    {
                         ledger::teardown(&pool, job.id, instance).await;
                     }
                     let _ = rescued_tx.send(job);
@@ -562,6 +589,7 @@ async fn crash_after_resume_releases_the_resource_and_fences_the_old_handler() {
 
     backdate_running_heartbeat(&pool, job.id).await;
     let rescued_job = next(&mut rescued).await;
+    admin::cancel(&pool, job.id).await.unwrap();
     assert_eq!(rescued_job.id, job.id);
     assert_eq!(
         rescued_job.run_lease, run_lease,
@@ -697,6 +725,75 @@ async fn concurrent_suspends_tear_down_once() {
     );
 }
 
+/// Case 2, the other order: the resumed handler reacquires the active
+/// instance before an idle suspender that observed it earlier commits. The
+/// reacquisition bumps the epoch, so the stale suspend fails and owes no
+/// teardown.
+#[tokio::test]
+async fn reacquire_before_suspend_fences_the_stale_suspender() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool().clone();
+    ledger::install(&pool).await;
+    let (job_id, run_lease) = (1, 1);
+
+    assert_eq!(ledger::claim(&pool, job_id, run_lease).await, Some(None));
+    let first = ledger::ensure_active(&pool, job_id, run_lease)
+        .await
+        .expect("the attempt provisions an instance");
+    let observed = ledger::entry(&pool, job_id).await.unwrap();
+
+    let reacquired = ledger::ensure_active(&pool, job_id, run_lease).await;
+    assert_eq!(
+        reacquired,
+        Some(first),
+        "reacquiring keeps the live instance"
+    );
+    assert_eq!(
+        ledger::begin_suspend(&pool, job_id, run_lease, observed.epoch).await,
+        None,
+        "a suspender that observed the entry before the reacquisition must lose"
+    );
+    assert!(ledger::owed_teardowns(&pool, job_id).await.is_empty());
+    let entry = ledger::entry(&pool, job_id).await.unwrap();
+    assert_eq!(entry.state, "active");
+    assert_eq!(entry.instance, first);
+}
+
+/// A newer attempt claims while an older one is creating the entry and has
+/// not committed. The newer claim waits for that commit, then takes over
+/// the active instance and owes its teardown.
+#[tokio::test]
+async fn takeover_of_a_concurrently_created_entry_owes_its_teardown() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool().clone();
+    ledger::install(&pool).await;
+    let job_id = 1;
+
+    let mut older = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO resource_ledger (job_id, holder_lease, state, epoch, instance) \
+         VALUES ($1, 1, 'active', 1, 1)",
+    )
+    .bind(job_id)
+    .execute(&mut *older)
+    .await
+    .unwrap();
+
+    let claim_pool = pool.clone();
+    let newer = tokio::spawn(async move { ledger::claim(&claim_pool, job_id, 2).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !newer.is_finished(),
+        "the newer claim must wait for the entry being created"
+    );
+    older.commit().await.unwrap();
+
+    assert_eq!(newer.await.unwrap(), Some(Some(1)));
+    assert_eq!(ledger::owed_teardowns(&pool, job_id).await, vec![1]);
+    assert_eq!(ledger::claim(&pool, job_id, 1).await, None);
+    assert_eq!(ledger::ensure_active(&pool, job_id, 1).await, None);
+}
+
 /// Case 4: the resource dies while the job is parked. The reaper treats a
 /// parked attempt as expected-idle, so it does not reap it for idleness;
 /// when the resource is lost it ends the wait with `retry_external` under
@@ -735,7 +832,7 @@ async fn resource_lost_while_parked_retries_on_a_new_attempt() {
         "a parked attempt's resource is expected to be idle"
     );
 
-    ledger::mark_lost(&pool, job.id).await;
+    ledger::mark_lost(&pool, job.id, first_lease, first_instance).await;
     ledger::reap(&pool).await;
 
     let Step::Parked {
@@ -749,9 +846,10 @@ async fn resource_lost_while_parked_retries_on_a_new_attempt() {
     };
     let late = admin::complete_external(&pool, first_callback, None, None).await;
     wait_for_state(&pool, job.id, JobState::WaitingExternal).await;
+    ledger::mark_lost(&pool, job.id, first_lease, first_instance).await;
     assert!(
         ledger::reap(&pool).await.is_empty(),
-        "the replacement is healthy and must survive later passes"
+        "the replacement is healthy and must survive later passes and late loss reports"
     );
     client.shutdown(Duration::from_secs(2)).await;
 
@@ -806,9 +904,9 @@ async fn reaper_skips_an_attempt_that_has_not_saved_its_resource_yet() {
 
     let orphan_job_id = i64::MAX;
     assert_eq!(ledger::claim(&pool, orphan_job_id, 1).await, Some(None));
-    assert!(ledger::ensure_active(&pool, orphan_job_id, 1)
+    let orphan_instance = ledger::ensure_active(&pool, orphan_job_id, 1)
         .await
-        .is_some());
+        .expect("the orphan provisions an instance");
 
     let (steps_tx, mut steps) = mpsc::unbounded_channel();
     let gate = Arc::new(Notify::new());
@@ -827,6 +925,13 @@ async fn reaper_skips_an_attempt_that_has_not_saved_its_resource_yet() {
     };
 
     assert_eq!(ledger::reap(&pool).await, vec![orphan_job_id]);
+    assert_eq!(
+        ledger::teardowns(&pool, orphan_job_id).await,
+        vec![orphan_instance]
+    );
+    assert!(ledger::owed_teardowns(&pool, orphan_job_id)
+        .await
+        .is_empty());
     let entry = ledger::entry(&pool, job.id).await.unwrap();
     assert_eq!(entry.state, "provisioning");
     assert_eq!(entry.holder_lease, run_lease);
@@ -883,7 +988,7 @@ async fn teardown_lost_to_a_crash_is_finished_by_the_reaper() {
 
     assert_eq!(
         ledger::release(&pool, job.id, run_lease).await,
-        Some(instance)
+        Some(Some(instance))
     );
     assert!(ledger::teardowns(&pool, job.id).await.is_empty());
     assert_eq!(ledger::owed_teardowns(&pool, job.id).await, vec![instance]);
