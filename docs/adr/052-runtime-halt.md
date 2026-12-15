@@ -35,7 +35,7 @@ The cap is only safe when reclamation demand stays well below it. Each ring rota
 - Raises the default rotation intervals so default demand is at most half the cap. The rehearsal compares candidate defaults (for example 5 s, 10 s and 30 s) and the operator guidance states their cost: rows per slot grow with the interval, and retained history spans about the slot count multiplied by the interval.
 - Computes configured demand at leader start and on configuration change. Demand above half the cap logs a warning and is exported as a metric; demand at or above the cap fails validation, because the backlog would then grow without bound.
 - Keeps the cap fixed rather than scaling it with configuration, so the strong-lock ceiling stays predictable.
-- Ships the cap only after prune can win its locks under sustained claim load ([#721](https://github.com/hardbyte/awa/issues/721)). While claims starve prune of its 10 ms lock window, every blocked attempt spends an admission, and a cap would slow reclamation further.
+- Ships the cap only after prune can win its locks under sustained claim load ([#721](https://github.com/hardbyte/awa/issues/721)). When overlapping claims outlast every bounded lock attempt, every blocked attempt spends an admission, and a cap would slow reclamation further.
 
 Install one `maintenance.prune` row in ordinary table `awa.runtime_controls`, with revision, halt ID, mode, reason, actor and update time. Support drain-only halt and halt-ID-checked resume through operator-only functions. Gate rotation, pruning, retention, terminal rollups, ledger folds, automatic storage-authority changes and the housekeeping assigned to this scope below. Other duties continue normally; unsupported scope or cancel requests fail explicitly.
 
