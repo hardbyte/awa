@@ -2732,9 +2732,9 @@
 <p>If an existing installation created objects as <code>awa_migrator</code> without first setting the owner role, transfer every existing schema object to <code>awa_owner</code> before relying on owner-scoped defaults. New migrations should use the effective-role command above.</p>
 <h3 id="optional-claim-routing">Optional claim routing<a class="headerlink" href="#optional-claim-routing" title="Permanent link">&para;</a></h3>
 <p>For <a href="../../upgrade-0.6-to-0.7/#optional-compact-claim-routing-v066">compact routing</a>,
-include each producer-only role in the <code>INSERT</code> grant on <code>route_ends</code>.
-The late-write trigger runs as its caller. A producer may only encounter
-this path when a transaction spans a rotation. Maintenance uses the
+keep producer-only roles off <code>route_ends</code>. The late-write trigger runs as
+the schema owner with a pinned search path and no public execute grant.
+Only maintenance needs to replace directory rows. Maintenance uses the
 schema owner's <code>sync_route_guards(boolean)</code> function for trigger DDL.
 Keep table ownership and <code>TRIGGER</code> with the owner.</p>
 <h2 id="lane-sequences">Lane sequences<a class="headerlink" href="#lane-sequences" title="Permanent link">&para;</a></h2>

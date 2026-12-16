@@ -3356,9 +3356,9 @@ heartbeat tables are independent.</p>
 <p>Activation changes the claim functions without scanning or locking the
 segment map against writers. Use the actual storage schema in place of
 <code>awa</code>. Grant runtime roles access in the same transaction. Omit the
-grants in a single-role deployment. Grant <code>INSERT</code> on <code>route_ends</code> to
-<strong>every</strong> additional producer-only role, including any returning older
-producer, before committing. Late inserts fire the trigger as the caller.</p>
+grants in a single-role deployment. Producer-only roles, including
+returning older producers, need no directory grants. A trigger owned by
+the schema owner publishes late inserts on their behalf.</p>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="k">BEGIN</span><span class="w"> </span><span class="k">ISOLATION</span><span class="w"> </span><span class="k">LEVEL</span><span class="w"> </span><span class="k">READ</span><span class="w"> </span><span class="k">COMMITTED</span><span class="p">;</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="k">SELECT</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">configure_claim_routes</span><span class="p">(</span><span class="s1">'awa'</span><span class="p">,</span><span class="w"> </span><span class="k">true</span><span class="p">);</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="k">GRANT</span><span class="w"> </span><span class="k">SELECT</span><span class="p">,</span><span class="w"> </span><span class="k">INSERT</span><span class="p">,</span><span class="w"> </span><span class="k">DELETE</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">route_ends</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
@@ -3374,7 +3374,9 @@ writer lock. It skips busy children. Committing before the second statement
 releases those locks before the scan. The second records a maximum segment
 end per lane and slot. A late writer adds a bound in its own transaction.
 A trigger can remain on a newly opened slot if disabling it conflicts with
-a writer. Writes remain safe but pay for a marker until maintenance retries.</p>
+a writer or a summary holds the slot row. Writes remain safe but pay
+for a marker until maintenance retries after commit or on the next
+queue tick, even if the cursor stays in place.</p>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="k">SELECT</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">sync_route_guards</span><span class="p">();</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="k">SELECT</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">summarize_routes</span><span class="p">();</span>
 </span></code></pre></div>

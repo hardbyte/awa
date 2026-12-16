@@ -31,9 +31,9 @@ heartbeat tables are independent.
 Activation changes the claim functions without scanning or locking the
 segment map against writers. Use the actual storage schema in place of
 `awa`. Grant runtime roles access in the same transaction. Omit the
-grants in a single-role deployment. Grant `INSERT` on `route_ends` to
-**every** additional producer-only role, including any returning older
-producer, before committing. Late inserts fire the trigger as the caller.
+grants in a single-role deployment. Producer-only roles, including
+returning older producers, need no directory grants. A trigger owned by
+the schema owner publishes late inserts on their behalf.
 
 ```sql
 BEGIN ISOLATION LEVEL READ COMMITTED;
@@ -52,7 +52,9 @@ writer lock. It skips busy children. Committing before the second statement
 releases those locks before the scan. The second records a maximum segment
 end per lane and slot. A late writer adds a bound in its own transaction.
 A trigger can remain on a newly opened slot if disabling it conflicts with
-a writer. Writes remain safe but pay for a marker until maintenance retries.
+a writer or a summary holds the slot row. Writes remain safe but pay
+for a marker until maintenance retries after commit or on the next
+queue tick, even if the cursor stays in place.
 
 ```sql
 SELECT awa.sync_route_guards();
