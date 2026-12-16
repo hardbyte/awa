@@ -6,6 +6,12 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Upgrading
 
+- Schema v066 adds [optional compact claim routing](docs/upgrade-0.6-to-0.7.md#optional-compact-claim-routing-v066)
+  for receipt-mode queues. The migration leaves routing off. Enable it
+  separately after rollout to avoid opening unrelated sealed children
+  during claims. Activation leaves segment writers running. Maintenance
+  summarizes cold slots and captures late writes there.
+
 - **Build the tag indexes after upgrading** (ADR-049). As the migrator, run
   `awa storage build-tag-index --wait`. There is no migration: empty
   partitions and new schemas are indexed during `awa migrate` and schema

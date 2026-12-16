@@ -6041,6 +6041,13 @@ impl QueueStorage {
         }
         let authority = self.ring_authority_tx(&mut tx).await?;
 
+        let (slots, has_routes) = self.queue_ring_layout_tx(&mut tx).await?;
+        if has_routes && slots != self.queue_slot_count() as i32 {
+            return Err(AwaError::Validation(format!(
+                "compact claim routing fixes the queue slot count at {slots}"
+            )));
+        }
+
         // Drop any partial-migration leftover tables before the main
         // TRUNCATE. If `prepare_schema` crashed mid-migration, the
         // schema may contain `lease_claims_legacy` /
@@ -6179,6 +6186,17 @@ impl QueueStorage {
                 .await
                 .map_err(map_sqlx_error)?;
             }
+        }
+
+        if has_routes {
+            sqlx::query(audited_sql(format!("DELETE FROM {schema}.route_ends")))
+                .execute(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
+            sqlx::query(audited_sql(format!("SELECT {schema}.sync_route_guards()")))
+                .execute(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
         }
 
         tx.commit().await.map_err(map_sqlx_error)?;
@@ -6633,6 +6651,62 @@ impl QueueStorage {
         .fetch_one(tx.as_mut())
         .await
         .map_err(map_sqlx_error)
+    }
+
+    async fn queue_ring_layout_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<(i32, bool), AwaError> {
+        let schema = self.schema();
+        sqlx::query_as(audited_sql(format!(
+            "SELECT slot_count, to_regclass('{schema}.claim_route_state') IS NOT NULL
+             FROM {schema}.queue_ring_state WHERE singleton"
+        )))
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)
+    }
+
+    async fn commit_queue_tick(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        has_routes: bool,
+    ) -> Result<(), AwaError> {
+        // A guarded current slot is a pending reopen, even on ticks
+        // that leave the cursor in place. Take DDL locks last.
+        let schema = self.schema();
+        if has_routes {
+            sqlx::query(audited_sql(format!(
+                "SELECT {schema}.sync_route_guards(true)"
+            )))
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        }
+        tx.commit().await.map_err(map_sqlx_error)
+    }
+
+    async fn refresh_claim_routes(&self, pool: &PgPool) -> Result<(), AwaError> {
+        let schema = self.schema();
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let (_, acquired) = self
+            .acquire_ring_serializer_tx(&mut tx, RingFamily::Queue)
+            .await?;
+        if acquired {
+            sqlx::query(audited_sql(format!("SELECT {schema}.sync_route_guards()")))
+                .execute(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
+        }
+        tx.commit().await.map_err(map_sqlx_error)?;
+
+        // Release the DDL locks and ring serializer before scanning any child.
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        sqlx::query(audited_sql(format!("SELECT {schema}.summarize_routes()")))
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)
     }
 
     /// Wait for the per-ring rotation advisory locks, in a fixed ring order.
@@ -22423,7 +22497,7 @@ impl QueueStorage {
         let (current_slot, generation) = self
             .ring_cursor_tx(&mut tx, RingFamily::Queue, authority)
             .await?;
-        let slot_count = self.ring_slot_count_tx(&mut tx, RingFamily::Queue).await?;
+        let (slot_count, has_routes) = self.queue_ring_layout_tx(&mut tx).await?;
         let state = (current_slot, generation, slot_count);
 
         let current_children = [
@@ -22446,7 +22520,7 @@ impl QueueStorage {
             )
             .await?
         {
-            tx.commit().await.map_err(map_sqlx_error)?;
+            self.commit_queue_tick(tx, has_routes).await?;
             return Ok(RotateOutcome::SkippedFilling {
                 slot: state.0,
                 generation: state.1,
@@ -22500,7 +22574,7 @@ impl QueueStorage {
             || receipt_tombstone_busy
             || terminal_delta_busy
         {
-            tx.commit().await.map_err(map_sqlx_error)?;
+            self.commit_queue_tick(tx, has_routes).await?;
             return Ok(RotateOutcome::SkippedBusy {
                 slot: next_slot,
                 busy: BusyCounts {
@@ -22551,7 +22625,7 @@ impl QueueStorage {
             RingIdleProbe::Observed(idle) => idle,
         };
         if ring_idle {
-            tx.commit().await.map_err(map_sqlx_error)?;
+            self.commit_queue_tick(tx, has_routes).await?;
             return Ok(RotateOutcome::SkippedIdle {
                 slot: state.0,
                 generation: state.1,
@@ -22573,14 +22647,14 @@ impl QueueStorage {
             )
             .await?
         {
-            tx.commit().await.map_err(map_sqlx_error)?;
+            self.commit_queue_tick(tx, has_routes).await?;
             return Ok(RotateOutcome::SkippedBusy {
                 slot: next_slot,
                 busy: BusyCounts::default(),
             });
         }
 
-        tx.commit().await.map_err(map_sqlx_error)?;
+        self.commit_queue_tick(tx, has_routes).await?;
         // Raise the generation floor to the generation just committed, so a
         // producer whose snapshot predates this rotation (or many) writes
         // into it rather than into a slot the ring may since have reused
@@ -22609,6 +22683,11 @@ impl QueueStorage {
                 error = %err,
                 "Failed to check for the queue-ring generation floor after rotation"
             ),
+        }
+        if has_routes {
+            if let Err(error) = self.refresh_claim_routes(pool).await {
+                tracing::warn!(schema, generation, %error, "Deferring claim route refresh until the next rotation or prune");
+            }
         }
         Ok(RotateOutcome::Rotated {
             slot: next_slot,
@@ -23527,7 +23606,7 @@ impl QueueStorage {
         let (current_slot, current_generation) = self
             .ring_cursor_tx(&mut tx, RingFamily::Queue, authority)
             .await?;
-        let slot_count = self.ring_slot_count_tx(&mut tx, RingFamily::Queue).await?;
+        let (slot_count, has_routes) = self.queue_ring_layout_tx(&mut tx).await?;
         let state = (current_slot,);
 
         let Some((slot, generation)) =
@@ -23539,6 +23618,21 @@ impl QueueStorage {
 
         tracing::Span::current().record("slot", slot);
         tracing::Span::current().record("generation", generation);
+
+        if has_routes {
+            let covered: bool = sqlx::query_scalar(audited_sql(format!(
+                "SELECT covered FROM {schema}.route_slots WHERE slot = $1"
+            )))
+            .bind(slot)
+            .fetch_one(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+            if !covered {
+                tx.commit().await.map_err(map_sqlx_error)?;
+                self.refresh_claim_routes(pool).await?;
+                return Ok(PruneOutcome::Blocked { slot });
+            }
+        }
 
         // Slot row lock: second resource in the queue-ring lock order
         // (ring advisory lock → slot row → child ACCESS EXCLUSIVE).
