@@ -65,6 +65,15 @@ ALTER DEFAULT PRIVILEGES FOR ROLE awa_owner IN SCHEMA awa
 
 If an existing installation created objects as `awa_migrator` without first setting the owner role, transfer every existing schema object to `awa_owner` before relying on owner-scoped defaults. New migrations should use the effective-role command above.
 
+### Optional claim routing
+
+For [compact routing](../../upgrade-0.6-to-0.7/index.md#optional-compact-claim-routing-v066),
+include each producer-only role in the `INSERT` grant on `route_ends`.
+The late-write trigger runs as its caller. A producer may only encounter
+this path when a transaction spans a rotation. Maintenance uses the
+schema owner's `sync_route_guards(boolean)` function for trigger DDL.
+Keep table ownership and `TRIGGER` with the owner.
+
 ## Lane sequences
 
 Each queue lane, `(queue, priority, enqueue_shard)`, has an enqueue and a claim sequence. From schema v053 they are created by the schema owner, whichever role first enqueues into, claims from or promotes into the lane: the lane helpers call `provision_lane` and `provision_lane_sequences` in the queue-storage schema. These are `SECURITY DEFINER` functions owned by the schema owner with a pinned `search_path`. Like the other runtime-callable functions they are executable by `PUBLIC`, so schema `USAGE` is what gates them, and they only create lanes, after checking that the queue, priority and shard are set and the shard is 0–63. A runtime therefore needs neither schema `CREATE` nor default privileges to start using a new queue, priority or shard. Their inserts into `queue_lanes`, `queue_enqueue_heads` and `queue_claim_heads` fire those tables' triggers as the schema owner, so don't grant `TRIGGER` on them to any other role.

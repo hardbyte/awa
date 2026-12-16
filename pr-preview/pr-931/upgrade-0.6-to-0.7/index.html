@@ -1094,6 +1094,8 @@
       
         
       
+        
+      
     
     
     
@@ -1303,6 +1305,34 @@
     
   
     Callback receivers
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../external-resources/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    External resources
   
 
     
@@ -3310,13 +3340,12 @@ migration install the configuration functions. They leave every existing
 claim function and writer on its current path. Keep already-applied files
 unchanged in checksum-based migration systems. Apply the new bundle as
 a unit, including its discovery bootstrap and search-path epilogue.</p>
-<p>This is an opt-in for receipt-mode schemas. The directory indexes
-<code>ready_segments</code>, which remains authoritative. It adds a statement trigger
-to segment inserts and can save locks and planning time when claims and
-queue pruning overlap. It does not address legacy leases, lifecycle
-queries or claim-ring locks. Rehearse on a copy of the deployment before
-enabling it. Include the largest live segment map and actual producer
-batch sizes.</p>
+<p>This is an opt-in for receipt-mode schemas. The directory helps claims
+avoid unrelated sealed queue partitions during prune. It covers neither
+legacy leases nor lifecycle queries. Ready segments remain authoritative.
+Claims read any slot without a summary directly. Ordinary writes to the
+active slot need no directory access. Rehearse with your largest slot
+and normal rotation frequency before opting in.</p>
 <p>Run as the schema owner after completing the fleet rollout. The function
 checks all runtime heartbeats from the last 90 seconds. A missing version
 on a live row, a prerelease, malformed version or version below
@@ -3324,40 +3353,52 @@ on a live row, a prerelease, malformed version or version below
 fleet can initialize a fresh database. Runtime registration and snapshot
 updates are excluded briefly at cutover. The normal job and lease
 heartbeat tables are independent.</p>
-<p><strong>Choose a quiet period.</strong> The separate activation transaction takes a
-nonwaiting writer lock on the segment map, rebuilds it and independently
-compares the complete sets of lane runs. Segment inserts arriving during
-that scan can wait. Trigger installation requires a brief nonwaiting
-exclusive lock. Use a statement timeout appropriate for the deployment.
-On contention or timeout roll back the entire transaction and retry later.
-Use the actual storage schema in place of <code>awa</code> and grant each runtime role
-the additional access before committing. A single-role deployment can
-omit the grants.</p>
+<p>Activation changes the claim functions without scanning or locking the
+segment map against writers. Use the actual storage schema in place of
+<code>awa</code>. Grant runtime roles access in the same transaction. Omit the
+grants in a single-role deployment. Grant <code>INSERT</code> on <code>route_ends</code> to
+<strong>every</strong> additional producer-only role, including any returning older
+producer, before committing. Late inserts fire the trigger as the caller.</p>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="k">BEGIN</span><span class="w"> </span><span class="k">ISOLATION</span><span class="w"> </span><span class="k">LEVEL</span><span class="w"> </span><span class="k">READ</span><span class="w"> </span><span class="k">COMMITTED</span><span class="p">;</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="k">SELECT</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">configure_claim_routes</span><span class="p">(</span><span class="s1">'awa'</span><span class="p">,</span><span class="w"> </span><span class="k">true</span><span class="p">);</span>
-</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="k">GRANT</span><span class="w"> </span><span class="k">SELECT</span><span class="p">,</span><span class="w"> </span><span class="k">INSERT</span><span class="p">,</span><span class="w"> </span><span class="k">UPDATE</span><span class="p">,</span><span class="w"> </span><span class="k">DELETE</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">route_runs</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
-</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="k">GRANT</span><span class="w"> </span><span class="k">SELECT</span><span class="p">,</span><span class="w"> </span><span class="k">UPDATE</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">route_retirements</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
-</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="k">GRANT</span><span class="w"> </span><span class="k">SELECT</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">routes</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
-</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="k">GRANT</span><span class="w"> </span><span class="k">SELECT</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">SEQUENCE</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">route_runs_run_id_seq</span><span class="p">,</span>
-</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="w">    </span><span class="n">awa</span><span class="p">.</span><span class="n">queue_ring_generation_floor</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
-</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="k">COMMIT</span><span class="p">;</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="k">GRANT</span><span class="w"> </span><span class="k">SELECT</span><span class="p">,</span><span class="w"> </span><span class="k">INSERT</span><span class="p">,</span><span class="w"> </span><span class="k">DELETE</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">route_ends</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="k">GRANT</span><span class="w"> </span><span class="k">SELECT</span><span class="p">,</span><span class="w"> </span><span class="k">UPDATE</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">route_slots</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="k">GRANT</span><span class="w"> </span><span class="k">EXECUTE</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="k">FUNCTION</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">sync_route_guards</span><span class="p">(</span><span class="nb">boolean</span><span class="p">)</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="k">COMMIT</span><span class="p">;</span>
 </span></code></pre></div>
-<p>Check <code>SELECT enabled FROM awa.claim_route_state</code>. The state table is
-absent before the first activation. Use only the normal parent insert
-paths. Child writes and in-place segment changes are rejected. Keep the
-run identity sequence at <code>CACHE 1</code> and never reset it. Do not change the
-slot count under an installed directory.</p>
-<p>To switch readers back, run
-<code>SELECT awa.configure_claim_routes('awa', false)</code> as the owner. Publication,
-sealing and cleanup continue so an already running claim can finish.
-This rolls back the read strategy only. Re-enabling rebuilds the directory.</p>
-<p>Watch enqueue latency and compare <code>count(*)</code> on <code>awa.route_runs</code> and
-<code>awa.routes</code> to see how many retired runs await cleanup. Each prune tick
-can reclaim up to 256 retired markers. Large numbers of lanes, frequent
-target changes or fixed-snapshot producers can exceed that rate. Long
-snapshots also hold dead tuples after deletion. Check
-<code>pg_stat_user_tables.n_dead_tup</code> for <code>route_runs</code> and observe vacuum
-after the snapshot ends. Keep the default path if the backlog grows.</p>
+<p>The rotator takes care of setup after rotation. To warm the directory
+sooner, run the following between rotations, each statement in <strong>its own
+autocommit transaction</strong> at <code>READ COMMITTED</code>. The first
+tries to install a trigger on each inactive segment child with a nonwaiting
+writer lock. It skips busy children. Committing before the second statement
+releases those locks before the scan. The second records a maximum segment
+end per lane and slot. A late writer adds a bound in its own transaction.
+A trigger can remain on a newly opened slot if disabling it conflicts with
+a writer. Writes remain safe but pay for a marker until maintenance retries.</p>
+<div class="language-sql highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="k">SELECT</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">sync_route_guards</span><span class="p">();</span>
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="k">SELECT</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">summarize_routes</span><span class="p">();</span>
+</span></code></pre></div>
+<p>Check <code>SELECT enabled FROM awa.claim_route_state</code>. The table is absent
+before first activation. Inspect progress with the following query.</p>
+<div class="language-sql highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="k">SELECT</span><span class="w"> </span><span class="n">s</span><span class="p">.</span><span class="n">slot</span><span class="p">,</span><span class="w"> </span><span class="n">s</span><span class="p">.</span><span class="n">guarded</span><span class="p">,</span><span class="w"> </span><span class="n">s</span><span class="p">.</span><span class="n">covered</span><span class="p">,</span><span class="w"> </span><span class="n">s</span><span class="p">.</span><span class="n">slot</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">c</span><span class="p">.</span><span class="n">slot</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="k">current</span>
+</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="k">FROM</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">route_slots</span><span class="w"> </span><span class="n">s</span><span class="w"> </span><span class="k">CROSS</span><span class="w"> </span><span class="k">JOIN</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">ring_cursor</span><span class="p">(</span><span class="s1">'queue'</span><span class="p">)</span><span class="w"> </span><span class="k">c</span>
+</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="k">ORDER</span><span class="w"> </span><span class="k">BY</span><span class="w"> </span><span class="n">s</span><span class="p">.</span><span class="n">slot</span><span class="p">;</span>
+</span></code></pre></div>
+<p>Normally only the current slot is unguarded and uncovered. Retry both
+statements separately if other slots stay uncovered. Check for long-lived
+transactions writing to those slots. Avoid changing the slot count or
+manually altering the directory or its triggers.</p>
+<p>Each refresh replaces the previous summary for the same physical slot
+outside the prune lock. Budget for scanning the rotated segment child,
+the number of distinct lanes per slot and any late writes. Monitor rotation
+duration, <code>pg_total_relation_size('awa.route_ends')</code> and the table's
+<code>n_dead_tup</code> in <code>pg_stat_user_tables</code>. Long snapshots delay vacuum.
+Once the oldest snapshot ends, vacuum can make space reusable while the
+allocated size stays high.</p>
+<p>To switch readers back as owner, run
+<code>SELECT awa.configure_claim_routes('awa', false)</code>. Maintenance and late
+write capture continue for in-flight claims. Keep the grants in place.
+Re-enabling uses the same directory.</p>
 <p>The <a href="https://github.com/hardbyte/awa/blob/main/awa/tests/rolling_upgrade_rehearsal_test.rs">released-artifact rehearsal</a>
 covers the mixed fleet on the default read path. Its separate producer
 case uses the released Python client before activation, after rotation
@@ -3444,9 +3485,9 @@ schema owner:</p>
   Grant the documented privileges instead, and fix default privileges the same
   way:</li>
 </ul>
-<div class="language-sql highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="k">REVOKE</span><span class="w"> </span><span class="k">TRIGGER</span><span class="p">,</span><span class="w"> </span><span class="k">REFERENCES</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="k">ALL</span><span class="w"> </span><span class="n">TABLES</span><span class="w"> </span><span class="k">IN</span><span class="w"> </span><span class="k">SCHEMA</span><span class="w"> </span><span class="n">awa</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
-</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="k">ALTER</span><span class="w"> </span><span class="k">DEFAULT</span><span class="w"> </span><span class="k">PRIVILEGES</span><span class="w"> </span><span class="k">FOR</span><span class="w"> </span><span class="k">ROLE</span><span class="w"> </span><span class="n">awa_owner</span><span class="w"> </span><span class="k">IN</span><span class="w"> </span><span class="k">SCHEMA</span><span class="w"> </span><span class="n">awa</span>
-</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="w">  </span><span class="k">REVOKE</span><span class="w"> </span><span class="k">TRIGGER</span><span class="p">,</span><span class="w"> </span><span class="k">REFERENCES</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">TABLES</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
+<div class="language-sql highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="k">REVOKE</span><span class="w"> </span><span class="k">TRIGGER</span><span class="p">,</span><span class="w"> </span><span class="k">REFERENCES</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="k">ALL</span><span class="w"> </span><span class="n">TABLES</span><span class="w"> </span><span class="k">IN</span><span class="w"> </span><span class="k">SCHEMA</span><span class="w"> </span><span class="n">awa</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="k">ALTER</span><span class="w"> </span><span class="k">DEFAULT</span><span class="w"> </span><span class="k">PRIVILEGES</span><span class="w"> </span><span class="k">FOR</span><span class="w"> </span><span class="k">ROLE</span><span class="w"> </span><span class="n">awa_owner</span><span class="w"> </span><span class="k">IN</span><span class="w"> </span><span class="k">SCHEMA</span><span class="w"> </span><span class="n">awa</span>
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="w">  </span><span class="k">REVOKE</span><span class="w"> </span><span class="k">TRIGGER</span><span class="p">,</span><span class="w"> </span><span class="k">REFERENCES</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">TABLES</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
 </span></code></pre></div>
 <ul>
 <li>
@@ -3457,7 +3498,7 @@ schema owner:</p>
 </li>
 <li>
 <p>Revoke the grant in each queue-storage schema:</p>
-<div class="language-sql highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="k">REVOKE</span><span class="w"> </span><span class="k">CREATE</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="k">SCHEMA</span><span class="w"> </span><span class="n">awa</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
+<div class="language-sql highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="k">REVOKE</span><span class="w"> </span><span class="k">CREATE</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="k">SCHEMA</span><span class="w"> </span><span class="n">awa</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
 </span></code></pre></div>
 </li>
 <li>
@@ -3614,10 +3655,10 @@ workers report not ready until the migration runs, as for any version bump.</p>
 <p>Binaries before v055 never call the function. They keep calling <code>awa.insert_job_compat</code>, which takes the same lane lock, so old and new producers share a lane without reordering it. A database coming from 0.6.15 already has the function from the 0.6 <code>insert_jobs_compat_batch</code> schema patch, and v055 replaces it in place.</p>
 <p>The batch function takes all of a batch's unique claims before any lane lock, while per-row inserts (generic <code>insert_many</code>, single-job inserts, and binaries before v055) take each job's claim and its lane together, lane by lane. When a per-row transaction already holds a lane the batch needs and then inserts a job whose unique key the batch has claimed but not yet committed, PostgreSQL aborts one of them with <code>deadlock detected</code> (SQLSTATE <code>40P01</code>), where before the per-row insert would have waited and then skipped the job or failed with a unique violation (<code>23505</code>). <a href="#v057-batch-inserts-give-way-to-per-row-producers">v057</a> replaces the function's body so the batch gives way instead. Two batches through the function take claims in key order and lanes in lane order, so they do not deadlock with each other this way.</p>
 <p>New functions are executable by <code>PUBLIC</code> unless your deployment revokes that through default privileges. If it does and the runtime role's default privileges do not cover functions created by the migration role, grant it explicitly:</p>
-<div class="language-sql highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="k">GRANT</span><span class="w"> </span><span class="k">EXECUTE</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="k">FUNCTION</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">insert_jobs_compat_batch</span><span class="p">(</span>
-</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="w">    </span><span class="nb">text</span><span class="p">[],</span><span class="w"> </span><span class="nb">text</span><span class="p">[],</span><span class="w"> </span><span class="n">jsonb</span><span class="p">[],</span><span class="w"> </span><span class="nb">text</span><span class="p">[],</span><span class="w"> </span><span class="nb">smallint</span><span class="p">[],</span><span class="w"> </span><span class="nb">smallint</span><span class="p">[],</span><span class="w"> </span><span class="n">timestamptz</span><span class="p">[],</span>
-</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="w">    </span><span class="n">jsonb</span><span class="p">[],</span><span class="w"> </span><span class="n">jsonb</span><span class="p">[],</span><span class="w"> </span><span class="n">bytea</span><span class="p">[],</span><span class="w"> </span><span class="nb">text</span><span class="p">[],</span><span class="w"> </span><span class="nb">text</span><span class="p">[],</span><span class="w"> </span><span class="nb">boolean</span>
-</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="p">)</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
+<div class="language-sql highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="k">GRANT</span><span class="w"> </span><span class="k">EXECUTE</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="k">FUNCTION</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">insert_jobs_compat_batch</span><span class="p">(</span>
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="w">    </span><span class="nb">text</span><span class="p">[],</span><span class="w"> </span><span class="nb">text</span><span class="p">[],</span><span class="w"> </span><span class="n">jsonb</span><span class="p">[],</span><span class="w"> </span><span class="nb">text</span><span class="p">[],</span><span class="w"> </span><span class="nb">smallint</span><span class="p">[],</span><span class="w"> </span><span class="nb">smallint</span><span class="p">[],</span><span class="w"> </span><span class="n">timestamptz</span><span class="p">[],</span>
+</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="w">    </span><span class="n">jsonb</span><span class="p">[],</span><span class="w"> </span><span class="n">jsonb</span><span class="p">[],</span><span class="w"> </span><span class="n">bytea</span><span class="p">[],</span><span class="w"> </span><span class="nb">text</span><span class="p">[],</span><span class="w"> </span><span class="nb">text</span><span class="p">[],</span><span class="w"> </span><span class="nb">boolean</span>
+</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="p">)</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
 </span></code></pre></div>
 <p>Without <code>EXECUTE</code>, <code>insert_many_copy</code> keeps the per-row path and <code>insert_many_skip_unique_conflicts</code> fails with <code>permission denied</code>.</p>
 <p>External migration runners apply the complete <code>awa migrate --sql --from 54 --to 55</code> bundle, which refreshes trusted queue-storage discovery before it replaces the function.</p>
@@ -3680,7 +3721,7 @@ workers report not ready until the migration runs, as for any version bump.</p>
 migration: new schemas, and the empty partitions of existing ones, get their
 indexes when <code>awa migrate</code> or schema preparation runs. For the populated
 partitions of an existing schema, run as the migrator after upgrading:</p>
-<div class="language-text highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>awa storage build-tag-index --wait
+<div class="language-text highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>awa storage build-tag-index --wait
 </span></code></pre></div>
 <p>Each ring partition is indexed once pruning empties it, so <code>--wait</code> finishes
 within one ring cycle. <code>--now</code> builds populated partitions immediately with
@@ -3721,9 +3762,9 @@ needs a canonical implementation, and gives operators one unambiguous instructio
 <h2 id="if-you-are-on-06-not-yet-finalized">If you are on 0.6, not yet finalized<a class="headerlink" href="#if-you-are-on-06-not-yet-finalized" title="Permanent link">&para;</a></h2>
 <p>Complete the staged transition <strong>on your 0.6 binaries</strong> first
 (full procedure: <a href="../upgrade-0.5-to-0.6/">Upgrade 0.5 to 0.6</a>):</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>awa<span class="w"> </span>storage<span class="w"> </span>prepare<span class="w"> </span>--engine<span class="w"> </span>queue_storage
-</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>awa<span class="w"> </span>storage<span class="w"> </span>enter-mixed-transition
-</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>awa<span class="w"> </span>storage<span class="w"> </span>finalize<span class="w"> </span>--wait
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>awa<span class="w"> </span>storage<span class="w"> </span>prepare<span class="w"> </span>--engine<span class="w"> </span>queue_storage
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>awa<span class="w"> </span>storage<span class="w"> </span>enter-mixed-transition
+</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>awa<span class="w"> </span>storage<span class="w"> </span>finalize<span class="w"> </span>--wait
 </span></code></pre></div>
 <p>For a stopped fleet, a CLI containing #457 can replace the middle command
 with <code>awa storage enter-mixed-transition --quiesced</code>; follow the
