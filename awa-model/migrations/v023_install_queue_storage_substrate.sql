@@ -1667,6 +1667,19 @@ BEGIN
     -- straight to `ledger` because no old binary can exist.
     --------------------------------------------------------------------
 
+    IF to_regclass(format('%I.claim_route_state', p_schema)) IS NOT NULL THEN
+        EXECUTE format('SELECT count(*) FROM %I.route_slots', p_schema) INTO v_slot;
+        IF v_slot <> p_queue_slot_count THEN
+            RAISE EXCEPTION 'compact claim routing fixes the queue slot count at %', v_slot
+                USING ERRCODE = '22023';
+        END IF;
+        EXECUTE format('SELECT enabled FROM %I.claim_route_state WHERE singleton', p_schema)
+        INTO STRICT v_use_routes;
+        IF v_use_routes AND NOT p_lease_claim_receipts THEN
+            RAISE EXCEPTION 'disable compact claim routing before switching to legacy leases';
+        END IF;
+    END IF;
+
     -- Fresh vs. upgrade: probe BEFORE the CREATE IF NOT EXISTS below.
     v_fresh_install := to_regclass(format('%I.queue_ring_state', p_schema)) IS NULL;
 
@@ -4491,13 +4504,6 @@ BEGIN
         );
     END LOOP;
 
-    IF to_regclass(format('%I.claim_route_state', p_schema)) IS NOT NULL THEN
-        EXECUTE format('SELECT enabled FROM %I.claim_route_state WHERE singleton', p_schema)
-        INTO STRICT v_use_routes;
-        IF v_use_routes AND NOT p_lease_claim_receipts THEN
-            RAISE EXCEPTION 'disable compact claim routing before switching to legacy leases';
-        END IF;
-    END IF;
     PERFORM awa.install_claim_functions(p_schema, p_queue_slot_count, p_lease_claim_receipts, v_use_routes);
     PERFORM awa.refresh_ring_generation_floor_helper(p_schema);
     PERFORM awa.pin_function_search_paths(p_schema);
@@ -4530,7 +4536,7 @@ DECLARE
     v_probe_slots INT := CASE WHEN p_use_routes THEN p_queue_slot_count END;
     v_resolve CONSTANT TEXT := $resolve$
             SELECT r.ready_slot, r.ready_generation INTO v_target_slot, v_target_generation
-            FROM %1$I.next_run(p_queue, v_lane_priority, v_lane_shard, v_lane_claim_seq, false) r;
+            FROM %1$I.next_run(p_queue, v_lane_priority, v_lane_shard, v_lane_claim_seq) r;
     $resolve$;
 BEGIN
     IF p_schema !~ '^[a-z_][a-z0-9_]*$' OR (p_use_routes AND NOT p_lease_claim_receipts) THEN
@@ -5115,7 +5121,7 @@ $create_runtime$ || CASE WHEN p_use_routes THEN awa.claim_slot_probe($head$
                         = (v_target_slot, v_target_generation, p_queue, v_lane_priority, v_lane_shard)
                       AND ready.lane_seq >= v_lane_claim_seq
                       AND ready.lane_seq < COALESCE((
-                          SELECT %1$I.next_target(p_queue, v_lane_priority, v_lane_shard, v_lane_claim_seq, v_target_slot, v_target_generation)
+                          SELECT start_pos FROM %1$I.next_run(p_queue, v_lane_priority, v_lane_shard, v_lane_claim_seq, v_target_slot, v_target_generation)
                       ), 9223372036854775807)
                     ORDER BY ready.lane_seq LIMIT 1
                 ) h;
@@ -5345,7 +5351,7 @@ $standard$ END || $create_runtime$
                             = ($1, $2, $3, $4, $5)
                           AND lane_seq >= $6
                           AND lane_seq < COALESCE((
-                              SELECT %1$I.next_target($3, $4, $5, $6, $1, $2)
+                              SELECT start_pos FROM %1$I.next_run($3, $4, $5, $6, $1, $2, $7)
                           ), 9223372036854775807)
                         ORDER BY lane_seq LIMIT $7
                     ), prefix AS (
@@ -5713,8 +5719,8 @@ $standard$ END || $create_runtime$
                   -- same snapshot as the rows; see claim_ready_runtime.
                   AND ready.lane_seq < COALESCE((
                       $create_slot$ || CASE WHEN p_use_routes THEN $routes$
-                      SELECT %1$I.next_target(p_queue, p_lane_priority, p_lane_shard, p_lane_claim_seq,
-                                              p_target_slot, p_target_generation)
+                      SELECT start_pos FROM %1$I.next_run(p_queue, p_lane_priority, p_lane_shard, p_lane_claim_seq,
+                                              p_target_slot, p_target_generation, p_claim_limit)
                   $routes$ ELSE $standard$SELECT min(bounding.first_lane_seq)
                       FROM (
                           SELECT

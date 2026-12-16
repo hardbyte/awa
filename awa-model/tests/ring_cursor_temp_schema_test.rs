@@ -257,6 +257,7 @@ async fn a_migration_step_pins_older_search_paths(pool: PgPool) -> TestResult {
 /// execute, in `schema`. A new definer function must be added here.
 fn definer_call(schema: &str, name: &str) -> Option<String> {
     Some(match name {
+        "sync_route_guards" => format!("SELECT {schema}.sync_route_guards()"),
         "enqueue_ring_cursor" => format!("SELECT * FROM {schema}.enqueue_ring_cursor()"),
         "provision_lane" => {
             format!("SELECT {schema}.provision_lane('shadow_queue', 0::smallint, 0::smallint)")
@@ -281,6 +282,12 @@ async fn definer_functions_never_read_a_callers_temporary_relation(pool: PgPool)
     migrations::run(&pool).await?;
     install_custom(&pool).await?;
     let caller = create_caller(&pool, &["awa", CUSTOM]).await?;
+    sqlx::raw_sql(audited_sql(format!(
+        "SELECT awa.configure_claim_routes('awa',true);
+         GRANT EXECUTE ON FUNCTION awa.sync_route_guards(boolean) TO {caller}"
+    )))
+    .execute(&pool)
+    .await?;
     let result = async {
         // One shadow per relation name, with that relation's columns, so a
         // query that reached it would plan and read it. Each column depends

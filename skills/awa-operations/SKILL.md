@@ -89,8 +89,10 @@ earlier storage DDL. See the 0.6→0.7 upgrade guide for the rollout boundary.
 
 Leave v066 compact claim routing off during rolling upgrades. Activation
 is a separate owner operation for receipt-mode schemas. Check the fleet
-gate, writer-lock window, grants and cleanup budget in the 0.6→0.7 upgrade
-guide before enabling it. Rolling back readers keeps the writer trigger.
+gate and grants in the 0.6→0.7 upgrade guide. Run guard installation and
+summary refresh in separate transactions after activation. Watch uncovered
+slots, rotation latency and vacuum progress on `route_ends`. Switching
+readers back leaves maintenance active for in-flight claims.
 
 Do not skip a major version. 0.5 → 0.7 is unsupported; step through 0.6.
 

@@ -6041,6 +6041,13 @@ impl QueueStorage {
         }
         let authority = self.ring_authority_tx(&mut tx).await?;
 
+        let (slots, has_routes) = self.queue_ring_layout_tx(&mut tx).await?;
+        if has_routes && slots != self.queue_slot_count() as i32 {
+            return Err(AwaError::Validation(format!(
+                "compact claim routing fixes the queue slot count at {slots}"
+            )));
+        }
+
         // Drop any partial-migration leftover tables before the main
         // TRUNCATE. If `prepare_schema` crashed mid-migration, the
         // schema may contain `lease_claims_legacy` /
@@ -6179,6 +6186,17 @@ impl QueueStorage {
                 .await
                 .map_err(map_sqlx_error)?;
             }
+        }
+
+        if has_routes {
+            sqlx::query(audited_sql(format!("DELETE FROM {schema}.route_ends")))
+                .execute(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
+            sqlx::query(audited_sql(format!("SELECT {schema}.sync_route_guards()")))
+                .execute(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
         }
 
         tx.commit().await.map_err(map_sqlx_error)?;
@@ -6649,25 +6667,26 @@ impl QueueStorage {
         .map_err(map_sqlx_error)
     }
 
-    async fn seal_rotated_routes(
-        &self,
-        pool: &PgPool,
-        slot: i32,
-        generation: i64,
-    ) -> Result<(), AwaError> {
+    async fn refresh_claim_routes(&self, pool: &PgPool) -> Result<(), AwaError> {
         let schema = self.schema();
         let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let (_, acquired) = self
             .acquire_ring_serializer_tx(&mut tx, RingFamily::Queue)
             .await?;
         if acquired {
-            sqlx::query(audited_sql(format!("SELECT {schema}.seal_runs($1, $2)")))
-                .bind(slot)
-                .bind(generation)
+            sqlx::query(audited_sql(format!("SELECT {schema}.sync_route_guards()")))
                 .execute(tx.as_mut())
                 .await
                 .map_err(map_sqlx_error)?;
         }
+        tx.commit().await.map_err(map_sqlx_error)?;
+
+        // Release the DDL locks and ring serializer before scanning any child.
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        sqlx::query(audited_sql(format!("SELECT {schema}.summarize_routes()")))
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
         tx.commit().await.map_err(map_sqlx_error)
     }
 
@@ -22616,6 +22635,14 @@ impl QueueStorage {
             });
         }
 
+        if has_routes {
+            sqlx::query(audited_sql(format!(
+                "SELECT {schema}.sync_route_guards(true)"
+            )))
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        }
         tx.commit().await.map_err(map_sqlx_error)?;
         // Raise the generation floor to the generation just committed, so a
         // producer whose snapshot predates this rotation (or many) writes
@@ -22647,11 +22674,8 @@ impl QueueStorage {
             ),
         }
         if has_routes {
-            if let Err(error) = self
-                .seal_rotated_routes(pool, current_slot, generation)
-                .await
-            {
-                tracing::warn!(schema, generation, %error, "Deferring claim route sealing to prune");
+            if let Err(error) = self.refresh_claim_routes(pool).await {
+                tracing::warn!(schema, generation, %error, "Deferring claim route refresh until the next rotation or prune");
             }
         }
         Ok(RotateOutcome::Rotated {
@@ -23585,18 +23609,16 @@ impl QueueStorage {
         tracing::Span::current().record("generation", generation);
 
         if has_routes {
-            // A crash after rotation or a late writer can leave open runs.
-            // Commit their bounds before a different transaction can truncate.
-            let sealed: bool = sqlx::query_scalar(audited_sql(format!(
-                "SELECT {schema}.prepare_route_prune($1, $2)"
+            let covered: bool = sqlx::query_scalar(audited_sql(format!(
+                "SELECT covered FROM {schema}.route_slots WHERE slot = $1"
             )))
             .bind(slot)
-            .bind(generation)
             .fetch_one(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
-            if !sealed {
+            if !covered {
                 tx.commit().await.map_err(map_sqlx_error)?;
+                self.refresh_claim_routes(pool).await?;
                 return Ok(PruneOutcome::Blocked { slot });
             }
         }

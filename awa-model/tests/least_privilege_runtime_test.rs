@@ -152,11 +152,9 @@ async fn exercise(options: PgConnectOptions, owner: &str, runtime: &str) -> Test
         .execute(sqlx::raw_sql(awa_model::audited_sql(format!(
             "BEGIN;
          SELECT awa.configure_claim_routes('custom_lanes',true);
-         GRANT SELECT, INSERT, UPDATE, DELETE ON custom_lanes.route_runs TO {runtime};
-         GRANT SELECT, UPDATE ON custom_lanes.route_retirements TO {runtime};
-         GRANT SELECT ON custom_lanes.routes TO {runtime};
-         GRANT SELECT ON SEQUENCE custom_lanes.route_runs_run_id_seq,
-             custom_lanes.queue_ring_generation_floor TO {runtime};
+         GRANT SELECT, INSERT, DELETE ON custom_lanes.route_ends TO {runtime};
+         GRANT SELECT, UPDATE ON custom_lanes.route_slots TO {runtime};
+         GRANT EXECUTE ON FUNCTION custom_lanes.sync_route_guards(boolean) TO {runtime};
          COMMIT;"
         ))))
         .await?;
@@ -183,11 +181,26 @@ async fn exercise(options: PgConnectOptions, owner: &str, runtime: &str) -> Test
     store.rotate(&runtime_pool).await?;
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
-            "SELECT next_lane_seq FROM custom_lanes.routes WHERE queue='routed'"
+            "SELECT next_lane_seq FROM custom_lanes.route_ends WHERE queue='routed'"
         )
         .fetch_one(&runtime_pool)
         .await?,
         3
+    );
+    sqlx::query(
+        "INSERT INTO custom_lanes.ready_segments
+         (ready_slot,ready_generation,queue,priority,first_lane_seq,next_lane_seq,first_run_at)
+         VALUES (0,0,'late_routed',2,1,2,now())",
+    )
+    .execute(&runtime_pool)
+    .await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT next_lane_seq FROM custom_lanes.route_ends WHERE queue='late_routed'"
+        )
+        .fetch_one(&runtime_pool)
+        .await?,
+        2
     );
     runtime_pool.close().await;
     owner_pool.close().await;
