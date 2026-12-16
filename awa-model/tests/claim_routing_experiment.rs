@@ -341,12 +341,19 @@ async fn check_late_commit(pool: PgPool, layout: Routes) -> TestResult {
     assert_eq!(cursor, 1);
     producer.commit().await?;
     if layout == Routes::Compact {
-        assert!(refresh_and_check_coverage(&pool, 0).await?);
+        assert!(
+            !sqlx::query_scalar::<_, bool>("SELECT covered FROM routing.route_slots WHERE slot=0")
+                .fetch_one(&pool)
+                .await?
+        );
     }
     store.enqueue_batch(&pool, "late", 2, 2).await?;
     // No post-commit advance. The second claim must re-target after
     // reading committed attempt evidence from slot zero.
     assert_eq!(claim(&mut worker, "late").await?, [(0, 1)]);
+    if layout == Routes::Compact {
+        assert!(refresh_and_check_coverage(&pool, 0).await?);
+    }
     assert_eq!(claim(&mut worker, "late").await?, [(1, 2), (1, 3)]);
     assert!(claim(&mut worker, "late").await?.is_empty());
     Ok(())
@@ -772,7 +779,7 @@ async fn compact_writer_during_seal(pool: PgPool) -> TestResult {
         .execute(&mut *maintenance)
         .await?;
 
-    // Both the late writer and the active producer must commit before the scan does.
+    // Both writers commit after the scan but before the summary transaction commits.
     let mut writer = pool.begin().await?;
     set_mode(&mut writer, "force_generic_plan").await?;
     insert_late(&mut writer, 0, 0).await?;
@@ -784,7 +791,14 @@ async fn compact_writer_during_seal(pool: PgPool) -> TestResult {
     .await??;
     maintenance.commit().await?;
     let mut worker = pool.acquire().await?;
-    assert_eq!(claim(&mut worker, "late").await?, [(0, 1), (0, 2)]);
+    for sequence in [1, 2] {
+        let row: Vec<(i32, i64)> = sqlx::query_as(
+            "SELECT ready_slot,lane_seq FROM routing.claim_ready_runtime('late',1,0,0)",
+        )
+        .fetch_all(&mut *worker)
+        .await?;
+        assert_eq!(row, [(0, sequence)]);
+    }
     assert_eq!(claim(&mut worker, "late").await?, [(1, 3)]);
     Ok(())
 }
@@ -1021,7 +1035,18 @@ async fn compact_rollout(pool: PgPool) -> TestResult {
     )
     .execute(&pool)
     .await?;
-    for version in [None, Some("unknown"), Some("0.6.20"), Some("0.7.0-alpha.2")] {
+    for version in [
+        None,
+        Some("unknown"),
+        Some("0.6.20"),
+        Some("0.6.1000"),
+        Some("00.7.0"),
+        Some("0.07.0"),
+        Some("0.7.00"),
+        Some("18446744073709551616.0.0"),
+        Some("0.7.18446744073709551616"),
+        Some("0.7.0-alpha.2"),
+    ] {
         sqlx::query("UPDATE awa.runtime_instances SET binary_version=$1")
             .bind(version)
             .execute(&pool)
@@ -1265,6 +1290,50 @@ async fn compact_active_producer_never_opens_directory(pool: PgPool) -> TestResu
 }
 
 #[sqlx::test(migrations = false)]
+async fn compact_busy_summary_retries_on_filling_tick(pool: PgPool) -> TestResult {
+    let store = install(&pool).await?;
+    enable_routes(&pool).await?;
+    store.enqueue_batch(&pool, "late", 2, 1).await?;
+    let mut summary = pool.begin().await?;
+    sqlx::query("UPDATE routing.route_slots SET covered=false WHERE slot=1")
+        .execute(&mut *summary)
+        .await?;
+    sqlx::query("SELECT routing.summarize_routes()")
+        .execute(&mut *summary)
+        .await?;
+    assert!(matches!(
+        store.rotate(&pool).await?,
+        awa_model::RotateOutcome::Rotated { slot: 1, .. }
+    ));
+    store.enqueue_batch(&pool, "late", 2, 1).await?;
+    summary.commit().await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT guarded AND covered FROM routing.route_slots WHERE slot=1"
+        )
+        .fetch_one(&pool)
+        .await?
+    );
+    let mut worker = pool.acquire().await?;
+    assert_eq!(claim(&mut worker, "late").await?, [(0, 1)]);
+    assert_eq!(claim(&mut worker, "late").await?, [(1, 2)]);
+    assert!(matches!(
+        store
+            .rotate_with_cadence(&pool, awa_model::RingRotationCadence::DEFAULT)
+            .await?,
+        awa_model::RotateOutcome::SkippedFilling { slot: 1, .. }
+    ));
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT NOT guarded AND NOT covered FROM routing.route_slots WHERE slot=1"
+        )
+        .fetch_one(&pool)
+        .await?
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
 async fn compact_busy_reopen_preserves_late_writes(pool: PgPool) -> TestResult {
     let store = install(&pool).await?;
     enable_routes(&pool).await?;
@@ -1287,7 +1356,12 @@ async fn compact_busy_reopen_preserves_late_writes(pool: PgPool) -> TestResult {
     assert_eq!(claim(&mut worker, "late").await?, [(0, 1)]);
     assert_eq!(claim(&mut worker, "late").await?, [(1, 2)]);
     writer.rollback().await?;
-    refresh_routes(&pool).await?;
+    assert!(matches!(
+        store
+            .rotate_with_cadence(&pool, awa_model::RingRotationCadence::DEFAULT)
+            .await?,
+        awa_model::RotateOutcome::SkippedFilling { slot: 1, .. }
+    ));
     assert!(
         sqlx::query_scalar::<_, bool>(
             "SELECT NOT guarded AND NOT covered FROM routing.route_slots WHERE slot=1"

@@ -257,6 +257,11 @@ async fn a_migration_step_pins_older_search_paths(pool: PgPool) -> TestResult {
 /// execute, in `schema`. A new definer function must be added here.
 fn definer_call(schema: &str, name: &str) -> Option<String> {
     Some(match name {
+        "record_late_segment" => format!(
+            "INSERT INTO {schema}.ready_segments
+                (ready_slot, ready_generation, queue, priority, first_lane_seq, next_lane_seq, first_run_at)
+             VALUES (1, 0, 'late_shadow', 2, 1, 2, now())"
+        ),
         "sync_route_guards" => format!("SELECT {schema}.sync_route_guards()"),
         "enqueue_ring_cursor" => format!("SELECT * FROM {schema}.enqueue_ring_cursor()"),
         "provision_lane" => {
@@ -282,13 +287,15 @@ async fn definer_functions_never_read_a_callers_temporary_relation(pool: PgPool)
     migrations::run(&pool).await?;
     install_custom(&pool).await?;
     let caller = create_caller(&pool, &["awa", CUSTOM]).await?;
-    sqlx::raw_sql(audited_sql(format!(
-        "SELECT awa.configure_claim_routes('awa',true);
-         GRANT EXECUTE ON FUNCTION awa.sync_route_guards(boolean) TO {caller}"
-    )))
-    .execute(&pool)
-    .await?;
     let result = async {
+        sqlx::raw_sql(audited_sql(format!(
+            "SELECT awa.configure_claim_routes('awa',true);
+             SELECT awa.sync_route_guards();
+             GRANT INSERT ON awa.ready_segments TO {caller};
+             GRANT EXECUTE ON FUNCTION awa.sync_route_guards(boolean) TO {caller}"
+        )))
+        .execute(&pool)
+        .await?;
         // One shadow per relation name, with that relation's columns, so a
         // query that reached it would plan and read it. Each column depends
         // on the read, so the planner cannot fold a filter on it to a
@@ -326,7 +333,7 @@ async fn definer_functions_never_read_a_callers_temporary_relation(pool: PgPool)
              JOIN pg_namespace n ON n.oid = p.pronamespace
              WHERE n.nspname IN ('awa', $1)
                AND p.prosecdef
-               AND has_function_privilege($2, p.oid, 'EXECUTE')
+               AND (has_function_privilege($2, p.oid, 'EXECUTE') OR p.proname = 'record_late_segment')
              ORDER BY 1, 2",
         )
         .bind(CUSTOM)
@@ -378,6 +385,10 @@ async fn definer_functions_never_read_a_callers_temporary_relation(pool: PgPool)
         }
         session.close().await?;
         ensure!(findings.is_empty(), "{}", findings.join("\n"));
+        let marker: i64 = sqlx::query_scalar(
+            "SELECT next_lane_seq FROM awa.route_ends WHERE queue='late_shadow'"
+        ).fetch_one(&pool).await?;
+        ensure!(marker == 2, "expected a late marker, got {marker}");
         Ok::<(), Box<dyn std::error::Error>>(())
     }
     .await;

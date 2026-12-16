@@ -187,6 +187,27 @@ async fn exercise(options: PgConnectOptions, owner: &str, runtime: &str) -> Test
         .await?,
         3
     );
+    let invalid = sqlx::query("INSERT INTO custom_lanes.route_ends VALUES ('routed',2,0,3,6)")
+        .execute(&runtime_pool)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        invalid.as_database_error().unwrap().code().as_deref(),
+        Some("23514")
+    );
+    owner_pool
+        .execute(sqlx::raw_sql(awa_model::audited_sql(format!(
+            "REVOKE INSERT ON custom_lanes.route_ends FROM {runtime}"
+        ))))
+        .await?;
+    let denied = sqlx::query("INSERT INTO custom_lanes.route_ends VALUES ('routed',2,0,3,0)")
+        .execute(&runtime_pool)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        denied.as_database_error().unwrap().code().as_deref(),
+        Some("42501")
+    );
     sqlx::query(
         "INSERT INTO custom_lanes.ready_segments
          (ready_slot,ready_generation,queue,priority,first_lane_seq,next_lane_seq,first_run_at)
@@ -202,6 +223,31 @@ async fn exercise(options: PgConnectOptions, owner: &str, runtime: &str) -> Test
         .await?,
         2
     );
+    owner_pool
+        .execute(sqlx::raw_sql(awa_model::audited_sql(format!(
+            "GRANT EXECUTE ON FUNCTION custom_lanes.record_late_segment() TO {runtime}"
+        ))))
+        .await?;
+    let mut producer = runtime_pool.acquire().await?;
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE ready_segments_0 (LIKE custom_lanes.ready_segments INCLUDING DEFAULTS);
+         CREATE TRIGGER record_late_segment AFTER INSERT ON pg_temp.ready_segments_0
+         FOR EACH ROW EXECUTE FUNCTION custom_lanes.record_late_segment()",
+    )
+    .execute(&mut *producer)
+    .await?;
+    let forged = sqlx::query(
+        "INSERT INTO pg_temp.ready_segments_0
+            (ready_slot, ready_generation, queue, priority, enqueue_shard, first_lane_seq, next_lane_seq, first_run_at)
+         VALUES (0, 0, 'routed', 2, 0, 1, 2, now())"
+    ).execute(&mut *producer).await.unwrap_err();
+    assert!(
+        forged
+            .to_string()
+            .contains("unexpected segment trigger source"),
+        "{forged}"
+    );
+    drop(producer);
     runtime_pool.close().await;
     owner_pool.close().await;
     Ok(())

@@ -80,6 +80,11 @@ async fn rotation_soak(pool: PgPool) -> TestResult {
         .unwrap_or_else(|_| "50".into())
         .parse::<u64>()?;
     assert!(lanes > 0 && writers > 0 && seconds > 0 && period_ms > 0);
+    let batches = seconds * 1000 / period_ms;
+    assert!(
+        batches > 0,
+        "AWA_ROUTE_PERIOD_MS cannot exceed AWA_ROUTE_SECONDS in milliseconds"
+    );
     let period = Duration::from_millis(period_ms);
     let prewarm = std::env::var("AWA_ROUTE_PREWARM").is_ok();
     let connections = (lanes * (writers + 1) + 4).max(20);
@@ -109,7 +114,6 @@ async fn rotation_soak(pool: PgPool) -> TestResult {
         .await?;
     let start = Instant::now();
     let end = start + Duration::from_secs(seconds);
-    let batches = seconds * 1000 / period_ms;
     let per_lane = batches as i64 * BATCH * i64::from(writers);
     eprintln!("compact={compact} prewarm={prewarm} period={period_ms}ms duration={seconds}s lanes={lanes} writers={writers} jobs_per_lane={per_lane}");
     let maintenance = tokio::spawn(maintain(store.clone(), pool.clone(), start, end));

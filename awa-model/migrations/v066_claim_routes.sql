@@ -64,21 +64,24 @@ BEGIN
                 priority smallint NOT NULL,
                 enqueue_shard smallint NOT NULL,
                 next_lane_seq bigint NOT NULL,
-                ready_slot integer NOT NULL
+                ready_slot integer NOT NULL CHECK (ready_slot >= 0 AND ready_slot < %2$s)
             );
             ALTER TABLE %1$I.route_ends REPLICA IDENTITY FULL;
             CREATE INDEX IF NOT EXISTS route_ends_lane ON %1$I.route_ends
                 (queue, priority, enqueue_shard, next_lane_seq, ready_slot);
             CREATE INDEX IF NOT EXISTS route_ends_slot ON %1$I.route_ends (ready_slot);
-        $ddl$, p_schema);
+        $ddl$, p_schema, slots);
     END IF;
 
     EXECUTE format($ddl$
         -- A transaction can select its target before rotation and write after
         -- the scan. Append its own upper bound even under a pre-rotation snapshot.
         CREATE OR REPLACE FUNCTION %1$I.record_late_segment() RETURNS trigger
-        LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
+        LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
         BEGIN
+            IF TG_TABLE_SCHEMA <> %1$L OR TG_TABLE_NAME !~ '^ready_segments_[0-9]+$' THEN
+                RAISE EXCEPTION 'unexpected segment trigger source';
+            END IF;
             INSERT INTO %1$I.route_ends(queue, priority, enqueue_shard, next_lane_seq, ready_slot)
             VALUES (NEW.queue, NEW.priority, NEW.enqueue_shard, NEW.next_lane_seq, NEW.ready_slot);
             RETURN NULL;
@@ -219,8 +222,11 @@ BEGIN
     IF EXISTS (
         SELECT FROM awa.runtime_instances
         WHERE last_seen_at >= clock_timestamp() - interval '90 seconds'
-          AND (binary_version IS NULL OR binary_version !~ '^[0-9]+[.][0-9]+[.][0-9]+$'
-               OR awa.semver_rank(binary_version) < awa.semver_rank(awa.claim_routes_min_version()))
+          AND CASE WHEN binary_version ~ '^(0|[1-9][0-9]{0,19})([.](0|[1-9][0-9]{0,19})){2}$'
+                   THEN 18446744073709551615::numeric < ANY(string_to_array(binary_version, '.')::numeric[])
+                     OR string_to_array(binary_version, '.')::numeric[]
+                        < string_to_array(awa.claim_routes_min_version(), '.')::numeric[]
+                   ELSE true END
     ) THEN
         RAISE EXCEPTION 'live runtime lacks compact routing capability';
     END IF;

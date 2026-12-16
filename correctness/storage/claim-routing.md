@@ -125,7 +125,9 @@ claims read the same physical rows throughout.
    this attempt defer. On success it installs an insert and update row
    trigger on that child. Parent inserts, direct child inserts and a
    partition move all reach the destination trigger. The trigger appends
-   a bound using the inserted row alone. The actor taking the child lock
+   a bound as the schema owner using the inserted row alone. Producers
+   need no directory grants. The directory rejects out-of-ring slots.
+   The actor taking the child lock
    determines which trigger fires, even with an older transaction snapshot.
 2. Release the serializer and DDL locks. In a separate READ COMMITTED
    transaction, lock the guard state row and take an access-share lock
@@ -144,8 +146,10 @@ claims read the same physical rows throughout.
 4. When rotating into an empty slot, disable its trigger and withdraw
    coverage in the rotation transaction. An insert into that active slot
    now does no directory work. If a writer prevents the change, the
-   trigger stays active and the slot can be scanned directly. Guard
-   maintenance retries after commit. The reset path also clears the old
+   trigger stays active and the slot can be scanned directly. A summary
+   holding the slot row instead leaves both flags unchanged. A guarded
+   current slot signals a pending reopen. Maintenance retries after commit
+   and on queue ticks that skip rotation. The reset path clears the old
    bounds and reconciles the new current slot.
 
 Rollback switches readers to the stock dispatcher. Maintenance and the

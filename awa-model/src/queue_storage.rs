@@ -6667,6 +6667,25 @@ impl QueueStorage {
         .map_err(map_sqlx_error)
     }
 
+    async fn commit_queue_tick(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        has_routes: bool,
+    ) -> Result<(), AwaError> {
+        // A guarded current slot is a pending reopen, even on ticks
+        // that leave the cursor in place. Take DDL locks last.
+        let schema = self.schema();
+        if has_routes {
+            sqlx::query(audited_sql(format!(
+                "SELECT {schema}.sync_route_guards(true)"
+            )))
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        }
+        tx.commit().await.map_err(map_sqlx_error)
+    }
+
     async fn refresh_claim_routes(&self, pool: &PgPool) -> Result<(), AwaError> {
         let schema = self.schema();
         let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
@@ -22501,7 +22520,7 @@ impl QueueStorage {
             )
             .await?
         {
-            tx.commit().await.map_err(map_sqlx_error)?;
+            self.commit_queue_tick(tx, has_routes).await?;
             return Ok(RotateOutcome::SkippedFilling {
                 slot: state.0,
                 generation: state.1,
@@ -22555,7 +22574,7 @@ impl QueueStorage {
             || receipt_tombstone_busy
             || terminal_delta_busy
         {
-            tx.commit().await.map_err(map_sqlx_error)?;
+            self.commit_queue_tick(tx, has_routes).await?;
             return Ok(RotateOutcome::SkippedBusy {
                 slot: next_slot,
                 busy: BusyCounts {
@@ -22606,7 +22625,7 @@ impl QueueStorage {
             RingIdleProbe::Observed(idle) => idle,
         };
         if ring_idle {
-            tx.commit().await.map_err(map_sqlx_error)?;
+            self.commit_queue_tick(tx, has_routes).await?;
             return Ok(RotateOutcome::SkippedIdle {
                 slot: state.0,
                 generation: state.1,
@@ -22628,22 +22647,14 @@ impl QueueStorage {
             )
             .await?
         {
-            tx.commit().await.map_err(map_sqlx_error)?;
+            self.commit_queue_tick(tx, has_routes).await?;
             return Ok(RotateOutcome::SkippedBusy {
                 slot: next_slot,
                 busy: BusyCounts::default(),
             });
         }
 
-        if has_routes {
-            sqlx::query(audited_sql(format!(
-                "SELECT {schema}.sync_route_guards(true)"
-            )))
-            .execute(tx.as_mut())
-            .await
-            .map_err(map_sqlx_error)?;
-        }
-        tx.commit().await.map_err(map_sqlx_error)?;
+        self.commit_queue_tick(tx, has_routes).await?;
         // Raise the generation floor to the generation just committed, so a
         // producer whose snapshot predates this rotation (or many) writes
         // into it rather than into a slot the ring may since have reused

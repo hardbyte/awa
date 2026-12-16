@@ -2562,6 +2562,9 @@ async fn test_released_producer_across_claim_route_activation() {
         .await
         .unwrap();
     let mut seen = HashSet::new();
+    let mut markers = HashSet::new();
+    let mut expected = HashSet::new();
+    let mut rotated_slot = None;
     for phase in ["released", "compact", "rollback"] {
         if phase == "compact" {
             assert_eq!(schema_version(&pool).await, 40);
@@ -2570,7 +2573,13 @@ async fn test_released_producer_across_claim_route_activation() {
                 .execute(&pool)
                 .await
                 .unwrap();
-            store.rotate(&pool).await.unwrap();
+            let awa::model::RotateOutcome::Rotated { slot, .. } =
+                store.rotate(&pool).await.unwrap()
+            else {
+                panic!("expected a rotation after the released batch");
+            };
+            rotated_slot = Some(slot);
+            report.fact("rotated_slot", slot);
         } else if phase == "rollback" {
             sqlx::query("SELECT awa.configure_claim_routes('awa',false)")
                 .execute(&pool)
@@ -2592,10 +2601,17 @@ async fn test_released_producer_across_claim_route_activation() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        expected.extend((0..8).map(|index| format!("{phase}-{index}")));
         report.phase(phase);
         if phase == "released" {
             continue;
         }
+        let compact: bool = sqlx::query_scalar(
+            "SELECT position('awa.next_run' IN pg_get_functiondef(
+                'awa.claim_ready_runtime(text,bigint,double precision,double precision)'::regprocedure)) > 0"
+        ).fetch_one(&pool).await.unwrap();
+        assert_eq!(compact, phase == "compact");
+        report.fact(&format!("{phase}_uses_next_run"), compact);
         loop {
             let batch = store
                 .claim_runtime_batch(&pool, &queue, 8, Duration::ZERO)
@@ -2606,6 +2622,13 @@ async fn test_released_producer_across_claim_route_activation() {
             }
             for job in &batch {
                 assert!(seen.insert(job.job.id));
+                let marker = job.job.args["marker"].as_str().unwrap();
+                assert_eq!(
+                    Some(job.claim.ready_slot) == rotated_slot,
+                    !marker.starts_with("released-"),
+                    "{marker}"
+                );
+                assert!(markers.insert(marker.to_owned()), "duplicate {marker}");
             }
             assert_eq!(
                 store
@@ -2616,7 +2639,8 @@ async fn test_released_producer_across_claim_route_activation() {
                 batch.len()
             );
         }
-        assert_eq!(seen.len(), if phase == "compact" { 16 } else { 24 });
+        assert_eq!(markers, expected);
+        report.fact(&format!("{phase}_matched_markers"), markers.len());
     }
     report.fact("unique_completed", seen.len());
     report.finish();

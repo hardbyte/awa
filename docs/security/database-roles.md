@@ -66,9 +66,9 @@ If an existing installation created objects as `awa_migrator` without first sett
 ### Optional claim routing
 
 For [compact routing](../upgrade-0.6-to-0.7.md#optional-compact-claim-routing-v066),
-include each producer-only role in the `INSERT` grant on `route_ends`.
-The late-write trigger runs as its caller. A producer may only encounter
-this path when a transaction spans a rotation. Maintenance uses the
+keep producer-only roles off `route_ends`. The late-write trigger runs as
+the schema owner with a pinned search path and no public execute grant.
+Only maintenance needs to replace directory rows. Maintenance uses the
 schema owner's `sync_route_guards(boolean)` function for trigger DDL.
 Keep table ownership and `TRIGGER` with the owner.
 

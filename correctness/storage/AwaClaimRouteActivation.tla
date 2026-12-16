@@ -72,11 +72,17 @@ Reopen ==
     /\ covered' = IF Withdraw THEN FALSE ELSE covered
     /\ UNCHANGED <<mode, written, physical, bound, writer, scan, sample, delta>>
 
+\* A busy summary skips the slot entirely (stuttering). A writer
+\* prevents trigger DDL, but the rotator can still withdraw coverage.
+DeferReopen ==
+    /\ guarded /\ writer # "idle" /\ scan = "idle" /\ covered' = FALSE
+    /\ UNCHANGED <<mode, guarded, written, physical, bound, writer, scan, sample, delta>>
+
 \* An in-flight compact reader can outlive rollback.
 Conservative == covered => physical <= bound
 Online == (writer = "idle" /\ written < 4 => ENABLED BeginWrite)
           /\ (mode # "compact" => ENABLED Activate)
 Next == Activate \/ Rollback \/ BeginWrite \/ Commit \/ Abort \/ Guard \/ Start
-        \/ ReadChild \/ Finish \/ Truncate \/ Reopen
+        \/ ReadChild \/ Finish \/ Truncate \/ Reopen \/ DeferReopen
 Spec == Init /\ [][Next]_vars
 ====
