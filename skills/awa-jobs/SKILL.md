@@ -232,6 +232,19 @@ bulk-cancel its jobs by schedule name: the `cron_name` filter field
 (`awa batch-ops submit --op-kind cancel --filter '{"cron_name":"nightly-report"}'`,
 or `cron:nightly-report` in the admin UI's search).
 
+### Schedules created at runtime (Python)
+
+For schedules the application creates while running, such as one per tenant or
+user, use `await client.upsert_cron_job(name, cron_expr, args, kind=..., timezone=...)`.
+It is idempotent by name and fires on the leader's next evaluation without a
+restart. `pause_cron_job`, `resume_cron_job`, `trigger_cron_job` and
+`delete_cron_job` manage it afterwards. `Transaction.upsert_cron_job` commits the
+schedule with the application's own rows. Runtime schedules have no owner, so
+an authoritative owner's reconciliation never retires them. Upserting a name an
+owner holds raises `ValidationError`. A worker must still register a handler for
+the schedule's kind. `awa.cron_next_fire_times(expr, tz, count=n)` previews fire
+times with the leader's evaluation, including across DST changes.
+
 ### Complete owned schedule sets (v045+)
 
 Default registration stays additive. Opt in with

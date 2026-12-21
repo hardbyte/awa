@@ -98,6 +98,53 @@ uv run python -m awa --database-url "$DATABASE_URL" serve
 - `client.start()` accepts tuple queue configs for hard-reserved mode and dict configs for weighted mode. See [Configuration reference](configuration.md).
 - `awa.PartitionedQueue` helps one hot logical queue use several physical queues while keeping routing deterministic. See [Partitioned queues](configuration.md#partitioned-queues).
 
+## Schedules created at runtime
+
+`client.periodic(...)` declares a schedule in code before `start()`. To create
+or change a cron schedule while the application is running, upsert it directly:
+
+```python
+@dataclass
+class NightlyReport:
+    region: str
+
+await client.upsert_cron_job(
+    "nightly-report-nz",
+    "0 2 * * *",
+    NightlyReport(region="nz"),
+    timezone="Pacific/Auckland",
+    queue="reports",
+)
+
+await client.pause_cron_job("nightly-report-nz")
+await client.resume_cron_job("nightly-report-nz")
+job = await client.trigger_cron_job("nightly-report-nz")  # enqueue one job now
+
+# Preview when a schedule will fire, using the same evaluation as the scheduler.
+fire_times = awa.cron_next_fire_times(
+    "0 2 * * *", "Pacific/Auckland", count=3
+)  # timezone-aware UTC datetimes
+```
+
+The row is written to `awa.cron_jobs` immediately and the elected maintenance
+leader evaluates it on its next pass; no restart is needed. `upsert_cron_job` is
+idempotent by name, validates the cron expression and timezone, and is also
+available on transactions (`tx.upsert_cron_job(...)`), so the schedule commits
+or rolls back with the rest of the transaction. `Client` has the same methods
+without `await`.
+
+- The job kind comes from the class of `args` (or the `kind=` argument). A
+  worker in the fleet must register that args type with `client.task(...)` for
+  the fired jobs to run.
+- Runtime schedules have no owner. [Owner-scoped
+  reconciliation](configuration.md#owner-scoped-periodic-reconciliation) only
+  retires schedules its owner declared, so it never retires a runtime schedule.
+  A runtime schedule is also not claimed by an owner: if an authoritative
+  client later declares the same name, startup fails until the schedule is
+  explicitly adopted, and `upsert_cron_job` on a name an owner holds raises
+  `awa.ValidationError`.
+- A schedule is removed with `delete_cron_job(name)`.
+
 ## ORM Transaction Bridging
 
 Most applications should keep using their normal database stack for business tables. Use `AsyncClient`/`Client` for workers, admin calls, migrations, and queue-only producers; when a web request already has a transaction, enqueue through `awa.bridge` on that same connection/session.

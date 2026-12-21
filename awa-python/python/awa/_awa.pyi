@@ -278,6 +278,21 @@ class Transaction:
         run_at: datetime.datetime | None = None,
         ordering_key: bytes | str | None = None,
     ) -> list[Job[dict[str, Any]]]: ...
+    async def upsert_cron_job(
+        self,
+        name: str,
+        cron_expr: str,
+        args: Any,
+        *,
+        kind: str | None = None,
+        timezone: str = "UTC",
+        queue: str = "default",
+        priority: int = 2,
+        max_attempts: int = 25,
+        tags: list[str] = [],
+        metadata: dict[str, Any] | None = None,
+        missed_fire_policy: str = "coalesce",
+    ) -> None: ...
     async def commit(self) -> None: ...
     async def rollback(self) -> None: ...
     async def __aenter__(self) -> Transaction: ...
@@ -320,6 +335,21 @@ class SyncTransaction:
         run_at: datetime.datetime | None = None,
         ordering_key: bytes | str | None = None,
     ) -> list[Job[dict[str, Any]]]: ...
+    def upsert_cron_job(
+        self,
+        name: str,
+        cron_expr: str,
+        args: Any,
+        *,
+        kind: str | None = None,
+        timezone: str = "UTC",
+        queue: str = "default",
+        priority: int = 2,
+        max_attempts: int = 25,
+        tags: list[str] = [],
+        metadata: dict[str, Any] | None = None,
+        missed_fire_policy: str = "coalesce",
+    ) -> None: ...
     def commit(self) -> None: ...
     def rollback(self) -> None: ...
     def __enter__(self) -> SyncTransaction: ...
@@ -409,6 +439,24 @@ class Client:
     async def storage_status(self) -> str: ...
     async def list_cron_jobs(self) -> str: ...
     async def delete_cron_job(self, name: str) -> bool: ...
+    async def upsert_cron_job(
+        self,
+        name: str,
+        cron_expr: str,
+        args: Any,
+        *,
+        kind: str | None = None,
+        timezone: str = "UTC",
+        queue: str = "default",
+        priority: int = 2,
+        max_attempts: int = 25,
+        tags: list[str] = [],
+        metadata: dict[str, Any] | None = None,
+        missed_fire_policy: str = "coalesce",
+    ) -> None: ...
+    async def pause_cron_job(self, name: str, *, paused_by: str | None = None) -> bool: ...
+    async def resume_cron_job(self, name: str) -> bool: ...
+    async def trigger_cron_job(self, name: str) -> Job[dict[str, Any]]: ...
     async def queue_stats(self) -> list[QueueStat]: ...
     async def list_jobs(
         self,
@@ -745,6 +793,24 @@ class Client:
     def storage_status_sync(self) -> str: ...
     def list_cron_jobs_sync(self) -> str: ...
     def delete_cron_job_sync(self, name: str) -> bool: ...
+    def upsert_cron_job_sync(
+        self,
+        name: str,
+        cron_expr: str,
+        args: Any,
+        *,
+        kind: str | None = None,
+        timezone: str = "UTC",
+        queue: str = "default",
+        priority: int = 2,
+        max_attempts: int = 25,
+        tags: list[str] = [],
+        metadata: dict[str, Any] | None = None,
+        missed_fire_policy: str = "coalesce",
+    ) -> None: ...
+    def pause_cron_job_sync(self, name: str, *, paused_by: str | None = None) -> bool: ...
+    def resume_cron_job_sync(self, name: str) -> bool: ...
+    def trigger_cron_job_sync(self, name: str) -> Job[dict[str, Any]]: ...
     def queue_stats_sync(self) -> list[QueueStat]: ...
     def list_jobs_sync(
         self,
@@ -860,6 +926,13 @@ class Client:
 
 # Functions
 def derive_kind(name: str) -> str: ...
+def cron_next_fire_times(
+    cron_expr: str,
+    timezone: str = "UTC",
+    *,
+    after: datetime.datetime | str | None = None,
+    count: int = 1,
+) -> list[datetime.datetime]: ...
 async def migrate(database_url: str) -> None: ...
 def migrations() -> list[tuple[int, str, str]]: ...
 def migrations_range(from_version: int, to_version: int) -> list[tuple[int, str, str]]: ...
