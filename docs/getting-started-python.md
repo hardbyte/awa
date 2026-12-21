@@ -141,7 +141,8 @@ without `await`.
   retires schedules its owner declared, so it never retires a runtime schedule.
   A runtime schedule is also not claimed by an owner: if an authoritative
   client later declares the same name, startup fails until the schedule is
-  explicitly adopted, and `upsert_cron_job` on a name an owner holds raises
+  explicitly adopted, and `upsert_cron_job` on a name an owner holds, or on a
+  retired schedule, raises
   `awa.ValidationError`.
 - A schedule is removed with `delete_cron_job(name)`.
 
