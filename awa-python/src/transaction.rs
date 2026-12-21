@@ -262,7 +262,7 @@ impl PyTransaction {
         crate::async_bridge::future_into_py(py, async move {
             let mut guard = tx.lock().await;
             let tx_ref = tx_ref(&mut guard)?;
-            awa_model::cron::upsert_cron_job(&mut **tx_ref, &job)
+            awa_model::cron::upsert_runtime_cron_job(&mut **tx_ref, &job)
                 .await
                 .map_err(map_awa_error)
         })
@@ -863,7 +863,7 @@ impl PySyncTransaction {
             pyo3_async_runtimes::tokio::get_runtime().block_on(async {
                 let mut guard = tx.lock().await;
                 let tx_ref = sync_tx_ref(&mut guard)?;
-                awa_model::cron::upsert_cron_job(&mut **tx_ref, &job)
+                awa_model::cron::upsert_runtime_cron_job(&mut **tx_ref, &job)
                     .await
                     .map_err(map_awa_error)
             })

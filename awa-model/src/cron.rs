@@ -318,6 +318,27 @@ pub async fn upsert_cron_job<'e, E>(executor: E, job: &PeriodicJob) -> Result<()
 where
     E: PgExecutor<'e>,
 {
+    upsert_cron_job_inner(executor, job, false).await
+}
+
+/// Upsert a schedule an application manages at runtime. Unlike
+/// [`upsert_cron_job`], a retired row is rejected rather than accepted
+/// unchanged, so the caller learns its definition was not applied.
+pub async fn upsert_runtime_cron_job<'e, E>(executor: E, job: &PeriodicJob) -> Result<(), AwaError>
+where
+    E: PgExecutor<'e>,
+{
+    upsert_cron_job_inner(executor, job, true).await
+}
+
+async fn upsert_cron_job_inner<'e, E>(
+    executor: E,
+    job: &PeriodicJob,
+    reject_retired: bool,
+) -> Result<(), AwaError>
+where
+    E: PgExecutor<'e>,
+{
     // Acceptance comes from the stored row as locked, not from the
     // statement's snapshot: `FOR UPDATE` waits out a concurrent adoption or
     // retirement and returns the row's latest version, which the conflict
@@ -329,7 +350,7 @@ where
     let accepted: bool = sqlx::query_scalar(
         r#"
         WITH stored AS (
-            SELECT owner_id IS NULL AS unowned
+            SELECT owner_id IS NULL AS unowned, retired_at IS NOT NULL AS retired
             FROM awa.cron_jobs
             WHERE name = $1
             FOR UPDATE
@@ -363,7 +384,8 @@ where
           )
         RETURNING 1
         )
-        SELECT EXISTS(SELECT 1 FROM upsert) OR EXISTS(SELECT 1 FROM stored WHERE unowned)
+        SELECT EXISTS(SELECT 1 FROM upsert)
+            OR EXISTS(SELECT 1 FROM stored WHERE unowned AND NOT ($12 AND retired))
         "#,
     )
     .bind(&job.name)
@@ -377,11 +399,12 @@ where
     .bind(&job.tags)
     .bind(&job.metadata)
     .bind(job.missed_fire_policy.as_str())
+    .bind(reject_retired)
     .fetch_one(executor)
     .await?;
 
     if !accepted {
-        return Err(AwaError::Validation(format!("cron schedule {} is owned by another manager; explicit adoption or matching owner required", job.name)));
+        return Err(AwaError::Validation(format!("cron schedule {} is owned by another manager or retired; explicit adoption, restoration or matching owner required", job.name)));
     }
     Ok(())
 }

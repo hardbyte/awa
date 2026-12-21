@@ -575,13 +575,16 @@ pub fn cron_next_fire_times(
     cron_expr: String,
     timezone: String,
     after: Option<Py<PyAny>>,
-    count: usize,
+    count: i64,
 ) -> PyResult<Vec<chrono::DateTime<chrono::Utc>>> {
-    if count == 0 || count > MAX_CRON_NEXT_FIRE_TIMES {
-        return Err(validation_error(format!(
-            "count must be between 1 and {MAX_CRON_NEXT_FIRE_TIMES}, got {count}"
-        )));
-    }
+    let count = usize::try_from(count)
+        .ok()
+        .filter(|count| (1..=MAX_CRON_NEXT_FIRE_TIMES).contains(count))
+        .ok_or_else(|| {
+            validation_error(format!(
+                "count must be between 1 and {MAX_CRON_NEXT_FIRE_TIMES}, got {count}"
+            ))
+        })?;
     // Reuse the builder's validation so errors match `upsert_cron_job`.
     PeriodicJob::builder("validate", &cron_expr)
         .timezone(&timezone)
@@ -1495,7 +1498,7 @@ impl PyClient {
         )?;
         let pool = self.pool.clone();
         crate::async_bridge::future_into_py(py, async move {
-            awa_model::cron::upsert_cron_job(&pool, &job)
+            awa_model::cron::upsert_runtime_cron_job(&pool, &job)
                 .await
                 .map_err(map_awa_error)
         })
@@ -1538,7 +1541,7 @@ impl PyClient {
         let pool = self.pool.clone();
         py.detach(|| {
             pyo3_async_runtimes::tokio::get_runtime().block_on(async {
-                awa_model::cron::upsert_cron_job(&pool, &job)
+                awa_model::cron::upsert_runtime_cron_job(&pool, &job)
                     .await
                     .map_err(map_awa_error)
             })

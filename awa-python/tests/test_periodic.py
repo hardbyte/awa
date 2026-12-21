@@ -26,7 +26,10 @@ async def client():
     await c.migrate()
     await c.install_queue_storage(reset=True)
     tx = await c.transaction()
-    await tx.execute("DELETE FROM awa.cron_jobs WHERE name LIKE 'test_%'")
+    # Owned rows cannot be deleted (the cron fence refuses it); their names are unique.
+    await tx.execute(
+        "DELETE FROM awa.cron_jobs WHERE name LIKE 'test_%' AND owner_id IS NULL"
+    )
     await tx.commit()
     try:
         yield c
@@ -40,8 +43,9 @@ async def schedule_client():
     """Client for schedule-row tests that start no workers."""
     c = awa.AsyncClient(DATABASE_URL)
     await c.migrate()
-    for name in [r["name"] for r in await c.list_cron_jobs() if r["name"].startswith("test_")]:
-        await c.delete_cron_job(name)
+    for row in await c.list_cron_jobs():
+        if row["name"].startswith("test_") and row.get("owner_id") is None:
+            await c.delete_cron_job(row["name"])
     try:
         yield c
     finally:
@@ -473,6 +477,25 @@ async def test_owner_reconciliation_leaves_runtime_schedule_alone(client):
         await client.upsert_cron_job(owned, "0 10 * * *", HourlySync(source="x"))
 
 
+@pytest.mark.asyncio
+async def test_upsert_rejects_retired_runtime_schedule(schedule_client):
+    import uuid
+
+    name = "test_retired_" + uuid.uuid4().hex
+    await schedule_client.upsert_cron_job(name, "0 9 * * *", HourlySync(source="a"))
+    await schedule_client.cron_owner_action({"action": "retire", "name": name}, apply=True)
+
+    with pytest.raises(awa.ValidationError):
+        await schedule_client.upsert_cron_job(name, "0 10 * * *", HourlySync(source="b"))
+    tx = await schedule_client.transaction()
+    with pytest.raises(awa.ValidationError):
+        await tx.upsert_cron_job(name, "0 10 * * *", HourlySync(source="b"))
+    await tx.rollback()
+
+    row = await _cron_row(schedule_client, name)
+    assert row["cron_expr"] == "0 9 * * *"
+
+
 def test_sync_runtime_cron_api():
     c = awa.Client(DATABASE_URL)
     name = "test_sync_runtime_cron"
@@ -517,7 +540,7 @@ def test_cron_next_fire_times_count_and_order():
     assert len(awa.cron_next_fire_times("* * * * *")) == 1
 
 
-def test_cron_next_fire_times_dst_gap_is_increasing_and_matches_schedule():
+def test_cron_next_fire_times_dst_gap():
     # Pacific/Auckland springs forward on 2026-09-27 (02:00 -> 03:00), so a
     # daily 02:30 local time does not exist that day.
     after = datetime(2026, 9, 24, 0, 0, tzinfo=timezone.utc)
@@ -533,6 +556,9 @@ def test_cron_next_fire_times_dst_gap_is_increasing_and_matches_schedule():
     # Outside the gap the fire is at 02:30 local time.
     assert times[0].astimezone(zone).strftime("%H:%M") == "02:30"
     assert times[-1].astimezone(zone).strftime("%H:%M") == "02:30"
+    # Pins today's gap-day instant (croner moves it to the first valid minute);
+    # this change does not define that mapping, it only exposes it.
+    assert times[2] == datetime(2026, 9, 26, 14, 0, tzinfo=timezone.utc)
 
 
 @pytest.mark.parametrize(
@@ -542,6 +568,7 @@ def test_cron_next_fire_times_dst_gap_is_increasing_and_matches_schedule():
         {"cron_expr": "0 9 * * *", "timezone": "Not/A/Zone"},
         {"cron_expr": "0 9 * * *", "count": 0},
         {"cron_expr": "0 9 * * *", "count": 1001},
+        {"cron_expr": "0 9 * * *", "count": -1},
     ],
 )
 def test_cron_next_fire_times_rejects_invalid(kwargs):
