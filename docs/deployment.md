@@ -94,7 +94,7 @@ sqlx's default lifetime is 30 minutes. Shorter lifetimes reconnect more often; a
 client = awa.AsyncClient(database_url, max_connections=20, max_lifetime_seconds=300)
 ```
 
-Do not disable the statement cache with `PgConnectOptions::statement_cache_capacity(0)` to save memory. In sqlx 0.9 every query then leaves a named prepared statement on the server that is never closed, and backend memory grows without bound.
+Do not disable the statement cache with `PgConnectOptions::statement_cache_capacity(0)` to save memory. Every query is then parsed and planned again on each execution. In sqlx 0.9.0 it also leaves a named prepared statement on the server that is never closed, so backend memory grows without bound; 0.9.1, the oldest version awa 0.7 accepts, fixes that leak.
 
 ## Primary Database Hygiene
 

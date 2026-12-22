@@ -486,7 +486,8 @@ over from 18; migrations across many queue-storage schemas need the room.
   `min_connections`, and ongoing queries open replacements. In Python pass
   `max_lifetime_seconds=300` to `awa.Client` or `awa.AsyncClient` (default
   1800; `None` disables it). Never set
-  `statement_cache_capacity(0)`, which leaks prepared statements in sqlx 0.9.
+  `statement_cache_capacity(0)`: every query is then parsed again, and sqlx
+  0.9.0 also leaks a prepared statement per query.
 - **DDL creds.** Migrations and custom-schema prep need DDL-capable credentials.
   Cloud SQL IAM service accounts need a one-shot manual `cloudsqlsuperuser`
   grant; AlloyDB grants `alloydbsuperuser` automatically.
