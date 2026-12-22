@@ -3002,6 +3002,9 @@ without <code>await</code>.</p>
   explicitly adopted, and <code>upsert_cron_job</code> on a name an owner holds, or on a
   retired schedule, raises
   <code>awa.ValidationError</code>.</li>
+<li>Do not also declare the name with <code>client.periodic(...)</code>. The leader writes its
+  declared schedules again on every sync, so the declaration replaces the
+  runtime definition even though <code>upsert_cron_job</code> succeeded.</li>
 <li>Changing a schedule's expression or timezone makes it take effect from the
   change: the evaluation cursor moves to the update time, so neither <code>catch_up</code>
   nor <code>coalesce</code> fires times from before the change. Changing only arguments,
