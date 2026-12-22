@@ -339,16 +339,44 @@ async fn upsert_cron_job_inner<'e, E>(
 where
     E: PgExecutor<'e>,
 {
-    // Acceptance comes from the stored row as locked, not from the
-    // statement's snapshot: `FOR UPDATE` waits out a concurrent adoption or
-    // retirement and returns the row's latest version, which the conflict
-    // clause then sees too. A locked row that is still live and unowned but
-    // was not written is unchanged, so it is accepted without a write. A
-    // conflicting row the snapshot cannot see at all (a concurrent first
-    // insert of the same name) is rewritten when it is live and unowned, so
-    // the result comes from `RETURNING`.
-    let accepted: bool = sqlx::query_scalar(
-        r#"
+    let accepted: bool = sqlx::query_scalar(UPSERT_CRON_JOB_SQL)
+        .bind(&job.name)
+        .bind(&job.cron_expr)
+        .bind(&job.timezone)
+        .bind(&job.kind)
+        .bind(&job.queue)
+        .bind(&job.args)
+        .bind(job.priority)
+        .bind(job.max_attempts)
+        .bind(&job.tags)
+        .bind(&job.metadata)
+        .bind(job.missed_fire_policy.as_str())
+        .bind(reject_retired)
+        .fetch_one(executor)
+        .await?;
+
+    if !accepted {
+        return Err(cron_upsert_rejected(&job.name));
+    }
+    Ok(())
+}
+
+/// The statement behind [`upsert_cron_job`] and [`upsert_runtime_cron_job`],
+/// for callers that write a schedule on a connection awa does not own. Binds
+/// `$1`..`$11` to name, cron_expr, timezone, kind, queue, args, priority,
+/// max_attempts, tags, metadata and missed_fire_policy, and `$12` to whether
+/// a retired row is rejected. Returns one boolean: whether the definition was
+/// accepted; [`cron_upsert_rejected`] is the error for `false`.
+///
+/// Acceptance comes from the stored row as locked, not from the
+/// statement's snapshot: `FOR UPDATE` waits out a concurrent adoption or
+/// retirement and returns the row's latest version, which the conflict
+/// clause then sees too. A locked row that is still live and unowned but
+/// was not written is unchanged, so it is accepted without a write. A
+/// conflicting row the snapshot cannot see at all (a concurrent first
+/// insert of the same name) is rewritten when it is live and unowned, so
+/// the result comes from `RETURNING`.
+pub const UPSERT_CRON_JOB_SQL: &str = r#"
         WITH stored AS (
             SELECT owner_id IS NULL AS unowned, retired_at IS NOT NULL AS retired
             FROM awa.cron_jobs
@@ -392,28 +420,16 @@ where
         )
         SELECT EXISTS(SELECT 1 FROM upsert)
             OR EXISTS(SELECT 1 FROM stored WHERE unowned AND NOT ($12 AND retired))
-        "#,
-    )
-    .bind(&job.name)
-    .bind(&job.cron_expr)
-    .bind(&job.timezone)
-    .bind(&job.kind)
-    .bind(&job.queue)
-    .bind(&job.args)
-    .bind(job.priority)
-    .bind(job.max_attempts)
-    .bind(&job.tags)
-    .bind(&job.metadata)
-    .bind(job.missed_fire_policy.as_str())
-    .bind(reject_retired)
-    .fetch_one(executor)
-    .await?;
+        "#;
 
-    if !accepted {
-        return Err(AwaError::Validation(format!("cron schedule {} is owned by another manager or retired; explicit adoption, restoration or matching owner required", job.name)));
-    }
-    Ok(())
+/// The error for a schedule [`UPSERT_CRON_JOB_SQL`] did not accept.
+pub fn cron_upsert_rejected(name: &str) -> AwaError {
+    AwaError::Validation(format!("cron schedule {name} is owned by another manager or retired; explicit adoption, restoration or matching owner required"))
 }
+
+/// The statement behind [`delete_cron_job`]. Binds `$1` to the name and
+/// returns one boolean: whether a row was deleted.
+pub const DELETE_CRON_JOB_SQL: &str = "WITH deleted AS (DELETE FROM awa.cron_jobs WHERE name = $1 RETURNING 1) SELECT EXISTS(SELECT 1 FROM deleted)";
 
 /// Compute the next fire time for a cron expression after now.
 ///
@@ -454,11 +470,11 @@ pub async fn delete_cron_job<'e, E>(executor: E, name: &str) -> Result<bool, Awa
 where
     E: PgExecutor<'e>,
 {
-    let result = sqlx::query("DELETE FROM awa.cron_jobs WHERE name = $1")
+    let deleted: bool = sqlx::query_scalar(DELETE_CRON_JOB_SQL)
         .bind(name)
-        .execute(executor)
+        .fetch_one(executor)
         .await?;
-    Ok(result.rows_affected() > 0)
+    Ok(deleted)
 }
 
 /// Pause a cron schedule. The evaluator skips paused schedules and

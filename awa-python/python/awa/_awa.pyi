@@ -926,6 +926,23 @@ class Client:
 
 # Functions
 def derive_kind(name: str) -> str: ...
+CRON_UPSERT_SQL: str
+CRON_DELETE_SQL: str
+
+def cron_job_bind_values(
+    name: str,
+    cron_expr: str,
+    args: Any,
+    *,
+    kind: str | None = None,
+    timezone: str = "UTC",
+    queue: str = "default",
+    priority: int = 2,
+    max_attempts: int = 25,
+    tags: list[str] = ...,
+    metadata: Any | None = None,
+    missed_fire_policy: str = "coalesce",
+) -> tuple[str, str, str, str, str, str, int, int, list[str], str, str]: ...
 def cron_next_fire_times(
     cron_expr: str,
     timezone: str = "UTC",

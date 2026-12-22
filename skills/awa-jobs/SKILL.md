@@ -238,8 +238,10 @@ For schedules the application creates while running, such as one per tenant or
 user, use `await client.upsert_cron_job(name, cron_expr, args, kind=..., timezone=...)`.
 It is idempotent by name and fires on the leader's next evaluation without a
 restart. `pause_cron_job`, `resume_cron_job`, `trigger_cron_job` and
-`delete_cron_job` manage it afterwards. `Transaction.upsert_cron_job` commits the
-schedule with the application's own rows. Runtime schedules have no owner, so
+`delete_cron_job` manage it afterwards. To commit a schedule with rows the
+application writes on its own connection or ORM session, use
+`awa.bridge.upsert_cron_job` / `delete_cron_job` on that connection, as with
+`awa.bridge.insert_job`. Runtime schedules have no owner, so
 an authoritative owner's reconciliation never retires them. Upserting a name an
 owner holds raises `ValidationError`. A worker must still register a handler for
 the schedule's kind. `awa.cron_next_fire_times(expr, tz, count=n)` previews fire

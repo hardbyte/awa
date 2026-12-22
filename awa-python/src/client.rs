@@ -563,6 +563,70 @@ pub(crate) fn schedule_kind(args: &Bound<'_, PyAny>, kind: Option<String>) -> Py
     }
 }
 
+/// Bind values `$1`..`$11` of `UPSERT_CRON_JOB_SQL` for a runtime schedule,
+/// validated and serialized as `Client.upsert_cron_job` does, so `awa.bridge`
+/// can write the schedule on the caller's own connection.
+#[pyfunction]
+#[pyo3(signature = (name, cron_expr, args, *, kind=None, timezone="UTC".to_string(), queue="default".to_string(), priority=2, max_attempts=25, tags=vec![], metadata=None, missed_fire_policy="coalesce".to_string()))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn cron_job_bind_values(
+    py: Python<'_>,
+    name: String,
+    cron_expr: String,
+    args: Py<PyAny>,
+    kind: Option<String>,
+    timezone: String,
+    queue: String,
+    priority: i16,
+    max_attempts: i16,
+    tags: Vec<String>,
+    metadata: Option<Py<PyAny>>,
+    missed_fire_policy: String,
+) -> PyResult<(
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i16,
+    i16,
+    Vec<String>,
+    String,
+    String,
+)> {
+    let kind = schedule_kind(args.bind(py), kind)?;
+    let job = build_periodic_job(
+        py,
+        PeriodicJobSpec {
+            name,
+            cron_expr,
+            kind,
+            timezone,
+            queue,
+            priority,
+            max_attempts,
+            tags,
+            missed_fire_policy,
+        },
+        args.bind(py),
+        metadata.as_ref(),
+    )?;
+    Ok((
+        job.name,
+        job.cron_expr,
+        job.timezone,
+        job.kind,
+        job.queue,
+        job.args.to_string(),
+        job.priority,
+        job.max_attempts,
+        job.tags,
+        job.metadata.to_string(),
+        job.missed_fire_policy.as_str().to_string(),
+    ))
+}
+
 /// Upper bound on `count` for `cron_next_fire_times`.
 const MAX_CRON_NEXT_FIRE_TIMES: usize = 1000;
 
