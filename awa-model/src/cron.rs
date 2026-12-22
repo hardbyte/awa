@@ -375,7 +375,7 @@ where
                 THEN GREATEST(clock_timestamp(), COALESCE(awa.cron_jobs.last_enqueued_at, clock_timestamp()))
                 ELSE awa.cron_jobs.last_enqueued_at
             END,
-            updated_at = now()
+            updated_at = clock_timestamp()
         WHERE awa.cron_jobs.owner_id IS NULL AND awa.cron_jobs.retired_at IS NULL
           AND (
             NOT EXISTS (SELECT 1 FROM stored)
@@ -535,9 +535,11 @@ where
 }
 
 /// Like [`atomic_enqueue`], but claims the fire only while the stored
-/// schedule still has the definition `evaluated` was read with. A schedule
-/// changed between evaluation and claim is left unclaimed, and the next
-/// evaluation reads the new definition.
+/// schedule is the one `fire_time` was computed from: the same row, with the
+/// expression, timezone and missed-fire policy in `evaluated`. Otherwise the
+/// fire is left unclaimed and the next evaluation reads the new schedule. The
+/// job is built from the stored row, so a change to any other field, such as
+/// `args`, does not hold the fire back.
 pub async fn atomic_enqueue_evaluated<'e, E>(
     executor: E,
     evaluated: &CronJobRow,
@@ -576,10 +578,8 @@ where
               AND (last_enqueued_at IS NOT DISTINCT FROM $3)
               AND paused_at IS NULL
               AND retired_at IS NULL
-              AND (NOT $4 OR (cron_expr, timezone, kind, queue, args, priority,
-                              max_attempts, tags, metadata, missed_fire_policy)
-                             IS NOT DISTINCT FROM
-                             ($5, $6, $7, $8, $9, $10, $11, $12, $13, $14))
+              AND (NOT $4 OR (cron_expr, timezone, missed_fire_policy, created_at)
+                             = ($5, $6, $7, $8))
             RETURNING name, kind, queue, args, priority, max_attempts, tags, metadata
         )
         SELECT inserted.*
@@ -605,14 +605,8 @@ where
     .bind(evaluated.is_some())
     .bind(evaluated.map(|row| row.cron_expr.as_str()))
     .bind(evaluated.map(|row| row.timezone.as_str()))
-    .bind(evaluated.map(|row| row.kind.as_str()))
-    .bind(evaluated.map(|row| row.queue.as_str()))
-    .bind(evaluated.map(|row| &row.args))
-    .bind(evaluated.map(|row| row.priority))
-    .bind(evaluated.map(|row| row.max_attempts))
-    .bind(evaluated.map(|row| &row.tags))
-    .bind(evaluated.map(|row| &row.metadata))
     .bind(evaluated.map(|row| row.missed_fire_policy.as_str()))
+    .bind(evaluated.map(|row| row.created_at))
     .fetch_optional(executor)
     .await?;
 
