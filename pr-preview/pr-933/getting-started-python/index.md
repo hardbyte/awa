@@ -252,11 +252,12 @@ from awa.bridge import delete_cron_job, upsert_cron_job
 async with session.begin():  # SQLAlchemy AsyncSession; asyncpg and psycopg work too
     session.add(report)
     await session.flush()
-    await upsert_cron_job(session, f"report:{report.id}", report.cron, BuildReport(report.id))
+    schedule = f"report:{report.id}"  # the commit expires report.id
+    await upsert_cron_job(session, schedule, report.cron, BuildReport(report.id))
 
 async with session.begin():
     await session.delete(report)
-    await delete_cron_job(session, f"report:{report.id}")
+    await delete_cron_job(session, schedule)
 ```
 
 They take the same arguments, validate the same way and run the same statement
