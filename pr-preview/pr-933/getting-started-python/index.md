@@ -182,6 +182,9 @@ uv run python -m awa --database-url "$DATABASE_URL" serve
 ## Useful Variants
 
 - `await client.migrate()` runs migrations from Python instead of the CLI.
+- The Python client and schedule bridge preserve integers from `-2**63` through
+  `2**64 - 1` in arguments and metadata. Use strings for larger identifiers
+  to avoid `awa.ValidationError`.
 - `awa.Client` provides a synchronous API for worker/admin/direct-producer code — all methods are plain (e.g., `client.insert(...)`, `client.migrate()`).
 - A script that enqueues and exits should close its client (`client.close()`, or `with awa.Client(...) as client:`): closing sends the queue wake-ups still pending, so workers pick the jobs up at once rather than at their next poll.
 - `client.start()` accepts tuple queue configs for hard-reserved mode and dict configs for weighted mode. See [Configuration reference](../configuration/index.md).
@@ -240,6 +243,9 @@ without `await`.
   change: the evaluation cursor moves to the update time, so neither `catch_up`
   nor `coalesce` fires times from before the change. Changing only arguments,
   queue or other fields keeps the cursor, as do pause and resume.
+- When clocks go back, the leader and `cron_next_fire_times` use the first
+  occurrence of each repeated local time. A daily 01:30 schedule fires once
+  on a day with two 01:30s.
 - A schedule is removed with `delete_cron_job(name)`.
 
 To change a schedule in the same transaction as your own tables, use

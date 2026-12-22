@@ -2955,6 +2955,9 @@
 <h2 id="useful-variants">Useful Variants<a class="headerlink" href="#useful-variants" title="Permanent link">&para;</a></h2>
 <ul>
 <li><code>await client.migrate()</code> runs migrations from Python instead of the CLI.</li>
+<li>The Python client and schedule bridge preserve integers from <code>-2**63</code> through
+  <code>2**64 - 1</code> in arguments and metadata. Use strings for larger identifiers
+  to avoid <code>awa.ValidationError</code>.</li>
 <li><code>awa.Client</code> provides a synchronous API for worker/admin/direct-producer code — all methods are plain (e.g., <code>client.insert(...)</code>, <code>client.migrate()</code>).</li>
 <li>A script that enqueues and exits should close its client (<code>client.close()</code>, or <code>with awa.Client(...) as client:</code>): closing sends the queue wake-ups still pending, so workers pick the jobs up at once rather than at their next poll.</li>
 <li><code>client.start()</code> accepts tuple queue configs for hard-reserved mode and dict configs for weighted mode. See <a href="../configuration/">Configuration reference</a>.</li>
@@ -3009,6 +3012,9 @@ without <code>await</code>.</p>
   change: the evaluation cursor moves to the update time, so neither <code>catch_up</code>
   nor <code>coalesce</code> fires times from before the change. Changing only arguments,
   queue or other fields keeps the cursor, as do pause and resume.</li>
+<li>When clocks go back, the leader and <code>cron_next_fire_times</code> use the first
+  occurrence of each repeated local time. A daily 01:30 schedule fires once
+  on a day with two 01:30s.</li>
 <li>A schedule is removed with <code>delete_cron_job(name)</code>.</li>
 </ul>
 <p>To change a schedule in the same transaction as your own tables, use
