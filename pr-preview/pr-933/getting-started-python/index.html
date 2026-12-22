@@ -3002,6 +3002,10 @@ without <code>await</code>.</p>
   explicitly adopted, and <code>upsert_cron_job</code> on a name an owner holds, or on a
   retired schedule, raises
   <code>awa.ValidationError</code>.</li>
+<li>Changing a schedule's expression or timezone makes it take effect from the
+  change: the evaluation cursor moves to the update time, so neither <code>catch_up</code>
+  nor <code>coalesce</code> fires times from before the change. Changing only arguments,
+  queue or other fields keeps the cursor, as do pause and resume.</li>
 <li>A schedule is removed with <code>delete_cron_job(name)</code>.</li>
 </ul>
 <h2 id="orm-transaction-bridging">ORM Transaction Bridging<a class="headerlink" href="#orm-transaction-bridging" title="Permanent link">&para;</a></h2>

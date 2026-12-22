@@ -233,6 +233,10 @@ without `await`.
   explicitly adopted, and `upsert_cron_job` on a name an owner holds, or on a
   retired schedule, raises
   `awa.ValidationError`.
+- Changing a schedule's expression or timezone makes it take effect from the
+  change: the evaluation cursor moves to the update time, so neither `catch_up`
+  nor `coalesce` fires times from before the change. Changing only arguments,
+  queue or other fields keeps the cursor, as do pause and resume.
 - A schedule is removed with `delete_cron_job(name)`.
 
 ## ORM Transaction Bridging
