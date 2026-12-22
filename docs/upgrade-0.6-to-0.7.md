@@ -3,6 +3,95 @@
 The 0.6 → 0.7 upgrade is short: **the storage step is "be finalized."** Everything else in
 0.7 is additive.
 
+## Optional compact claim routing (v066)
+
+No change is required during rollout. Both the built-in and exported v066
+migration install the configuration functions. They leave every existing
+claim function and writer on its current path. Keep already-applied files
+unchanged in checksum-based migration systems. Apply the new bundle as
+a unit, including its discovery bootstrap and search-path epilogue.
+
+This is an opt-in for receipt-mode schemas. The directory helps claims
+avoid unrelated sealed queue partitions during prune. It covers neither
+legacy leases nor lifecycle queries. Ready segments remain authoritative.
+Claims read any slot without a summary directly. Ordinary writes to the
+active slot need no directory access. Rehearse with your largest slot
+and normal rotation frequency before opting in.
+
+Run as the schema owner after completing the fleet rollout. The function
+checks all runtime heartbeats from the last 90 seconds. A missing version
+on a live row, a prerelease, malformed version or version below
+`awa.claim_routes_min_version()` (0.7.0) blocks activation. An empty
+fleet can initialize a fresh database. Runtime registration and snapshot
+updates are excluded briefly at cutover. The normal job and lease
+heartbeat tables are independent.
+
+Activation changes the claim functions without scanning or locking the
+segment map against writers. Use the actual storage schema in place of
+`awa`. Grant runtime roles access in the same transaction. Omit the
+grants in a single-role deployment. Producer-only roles, including
+returning older producers, need no directory grants. A trigger owned by
+the schema owner publishes late inserts on their behalf.
+
+```sql
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT awa.configure_claim_routes('awa', true);
+GRANT SELECT, INSERT, DELETE ON awa.route_ends TO awa_runtime;
+GRANT SELECT, UPDATE ON awa.route_slots TO awa_runtime;
+GRANT EXECUTE ON FUNCTION awa.sync_route_guards(boolean) TO awa_runtime;
+COMMIT;
+```
+
+The rotator takes care of setup after rotation. To warm the directory
+sooner, run the following between rotations, each statement in **its own
+autocommit transaction** at `READ COMMITTED`. The first
+tries to install a trigger on each inactive segment child with a nonwaiting
+writer lock. It skips busy children. Committing before the second statement
+releases those locks before the scan. The second records a maximum segment
+end per lane and slot. A late writer adds a bound in its own transaction.
+A trigger can remain on a newly opened slot if disabling it conflicts with
+a writer or a summary holds the slot row. Writes remain safe but pay
+for a marker until maintenance retries after commit or on the next
+queue tick, even if the cursor stays in place.
+
+```sql
+SELECT awa.sync_route_guards();
+SELECT awa.summarize_routes();
+```
+
+Check `SELECT enabled FROM awa.claim_route_state`. The table is absent
+before first activation. Inspect progress with the following query.
+
+```sql
+SELECT s.slot, s.guarded, s.covered, s.slot = c.slot AS current
+FROM awa.route_slots s CROSS JOIN awa.ring_cursor('queue') c
+ORDER BY s.slot;
+```
+
+Normally only the current slot is unguarded and uncovered. Retry both
+statements separately if other slots stay uncovered. Check for long-lived
+transactions writing to those slots. Avoid changing the slot count or
+manually altering the directory or its triggers.
+
+Each refresh replaces the previous summary for the same physical slot
+outside the prune lock. Budget for scanning the rotated segment child,
+the number of distinct lanes per slot and any late writes. Monitor rotation
+duration, `pg_total_relation_size('awa.route_ends')` and the table's
+`n_dead_tup` in `pg_stat_user_tables`. Long snapshots delay vacuum.
+Once the oldest snapshot ends, vacuum can make space reusable while the
+allocated size stays high.
+
+To switch readers back as owner, run
+`SELECT awa.configure_claim_routes('awa', false)`. Maintenance and late
+write capture continue for in-flight claims. Keep the grants in place.
+Re-enabling uses the same directory.
+
+The [released-artifact rehearsal](https://github.com/hardbyte/awa/blob/main/awa/tests/rolling_upgrade_rehearsal_test.rs)
+covers the mixed fleet on the default read path. Its separate producer
+case uses the released Python client before activation, after rotation
+with compact reads, and after reader rollback. It exercises compatibility
+of the old insert path, not mixed maintenance leadership with routing enabled.
+
 ## Restricted runtime roles and v049
 
 v049 refreshes lane-sequence helpers in the default and existing custom
