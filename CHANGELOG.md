@@ -701,9 +701,15 @@ for each step.
   validates checksums needs V1's checksum cleared. A runner that applies v045
   in one transaction with earlier migrations must first take
   `LOCK TABLE awa.cron_jobs IN ACCESS EXCLUSIVE MODE`, as `awa migrate` does.
-- **Rust library users: sqlx 0.9.** Query functions accept only
+- **Rust library users: sqlx 0.9.1 or later.** Query functions accept only
   `&'static str`, so wrap SQL you build at run time in `awa::audited_sql`, and
-  only after validating anything interpolated into it.
+  only after validating anything interpolated into it. awa requires 0.9.1
+  because 0.9.0 does not set `TCP_NODELAY`, which stalls small round trips to
+  Postgres over TCP by about 40 ms
+  ([#505](https://github.com/hardbyte/awa/issues/505)).
+- **`hostaddr` in a connection URL, or `PGHOSTADDR`, no longer replaces
+  `host`** (sqlx 0.9.1). As in libpq, `hostaddr` is the address to connect to
+  and `host` is still the name used for TLS.
   `storage::flip_ring_authority` now takes a `&PgPool`.
 - **Rust library users: `JobRow` is `#[non_exhaustive]`.** This is a source
   break: code outside awa can no longer build a `JobRow` with a struct literal
@@ -1018,10 +1024,7 @@ for each step.
 - **Enqueue sends one `unnest` INSERT per batch.** The COPY entry points
   (`QueueStorage::enqueue_params_copy`, `insert_many_copy` and the Python
   `*_copy` methods) use it for batches under 2,048 rows, which is faster at
-  that size and avoids a ~40 ms stall per COPY under sqlx 0.9.0, which does
-  not set `TCP_NODELAY`. Larger batches still use COPY. The 0.7 release waits
-  on a sqlx release with transact-rs/sqlx#4336
-  ([#505](https://github.com/hardbyte/awa/issues/505)).
+  that size. Larger batches still use COPY.
 - **Each enqueued job writes one fewer index entry (v050).** v050 drops the
   `lane_shard` index from every `ready_entries` partition, in the `awa` schema
   and each custom schema the migration upgrades; lanes are looked up through
