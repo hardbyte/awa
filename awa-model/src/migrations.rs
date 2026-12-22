@@ -727,13 +727,20 @@ pub const SCHEMA_PATCHES: &[SchemaPatch] = &[
         name: "prune_controls",
         description: "Durable operator control for maintenance pruning",
         // Ordinary awa objects only: do not embed or refresh v023. This patch
-        // is independent of substrate installer refreshes.
+        // is independent of substrate installer refreshes. The probe also
+        // requires the seeded control row, read through query_to_xml so the
+        // table is resolved only once the catalog checks pass. A role that
+        // cannot read the table sees the patch as pending instead of failing.
         sql: include_str!("../migrations/patches/prune_controls.sql"),
-        applied_probe: "SELECT to_regclass('awa.runtime_controls') IS NOT NULL \
+        applied_probe: "SELECT CASE WHEN to_regclass('awa.runtime_controls') IS NOT NULL \
             AND to_regprocedure('awa.halt_runtime_scope(text,text,text)') IS NOT NULL \
             AND to_regprocedure('awa.resume_runtime_scope(text,uuid)') IS NOT NULL \
             AND to_regprocedure('awa.prune_controls_protocol_version()') IS NOT NULL \
-            AND to_regclass('awa.runtime_control_observations') IS NOT NULL",
+            AND to_regclass('awa.runtime_control_observations') IS NOT NULL \
+            AND has_table_privilege(to_regclass('awa.runtime_controls'), 'SELECT') \
+            THEN query_to_xml('SELECT 1 AS seeded FROM awa.runtime_controls \
+                WHERE scope = ''maintenance.prune''', false, true, '')::text <> '' \
+            ELSE false END",
     },
     SchemaPatch {
         name: "runtime_maintenance_eligibility",

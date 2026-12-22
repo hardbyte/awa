@@ -870,6 +870,9 @@ async fn set_lock_timeout_tx(
 
 /// The longest single wait for prune's `ACCESS EXCLUSIVE` upgrade when the
 /// prune lock timeout is shorter than this.
+const QUEUE_PRUNE_UPGRADE_CEILING: Duration = Duration::from_millis(310);
+const QUEUE_PRUNE_RETRY_GAPS: [Duration; 2] =
+    [QUEUE_PRUNE_UPGRADE_CEILING, Duration::from_millis(450)];
 const PRUNE_LOCK_UPGRADE_CEILING: Duration = Duration::from_millis(320);
 
 /// Partitions of a queue ring slot that queue prune locks in one statement.
@@ -885,7 +888,8 @@ fn prune_lock_upgrade_ceiling(base: Duration) -> Duration {
 /// A pending `ACCESS EXCLUSIVE` request stalls every new reader of the
 /// tables, so each attempt waits a bounded time and then lets the readers
 /// through before the next, longer attempt. The first attempt waits `base`
-/// and each later one twice as long, up to [`prune_lock_upgrade_ceiling`].
+/// and later attempts double the wait up to the ring's ceiling. Queue
+/// prune can repeat the capped wait twice after letting readers run.
 /// A deadlock reported for the request counts as contention: PostgreSQL
 /// raises it at once when a transaction that already reads one of the tables
 /// is waiting to write a table the prune holds in `SHARE ROW EXCLUSIVE`. The
@@ -893,9 +897,20 @@ fn prune_lock_upgrade_ceiling(base: Duration) -> Duration {
 async fn acquire_prune_exclusive_lock_tx(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     tables: &str,
+    queue: bool,
     base: Duration,
 ) -> Result<(), AwaError> {
-    let ceiling = prune_lock_upgrade_ceiling(base);
+    let ceiling = if queue {
+        QUEUE_PRUNE_UPGRADE_CEILING
+    } else {
+        PRUNE_LOCK_UPGRADE_CEILING
+    };
+    let mut retry_gaps = if queue && base < ceiling {
+        QUEUE_PRUNE_RETRY_GAPS.as_slice()
+    } else {
+        &[]
+    }
+    .iter();
     let mut timeout = base;
     loop {
         sqlx::query("SAVEPOINT awa_prune_lock_upgrade")
@@ -914,12 +929,24 @@ async fn acquire_prune_exclusive_lock_tx(
                     .map_err(map_sqlx_error)?;
                 return set_lock_timeout_tx(tx, base).await;
             }
-            Err(err) if is_prune_contention_error(&err) && timeout < ceiling => {
+            Err(err) if is_prune_contention_error(&err) => {
+                let pause = if timeout < ceiling {
+                    base.max(timeout / 4)
+                } else if err.as_database_error().and_then(|db| db.code()).as_deref()
+                    == Some("55P03")
+                {
+                    let Some(&gap) = retry_gaps.next() else {
+                        return Err(map_sqlx_error(err));
+                    };
+                    gap
+                } else {
+                    return Err(map_sqlx_error(err));
+                };
                 sqlx::query("ROLLBACK TO SAVEPOINT awa_prune_lock_upgrade")
                     .execute(tx.as_mut())
                     .await
                     .map_err(map_sqlx_error)?;
-                tokio::time::sleep(base).await;
+                tokio::time::sleep(pause).await;
                 timeout = timeout.saturating_mul(2).min(ceiling);
             }
             Err(err) => return Err(map_sqlx_error(err)),
@@ -3817,22 +3844,14 @@ impl QueueStorage {
     /// Set the PostgreSQL `lock_timeout` applied to the exclusive-lock steps of
     /// ring prune (queue, lease and claim rings) and terminal-delta rollup.
     ///
-    /// Each lock acquisition gets its own timeout; this does not bound the
-    /// whole prune. Queue prune locks up to eight partitions, so its
-    /// partition-lock
-    /// waits alone can approach eight times this value. A lock timeout rolls
-    /// back
-    /// the prune and reports [`PruneOutcome::Blocked`]; the maintenance loop
-    /// retries on a later tick. The default is 10 ms, which keeps prune from
-    /// queueing behind readers and so from stalling claims and enqueues behind
-    /// its pending
-    /// `ACCESS EXCLUSIVE` request. Raise it when prune is persistently
-    /// `Blocked` by short-lived readers of the ring partitions. Keep it well
-    /// below `deadlock_timeout` (default 1 s) and any `statement_timeout`: a
-    /// prune that waits as long as `deadlock_timeout` triggers deadlock
-    /// detection, which may cancel a concurrent claim instead of the prune.
-    /// The
-    /// timeout is applied at millisecond granularity.
+    /// The default is 10 ms per acquisition. Queue prune doubles the
+    /// exclusive wait up to 310 ms and claim prune up to 320 ms. A longer
+    /// base takes precedence. If the base is below 310 ms, queue prune can
+    /// retry twice at the ceiling after lock timeouts, with reader gaps of
+    /// 310 and 450 ms. Exhausting the attempts rolls back the prune and
+    /// reports [`PruneOutcome::Blocked`]. Keep the single wait below
+    /// `deadlock_timeout` and the statement budget below
+    /// `statement_timeout`.
     ///
     /// Returns a validation error for a zero timeout or one above PostgreSQL's
     /// `lock_timeout` maximum (`i32::MAX` milliseconds, about 24.8 days).
@@ -3865,11 +3884,8 @@ impl QueueStorage {
 
     /// The longest single lock wait of a prune.
     ///
-    /// Queue and claim prune first wait [`Self::prune_lock_timeout`] for the
-    /// `ACCESS EXCLUSIVE` lock they truncate under, then retry with twice the
-    /// wait each time up to this value before reporting
-    /// [`PruneOutcome::Blocked`]. It is 320 ms, or the prune lock timeout
-    /// when that is longer.
+    /// The claim ceiling is 320 ms and the queue ceiling is 310 ms. A
+    /// longer [`Self::prune_lock_timeout`] takes precedence.
     pub fn prune_lock_wait_ceiling(&self) -> Duration {
         prune_lock_upgrade_ceiling(self.prune_lock_timeout)
     }
@@ -3878,11 +3894,12 @@ impl QueueStorage {
     ///
     /// `lock_timeout` applies to each relation a `LOCK TABLE` statement
     /// acquires, and queue prune locks eight partitions in one statement, so
-    /// the statement can wait eight times [`Self::prune_lock_wait_ceiling`].
+    /// the statement can wait eight times the queue ceiling.
     /// A `statement_timeout` at or below this can cancel the prune before
     /// its lock timeout fires.
     pub fn prune_lock_statement_wait_ceiling(&self) -> Duration {
-        self.prune_lock_wait_ceiling()
+        self.prune_lock_timeout
+            .max(QUEUE_PRUNE_UPGRADE_CEILING)
             .saturating_mul(QUEUE_PRUNE_LOCKED_PARTITIONS)
     }
 
@@ -14150,6 +14167,14 @@ impl QueueStorage {
     ) -> Result<(), AwaError> {
         let mut remaining = RECEIPT_RESCUE_BATCH_LIMIT;
         for slot in self.rescue_slot_order_tx(tx, options).await? {
+            // The compact batch bound reads batches first. Match claim
+            // prune's partition order before starting the cursor scan.
+            let claims = claim_child_name(self.schema(), ring_slot_number(slot, "claim")?);
+            sqlx::query(&format!("LOCK TABLE {claims} IN ACCESS SHARE MODE"))
+                .persistent(false)
+                .execute(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
             let (slot_rescued, scan_full, cursor) = self
                 .rescue_stale_receipt_claims_for_slot_tx(
                     tx,
@@ -21510,7 +21535,7 @@ impl QueueStorage {
             .await
             .map_err(map_sqlx_error)?;
 
-            acquire_prune_exclusive_lock_tx(&mut tx, &slot_children, self.prune_lock_timeout).await?;
+            acquire_prune_exclusive_lock_tx(&mut tx, &slot_children, true, self.prune_lock_timeout).await?;
 
             // A receipt claim inserts its attempt batch into this slot, so
             // it cannot have started after the slot was frozen, and closures
@@ -22069,8 +22094,13 @@ impl QueueStorage {
             // update, and the request for ACCESS EXCLUSIVE would deadlock
             // with every one of them. Claim prune therefore takes
             // ACCESS EXCLUSIVE before the proof.
-            acquire_prune_exclusive_lock_tx(&mut tx, &slot_children, self.prune_lock_timeout)
-                .await?;
+            acquire_prune_exclusive_lock_tx(
+                &mut tx,
+                &slot_children,
+                false,
+                self.prune_lock_timeout,
+            )
+            .await?;
 
             sqlx::query(&format!(
                 "SELECT slot FROM {schema}.claim_ring_slots WHERE slot = $1 FOR UPDATE"

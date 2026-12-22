@@ -987,16 +987,15 @@ class AsyncClient:
         taking 500-attempt batches and how many attempts it rescues; see the
         configuration guide's "Draining a backlog of abandoned claims".
 
-        ``queue_storage_prune_lock_timeout_ms`` sets the PostgreSQL
-        ``lock_timeout`` the maintenance leader uses when pruning the queue,
-        lease and claim rings (default 10 ms). Each lock acquisition gets its
-        own timeout; this does not bound the whole prune. Queue prune locks up
-        to eight partitions, so its partition-lock waits alone can approach
-        eight times this value. A lock timeout rolls back the prune and counts
-        it as ``blocked``; the maintenance loop retries on a later tick. Raise
-        it when ``blocked`` outcomes persist, keeping it well below the
-        server's ``deadlock_timeout`` and ``statement_timeout`` (a warning is
-        logged at start otherwise). Must be > 0.
+        ``queue_storage_prune_lock_timeout_ms`` sets the base lock wait for
+        ring prune (default 10 ms, must be positive). Queue prune doubles the
+        exclusive wait up to 310 ms and claim prune up to 320 ms. A longer
+        base takes precedence. If the base is below 310 ms, queue prune can
+        retry twice at the ceiling after lock timeouts, with reader gaps of
+        310 and 450 ms. Queue prune can wait for eight partitions in one
+        statement. Startup warns if one wait reaches ``deadlock_timeout`` or
+        the statement's lock waits can reach ``statement_timeout``. Neither
+        limit bounds the entire prune.
 
         ``maintenance_leader=False`` keeps this runtime from ever contending
         for maintenance leadership. It still claims and runs jobs, heartbeats,

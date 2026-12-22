@@ -136,6 +136,36 @@ Run the broken correlated-hash witness with:
 ./correctness/run-tlc.sh storage/AwaPartitionedQueueRouting.tla storage/AwaPartitionedQueueRoutingBroken.cfg
 ```
 
+## Queue prune timing
+
+[`AwaQueuePruneTiming.tla`](./AwaQueuePruneTiming.tla) checks the default
+exclusive requests on one contended segment. Every reader holds its lock
+for the same duration and renews immediately. A queued request holds new
+readers back until timeout. A reader finishing during that wait restarts at
+timeout along with the others. Deadline ties count as timeouts.
+
+The model tracks the set of remaining hold times. Applying the same
+transition to a subset can only shrink its image, so checking all initial
+phases together covers any number of readers with a common period. The
+default config checks every integral hold from 1 to 563 ms within one call.
+The negative configs use four staggered readers, as in
+`test_prune_wins_against_overlapping_claim_transactions`.
+
+- `Previous` reproduces two failed calls at 550 ms with six requests and gaps of 10, 10, 10, 20 and 40 ms.
+- `Delayed` adds one capped retry and waits 200 ms between calls. The 550 ms case can still fail.
+- `LongReaders` uses all eight requests. A 564 ms hold can outlast the first call.
+
+For a common hold `H` between 465 and 563 ms, the first 310 ms wait
+leaves at most `H - 310` ms on an existing lock. Readers that finished
+restart at timeout. During the 310 ms gap every reader renews, leaving
+at most `2H - 620` ms at the second request. Its 310 ms wait and 450 ms
+gap reduce the upper bound to `3H - 1380`. The last request wins when
+that is strictly below 310 ms. For 550 ms this leaves 40 ms to spare.
+At 564 ms the bound reaches 312 ms and TLC finds a counterexample.
+
+The bound excludes scheduler and SQL overhead, variable hold times, new
+arrivals and other lock conflicts. It applies only to this schedule.
+
 ## Lock-order companion spec
 
 [`AwaStorageLockOrder.tla`](./AwaStorageLockOrder.tla) models each storage-engine transaction (enqueue, first enqueue to a new lane, claim, complete, rescue, cancel, and rotate / prune of each ring) as an ordered sequence of Postgres lock acquisitions, with a simplified shared/exclusive compatibility matrix that captures the cases relevant to deadlock analysis. Invariants:
@@ -154,6 +184,7 @@ Configs:
 - [`AwaStorageLockOrderOldReEnqueueUniqueDeadlock.cfg`](./AwaStorageLockOrderOldReEnqueueUniqueDeadlock.cfg): the 0.6.18 re-enqueue order, lane before the job's unique claim, against a fresh enqueue of the same key into the same lane — **NoDeadlock tripped in 5 steps** (#799).
 - [`AwaStorageLockOrderOldRowOrderClaimPassDeadlock.cfg`](./AwaStorageLockOrderOldRowOrderClaimPassDeadlock.cfg): the 0.6.18 row-order claim pass of bulk cancel, drain, batch completion, claim, rescue and discard against a fresh enqueue of both keys in key order — **NoDeadlock tripped**.
 - [`AwaStorageLockOrderCompletionFollowUpDeadlock.cfg`](./AwaStorageLockOrderCompletionFollowUpDeadlock.cfg): a known gap, not a historical order. A completion that enqueues ADR-029 follow-ups releases the parent's key in one pass and claims each follow-up's key in a second; two parents whose follow-ups take each other's keys — **NoDeadlock tripped**. `CompleteWithFollowUpPlan` is not in `Next`, so the main config does not cover it.
+- [`AwaClaimPruneLockOrderBatchFirst.cfg`](./AwaClaimPruneLockOrderBatchFirst.cfg) restores compact-first stale rescue against row-first prune and must violate `NoDeadlock`.
 - [`AwaStorageLockOrderOldClaimPruneSlotRowDeadlock.cfg`](./AwaStorageLockOrderOldClaimPruneSlotRowDeadlock.cfg): the 0.6.16 claim prune order, the slot's `claim_ring_slots` row before the slot's partitions, against stale receipt rescue, which takes the partitions and then the row — **NoDeadlock tripped** (#721).
 
 Run:
@@ -290,4 +321,4 @@ See [`../README.md`](../README.md) for the full Known Divergences list. Specific
 
 `AwaMaintenanceCursorAdvance.tla` models the maintenance leader advancing a lane's claim cursor over a spent prefix outside a claim (#779), against enqueue, claim, cancel and move on the same lane, with the SQL's window and claim-check cap. The default, wide, unlocked and cursor-loss configs check that no claimable row falls behind the cursor; the skip-invisible and out-of-order-enqueue configs preserve the counterexamples, and the progress config is a witness that the advance passes tombstones.
 
-`AwaQueuePruneTwoPhase.tla` models queue prune's two lock phases against one claimer: `SHARE ROW EXCLUSIVE` for the skip gates, then `ACCESS EXCLUSIVE` and a recheck before the truncate. Its default config checks a claim that writes a lease directly; `AwaQueuePruneTwoPhaseReceiptBarrier.cfg` checks receipt claims without the recheck; `AwaQueuePruneTwoPhaseNoRecheck.cfg` preserves the counterexample of a lease claim committing during the upgrade.
+`AwaQueuePruneTwoPhase.tla` models queue prune's two lock phases against one claimer: `SHARE ROW EXCLUSIVE` for the skip gates, then `ACCESS EXCLUSIVE` and a recheck before the truncate. Its default config checks a claim that writes a lease directly; `AwaQueuePruneTwoPhaseReceiptBarrier.cfg` checks receipt claims with the writer freeze and normal safety gates but no late recheck; `AwaQueuePruneTwoPhaseNoRecheck.cfg` preserves the counterexample of a lease claim committing during the upgrade.
