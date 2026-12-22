@@ -245,7 +245,8 @@ application writes on its own connection or ORM session, use
 an authoritative owner's reconciliation never retires them. Upserting a name an
 owner holds raises `ValidationError`. A worker must still register a handler for
 the schedule's kind. `awa.cron_next_fire_times(expr, tz, count=n)` previews fire
-times with the leader's evaluation, including across DST changes.
+times with the leader's evaluation. When clocks go back, a repeated local time
+fires only on its first occurrence.
 
 ### Complete owned schedule sets (v045+)
 

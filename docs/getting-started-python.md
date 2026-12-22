@@ -151,6 +151,9 @@ without `await`.
   change: the evaluation cursor moves to the update time, so neither `catch_up`
   nor `coalesce` fires times from before the change. Changing only arguments,
   queue or other fields keeps the cursor, as do pause and resume.
+- When clocks go back, the leader and `cron_next_fire_times` use the first
+  occurrence of each repeated local time. A daily 01:30 schedule fires once
+  on a day with two 01:30s.
 - A schedule is removed with `delete_cron_job(name)`.
 
 To change a schedule in the same transaction as your own tables, use

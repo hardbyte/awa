@@ -4,7 +4,8 @@ use crate::runtime::InFlightMap;
 use crate::storage::{QueueStorageRuntime, RuntimeStorage};
 use awa_model::audited_sql;
 use awa_model::cron::{
-    atomic_enqueue_evaluated, list_cron_jobs, upsert_cron_job, CronJobRow, CronMissedFirePolicy,
+    atomic_enqueue_evaluated, fire_times_from, list_cron_jobs, upsert_cron_job, CronJobRow,
+    CronMissedFirePolicy,
 };
 use awa_model::isolation::BeginReadCommitted;
 use awa_model::queue_storage::{
@@ -5167,9 +5168,7 @@ fn compute_fire_times(
     }
 
     let mut fire_times = Vec::new();
-    for fire_time in cron.iter_from(search_start) {
-        let fire_utc = fire_time.with_timezone(&Utc);
-
+    for fire_utc in fire_times_from(&cron, search_start) {
         if fire_utc > now {
             break;
         }
@@ -5206,10 +5205,7 @@ fn latest_due_fire(
         // small window to preserve coalesced/latest-only semantics.
         let window_start_utc = (now - chrono::Duration::seconds(lookback_seconds)).max(first_due);
         let window_start = window_start_utc.with_timezone(&tz);
-        let next_in_window = cron
-            .iter_from(window_start)
-            .next()
-            .map(|fire_time| fire_time.with_timezone(&Utc));
+        let next_in_window = fire_times_from(cron, window_start).next();
 
         if next_in_window.is_some_and(|fire_utc| {
             fire_utc <= now && last_enqueued_at.is_none_or(|last| fire_utc > last)
@@ -5232,8 +5228,7 @@ fn first_due_fire(
     last_enqueued_at: Option<chrono::DateTime<Utc>>,
     now: chrono::DateTime<Utc>,
 ) -> Option<chrono::DateTime<Utc>> {
-    for fire_time in cron.iter_from(search_start) {
-        let fire_utc = fire_time.with_timezone(&Utc);
+    for fire_utc in fire_times_from(cron, search_start) {
         if fire_utc > now {
             return None;
         }
@@ -5253,8 +5248,7 @@ fn latest_due_fire_in_window(
 ) -> Option<chrono::DateTime<Utc>> {
     let mut latest_fire = None;
 
-    for fire_time in cron.iter_from(window_start) {
-        let fire_utc = fire_time.with_timezone(&Utc);
+    for fire_utc in fire_times_from(cron, window_start) {
         if fire_utc > now {
             break;
         }
@@ -5685,6 +5679,24 @@ mod tests {
         }
         assert_eq!(arms(recovery), branches(recovery).len() + 1);
         assert_eq!(arms(hygiene), hygiene_branches.len() + 1);
+    }
+
+    #[test]
+    fn compute_fire_times_advances_past_the_last_second_before_fall_back() {
+        let last = Utc.with_ymd_and_hms(2026, 11, 1, 5, 59, 59).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 11, 1, 7, 0, 1).unwrap();
+        let mut row = cron_row(
+            "* * * * * *",
+            last,
+            Some(last),
+            CronMissedFirePolicy::CatchUp,
+        );
+        row.timezone = "America/New_York".into();
+        let fires = compute_fire_times(&row, now, CRON_CATCH_UP_LIMIT);
+        assert_eq!(fires, [now - chrono::Duration::seconds(1), now]);
+
+        row.missed_fire_policy = CronMissedFirePolicy::Coalesce.as_str().into();
+        assert_eq!(compute_fire_times(&row, now, CRON_CATCH_UP_LIMIT), [now]);
     }
 
     #[test]

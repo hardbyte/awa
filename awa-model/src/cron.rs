@@ -5,7 +5,8 @@
 
 use crate::error::AwaError;
 use crate::job::JobRow;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeZone, Utc};
+use chrono_tz::Tz;
 use croner::Cron;
 use serde::{Deserialize, Serialize};
 use sqlx::PgExecutor;
@@ -141,9 +142,7 @@ impl PeriodicJob {
         let mut latest_fire: Option<DateTime<Utc>> = None;
 
         // Iterate forward from search_start, collecting fire times <= now
-        for fire_time in cron.clone().iter_from(search_start) {
-            let fire_utc = fire_time.with_timezone(&Utc);
-
+        for fire_utc in fire_times_from(&cron, search_start) {
             // Stop once we've passed now
             if fire_utc > now {
                 break;
@@ -230,16 +229,7 @@ impl PeriodicJobBuilder {
 
     /// Build from raw kind and args JSON (used by Python bindings).
     pub fn build_raw(self, kind: String, args: serde_json::Value) -> Result<PeriodicJob, AwaError> {
-        // Validate cron expression
-        Cron::new(&self.cron_expr)
-            .with_seconds_optional()
-            .parse()
-            .map_err(|err| AwaError::Validation(format!("invalid cron expression: {err}")))?;
-
-        // Validate timezone
-        self.timezone
-            .parse::<chrono_tz::Tz>()
-            .map_err(|err| AwaError::Validation(format!("invalid timezone: {err}")))?;
+        parse_schedule(&self.cron_expr, &self.timezone)?;
 
         // Validate priority
         if !(1..=4).contains(&self.priority) {
@@ -447,11 +437,81 @@ pub fn next_fire_time_after(
     timezone: &str,
     after: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
-    let cron = Cron::new(cron_expr).with_seconds_optional().parse().ok()?;
-    let tz: chrono_tz::Tz = timezone.parse().ok()?;
-    let after_tz = after.with_timezone(&tz);
-    let next = cron.iter_from(after_tz).next()?;
-    Some(next.with_timezone(&Utc))
+    let (cron, tz) = parse_schedule(cron_expr, timezone).ok()?;
+    let next = fire_times_from(&cron, after.with_timezone(&tz)).next();
+    next
+}
+
+fn parse_schedule(cron_expr: &str, timezone: &str) -> Result<(Cron, Tz), AwaError> {
+    let cron = Cron::new(cron_expr)
+        .with_seconds_optional()
+        .parse()
+        .map_err(|err| AwaError::Validation(format!("invalid cron expression: {err}")))?;
+    let tz = timezone
+        .parse::<Tz>()
+        .map_err(|err| AwaError::Validation(format!("invalid timezone: {err}")))?;
+    Ok((cron, tz))
+}
+
+/// Preview up to `count` fires strictly after `after`.
+pub fn next_fire_times_after(
+    cron_expr: &str,
+    timezone: &str,
+    after: DateTime<Utc>,
+    count: usize,
+) -> Result<Vec<DateTime<Utc>>, AwaError> {
+    let (cron, tz) = parse_schedule(cron_expr, timezone)?;
+    let times = fire_times_from(&cron, after.with_timezone(&tz))
+        .filter(|time| *time > after)
+        .take(count)
+        .collect();
+    Ok(times)
+}
+
+/// Iterate in increasing UTC order, including the starting second.
+/// Ambiguous local times fire on their first occurrence only.
+pub fn fire_times_from(
+    cron: &Cron,
+    mut cursor: DateTime<Tz>,
+) -> impl Iterator<Item = DateTime<Utc>> + '_ {
+    std::iter::from_fn(move || {
+        let mut next = cron.find_next_occurrence(&cursor, true).ok()?;
+        if next.timestamp() < cursor.timestamp() {
+            // Croner maps an ambiguous match back to its first occurrence.
+            // Advancing from that match could replay the same hour forever.
+            cursor = end_of_fold(cursor)?;
+            next = cron.find_next_occurrence(&cursor, true).ok()?;
+        }
+        cursor = next.checked_add_signed(chrono::Duration::seconds(1))?;
+        Some(next.to_utc())
+    })
+}
+
+fn end_of_fold(cursor: DateTime<Tz>) -> Option<DateTime<Tz>> {
+    let tz = cursor.timezone();
+    let chrono::LocalResult::Ambiguous(first, second) =
+        tz.from_local_datetime(&cursor.naive_local())
+    else {
+        return None;
+    };
+    // The offset change bounds the remaining repeated interval, even for
+    // zones with a half-hour transition. Find the first unambiguous second.
+    let mut low = 0;
+    let mut high = (second - first).num_seconds();
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        let probe = cursor.checked_add_signed(chrono::Duration::seconds(middle))?;
+        if tz
+            .from_local_datetime(&probe.naive_local())
+            .single()
+            .is_some()
+        {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    cursor.checked_add_signed(chrono::Duration::seconds(high))
 }
 
 /// Load all cron job rows from `awa.cron_jobs`.
@@ -906,6 +966,19 @@ mod tests {
             .max_attempts(0)
             .build_raw("test_job".to_string(), serde_json::json!({}));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn next_fire_times_skip_the_repeated_half_hour_on_lord_howe() {
+        let after = Utc.with_ymd_and_hms(2026, 4, 4, 14, 59, 58).unwrap();
+        let times = next_fire_times_after("* * * * * *", "Australia/Lord_Howe", after, 2).unwrap();
+        assert_eq!(
+            times,
+            [
+                Utc.with_ymd_and_hms(2026, 4, 4, 14, 59, 59).unwrap(),
+                Utc.with_ymd_and_hms(2026, 4, 4, 15, 30, 0).unwrap(),
+            ]
+        );
     }
 
     #[test]

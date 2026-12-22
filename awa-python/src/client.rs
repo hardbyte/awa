@@ -630,10 +630,6 @@ pub fn cron_job_bind_values(
 /// Upper bound on `count` for `cron_next_fire_times`.
 const MAX_CRON_NEXT_FIRE_TIMES: usize = 1000;
 
-/// Largest step `cron_next_fire_times` takes past an ambiguous local time;
-/// longer than any DST shift, so a schedule that fires at all is found.
-const MAX_CRON_FORWARD_STEP: chrono::Duration = chrono::Duration::days(2);
-
 /// Next `count` fire times of a cron expression, strictly after `after`
 /// (default now), evaluated like the maintenance leader.
 #[pyfunction]
@@ -653,59 +649,12 @@ pub fn cron_next_fire_times(
                 "count must be between 1 and {MAX_CRON_NEXT_FIRE_TIMES}, got {count}"
             ))
         })?;
-    // Reuse the builder's validation so errors match `upsert_cron_job`.
-    PeriodicJob::builder("validate", &cron_expr)
-        .timezone(&timezone)
-        .build_raw(String::new(), serde_json::json!({}))
-        .map_err(map_awa_error)?;
-    let mut previous = match after {
+    let after = match after {
         Some(value) => crate::transaction::parse_run_at(py, value.bind(py))?,
         None => chrono::Utc::now(),
     };
-    // `next_fire_time_after` is inclusive and, like the leader, resolves an
-    // ambiguous local time (DST fall-back) to its first occurrence, which can
-    // be earlier in UTC than `bound`. Searching from a later point eventually
-    // leaves the ambiguous interval; find the earliest such point by doubling
-    // then bisecting, so no fire just after the interval is skipped.
-    let next_after = |bound: chrono::DateTime<chrono::Utc>| {
-        let probe = |step: chrono::Duration| {
-            awa_model::cron::next_fire_time_after(&cron_expr, &timezone, bound + step)
-                .filter(|next| *next > bound)
-        };
-        // No occurrence at all, such as 30 February: each search is slow, so
-        // do not repeat it from later points.
-        let next = awa_model::cron::next_fire_time_after(&cron_expr, &timezone, bound)?;
-        if next > bound {
-            return Some(next);
-        }
-        let mut too_early = chrono::Duration::zero();
-        let mut late_enough = chrono::Duration::seconds(1);
-        while probe(late_enough).is_none() {
-            if late_enough > MAX_CRON_FORWARD_STEP {
-                return None;
-            }
-            too_early = late_enough;
-            late_enough = late_enough * 2;
-        }
-        while late_enough - too_early > chrono::Duration::seconds(1) {
-            let middle = too_early + (late_enough - too_early) / 2;
-            if probe(middle).is_some() {
-                late_enough = middle;
-            } else {
-                too_early = middle;
-            }
-        }
-        probe(late_enough)
-    };
-    let mut fire_times = Vec::with_capacity(count);
-    for _ in 0..count {
-        let Some(next) = next_after(previous) else {
-            break;
-        };
-        fire_times.push(next);
-        previous = next;
-    }
-    Ok(fire_times)
+    py.detach(|| awa_model::cron::next_fire_times_after(&cron_expr, &timezone, after, count))
+        .map_err(map_awa_error)
 }
 
 #[pymethods]

@@ -240,6 +240,7 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Fixed
 
+- Cron evaluation advances past the repeated hour when clocks go back. A schedule matching the last second before the change could keep the leader in a loop and prevent other schedules from firing. Each ambiguous local time fires only on its first occurrence.
 - **Completing a batch of receipt claims no longer locks unrelated done partitions** ([#721](https://github.com/hardbyte/awa/issues/721)). PostgreSQL took those locks while planning an unused check for older row receipts. Mixed batches still check row receipts. No migration is required.
 
 - **Ring prune under overlapping claims** ([#721](https://github.com/hardbyte/awa/issues/721)). Queue prune checks receipt closures and computes terminal counts while readers can continue. On a segment timeout or a busy child, queue prune releases the exclusive locks before retrying within the same bounded schedule. This lets a periodic reader finish between attempts. Claim prune and receipt rescue lock row claims before compact batches and partitions before the rescue cursor. No migration is required.
