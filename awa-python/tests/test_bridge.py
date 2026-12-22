@@ -807,3 +807,40 @@ async def test_bridge_upsert_validates_and_rejects_retired_schedules(awa_client)
     finally:
         await conn.close()
     assert _schedule(awa_client, name)["cron_expr"] == "0 9 * * *"
+
+
+@pytest.mark.asyncio
+async def test_schedules_ignore_the_callers_json_codec(awa_client):
+    import json
+    import uuid
+
+    name = f"bridge_schedule_codec_{uuid.uuid4().hex[:8]}"
+    conn = await _asyncpg_session()
+    try:
+        await conn.set_type_codec(
+            "jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog"
+        )
+        await upsert_cron_job(
+            conn, name, "0 9 * * *", BridgeReport(report_id=1), metadata={"source": "codec"}
+        )
+    finally:
+        await conn.close()
+    row = _schedule(awa_client, name)
+    assert row["args"] == {"report_id": 1}
+    assert row["metadata"] == {"source": "codec"}
+
+
+@pytest.mark.asyncio
+async def test_schedules_ignore_the_callers_row_factory(awa_client):
+    import uuid
+
+    import psycopg
+    from psycopg.rows import dict_row
+
+    name = f"bridge_schedule_dict_row_{uuid.uuid4().hex[:8]}"
+    async with await psycopg.AsyncConnection.connect(DATABASE_URL, row_factory=dict_row) as conn:
+        await upsert_cron_job(conn, name, "0 9 * * *", BridgeReport(report_id=1))
+        assert await delete_cron_job(conn, name) is True
+    with psycopg.connect(DATABASE_URL, row_factory=dict_row) as conn:
+        upsert_cron_job_sync(conn, name, "0 9 * * *", BridgeReport(report_id=1))
+        assert delete_cron_job_sync(conn, name) is True

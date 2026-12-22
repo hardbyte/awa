@@ -570,6 +570,12 @@ def insert_job_sync(
 
 _PLACEHOLDER = re.compile(r"\$(\d+)")
 
+# args and metadata are serialized already. Binding them as text keeps a jsonb
+# codec registered on the caller's connection from encoding them again.
+_CRON_UPSERT_SQL = re.sub(
+    r"\$(6|10)\b", r"CAST(CAST($\1 AS text) AS jsonb)", CRON_UPSERT_SQL
+)
+
 
 def _pyformat(sql: str) -> str:
     """``$N`` placeholders as psycopg/Django named ``%(pN)s``."""
@@ -645,8 +651,11 @@ async def _scalar_async(conn: Any, sql: str, values: tuple[Any, ...], caller: st
     if driver == "asyncpg":
         return await conn.fetchval(sql, *values)
     if driver == "psycopg_async":
-        cursor = await conn.execute(_pyformat(sql), _by_name(values))
-        return (await cursor.fetchone())[0]
+        from psycopg.rows import tuple_row
+
+        async with conn.cursor(row_factory=tuple_row) as cursor:
+            await cursor.execute(_pyformat(sql), _by_name(values))
+            return (await cursor.fetchone())[0]
     if driver == "sqlalchemy_async":
         result = await conn.execute(_sqlalchemy_statement(sql, values), _by_name(values))
         return result.scalar_one()
@@ -659,7 +668,11 @@ async def _scalar_async(conn: Any, sql: str, values: tuple[Any, ...], caller: st
 def _scalar_sync(conn: Any, sql: str, values: tuple[Any, ...], caller: str) -> Any:
     driver = _detect_driver(conn)
     if driver == "psycopg_sync":
-        return conn.execute(_pyformat(sql), _by_name(values)).fetchone()[0]
+        from psycopg.rows import tuple_row
+
+        with conn.cursor(row_factory=tuple_row) as cursor:
+            cursor.execute(_pyformat(sql), _by_name(values))
+            return cursor.fetchone()[0]
     if driver == "sqlalchemy_sync":
         return conn.execute(_sqlalchemy_statement(sql, values), _by_name(values)).scalar_one()
     if driver == "django_sync":
@@ -706,7 +719,7 @@ async def upsert_cron_job(
         metadata=metadata,
         missed_fire_policy=missed_fire_policy,
     )
-    _check_accepted(name, await _scalar_async(conn, CRON_UPSERT_SQL, values, "upsert_cron_job"))
+    _check_accepted(name, await _scalar_async(conn, _CRON_UPSERT_SQL, values, "upsert_cron_job"))
 
 
 def upsert_cron_job_sync(
@@ -738,7 +751,7 @@ def upsert_cron_job_sync(
         metadata=metadata,
         missed_fire_policy=missed_fire_policy,
     )
-    _check_accepted(name, _scalar_sync(conn, CRON_UPSERT_SQL, values, "upsert_cron_job_sync"))
+    _check_accepted(name, _scalar_sync(conn, _CRON_UPSERT_SQL, values, "upsert_cron_job_sync"))
 
 
 async def delete_cron_job(conn: Any, name: str) -> bool:
