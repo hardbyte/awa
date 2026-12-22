@@ -242,6 +242,27 @@ without `await`.
   queue or other fields keeps the cursor, as do pause and resume.
 - A schedule is removed with `delete_cron_job(name)`.
 
+To change a schedule in the same transaction as your own tables, use
+`awa.bridge` on that connection or session (see [ORM Transaction
+Bridging](#orm-transaction-bridging)):
+
+```python
+from awa.bridge import delete_cron_job, upsert_cron_job
+
+async with session.begin():  # SQLAlchemy AsyncSession; asyncpg and psycopg work too
+    session.add(report)
+    await session.flush()
+    await upsert_cron_job(session, f"report:{report.id}", report.cron, BuildReport(report.id))
+
+async with session.begin():
+    await session.delete(report)
+    await delete_cron_job(session, f"report:{report.id}")
+```
+
+They take the same arguments, validate the same way and run the same statement
+as the client methods. Sync forms are `upsert_cron_job_sync` and
+`delete_cron_job_sync`.
+
 ## ORM Transaction Bridging
 
 Most applications should keep using their normal database stack for business tables. Use `AsyncClient`/`Client` for workers, admin calls, migrations, and queue-only producers; when a web request already has a transaction, enqueue through `awa.bridge` on that same connection/session.
