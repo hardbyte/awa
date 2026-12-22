@@ -4,8 +4,8 @@
 
 use awa::model::{
     cron::{
-        atomic_enqueue, delete_cron_job, list_cron_jobs, pause_cron_job, resume_cron_job,
-        trigger_cron_job, upsert_cron_job,
+        atomic_enqueue, atomic_enqueue_evaluated, delete_cron_job, list_cron_jobs, pause_cron_job,
+        resume_cron_job, trigger_cron_job, upsert_cron_job,
     },
     migrations,
 };
@@ -932,4 +932,103 @@ async fn test_delete_clears_paused_row() {
         .into_iter()
         .any(|r| r.name == "delete_paused");
     assert!(!still_there);
+}
+
+#[tokio::test]
+async fn test_claim_refuses_a_schedule_changed_since_evaluation() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
+    let pool = setup().await;
+    let name = "test_claim_changed_since_evaluation";
+    clean_cron_names(&pool, &[name]).await;
+    let queue = "cron_claim_changed";
+    clean_queue(&pool, queue).await;
+
+    let original = PeriodicJob::builder(name, "0 9 * * *")
+        .queue(queue)
+        .build_raw("report".to_string(), serde_json::json!({"v": 1}))
+        .unwrap();
+    upsert_cron_job(&pool, &original).await.unwrap();
+    let evaluated = list_cron_jobs(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.name == name)
+        .unwrap();
+
+    // Only the arguments change, so the evaluation cursor is kept.
+    let changed = PeriodicJob::builder(name, "0 9 * * *")
+        .queue(queue)
+        .build_raw("report".to_string(), serde_json::json!({"v": 2}))
+        .unwrap();
+    upsert_cron_job(&pool, &changed).await.unwrap();
+
+    let fire_time = Utc::now();
+    let stale = atomic_enqueue_evaluated(&pool, &evaluated, fire_time, evaluated.last_enqueued_at)
+        .await
+        .unwrap();
+    assert!(
+        stale.is_none(),
+        "a claim from a stale evaluation must not fire"
+    );
+
+    let fresh = list_cron_jobs(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.name == name)
+        .unwrap();
+    let job = atomic_enqueue_evaluated(&pool, &fresh, fire_time, fresh.last_enqueued_at)
+        .await
+        .unwrap()
+        .expect("a claim from the current definition fires");
+    assert_eq!(job.args, serde_json::json!({"v": 2}));
+}
+
+#[tokio::test]
+async fn test_changing_cron_expression_moves_the_cursor_to_the_update_time() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
+    let pool = setup().await;
+    let name = "test_cron_change_moves_cursor";
+    clean_cron_names(&pool, &[name]).await;
+
+    let daily = PeriodicJob::builder(name, "0 9 * * *")
+        .missed_fire_policy(CronMissedFirePolicy::CatchUp)
+        .build_raw("report".to_string(), serde_json::json!({}))
+        .unwrap();
+    upsert_cron_job(&pool, &daily).await.unwrap();
+    let yesterday = Utc::now() - chrono::Duration::days(1);
+    sqlx::query("UPDATE awa.cron_jobs SET last_enqueued_at = $2 WHERE name = $1")
+        .bind(name)
+        .bind(yesterday)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let cursor = |rows: Vec<awa::model::cron::CronJobRow>| {
+        rows.into_iter()
+            .find(|row| row.name == name)
+            .unwrap()
+            .last_enqueued_at
+            .unwrap()
+    };
+
+    // An identical upsert and an argument-only change keep the cursor.
+    upsert_cron_job(&pool, &daily).await.unwrap();
+    let args_only = PeriodicJob::builder(name, "0 9 * * *")
+        .missed_fire_policy(CronMissedFirePolicy::CatchUp)
+        .build_raw("report".to_string(), serde_json::json!({"v": 2}))
+        .unwrap();
+    upsert_cron_job(&pool, &args_only).await.unwrap();
+    let kept = cursor(list_cron_jobs(&pool).await.unwrap());
+    assert!((kept - yesterday).num_milliseconds().abs() < 1);
+
+    // A new expression starts from the update, so catch-up cannot back-fill
+    // the day before it existed.
+    let before_change = Utc::now();
+    let every_minute = PeriodicJob::builder(name, "* * * * *")
+        .missed_fire_policy(CronMissedFirePolicy::CatchUp)
+        .build_raw("report".to_string(), serde_json::json!({"v": 2}))
+        .unwrap();
+    upsert_cron_job(&pool, &every_minute).await.unwrap();
+    let moved = cursor(list_cron_jobs(&pool).await.unwrap());
+    assert!(moved >= before_change - chrono::Duration::seconds(1));
 }

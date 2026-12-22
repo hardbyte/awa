@@ -566,6 +566,10 @@ pub(crate) fn schedule_kind(args: &Bound<'_, PyAny>, kind: Option<String>) -> Py
 /// Upper bound on `count` for `cron_next_fire_times`.
 const MAX_CRON_NEXT_FIRE_TIMES: usize = 1000;
 
+/// Largest step `cron_next_fire_times` takes past an ambiguous local time;
+/// longer than any DST shift, so a schedule that fires at all is found.
+const MAX_CRON_FORWARD_STEP: chrono::Duration = chrono::Duration::days(2);
+
 /// Next `count` fire times of a cron expression, strictly after `after`
 /// (default now), evaluated like the maintenance leader.
 #[pyfunction]
@@ -594,19 +598,24 @@ pub fn cron_next_fire_times(
         Some(value) => crate::transaction::parse_run_at(py, value.bind(py))?,
         None => chrono::Utc::now(),
     };
+    // `next_fire_time_after` is inclusive and, like the leader, resolves an
+    // ambiguous local time (DST fall-back) to its first occurrence, which can
+    // be earlier in UTC than `bound`. Search again from a later bound,
+    // doubling the step, until the result is strictly later in UTC.
     let next_after = |bound: chrono::DateTime<chrono::Utc>| {
-        // `next_fire_time_after` includes `bound` when it is itself a fire
-        // time; step one second (the finest cron resolution) past it.
-        let next = awa_model::cron::next_fire_time_after(&cron_expr, &timezone, bound)?;
-        if next > bound {
-            Some(next)
-        } else {
-            awa_model::cron::next_fire_time_after(
-                &cron_expr,
-                &timezone,
-                bound + chrono::Duration::seconds(1),
-            )
+        let mut step = chrono::Duration::zero();
+        while step <= MAX_CRON_FORWARD_STEP {
+            let next = awa_model::cron::next_fire_time_after(&cron_expr, &timezone, bound + step)?;
+            if next > bound {
+                return Some(next);
+            }
+            step = if step.is_zero() {
+                chrono::Duration::seconds(1)
+            } else {
+                step * 2
+            };
         }
+        None
     };
     let mut fire_times = Vec::with_capacity(count);
     for _ in 0..count {

@@ -26,9 +26,11 @@ async def client():
     await c.migrate()
     await c.install_queue_storage(reset=True)
     tx = await c.transaction()
-    # Owned rows cannot be deleted (the cron fence refuses it); their names are unique.
+    # Owned and retired rows cannot be deleted (the cron fence refuses it);
+    # tests that leave them behind use unique names.
     await tx.execute(
-        "DELETE FROM awa.cron_jobs WHERE name LIKE 'test_%' AND owner_id IS NULL"
+        "DELETE FROM awa.cron_jobs WHERE name LIKE 'test_%'"
+        " AND owner_id IS NULL AND retired_at IS NULL"
     )
     await tx.commit()
     try:
@@ -44,7 +46,11 @@ async def schedule_client():
     c = awa.AsyncClient(DATABASE_URL)
     await c.migrate()
     for row in await c.list_cron_jobs():
-        if row["name"].startswith("test_") and row.get("owner_id") is None:
+        if (
+            row["name"].startswith("test_")
+            and row.get("owner_id") is None
+            and row.get("retired_at") is None
+        ):
             await c.delete_cron_job(row["name"])
     try:
         yield c
@@ -559,6 +565,19 @@ def test_cron_next_fire_times_dst_gap():
     # Pins today's gap-day instant (croner moves it to the first valid minute);
     # this change does not define that mapping, it only exposes it.
     assert times[2] == datetime(2026, 9, 26, 14, 0, tzinfo=timezone.utc)
+
+
+def test_cron_next_fire_times_dst_fall_back_moves_forward():
+    # New York falls back on 2026-11-01: 01:30 local happens at 05:30Z (EDT)
+    # and again at 06:30Z (EST). From 06:15Z the next fire is the next day.
+    after = datetime(2026, 11, 1, 6, 15, tzinfo=timezone.utc)
+    times = awa.cron_next_fire_times(
+        "30 1 * * *", "America/New_York", after=after, count=3
+    )
+    assert all(t > after for t in times)
+    assert times == sorted(set(times))
+    zone = ZoneInfo("America/New_York")
+    assert [t.astimezone(zone).strftime("%H:%M") for t in times] == ["01:30"] * 3
 
 
 @pytest.mark.parametrize(

@@ -369,6 +369,12 @@ where
             tags = EXCLUDED.tags,
             metadata = EXCLUDED.metadata,
             missed_fire_policy = EXCLUDED.missed_fire_policy,
+            last_enqueued_at = CASE
+                WHEN (awa.cron_jobs.cron_expr, awa.cron_jobs.timezone)
+                     IS DISTINCT FROM (EXCLUDED.cron_expr, EXCLUDED.timezone)
+                THEN GREATEST(now(), COALESCE(awa.cron_jobs.last_enqueued_at, now()))
+                ELSE awa.cron_jobs.last_enqueued_at
+            END,
             updated_at = now()
         WHERE awa.cron_jobs.owner_id IS NULL AND awa.cron_jobs.retired_at IS NULL
           AND (
@@ -525,6 +531,42 @@ pub async fn atomic_enqueue<'e, E>(
 where
     E: PgExecutor<'e>,
 {
+    claim_and_enqueue(executor, cron_name, fire_time, previous_enqueued_at, None).await
+}
+
+/// Like [`atomic_enqueue`], but claims the fire only while the stored
+/// schedule still has the definition `evaluated` was read with. A schedule
+/// changed between evaluation and claim is left unclaimed, and the next
+/// evaluation reads the new definition.
+pub async fn atomic_enqueue_evaluated<'e, E>(
+    executor: E,
+    evaluated: &CronJobRow,
+    fire_time: DateTime<Utc>,
+    previous_enqueued_at: Option<DateTime<Utc>>,
+) -> Result<Option<JobRow>, AwaError>
+where
+    E: PgExecutor<'e>,
+{
+    claim_and_enqueue(
+        executor,
+        &evaluated.name,
+        fire_time,
+        previous_enqueued_at,
+        Some(evaluated),
+    )
+    .await
+}
+
+async fn claim_and_enqueue<'e, E>(
+    executor: E,
+    cron_name: &str,
+    fire_time: DateTime<Utc>,
+    previous_enqueued_at: Option<DateTime<Utc>>,
+    evaluated: Option<&CronJobRow>,
+) -> Result<Option<JobRow>, AwaError>
+where
+    E: PgExecutor<'e>,
+{
     let row = sqlx::query_as::<_, JobRow>(
         r#"
         WITH mark AS (
@@ -534,6 +576,10 @@ where
               AND (last_enqueued_at IS NOT DISTINCT FROM $3)
               AND paused_at IS NULL
               AND retired_at IS NULL
+              AND (NOT $4 OR (cron_expr, timezone, kind, queue, args, priority,
+                              max_attempts, tags, metadata, missed_fire_policy)
+                             IS NOT DISTINCT FROM
+                             ($5, $6, $7, $8, $9, $10, $11, $12, $13, $14))
             RETURNING name, kind, queue, args, priority, max_attempts, tags, metadata
         )
         SELECT inserted.*
@@ -556,6 +602,17 @@ where
     .bind(cron_name)
     .bind(fire_time)
     .bind(previous_enqueued_at)
+    .bind(evaluated.is_some())
+    .bind(evaluated.map(|row| row.cron_expr.as_str()))
+    .bind(evaluated.map(|row| row.timezone.as_str()))
+    .bind(evaluated.map(|row| row.kind.as_str()))
+    .bind(evaluated.map(|row| row.queue.as_str()))
+    .bind(evaluated.map(|row| &row.args))
+    .bind(evaluated.map(|row| row.priority))
+    .bind(evaluated.map(|row| row.max_attempts))
+    .bind(evaluated.map(|row| &row.tags))
+    .bind(evaluated.map(|row| &row.metadata))
+    .bind(evaluated.map(|row| row.missed_fire_policy.as_str()))
     .fetch_optional(executor)
     .await?;
 

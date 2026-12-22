@@ -4,7 +4,7 @@ use crate::runtime::InFlightMap;
 use crate::storage::{QueueStorageRuntime, RuntimeStorage};
 use awa_model::audited_sql;
 use awa_model::cron::{
-    atomic_enqueue, list_cron_jobs, upsert_cron_job, CronJobRow, CronMissedFirePolicy,
+    atomic_enqueue_evaluated, list_cron_jobs, upsert_cron_job, CronJobRow, CronMissedFirePolicy,
 };
 use awa_model::isolation::BeginReadCommitted;
 use awa_model::queue_storage::{
@@ -2659,7 +2659,7 @@ impl MaintenanceService {
 
             let mut previous_enqueued_at = row.last_enqueued_at;
             for fire_time in fire_times {
-                match atomic_enqueue(pool, &row.name, fire_time, previous_enqueued_at).await {
+                match atomic_enqueue_evaluated(pool, row, fire_time, previous_enqueued_at).await {
                     Ok(Some(job)) => {
                         previous_enqueued_at = Some(fire_time);
                         info!(
