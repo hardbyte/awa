@@ -608,7 +608,10 @@ pub fn cron_next_fire_times(
             awa_model::cron::next_fire_time_after(&cron_expr, &timezone, bound + step)
                 .filter(|next| *next > bound)
         };
-        if let Some(next) = probe(chrono::Duration::zero()) {
+        // No occurrence at all, such as 30 February: each search is slow, so
+        // do not repeat it from later points.
+        let next = awa_model::cron::next_fire_time_after(&cron_expr, &timezone, bound)?;
+        if next > bound {
             return Some(next);
         }
         let mut too_early = chrono::Duration::zero();

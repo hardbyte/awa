@@ -592,6 +592,10 @@ def test_cron_next_fire_times_does_not_skip_fires_after_fall_back():
     ]
 
 
+def test_cron_next_fire_times_of_a_schedule_that_never_fires():
+    assert awa.cron_next_fire_times("0 0 30 2 *", count=3) == []
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
