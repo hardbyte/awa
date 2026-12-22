@@ -600,22 +600,35 @@ pub fn cron_next_fire_times(
     };
     // `next_fire_time_after` is inclusive and, like the leader, resolves an
     // ambiguous local time (DST fall-back) to its first occurrence, which can
-    // be earlier in UTC than `bound`. Search again from a later bound,
-    // doubling the step, until the result is strictly later in UTC.
+    // be earlier in UTC than `bound`. Searching from a later point eventually
+    // leaves the ambiguous interval; find the earliest such point by doubling
+    // then bisecting, so no fire just after the interval is skipped.
     let next_after = |bound: chrono::DateTime<chrono::Utc>| {
-        let mut step = chrono::Duration::zero();
-        while step <= MAX_CRON_FORWARD_STEP {
-            let next = awa_model::cron::next_fire_time_after(&cron_expr, &timezone, bound + step)?;
-            if next > bound {
-                return Some(next);
-            }
-            step = if step.is_zero() {
-                chrono::Duration::seconds(1)
-            } else {
-                step * 2
-            };
+        let probe = |step: chrono::Duration| {
+            awa_model::cron::next_fire_time_after(&cron_expr, &timezone, bound + step)
+                .filter(|next| *next > bound)
+        };
+        if let Some(next) = probe(chrono::Duration::zero()) {
+            return Some(next);
         }
-        None
+        let mut too_early = chrono::Duration::zero();
+        let mut late_enough = chrono::Duration::seconds(1);
+        while probe(late_enough).is_none() {
+            if late_enough > MAX_CRON_FORWARD_STEP {
+                return None;
+            }
+            too_early = late_enough;
+            late_enough = late_enough * 2;
+        }
+        while late_enough - too_early > chrono::Duration::seconds(1) {
+            let middle = too_early + (late_enough - too_early) / 2;
+            if probe(middle).is_some() {
+                late_enough = middle;
+            } else {
+                too_early = middle;
+            }
+        }
+        probe(late_enough)
     };
     let mut fire_times = Vec::with_capacity(count);
     for _ in 0..count {

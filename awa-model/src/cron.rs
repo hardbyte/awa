@@ -356,8 +356,8 @@ where
             FOR UPDATE
         ),
         upsert AS (
-        INSERT INTO awa.cron_jobs (name, cron_expr, timezone, kind, queue, args, priority, max_attempts, tags, metadata, missed_fire_policy)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        INSERT INTO awa.cron_jobs (name, cron_expr, timezone, kind, queue, args, priority, max_attempts, tags, metadata, missed_fire_policy, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, clock_timestamp(), clock_timestamp())
         ON CONFLICT (name) DO UPDATE SET
             cron_expr = EXCLUDED.cron_expr,
             timezone = EXCLUDED.timezone,
@@ -372,7 +372,7 @@ where
             last_enqueued_at = CASE
                 WHEN (awa.cron_jobs.cron_expr, awa.cron_jobs.timezone)
                      IS DISTINCT FROM (EXCLUDED.cron_expr, EXCLUDED.timezone)
-                THEN GREATEST(now(), COALESCE(awa.cron_jobs.last_enqueued_at, now()))
+                THEN GREATEST(clock_timestamp(), COALESCE(awa.cron_jobs.last_enqueued_at, clock_timestamp()))
                 ELSE awa.cron_jobs.last_enqueued_at
             END,
             updated_at = now()

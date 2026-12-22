@@ -580,6 +580,18 @@ def test_cron_next_fire_times_dst_fall_back_moves_forward():
     assert [t.astimezone(zone).strftime("%H:%M") for t in times] == ["01:30"] * 3
 
 
+def test_cron_next_fire_times_does_not_skip_fires_after_fall_back():
+    # From inside the repeated hour, the next minute fire is 02:00 EST (07:00Z).
+    after = datetime(2026, 11, 1, 6, 15, tzinfo=timezone.utc)
+    times = awa.cron_next_fire_times(
+        "* * * * *", "America/New_York", after=after, count=2
+    )
+    assert times == [
+        datetime(2026, 11, 1, 7, 0, tzinfo=timezone.utc),
+        datetime(2026, 11, 1, 7, 1, tzinfo=timezone.utc),
+    ]
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
