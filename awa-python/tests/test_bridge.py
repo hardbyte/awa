@@ -713,20 +713,20 @@ async def test_async_drivers_write_schedules_in_the_callers_transaction(awa_clie
             conn,
             name,
             "0 9 * * 1",
-            BridgeReport(report_id=42),
+            BridgeReport(report_id=2**63 + 1),
             timezone="Pacific/Auckland",
             queue="bridge_schedules",
             tags=["bridge"],
-            metadata={"source": driver},
+            metadata={"source": driver, "account": 2**64 - 1},
         )
     )
     row = _schedule(awa_client, name)
     assert row["cron_expr"] == "0 9 * * 1"
     assert row["timezone"] == "Pacific/Auckland"
     assert row["kind"] == "bridge_report"
-    assert row["args"] == {"report_id": 42}
+    assert row["args"] == {"report_id": 2**63 + 1}
     assert row["tags"] == ["bridge"]
-    assert row["metadata"] == {"source": driver}
+    assert row["metadata"] == {"source": driver, "account": 2**64 - 1}
 
     assert await write(lambda conn: delete_cron_job(conn, name)) is True
     assert _schedule(awa_client, name) is None

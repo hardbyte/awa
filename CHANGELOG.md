@@ -240,6 +240,7 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Fixed
 
+- The Python client and schedule bridge preserve unsigned 64-bit integers in arguments and metadata. The shared JSON serializer raises `awa.ValidationError` for Python integers outside `-2**63` through `2**64 - 1`. Earlier versions could silently round them to floating point. Use strings for identifiers outside that range.
 - Cron evaluation advances past the repeated hour when clocks go back. A schedule matching the last second before the change could keep the leader in a loop and prevent other schedules from firing. Each ambiguous local time fires only on its first occurrence.
 - **Completing a batch of receipt claims no longer locks unrelated done partitions** ([#721](https://github.com/hardbyte/awa/issues/721)). PostgreSQL took those locks while planning an unused check for older row receipts. Mixed batches still check row receipts. No migration is required.
 

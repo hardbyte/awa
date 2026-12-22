@@ -372,6 +372,27 @@ async def test_upsert_cron_job_accepts_dict_with_kind(schedule_client):
 
 
 @pytest.mark.asyncio
+async def test_schedule_integer_precision(schedule_client):
+    name = "test_runtime_integers"
+    args = {"ids": [-(2**63), 2**63 + 1, 2**64 - 1]}
+    metadata = {"owner": 2**63 + 3}
+    await schedule_client.upsert_cron_job(
+        name, "0 9 * * *", args, kind="report", metadata=metadata
+    )
+    job = await schedule_client.trigger_cron_job(name)
+    assert job.args == args
+    assert job.metadata["owner"] == metadata["owner"]
+
+    with pytest.raises(awa.ValidationError, match="JSON integer"):
+        await schedule_client.upsert_cron_job(name, "0 10 * * *", {"ids": [2**64]}, kind="report")
+    with pytest.raises(awa.ValidationError, match="JSON integer"):
+        await schedule_client.upsert_cron_job(
+            name, "0 10 * * *", args, kind="report", metadata={"owner": -(2**63) - 1}
+        )
+    assert (await _cron_row(schedule_client, name))["cron_expr"] == "0 9 * * *"
+
+
+@pytest.mark.asyncio
 async def test_pause_resume_trigger_cron_job(schedule_client):
     name = "test_runtime_pause"
     queue = "runtime_cron_pause"

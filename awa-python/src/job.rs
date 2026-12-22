@@ -1119,6 +1119,14 @@ fn py_to_json_inner(
         Ok(serde_json::Value::Bool(b))
     } else if let Ok(i) = obj.extract::<i64>() {
         Ok(serde_json::json!(i))
+    } else if obj.is_instance_of::<pyo3::types::PyInt>() {
+        obj.extract::<u64>()
+            .map(serde_json::Value::from)
+            .map_err(|_| {
+                crate::errors::validation_error(
+                    "JSON integer outside the range -2**63 to 2**64 - 1",
+                )
+            })
     } else if let Ok(f) = obj.extract::<f64>() {
         Ok(serde_json::json!(f))
     } else if let Ok(s) = obj.extract::<String>() {

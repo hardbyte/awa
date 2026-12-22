@@ -37,6 +37,9 @@ set it explicitly.
 
 **Python** — define a `@dataclass` (or Pydantic model) and register a handler
 with `@client.task`. The kind defaults to the snake_cased class name.
+For Python client and schedule arguments and metadata, use strings for integer
+IDs outside `-2**63` through `2**64 - 1`. The serializer raises
+`awa.ValidationError` for integers outside that range.
 
 ```python
 @dataclass

@@ -93,6 +93,9 @@ uv run python -m awa --database-url "$DATABASE_URL" serve
 ## Useful Variants
 
 - `await client.migrate()` runs migrations from Python instead of the CLI.
+- The Python client and schedule bridge preserve integers from `-2**63` through
+  `2**64 - 1` in arguments and metadata. Use strings for larger identifiers
+  to avoid `awa.ValidationError`.
 - `awa.Client` provides a synchronous API for worker/admin/direct-producer code — all methods are plain (e.g., `client.insert(...)`, `client.migrate()`).
 - A script that enqueues and exits should close its client (`client.close()`, or `with awa.Client(...) as client:`): closing sends the queue wake-ups still pending, so workers pick the jobs up at once rather than at their next poll.
 - `client.start()` accepts tuple queue configs for hard-reserved mode and dict configs for weighted mode. See [Configuration reference](configuration.md).
