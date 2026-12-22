@@ -1086,6 +1086,48 @@ async fn test_claim_fires_a_schedule_whose_numbers_lose_precision_in_rust() {
     clean_cron_names(&pool, &[name]).await;
 }
 
+/// The leader evaluates schedules one after another, so waiting for a
+/// transaction that is editing one schedule would hold back all the others.
+#[tokio::test]
+async fn test_claim_skips_a_schedule_an_open_transaction_is_editing() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
+    let pool = setup().await;
+    let name = "test_claim_locked_schedule";
+    clean_cron_names(&pool, &[name]).await;
+    let queue = "cron_claim_locked_schedule";
+    clean_queue(&pool, queue).await;
+    let job = PeriodicJob::builder(name, "0 9 * * *")
+        .queue(queue)
+        .build_raw("report".to_string(), serde_json::json!({}))
+        .unwrap();
+    upsert_cron_job(&pool, &job).await.unwrap();
+    let evaluated = list_cron_jobs(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.name == name)
+        .unwrap();
+    let fire_time = Utc::now();
+
+    let mut tx = pool.begin().await.unwrap();
+    upsert_cron_job(tx.as_mut(), &job).await.unwrap();
+    let skipped = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        atomic_enqueue_evaluated(&pool, &evaluated, fire_time, evaluated.last_enqueued_at),
+    )
+    .await
+    .expect("the claim must not wait for the transaction")
+    .unwrap();
+    assert!(skipped.is_none());
+    tx.commit().await.unwrap();
+
+    let fired = atomic_enqueue_evaluated(&pool, &evaluated, fire_time, evaluated.last_enqueued_at)
+        .await
+        .unwrap();
+    assert!(fired.is_some(), "the next evaluation fires it");
+    clean_cron_names(&pool, &[name]).await;
+}
+
 /// `now()` is when the transaction began, so a schedule written late in a long
 /// transaction would otherwise be due for times before it was written.
 #[tokio::test]

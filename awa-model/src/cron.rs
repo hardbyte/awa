@@ -556,6 +556,10 @@ where
 /// fire is left unclaimed and the next evaluation reads the new schedule. The
 /// job is built from the stored row, so a change to any other field, such as
 /// `args`, does not hold the fire back.
+///
+/// A schedule another transaction has locked is also left for the next
+/// evaluation. The leader evaluates schedules one after another, so waiting
+/// for an application's open transaction would hold back all the others.
 pub async fn atomic_enqueue_evaluated<'e, E>(
     executor: E,
     evaluated: &CronJobRow,
@@ -596,6 +600,9 @@ where
               AND retired_at IS NULL
               AND (NOT $4 OR (cron_expr, timezone, missed_fire_policy, created_at)
                              = ($5, $6, $7, $8))
+              AND (NOT $4 OR name = (
+                    SELECT name FROM awa.cron_jobs WHERE name = $1
+                    FOR UPDATE SKIP LOCKED))
             RETURNING name, kind, queue, args, priority, max_attempts, tags, metadata
         )
         SELECT inserted.*
