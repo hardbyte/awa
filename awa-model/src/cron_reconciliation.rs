@@ -1,6 +1,7 @@
 //! Owner-scoped periodic declarations and reconciliation. All decisions use
 //! database time. Writes share the runtime-evidence transaction serializer;
 //! previews read a consistent committed snapshot without taking the writer lock.
+use crate::isolation::BeginReadCommitted;
 use crate::{
     cron::{self, CronJobRow, PeriodicJob},
     AwaError,
@@ -189,7 +190,7 @@ async fn sync_definitions(
             SELECT name,cron_expr,timezone,kind,queue,args,priority,max_attempts,tags,metadata,missed_fire_policy,$2
             FROM jsonb_to_recordset($1) AS j(name TEXT,cron_expr TEXT,timezone TEXT,kind TEXT,queue TEXT,args JSONB,priority SMALLINT,max_attempts SMALLINT,tags TEXT[],metadata JSONB,missed_fire_policy TEXT)
             ORDER BY name
-            ON CONFLICT(name) DO UPDATE SET cron_expr=EXCLUDED.cron_expr,timezone=EXCLUDED.timezone,kind=EXCLUDED.kind,queue=EXCLUDED.queue,args=EXCLUDED.args,priority=EXCLUDED.priority,max_attempts=EXCLUDED.max_attempts,tags=EXCLUDED.tags,metadata=EXCLUDED.metadata,missed_fire_policy=EXCLUDED.missed_fire_policy,updated_at=clock_timestamp()
+            ON CONFLICT(name) DO UPDATE SET cron_expr=EXCLUDED.cron_expr,timezone=EXCLUDED.timezone,kind=EXCLUDED.kind,queue=EXCLUDED.queue,args=EXCLUDED.args,priority=EXCLUDED.priority,max_attempts=EXCLUDED.max_attempts,tags=EXCLUDED.tags,metadata=EXCLUDED.metadata,missed_fire_policy=EXCLUDED.missed_fire_policy,last_enqueued_at=CASE WHEN (awa.cron_jobs.cron_expr,awa.cron_jobs.timezone) IS DISTINCT FROM (EXCLUDED.cron_expr,EXCLUDED.timezone) THEN GREATEST(clock_timestamp(),COALESCE(awa.cron_jobs.last_enqueued_at,clock_timestamp())) ELSE awa.cron_jobs.last_enqueued_at END,updated_at=clock_timestamp()
             WHERE awa.cron_jobs.owner_id=EXCLUDED.owner_id AND awa.cron_jobs.retired_at IS NULL
               AND ROW(awa.cron_jobs.cron_expr,awa.cron_jobs.timezone,awa.cron_jobs.kind,awa.cron_jobs.queue,awa.cron_jobs.args,awa.cron_jobs.priority,awa.cron_jobs.max_attempts,awa.cron_jobs.tags,awa.cron_jobs.metadata,awa.cron_jobs.missed_fire_policy)
                   IS DISTINCT FROM ROW(EXCLUDED.cron_expr,EXCLUDED.timezone,EXCLUDED.kind,EXCLUDED.queue,EXCLUDED.args,EXCLUDED.priority,EXCLUDED.max_attempts,EXCLUDED.tags,EXCLUDED.metadata,EXCLUDED.missed_fire_policy)
@@ -466,7 +467,7 @@ async fn evaluate(
     apply: bool,
 ) -> Result<CronReconciliationPlan, AwaError> {
     let mut tx = if apply {
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_read_committed().await?;
         lock(&mut tx).await?;
         tx
     } else {
@@ -525,7 +526,7 @@ pub async fn operate(
         ));
     }
     let mut tx = if apply {
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_read_committed().await?;
         lock(&mut tx).await?;
         tx
     } else {

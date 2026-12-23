@@ -4,8 +4,8 @@
 
 use awa::model::{
     cron::{
-        atomic_enqueue, delete_cron_job, list_cron_jobs, pause_cron_job, resume_cron_job,
-        trigger_cron_job, upsert_cron_job,
+        atomic_enqueue, atomic_enqueue_evaluated, delete_cron_job, list_cron_jobs, pause_cron_job,
+        resume_cron_job, trigger_cron_job, upsert_cron_job,
     },
     migrations,
 };
@@ -17,6 +17,14 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
+
+/// `test_end_to_end_periodic_job_enqueued` runs a leader whose cron evaluator
+/// fires every due row in `awa.cron_jobs`, not only its own, and a schedule
+/// that has never fired is due as soon as it exists. While that leader runs it
+/// can fire another test's schedule and move its `last_enqueued_at`, so the
+/// end-to-end test holds this lock for writing and every other test for
+/// reading.
+static CRON_EVALUATOR: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 fn database_url() -> String {
     std::env::var("DATABASE_URL")
@@ -103,6 +111,7 @@ struct DailyReport {
 
 #[tokio::test]
 async fn test_canonical_schema_creates_cron_jobs_table() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
     let pool = setup().await;
     let version = migrations::current_version(&pool).await.unwrap();
     assert_eq!(version, migrations::CURRENT_VERSION);
@@ -122,6 +131,7 @@ async fn test_canonical_schema_creates_cron_jobs_table() {
 
 #[tokio::test]
 async fn test_migration_idempotent() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
     let pool = setup().await;
 
     // Running migrations again should be a no-op
@@ -134,6 +144,7 @@ async fn test_migration_idempotent() {
 
 #[tokio::test]
 async fn test_upsert_inserts_new_schedule() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
     let pool = setup().await;
     clean_cron_names(&pool, &["test_insert_new"]).await;
 
@@ -159,6 +170,7 @@ async fn test_upsert_inserts_new_schedule() {
 
 #[tokio::test]
 async fn test_upsert_updates_existing_schedule() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
     let pool = setup().await;
     clean_cron_names(&pool, &["test_upsert_update"]).await;
 
@@ -195,7 +207,140 @@ async fn test_upsert_updates_existing_schedule() {
 }
 
 #[tokio::test]
+async fn test_upsert_of_an_unchanged_schedule_writes_nothing() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
+    let pool = setup().await;
+    clean_cron_names(&pool, &["test_upsert_unchanged"]).await;
+
+    let job = PeriodicJob::builder("test_upsert_unchanged", "0 9 * * *")
+        .queue("reports")
+        .build_raw(
+            "daily_report".to_string(),
+            serde_json::json!({"format": "pdf"}),
+        )
+        .unwrap();
+    upsert_cron_job(&pool, &job).await.unwrap();
+    let version = |pool: sqlx::PgPool| async move {
+        sqlx::query_as::<_, (String, chrono::DateTime<chrono::Utc>)>(
+            "SELECT xmin::text, updated_at FROM awa.cron_jobs WHERE name = 'test_upsert_unchanged'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let first = version(pool.clone()).await;
+
+    upsert_cron_job(&pool, &job)
+        .await
+        .expect("an unchanged declaration is still accepted");
+    assert_eq!(
+        version(pool.clone()).await,
+        first,
+        "an identical declaration must not rewrite the row"
+    );
+
+    let changed = PeriodicJob::builder("test_upsert_unchanged", "0 9 * * *")
+        .queue("reports")
+        .build_raw(
+            "daily_report".to_string(),
+            serde_json::json!({"format": "csv"}),
+        )
+        .unwrap();
+    upsert_cron_job(&pool, &changed).await.unwrap();
+    assert_ne!(
+        version(pool.clone()).await.0,
+        first.0,
+        "a changed declaration must still update the row"
+    );
+}
+
+/// An adoption that commits while an unchanged declaration waits on the row
+/// lock must win: the declaration was taken against an unowned row in the
+/// statement's snapshot, but the row it locks is owned, so it is rejected.
+#[tokio::test]
+async fn test_upsert_waiting_on_an_adoption_is_rejected() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
+    let pool = setup().await;
+    let clean = |pool: PgPool| async move {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('awa.cron_admin', 'on', true)")
+            .execute(tx.as_mut())
+            .await
+            .unwrap();
+        // An owned schedule cannot be deleted; release it first.
+        sqlx::query(
+            "UPDATE awa.cron_jobs SET owner_id = NULL WHERE name = 'test_upsert_adopted_midway'",
+        )
+        .execute(tx.as_mut())
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM awa.cron_jobs WHERE name = 'test_upsert_adopted_midway'")
+            .execute(tx.as_mut())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    };
+    clean(pool.clone()).await;
+    let job = PeriodicJob::builder("test_upsert_adopted_midway", "0 9 * * *")
+        .build_raw("daily_report".to_string(), serde_json::json!({}))
+        .unwrap();
+    upsert_cron_job(&pool, &job).await.unwrap();
+    sqlx::query("INSERT INTO awa.cron_owners(owner_id) VALUES ('adopter') ON CONFLICT DO NOTHING")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // What an operator adoption writes (`cron_reconciliation::operate`).
+    let mut adoption = pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('awa.cron_admin', 'on', true)")
+        .execute(adoption.as_mut())
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE awa.cron_jobs SET owner_id = 'adopter' WHERE name = 'test_upsert_adopted_midway'",
+    )
+    .execute(adoption.as_mut())
+    .await
+    .unwrap();
+
+    let declaring = {
+        let pool = pool.clone();
+        let job = job.clone();
+        tokio::spawn(async move { upsert_cron_job(&pool, &job).await })
+    };
+    // The declaration has taken its snapshot and is waiting on the row lock.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'
+               AND query LIKE '%INSERT INTO awa.cron_jobs%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "declaration never waited on the adoption's row lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    adoption.commit().await.unwrap();
+
+    let result = declaring.await.unwrap();
+    assert!(
+        result.is_err(),
+        "a declaration must not be accepted for a schedule adopted before it locked the row: {result:?}"
+    );
+    clean(pool).await;
+}
+
+#[tokio::test]
 async fn test_multi_deployment_no_orphan_deletion() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
     let pool = setup().await;
     clean_cron_names(&pool, &["deploy_a_job", "deploy_b_job"]).await;
 
@@ -226,6 +371,7 @@ async fn test_multi_deployment_no_orphan_deletion() {
 
 #[tokio::test]
 async fn test_atomic_cte_mark_and_insert() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
     let pool = setup().await;
     clean_cron_names(&pool, &["test_atomic_enqueue"]).await;
     let queue = "cron_atomic_cte";
@@ -273,6 +419,7 @@ async fn test_atomic_cte_mark_and_insert() {
 
 #[tokio::test]
 async fn test_atomic_cte_dedup_second_call() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
     let pool = setup().await;
     clean_cron_names(&pool, &["test_dedup_cte"]).await;
     let queue = "cron_atomic_dedup";
@@ -301,6 +448,7 @@ async fn test_atomic_cte_dedup_second_call() {
 
 #[tokio::test]
 async fn test_no_backfill_only_latest_fire() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
     let pool = setup().await;
     clean_cron_names(&pool, &["test_no_backfill"]).await;
     let queue = "cron_no_backfill";
@@ -354,6 +502,7 @@ async fn test_no_backfill_only_latest_fire() {
 
 #[tokio::test]
 async fn test_delete_cron_job() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
     let pool = setup().await;
     clean_cron_names(&pool, &["test_delete"]).await;
 
@@ -371,6 +520,7 @@ async fn test_delete_cron_job() {
 
 #[tokio::test]
 async fn test_end_to_end_periodic_job_enqueued() {
+    let _cron_evaluator = CRON_EVALUATOR.write().await;
     let pool = setup().await;
     clean_cron_names(&pool, &["e2e_test"]).await;
     let queue = "cron_e2e";
@@ -440,6 +590,7 @@ async fn test_end_to_end_periodic_job_enqueued() {
 
 #[tokio::test]
 async fn test_periodic_job_builder_with_job_args_trait() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
     let job = PeriodicJob::builder("typed_test", "0 9 * * *")
         .timezone("Pacific/Auckland")
         .queue("reports")
@@ -459,6 +610,7 @@ async fn test_periodic_job_builder_with_job_args_trait() {
 
 #[tokio::test]
 async fn test_cron_job_with_tags_and_metadata() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
     let pool = setup().await;
     clean_cron_names(&pool, &["tagged_job"]).await;
     let queue = "cron_tags_meta";
@@ -502,6 +654,7 @@ async fn test_cron_job_with_tags_and_metadata() {
 
 #[tokio::test]
 async fn test_pause_sets_paused_at_and_paused_by() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
     let pool = setup().await;
     clean_cron_names(&pool, &["pause_sets_fields"]).await;
 
@@ -528,6 +681,7 @@ async fn test_pause_sets_paused_at_and_paused_by() {
 
 #[tokio::test]
 async fn test_pause_unknown_returns_false() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
     let pool = setup().await;
     clean_cron_names(&pool, &["pause_unknown"]).await;
 
@@ -540,6 +694,7 @@ async fn test_pause_unknown_returns_false() {
 
 #[tokio::test]
 async fn test_atomic_enqueue_refuses_while_paused() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
     let pool = setup().await;
     clean_cron_names(&pool, &["pause_blocks_enqueue"]).await;
     let queue = "cron_pause_blocks";
@@ -579,6 +734,7 @@ async fn test_atomic_enqueue_refuses_while_paused() {
 
 #[tokio::test]
 async fn test_resume_re_enables_enqueue() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
     let pool = setup().await;
     clean_cron_names(&pool, &["resume_enables"]).await;
     let queue = "cron_resume_enables";
@@ -616,6 +772,7 @@ async fn test_resume_re_enables_enqueue() {
 
 #[tokio::test]
 async fn test_pause_preserves_last_enqueued_at() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
     let pool = setup().await;
     clean_cron_names(&pool, &["pause_preserves"]).await;
     let queue = "cron_pause_preserves";
@@ -662,6 +819,7 @@ async fn test_pause_preserves_last_enqueued_at() {
 
 #[tokio::test]
 async fn test_upsert_preserves_pause_state() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
     let pool = setup().await;
     clean_cron_names(&pool, &["upsert_preserves_pause"]).await;
 
@@ -700,6 +858,7 @@ async fn test_upsert_preserves_pause_state() {
 
 #[tokio::test]
 async fn test_trigger_works_on_paused_schedule() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
     let pool = setup().await;
     clean_cron_names(&pool, &["trigger_on_paused"]).await;
     let queue = "cron_trigger_paused";
@@ -739,6 +898,7 @@ async fn test_trigger_works_on_paused_schedule() {
 
 #[tokio::test]
 async fn test_resume_unknown_returns_false() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
     let pool = setup().await;
     clean_cron_names(&pool, &["resume_unknown"]).await;
 
@@ -751,6 +911,7 @@ async fn test_resume_unknown_returns_false() {
 
 #[tokio::test]
 async fn test_delete_clears_paused_row() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
     // Pause then delete must work — delete_cron_job is name-keyed and
     // doesn't care about pause state.
     let pool = setup().await;
@@ -771,4 +932,248 @@ async fn test_delete_clears_paused_row() {
         .into_iter()
         .any(|r| r.name == "delete_paused");
     assert!(!still_there);
+}
+
+#[tokio::test]
+async fn test_claim_refuses_a_schedule_changed_since_evaluation() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
+    let pool = setup().await;
+    let name = "test_claim_changed_since_evaluation";
+    clean_cron_names(&pool, &[name]).await;
+    let queue = "cron_claim_changed";
+    clean_queue(&pool, queue).await;
+    let stored = || async {
+        list_cron_jobs(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.name == name)
+            .unwrap()
+    };
+    let schedule = |version: i32| {
+        PeriodicJob::builder(name, "0 9 * * *")
+            .queue(queue)
+            .build_raw("report".to_string(), serde_json::json!({"v": version}))
+            .unwrap()
+    };
+    let fire_time = Utc::now();
+
+    // A writer that changes when the schedule fires without moving the
+    // cursor, as releases before this check do.
+    for change in [
+        "UPDATE awa.cron_jobs SET cron_expr = '0 10 * * *' WHERE name = $1",
+        "UPDATE awa.cron_jobs SET timezone = 'Pacific/Auckland' WHERE name = $1",
+        "UPDATE awa.cron_jobs SET missed_fire_policy = 'catch_up' WHERE name = $1",
+    ] {
+        clean_cron_names(&pool, &[name]).await;
+        upsert_cron_job(&pool, &schedule(1)).await.unwrap();
+        let evaluated = stored().await;
+        sqlx::query(change).bind(name).execute(&pool).await.unwrap();
+        let stale = atomic_enqueue_evaluated(&pool, &evaluated, fire_time, None)
+            .await
+            .unwrap();
+        assert!(
+            stale.is_none(),
+            "a stale evaluation must not fire: {change}"
+        );
+    }
+
+    // The same definition, deleted and created again, is a new schedule.
+    clean_cron_names(&pool, &[name]).await;
+    upsert_cron_job(&pool, &schedule(1)).await.unwrap();
+    let evaluated = stored().await;
+    clean_cron_names(&pool, &[name]).await;
+    upsert_cron_job(&pool, &schedule(1)).await.unwrap();
+    let stale = atomic_enqueue_evaluated(&pool, &evaluated, fire_time, None)
+        .await
+        .unwrap();
+    assert!(stale.is_none(), "a replaced schedule must not fire");
+
+    // New arguments leave the fire time valid, so the fire goes ahead with
+    // the arguments stored now.
+    let evaluated = stored().await;
+    upsert_cron_job(&pool, &schedule(2)).await.unwrap();
+    let job = atomic_enqueue_evaluated(&pool, &evaluated, fire_time, None)
+        .await
+        .unwrap()
+        .expect("an argument change does not hold the fire back");
+    assert_eq!(job.args, serde_json::json!({"v": 2}));
+    clean_cron_names(&pool, &[name]).await;
+}
+
+#[tokio::test]
+async fn test_changing_cron_expression_moves_the_cursor_to_the_update_time() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
+    let pool = setup().await;
+    let name = "test_cron_change_moves_cursor";
+    clean_cron_names(&pool, &[name]).await;
+
+    let daily = PeriodicJob::builder(name, "0 9 * * *")
+        .missed_fire_policy(CronMissedFirePolicy::CatchUp)
+        .build_raw("report".to_string(), serde_json::json!({}))
+        .unwrap();
+    upsert_cron_job(&pool, &daily).await.unwrap();
+    let yesterday = Utc::now() - chrono::Duration::days(1);
+    sqlx::query("UPDATE awa.cron_jobs SET last_enqueued_at = $2 WHERE name = $1")
+        .bind(name)
+        .bind(yesterday)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let cursor = |rows: Vec<awa::model::cron::CronJobRow>| {
+        rows.into_iter()
+            .find(|row| row.name == name)
+            .unwrap()
+            .last_enqueued_at
+            .unwrap()
+    };
+
+    // An identical upsert and an argument-only change keep the cursor.
+    upsert_cron_job(&pool, &daily).await.unwrap();
+    let args_only = PeriodicJob::builder(name, "0 9 * * *")
+        .missed_fire_policy(CronMissedFirePolicy::CatchUp)
+        .build_raw("report".to_string(), serde_json::json!({"v": 2}))
+        .unwrap();
+    upsert_cron_job(&pool, &args_only).await.unwrap();
+    let kept = cursor(list_cron_jobs(&pool).await.unwrap());
+    assert!((kept - yesterday).num_milliseconds().abs() < 1);
+
+    // A new expression starts from the update, so catch-up cannot back-fill
+    // the day before it existed.
+    let before_change = Utc::now();
+    let every_minute = PeriodicJob::builder(name, "* * * * *")
+        .missed_fire_policy(CronMissedFirePolicy::CatchUp)
+        .build_raw("report".to_string(), serde_json::json!({"v": 2}))
+        .unwrap();
+    upsert_cron_job(&pool, &every_minute).await.unwrap();
+    let moved = cursor(list_cron_jobs(&pool).await.unwrap());
+    assert!(moved >= before_change - chrono::Duration::seconds(1));
+}
+
+/// `args` and `metadata` are `jsonb`, whose numbers can hold more digits than
+/// the evaluated row keeps. Such a schedule has not changed and must fire.
+#[tokio::test]
+async fn test_claim_fires_a_schedule_whose_numbers_lose_precision_in_rust() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
+    let pool = setup().await;
+    let name = "test_claim_precise_numbers";
+    clean_cron_names(&pool, &[name]).await;
+    let queue = "cron_claim_precise_numbers";
+    clean_queue(&pool, queue).await;
+    let job = PeriodicJob::builder(name, "0 9 * * *")
+        .queue(queue)
+        .build_raw("report".to_string(), serde_json::json!({}))
+        .unwrap();
+    upsert_cron_job(&pool, &job).await.unwrap();
+    sqlx::query(
+        r#"UPDATE awa.cron_jobs SET args = '{"rate": 0.12345678901234567890123}' WHERE name = $1"#,
+    )
+    .bind(name)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let evaluated = list_cron_jobs(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.name == name)
+        .unwrap();
+
+    let job = atomic_enqueue_evaluated(&pool, &evaluated, Utc::now(), evaluated.last_enqueued_at)
+        .await
+        .unwrap();
+    assert!(job.is_some(), "an unchanged schedule fires");
+    clean_cron_names(&pool, &[name]).await;
+}
+
+/// The leader evaluates schedules one after another, so waiting for a
+/// transaction that is editing one schedule would hold back all the others.
+#[tokio::test]
+async fn test_claim_skips_a_schedule_an_open_transaction_is_editing() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
+    let pool = setup().await;
+    let name = "test_claim_locked_schedule";
+    clean_cron_names(&pool, &[name]).await;
+    let queue = "cron_claim_locked_schedule";
+    clean_queue(&pool, queue).await;
+    let job = PeriodicJob::builder(name, "0 9 * * *")
+        .queue(queue)
+        .build_raw("report".to_string(), serde_json::json!({}))
+        .unwrap();
+    upsert_cron_job(&pool, &job).await.unwrap();
+    let evaluated = list_cron_jobs(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.name == name)
+        .unwrap();
+    let fire_time = Utc::now();
+
+    let mut tx = pool.begin().await.unwrap();
+    upsert_cron_job(tx.as_mut(), &job).await.unwrap();
+    let skipped = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        atomic_enqueue_evaluated(&pool, &evaluated, fire_time, evaluated.last_enqueued_at),
+    )
+    .await
+    .expect("the claim must not wait for the transaction")
+    .unwrap();
+    assert!(skipped.is_none());
+    tx.commit().await.unwrap();
+
+    let fired = atomic_enqueue_evaluated(&pool, &evaluated, fire_time, evaluated.last_enqueued_at)
+        .await
+        .unwrap();
+    assert!(fired.is_some(), "the next evaluation fires it");
+    clean_cron_names(&pool, &[name]).await;
+}
+
+/// `now()` is when the transaction began, so a schedule written late in a long
+/// transaction would otherwise be due for times before it was written.
+#[tokio::test]
+async fn test_schedule_written_in_a_transaction_starts_from_the_write() {
+    let _cron_evaluator = CRON_EVALUATOR.read().await;
+    let pool = setup().await;
+    let name = "test_cron_written_in_transaction";
+    clean_cron_names(&pool, &[name]).await;
+    let schedule = |expr: &str| {
+        PeriodicJob::builder(name, expr)
+            .build_raw("report".to_string(), serde_json::json!({}))
+            .unwrap()
+    };
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_sleep(0.05)")
+        .execute(tx.as_mut())
+        .await
+        .unwrap();
+    upsert_cron_job(tx.as_mut(), &schedule("0 9 * * *"))
+        .await
+        .unwrap();
+    let created_late: bool = sqlx::query_scalar(
+        "SELECT created_at >= now() + interval '50 ms' AND last_enqueued_at IS NULL
+         FROM awa.cron_jobs WHERE name = $1",
+    )
+    .bind(name)
+    .fetch_one(tx.as_mut())
+    .await
+    .unwrap();
+    assert!(created_late, "a new schedule is created when it is written");
+
+    upsert_cron_job(tx.as_mut(), &schedule("* * * * *"))
+        .await
+        .unwrap();
+    let changed_late: bool = sqlx::query_scalar(
+        "SELECT last_enqueued_at >= created_at AND updated_at >= created_at
+         FROM awa.cron_jobs WHERE name = $1",
+    )
+    .bind(name)
+    .fetch_one(tx.as_mut())
+    .await
+    .unwrap();
+    assert!(
+        changed_late,
+        "a changed schedule starts when the change is written"
+    );
+    tx.rollback().await.unwrap();
 }

@@ -87,6 +87,7 @@ pub struct PyJob {
     pub priority: i16,
     #[pyo3(get)]
     pub attempt: i16,
+    #[pyo3(get)]
     pub run_lease: i64,
     #[pyo3(get)]
     pub max_attempts: i16,
@@ -241,6 +242,15 @@ impl PyJob {
                     args_bound.get_type().as_any(),
                 )?),
             };
+            let mut metadata = metadata
+                .as_ref()
+                .map(|value| py_to_json(py, value.bind(py)))
+                .transpose()?
+                .unwrap_or(serde_json::json!({}));
+            let unique = unique_opts
+                .as_ref()
+                .map(|value| crate::transaction::parse_unique_opts(value.bind(py), &mut metadata))
+                .transpose()?;
             let opts = InsertOpts {
                 queue: queue
                     .map(|value| value.extract::<String>(py))
@@ -262,15 +272,8 @@ impl PyJob {
                     .as_ref()
                     .map(|value| crate::transaction::parse_run_at(py, value.bind(py)))
                     .transpose()?,
-                metadata: metadata
-                    .as_ref()
-                    .map(|value| py_to_json(py, value.bind(py)))
-                    .transpose()?
-                    .unwrap_or(serde_json::json!({})),
-                unique: unique_opts
-                    .as_ref()
-                    .map(|value| crate::transaction::parse_unique_opts(py, value.bind(py)))
-                    .transpose()?,
+                metadata,
+                unique,
                 ordering_key: ordering_key
                     .as_ref()
                     .map(|value| crate::transaction::parse_ordering_key(py, value.bind(py)))
@@ -715,14 +718,18 @@ impl PyJob {
                 }
             }
 
+            let is_cancelled = || {
+                cancelled
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+            };
+            let mut pending_polls = 0u32;
             // Poll DB until the callback is resolved
             loop {
-                if let Some(ref flag) = cancelled {
-                    if flag.load(std::sync::atomic::Ordering::SeqCst) {
-                        return Err(map_awa_error(awa_model::AwaError::Validation(
-                            "job cancelled while waiting for callback".into(),
-                        )));
-                    }
+                if is_cancelled() {
+                    return Err(map_awa_error(awa_model::AwaError::Validation(
+                        "job cancelled while waiting for callback".into(),
+                    )));
                 }
 
                 match check_callback_state(&pool, job_id, token_uuid)
@@ -733,7 +740,19 @@ impl PyJob {
                         return Python::attach(|py| json_to_py(py, &payload));
                     }
                     CallbackPollResult::Pending => {
-                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        pending_polls = pending_polls.saturating_add(1);
+                        let poll_at = tokio::time::Instant::now()
+                            + awa_model::admin::callback_poll_delay(pending_polls);
+                        while !is_cancelled() {
+                            let now = tokio::time::Instant::now();
+                            if now >= poll_at {
+                                break;
+                            }
+                            tokio::time::sleep(
+                                (poll_at - now).min(awa_model::admin::CALLBACK_POLL_MIN_DELAY),
+                            )
+                            .await;
+                        }
                     }
                     CallbackPollResult::Stale {
                         token,
@@ -1044,37 +1063,19 @@ pub(crate) fn output_json(
 pub fn json_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult<Py<PyAny>> {
     match value {
         serde_json::Value::Null => Ok(py.None()),
-        serde_json::Value::Bool(b) => Ok(b
-            .into_pyobject(py)
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?
-            .to_owned()
-            .into_any()
-            .unbind()),
+        serde_json::Value::Bool(b) => Ok(b.into_pyobject(py)?.to_owned().into_any().unbind()),
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                Ok(i.into_pyobject(py)
-                    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?
-                    .into_any()
-                    .unbind())
+                Ok(i.into_pyobject(py)?.into_any().unbind())
             } else if let Some(u) = n.as_u64() {
-                Ok(u.into_pyobject(py)
-                    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?
-                    .into_any()
-                    .unbind())
+                Ok(u.into_pyobject(py)?.into_any().unbind())
             } else if let Some(f) = n.as_f64() {
-                Ok(f.into_pyobject(py)
-                    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?
-                    .into_any()
-                    .unbind())
+                Ok(f.into_pyobject(py)?.into_any().unbind())
             } else {
                 Ok(py.None())
             }
         }
-        serde_json::Value::String(s) => Ok(s
-            .into_pyobject(py)
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?
-            .into_any()
-            .unbind()),
+        serde_json::Value::String(s) => Ok(s.into_pyobject(py)?.into_any().unbind()),
         serde_json::Value::Array(arr) => {
             let list = pyo3::types::PyList::empty(py);
             for item in arr {
@@ -1120,6 +1121,14 @@ fn py_to_json_inner(
         Ok(serde_json::Value::Bool(b))
     } else if let Ok(i) = obj.extract::<i64>() {
         Ok(serde_json::json!(i))
+    } else if obj.is_instance_of::<pyo3::types::PyInt>() {
+        obj.extract::<u64>()
+            .map(serde_json::Value::from)
+            .map_err(|_| {
+                crate::errors::validation_error(
+                    "JSON integer outside the range -2**63 to 2**64 - 1",
+                )
+            })
     } else if let Ok(f) = obj.extract::<f64>() {
         Ok(serde_json::json!(f))
     } else if let Ok(s) = obj.extract::<String>() {

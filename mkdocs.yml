@@ -88,7 +88,11 @@ markdown_extensions:
       base_path:
         - .
       check_paths: true
-  - pymdownx.superfences
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
   - pymdownx.tabbed:
       alternate_style: true
   - pymdownx.tasklist:
@@ -103,6 +107,12 @@ nav:
       - CLI: start/cli.md
   - Concepts:
       - How AWA works: concepts/index.md
+      - Queues, lanes and splitting work: concepts/queues-lanes-and-splitting-work.md
+      - Lanes and claiming: concepts/lanes-and-claiming.md
+      - Claims, receipts and leases: concepts/claims-receipts-and-leases.md
+      - "Rings: rotation and prune": concepts/rings.md
+      - Batching: concepts/batching.md
+      - Scaling a hot queue: concepts/scaling-a-hot-queue.md
       - Job lifecycle: concepts/job-lifecycle.md
       - Transactional enqueue: concepts/transactional-enqueue.md
       - Interactive failure lab: concepts/failure-lab.md
@@ -113,12 +123,15 @@ nav:
       - Bridge adapters: bridge-adapters.md
       - Lifecycle hooks: lifecycle-hooks.md
       - Job output: job-output.md
+      - Finding jobs: finding-jobs.md
       - HTTP callbacks: http-callbacks.md
       - Callback receivers: callback-receivers.md
+      - External resources: external-resources.md
       - Dead-letter queue: dead-letter-queue.md
   - Operations:
       - Operations index: operations/index.md
       - Configuration: configuration.md
+      - Runtime controls: runtime-controls.md
       - Deployment: deployment.md
       - Managed Postgres: deploying-on-managed-postgres.md
       - Migrations:
@@ -126,6 +139,7 @@ nav:
           - Upgrade 0.5 to 0.6: upgrade-0.5-to-0.6.md
           - Upgrade 0.6 to 0.7: upgrade-0.6-to-0.7.md
       - Observability: grafana/README.md
+      - Admin dashboard observation: admin-observation.md
       - Troubleshooting: troubleshooting.md
   - Security:
       - Security overview: security.md
@@ -139,6 +153,7 @@ nav:
       - Python API: reference/python.md
       - Stability policy: stability.md
       - Architecture decisions: adr/README.md
+      - Incident reports: incidents/README.md
   - Contributing:
       - Contributing index: contributing/index.md
       - Development: development.md

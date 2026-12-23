@@ -89,6 +89,30 @@ jobs:
           sys.exit(fail)
           PY
 
+      # pg-session-lock is released on its own (pg-session-lock-release.yml).
+      # The awa crates published from this commit depend on the crates.io
+      # release with this commit's version, so that release must exist and
+      # ship the same code that CI tested here as a path dependency.
+      - name: pg-session-lock in this commit is the one on crates.io
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pg-session-lock/Cargo.toml", "rb"))["package"]["version"])')
+          published="$(mktemp -d)"
+          if ! curl -sSfL -A "awa-release-check" -o "${published}/crate.tar.gz" \
+              "https://static.crates.io/crates/pg-session-lock/pg-session-lock-${version}.crate"; then
+            echo "::error file=pg-session-lock/Cargo.toml::pg-session-lock ${version} is not on crates.io; release it first by pushing the tag pg-session-lock-v${version}"
+            exit 1
+          fi
+          tar -xzf "${published}/crate.tar.gz" -C "${published}"
+          crate="${published}/pg-session-lock-${version}"
+          if ! diff -r "${crate}/src" pg-session-lock/src \
+              || ! diff "${crate}/Cargo.toml.orig" pg-session-lock/Cargo.toml; then
+            echo "::error file=pg-session-lock/Cargo.toml::pg-session-lock/ differs from the published ${version}; bump its version and release it (tag pg-session-lock-v<new version>) before releasing awa"
+            exit 1
+          fi
+          echo "ok: pg-session-lock ${version} on crates.io matches this commit"
+
   # ─── Exact-candidate gate ────────────────────────────────────────
   # Require the complete CI workflow triggered by the merge push to have
   # passed on this exact commit before the release rehearsal or publication.
@@ -494,6 +518,19 @@ jobs:
             rm -f release-notes.md
             exit 0
           fi
+          # GitHub rejects a release body over 125,000 characters.
+          python3 - "$tag" <<'PY'
+          import sys
+
+          limit = 120_000
+          with open("release-notes.md", encoding="utf-8") as f:
+              notes = f.read()
+          if len(notes) > limit:
+              kept = notes[: notes.rindex("\n- ", 0, limit) + 1]
+              url = f"https://github.com/hardbyte/awa/blob/{sys.argv[1]}/CHANGELOG.md"
+              with open("release-notes.md", "w", encoding="utf-8") as f:
+                  f.write(f"{kept}\nThese notes are cut short to fit. The rest is in [CHANGELOG.md]({url}).\n")
+          PY
           git fetch --tags --quiet
           previous=$(git tag --list | python3 scripts/previous-release-tag.py "$tag")
           if [ -n "$previous" ]; then

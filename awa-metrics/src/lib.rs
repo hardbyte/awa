@@ -51,6 +51,10 @@ pub mod names {
     pub const JOB_DLQ_DEPTH: &str = "awa.job.dlq_depth";
     pub const QUEUE_DEPTH: &str = "awa.queue.depth";
     pub const QUEUE_LAG: &str = "awa.queue.lag";
+    pub const QUEUE_WORKER_IN_USE: &str = "awa.queue.worker.in_use";
+    pub const QUEUE_WORKER_CAPACITY: &str = "awa.queue.worker.capacity";
+    pub const QUEUE_DUE_LAG: &str = "awa.queue.due.lag";
+    pub const QUEUE_DUE_DEPTH: &str = "awa.queue.due.depth";
     pub const QUEUE_INFO: &str = "awa.queue.info";
     pub const JOB_KIND_INFO: &str = "awa.job_kind.info";
     pub const DISPATCH_CLAIM_BATCHES: &str = "awa.dispatch.claim_batches";
@@ -62,23 +66,34 @@ pub mod names {
     pub const DISPATCH_RATE_LIMITED: &str = "awa.dispatch.rate_limited";
     pub const DISPATCH_CLAIM_BATCH_SIZE: &str = "awa.dispatch.claim_batch_size";
     pub const DISPATCH_CLAIM_DURATION: &str = "awa.dispatch.claim_duration";
+    pub const DISPATCH_RING_PIN_ESCALATED_CLAIMS: &str = "awa.dispatch.ring_pin_escalated_claims";
+    pub const DISPATCH_RING_PIN_ESCALATION_OVERFLOWS: &str =
+        "awa.dispatch.ring_pin_escalation_overflows";
     pub const COMPLETION_FLUSHES: &str = "awa.completion.flushes";
     pub const COMPLETION_FLUSH_BATCH_SIZE: &str = "awa.completion.flush_batch_size";
     pub const COMPLETION_FLUSH_DURATION: &str = "awa.completion.flush_duration";
     pub const HEARTBEAT_BATCHES: &str = "awa.heartbeat.batches";
     pub const MAINTENANCE_RESCUES: &str = "awa.maintenance.rescues";
+    pub const MAINTENANCE_RESCUE_PASS_SIZE: &str = "awa.maintenance.rescue.pass_size";
+    pub const MAINTENANCE_RESCUE_OLDEST_AGE: &str = "awa.maintenance.rescue.oldest_attempt_age";
+    pub const MAINTENANCE_LEADER: &str = "awa.maintenance.leader";
+    pub const MAINTENANCE_LEADER_ELIGIBLE: &str = "awa.maintenance.leader_eligible";
+    pub const MAINTENANCE_LEADER_ELIGIBLE_RUNTIMES: &str =
+        "awa.maintenance.leader_eligible_runtimes";
     pub const MAINTENANCE_PROMOTE_BATCHES: &str = "awa.maintenance.promote_batches";
     pub const MAINTENANCE_PROMOTE_BATCH_SIZE: &str = "awa.maintenance.promote_batch_size";
     pub const MAINTENANCE_PROMOTE_DURATION: &str = "awa.maintenance.promote_duration";
+    pub const MAINTENANCE_PROMOTE_LANE_CONTENTION: &str = "awa.maintenance.promote.lane_contention";
     pub const MAINTENANCE_BRANCH_DURATION: &str = "awa.maintenance.branch.duration";
     pub const MAINTENANCE_BRANCH_OVERRUN: &str = "awa.maintenance.branch.overrun";
     pub const MAINTENANCE_ROTATE_ATTEMPTS: &str = "awa.maintenance.rotate.attempts";
     pub const MAINTENANCE_ROTATE_SKIPPED_ROWS: &str = "awa.maintenance.rotate.skipped_rows";
     pub const MAINTENANCE_PRUNE_ATTEMPTS: &str = "awa.maintenance.prune.attempts";
     pub const MAINTENANCE_PRUNE_SKIPPED_ROWS: &str = "awa.maintenance.prune.skipped_rows";
+    pub const MAINTENANCE_PRUNE_PINNED_READY_AGE: &str = "awa.maintenance.prune.pinned_ready_age";
     pub const MAINTENANCE_PRUNE_DURATION: &str = "awa.maintenance.prune.duration";
-    pub const MAINTENANCE_ANALYZE_ATTEMPTS: &str = "awa.maintenance.analyze.attempts";
-    pub const MAINTENANCE_ANALYZE_DURATION: &str = "awa.maintenance.analyze.duration";
+    pub const MAINTENANCE_PRUNE_CLAIM_CURSOR_ADVANCES: &str =
+        "awa.maintenance.prune.claim_cursor_advances";
     pub const STORAGE_TRANSITION_READY: &str = "awa.storage.transition_ready";
     pub const STORAGE_CANONICAL_LIVE_BACKLOG: &str = "awa.storage.canonical_live_backlog";
     pub const STORAGE_LIVE_RUNTIME_CAPABILITY: &str = "awa.storage.live_runtime_capability";
@@ -176,6 +191,13 @@ pub struct AwaMetrics {
     pub dispatch_unused_permits: Counter<u64>,
     /// Number of wakes that were blocked by rate limiting.
     pub dispatch_rate_limited: Counter<u64>,
+    /// Number of claims made with an aging interval shortened because a lane
+    /// of the queue pins the queue ring.
+    pub dispatch_ring_pin_escalated_claims: Counter<u64>,
+    /// Number of claims made with an escalated aging interval that failed on
+    /// a row older than the interval allows and were made again with the
+    /// configured interval.
+    pub dispatch_ring_pin_escalation_overflows: Counter<u64>,
     /// Claim batch size distribution.
     pub claim_batch_size: Histogram<u64>,
     /// Claim query duration.
@@ -194,18 +216,62 @@ pub struct AwaMetrics {
     pub promotion_batch_size: Histogram<u64>,
     /// Promotion query duration.
     pub promotion_duration_seconds: Histogram<f64>,
+    /// Promotion lanes whose locks were busy past the leader's wait budget,
+    /// attributed to (state, queue, outcome): `handed_off` to a dedicated
+    /// waiter, `waiter_limit` when every waiter was busy, `waiter_timed_out`
+    /// when a waiter's own budget ran out.
+    pub promotion_lane_contention: Counter<u64>,
     /// Current in-flight jobs (can go up and down).
     pub jobs_in_flight: UpDownCounter<i64>,
     /// Total heartbeat batches sent.
     pub heartbeat_batches: Counter<u64>,
     /// Total maintenance rescue operations.
     pub maintenance_rescues: Counter<u64>,
+    /// Attempts rescued per queue-storage rescue pass, attributed by
+    /// `awa.rescue.kind` and why the pass stopped (`awa.rescue.pass_end`).
+    pub maintenance_rescue_pass_size: Histogram<u64>,
+    /// Age of the oldest attempt the latest queue-storage rescue pass
+    /// rescued, per `awa.rescue.kind`; 0 when it rescued nothing. Rescue
+    /// works oldest claim first, so a value well above the heartbeat
+    /// staleness or deadline means a backlog of abandoned claims.
+    pub maintenance_rescue_oldest_attempt_age_seconds: Gauge<f64>,
+    /// Whether this runtime holds the maintenance leader lock (1) or not
+    /// (0), by `awa.runtime.instance_id`, so several clients in one process
+    /// each keep a series of their own. Summed over a fleet it should be 1:
+    /// 0 means no runtime runs promotion, rescue or prune, and more than 1
+    /// for longer than a handover means two leaders.
+    pub maintenance_leader: Gauge<i64>,
+    /// Whether this runtime contends for maintenance leadership (1) or was
+    /// started with `maintenance_leader(false)` (0).
+    pub maintenance_leader_eligible: Gauge<i64>,
+    /// Live runtimes, not shutting down, that may take maintenance
+    /// leadership, as seen by a runtime that has opted out. Only opted-out
+    /// runtimes record it; 0 means nothing visible will take leadership.
+    pub maintenance_leader_eligible_runtimes: Gauge<i64>,
     /// Total jobs parked for external callback.
     pub jobs_waiting_external: Counter<u64>,
     /// Current queue depth per state — how many jobs are in each state per queue.
     pub queue_depth: Gauge<i64>,
     /// Queue lag — age of the oldest available job per queue.
     pub queue_lag_seconds: Gauge<f64>,
+    /// Worker slots of a queue held by attempts in this runtime: a handler
+    /// running, or a finished handler waiting for finalizer capacity.
+    pub queue_worker_in_use: Gauge<i64>,
+    /// Worker slots this runtime can give a queue: `max_workers` in
+    /// hard-reserved mode, `min_workers` plus the whole overflow pool in
+    /// weighted mode.
+    pub queue_worker_capacity: Gauge<i64>,
+    /// Age of the oldest deferred job that is due but not yet promoted, per
+    /// queue and `awa.job.state` (`scheduled` or `retryable`); 0 when none
+    /// is due. The deferred counterpart of [`queue_lag_seconds`]: it grows
+    /// when promotion stops, which `awa.queue.depth{state="scheduled"}`
+    /// cannot tell from work scheduled for later.
+    ///
+    /// [`queue_lag_seconds`]: Self::queue_lag_seconds
+    pub queue_due_lag_seconds: Gauge<f64>,
+    /// Deferred jobs that are due but not yet promoted, per queue and
+    /// `awa.job.state` (`scheduled` or `retryable`).
+    pub queue_due_depth: Gauge<i64>,
     /// Time from job creation to claim — the user-visible queuing latency.
     pub wait_duration_seconds: Histogram<f64>,
     /// Total jobs moved into the Dead Letter Queue.
@@ -253,15 +319,32 @@ pub struct AwaMetrics {
     /// pinned by handfuls of stragglers or by mountains of unfinished work.
     pub maintenance_rotate_skipped_rows: Histogram<u64>,
     /// Maintenance ring prune attempts, attributed to (ring, outcome, reason).
-    /// reason="none" for Pruned/Noop/Blocked; otherwise carries the
-    /// SkipReason discriminator (e.g. "queue.active_leases",
-    /// "queue.pending_ready", "claim.open").
+    /// Outcomes: `pruned`, `noop`, `blocked` (the exclusive locks were not
+    /// available within the prune lock timeout), `skipped_active`,
+    /// `already_pruned`, `backed_off` (the tick skipped prune after repeated
+    /// `skipped_active` results) and `error`. reason="none" except for
+    /// `skipped_active`, which carries the SkipReason discriminator (e.g.
+    /// "queue.active_leases", "queue.pending_ready", "claim.open").
     pub maintenance_prune_attempts: Counter<u64>,
     /// Magnitude of the reason count when prune returns SkippedActive.
     pub maintenance_prune_skipped_rows: Histogram<u64>,
+    /// While queue prune skips the oldest sealed queue ring slot with reason
+    /// `queue.pending_ready`, the age of the first pending ready row of each
+    /// lane holding that slot, by `awa.job.queue`, `awa.job.priority` and
+    /// `awa.queue.enqueue_shard`. A lane drops to 0 once it no longer pins the
+    /// slot. Updated when queue prune runs and, while a lane pins the slot, at
+    /// least every 15 seconds or queue rotation tick, whichever is longer.
+    pub maintenance_prune_pinned_ready_age_seconds: Gauge<f64>,
     /// Successful destructive prune phase latency, attributed by ring and
     /// phase (`lock`, `truncate`, `commit`).
     pub maintenance_prune_duration_seconds: Histogram<f64>,
+    /// Claim-cursor advances the maintenance leader made, or failed to make,
+    /// over the spent head rows (tombstoned or already claimed) of a lane
+    /// pinning the oldest sealed queue ring slot, by `awa.job.queue`,
+    /// `awa.job.priority`, `awa.queue.enqueue_shard` and `awa.ring.outcome`
+    /// (`advanced` or `failed`). One per lane per attempt, however many rows
+    /// it passed.
+    pub maintenance_prune_claim_cursor_advances: Counter<u64>,
     /// Per-branch wall-clock duration for the maintenance leader's main
     /// `tokio::select!` loop, attributed by `awa.maintenance.branch`. Records
     /// the time from the moment a select arm fires to the moment its body
@@ -279,13 +362,6 @@ pub struct AwaMetrics {
     /// rather than one per tick. Fleets alert on this rather than
     /// scraping the matching `tracing::warn!` line. Issue #242.
     pub maintenance_branch_overrun_total: Counter<u64>,
-    /// Planner-statistics `ANALYZE` calls by scope (`heads`, `ring_parent`, `pass`)
-    /// and outcome (`ok`, `skipped_privilege`, `skipped_lock`,
-    /// `unavailable`, `failed`). One increment per relation per refresh pass.
-    pub maintenance_analyze_attempts: Counter<u64>,
-    /// Wall-clock duration of one planner-statistics `ANALYZE` call, by scope
-    /// and outcome.
-    pub maintenance_analyze_duration_seconds: Histogram<f64>,
     /// Current ring `current_slot` per ring, sampled from each rotate call.
     /// The slot number itself isn't meaningful but the rate of advance is —
     /// dashboards plot `rate(slot_changes)` to see whether rotation is
@@ -436,6 +512,16 @@ impl AwaMetrics {
                 .with_description("Number of dispatcher wakes that could not claim because of rate limiting")
                 .with_unit("{wake}")
                 .build(),
+            dispatch_ring_pin_escalated_claims: meter
+                .u64_counter(names::DISPATCH_RING_PIN_ESCALATED_CLAIMS)
+                .with_description("Number of claims that returned jobs with an aging interval shortened because a lane of the queue pins the queue ring")
+                .with_unit("{claim}")
+                .build(),
+            dispatch_ring_pin_escalation_overflows: meter
+                .u64_counter(names::DISPATCH_RING_PIN_ESCALATION_OVERFLOWS)
+                .with_description("Number of claims with an escalated aging interval that overflowed on an old row and were made again with the configured interval")
+                .with_unit("{claim}")
+                .build(),
             claim_batch_size: meter
                 .u64_histogram(names::DISPATCH_CLAIM_BATCH_SIZE)
                 .with_description("Dispatcher claim batch size")
@@ -488,6 +574,11 @@ impl AwaMetrics {
                 .with_unit("s")
                 .with_boundaries(LATENCY_BUCKETS_SECONDS.to_vec())
                 .build(),
+            promotion_lane_contention: meter
+                .u64_counter(names::MAINTENANCE_PROMOTE_LANE_CONTENTION)
+                .with_description("Promotion lanes whose locks were busy, by state/queue/outcome")
+                .with_unit("{lane}")
+                .build(),
             jobs_in_flight: meter
                 .i64_up_down_counter(names::JOB_IN_FLIGHT)
                 .with_description("Current number of in-flight jobs")
@@ -503,6 +594,39 @@ impl AwaMetrics {
                 .with_description("Number of jobs rescued by maintenance")
                 .with_unit("{job}")
                 .build(),
+            maintenance_rescue_pass_size: meter
+                .u64_histogram(names::MAINTENANCE_RESCUE_PASS_SIZE)
+                .with_description("Attempts rescued per queue-storage rescue pass")
+                .with_unit("{job}")
+                .with_boundaries(COUNT_BUCKETS.to_vec())
+                .build(),
+            maintenance_rescue_oldest_attempt_age_seconds: meter
+                .f64_gauge(names::MAINTENANCE_RESCUE_OLDEST_AGE)
+                .with_description(
+                    "Age of the oldest attempt rescued by the latest queue-storage rescue pass",
+                )
+                .with_unit("s")
+                .build(),
+            maintenance_leader: meter
+                .i64_gauge(names::MAINTENANCE_LEADER)
+                .with_description(
+                    "Whether this runtime holds the maintenance leader lock (1) or not (0)",
+                )
+                .with_unit("{runtime}")
+                .build(),
+            maintenance_leader_eligible: meter
+                .i64_gauge(names::MAINTENANCE_LEADER_ELIGIBLE)
+                .with_description(
+                    "Whether this runtime contends for maintenance leadership (1) or not (0)",
+                )
+                .build(),
+            maintenance_leader_eligible_runtimes: meter
+                .i64_gauge(names::MAINTENANCE_LEADER_ELIGIBLE_RUNTIMES)
+                .with_description(
+                    "Live runtimes that may take maintenance leadership, seen by an opted-out runtime",
+                )
+                .with_unit("{runtime}")
+                .build(),
             jobs_waiting_external: meter
                 .u64_counter(names::JOB_WAITING_EXTERNAL)
                 .with_description("Number of jobs parked for external callback")
@@ -517,6 +641,28 @@ impl AwaMetrics {
                 .f64_gauge(names::QUEUE_LAG)
                 .with_description("Age of the oldest available job per queue")
                 .with_unit("s")
+                .build(),
+            queue_worker_in_use: meter
+                .i64_gauge(names::QUEUE_WORKER_IN_USE)
+                .with_description("Worker slots per queue held by attempts in this runtime")
+                .with_unit("{worker}")
+                .build(),
+            queue_worker_capacity: meter
+                .i64_gauge(names::QUEUE_WORKER_CAPACITY)
+                .with_description("Worker slots per queue this runtime can run at once")
+                .with_unit("{worker}")
+                .build(),
+            queue_due_lag_seconds: meter
+                .f64_gauge(names::QUEUE_DUE_LAG)
+                .with_description(
+                    "Age of the oldest due, unpromoted deferred job per queue and state; 0 when none is due",
+                )
+                .with_unit("s")
+                .build(),
+            queue_due_depth: meter
+                .i64_gauge(names::QUEUE_DUE_DEPTH)
+                .with_description("Due, unpromoted deferred jobs per queue and state")
+                .with_unit("{job}")
                 .build(),
             wait_duration_seconds: meter
                 .f64_histogram(names::JOB_WAIT_DURATION)
@@ -606,6 +752,13 @@ impl AwaMetrics {
                 .with_unit("{row}")
                 .with_boundaries(COUNT_BUCKETS.to_vec())
                 .build(),
+            maintenance_prune_pinned_ready_age_seconds: meter
+                .f64_gauge(names::MAINTENANCE_PRUNE_PINNED_READY_AGE)
+                .with_description(
+                    "Age of the first pending ready row of each lane pinning the oldest sealed queue ring slot; 0 once the lane no longer pins it",
+                )
+                .with_unit("s")
+                .build(),
             maintenance_prune_duration_seconds: meter
                 .f64_histogram(names::MAINTENANCE_PRUNE_DURATION)
                 .with_description(
@@ -613,6 +766,13 @@ impl AwaMetrics {
                 )
                 .with_unit("s")
                 .with_boundaries(WAIT_DURATION_BUCKETS_SECONDS.to_vec())
+                .build(),
+            maintenance_prune_claim_cursor_advances: meter
+                .u64_counter(names::MAINTENANCE_PRUNE_CLAIM_CURSOR_ADVANCES)
+                .with_description(
+                    "Claim-cursor advances over the spent head rows of a lane pinning the oldest sealed queue ring slot",
+                )
+                .with_unit("{advance}")
                 .build(),
             maintenance_branch_duration_seconds: meter
                 .f64_histogram(names::MAINTENANCE_BRANCH_DURATION)
@@ -628,21 +788,6 @@ impl AwaMetrics {
                     "Maintenance branch overrun episodes: a branch fired after its previous run exceeded its tick interval",
                 )
                 .with_unit("{episode}")
-                .build(),
-            maintenance_analyze_attempts: meter
-                .u64_counter(names::MAINTENANCE_ANALYZE_ATTEMPTS)
-                .with_description(
-                    "Planner-statistics ANALYZE calls by scope (heads/ring_parent) and outcome",
-                )
-                .with_unit("{attempt}")
-                .build(),
-            maintenance_analyze_duration_seconds: meter
-                .f64_histogram(names::MAINTENANCE_ANALYZE_DURATION)
-                .with_description(
-                    "Duration of one planner-statistics ANALYZE call by scope and outcome",
-                )
-                .with_unit("s")
-                .with_boundaries(WAIT_DURATION_BUCKETS_SECONDS.to_vec())
                 .build(),
             ring_current_slot: meter
                 .i64_gauge(names::RING_CURRENT_SLOT)
@@ -906,6 +1051,26 @@ impl AwaMetrics {
         self.dispatch_rate_limited.add(1, &attrs);
     }
 
+    /// Record a claim made with an aging interval shortened because a lane of
+    /// the queue pins the queue ring.
+    pub fn record_dispatch_ring_pin_escalated_claim(&self, queue: &str) {
+        let attrs = [opentelemetry::KeyValue::new(
+            "awa.job.queue",
+            queue.to_string(),
+        )];
+        self.dispatch_ring_pin_escalated_claims.add(1, &attrs);
+    }
+
+    /// Record a claim with an escalated aging interval that overflowed on an
+    /// old row and was made again with the configured interval.
+    pub fn record_dispatch_ring_pin_escalation_overflow(&self, queue: &str) {
+        let attrs = [opentelemetry::KeyValue::new(
+            "awa.job.queue",
+            queue.to_string(),
+        )];
+        self.dispatch_ring_pin_escalation_overflows.add(1, &attrs);
+    }
+
     /// Record a completion batch flush.
     pub fn record_completion_flush(&self, shard: usize, batch_size: u64, duration: Duration) {
         let attrs = [opentelemetry::KeyValue::new(
@@ -918,6 +1083,28 @@ impl AwaMetrics {
             .record(duration.as_secs_f64(), &attrs);
     }
 
+    /// Record one queue-storage rescue pass: how many attempts it rescued,
+    /// why it stopped, and the age of the oldest attempt it rescued.
+    pub fn record_rescue_pass(
+        &self,
+        kind: &'static str,
+        pass_end: &'static str,
+        rescued: u64,
+        oldest_attempt_age: Duration,
+    ) {
+        self.maintenance_rescue_pass_size.record(
+            rescued,
+            &[
+                opentelemetry::KeyValue::new("awa.rescue.kind", kind),
+                opentelemetry::KeyValue::new("awa.rescue.pass_end", pass_end),
+            ],
+        );
+        self.maintenance_rescue_oldest_attempt_age_seconds.record(
+            oldest_attempt_age.as_secs_f64(),
+            &[opentelemetry::KeyValue::new("awa.rescue.kind", kind)],
+        );
+    }
+
     /// Record a scheduled/retryable promotion batch.
     pub fn record_promotion_batch(&self, state: &str, batch_size: u64, duration: Duration) {
         let attrs = [opentelemetry::KeyValue::new(
@@ -928,6 +1115,40 @@ impl AwaMetrics {
         self.promotion_batch_size.record(batch_size, &attrs);
         self.promotion_duration_seconds
             .record(duration.as_secs_f64(), &attrs);
+    }
+
+    /// Record a promotion batch that failed, into
+    /// `awa.maintenance.promote_duration` with `error.type`. The batch
+    /// counter and size histogram keep counting successful batches only.
+    pub fn record_promotion_batch_failure(
+        &self,
+        state: &str,
+        duration: Duration,
+        error_type: &'static str,
+    ) {
+        let attrs = [
+            opentelemetry::KeyValue::new("awa.job.state", state.to_string()),
+            opentelemetry::KeyValue::new("error.type", error_type),
+        ];
+        self.promotion_duration_seconds
+            .record(duration.as_secs_f64(), &attrs);
+    }
+
+    /// Record a promotion lane whose locks were busy past the leader's wait
+    /// budget, with what became of it (`handed_off`, `waiter_limit`,
+    /// `waiter_timed_out`).
+    pub fn record_promotion_lane_contention(
+        &self,
+        state: &str,
+        queue: &str,
+        outcome: &'static str,
+    ) {
+        let attrs = [
+            opentelemetry::KeyValue::new("awa.job.state", state.to_string()),
+            opentelemetry::KeyValue::new("awa.job.queue", queue.to_string()),
+            opentelemetry::KeyValue::new("awa.promote.outcome", outcome),
+        ];
+        self.promotion_lane_contention.add(1, &attrs);
     }
 
     /// Record in-flight change.
@@ -955,6 +1176,31 @@ impl AwaMetrics {
             queue.to_string(),
         )];
         self.queue_lag_seconds.record(lag_seconds, &attrs);
+    }
+
+    /// Record a queue's worker slots in use and its capacity in this runtime,
+    /// sampled together so their ratio is the queue's utilization.
+    pub fn record_queue_workers(&self, queue: &str, in_use: u32, capacity: u32) {
+        let attrs = [opentelemetry::KeyValue::new(
+            "awa.job.queue",
+            queue.to_string(),
+        )];
+        self.queue_worker_in_use.record(i64::from(in_use), &attrs);
+        self.queue_worker_capacity
+            .record(i64::from(capacity), &attrs);
+    }
+
+    /// Record the due, unpromoted deferred jobs of one queue and state
+    /// (`scheduled` or `retryable`): how many there are, and the age of the
+    /// oldest, 0 when there are none. Record every known queue on each pass,
+    /// with zeroes, so a gauge falls back to 0 once its backlog is promoted.
+    pub fn record_queue_due(&self, queue: &str, state: &str, depth: i64, lag_seconds: f64) {
+        let attrs = [
+            opentelemetry::KeyValue::new("awa.job.queue", queue.to_string()),
+            opentelemetry::KeyValue::new("awa.job.state", state.to_string()),
+        ];
+        self.queue_due_depth.record(depth, &attrs);
+        self.queue_due_lag_seconds.record(lag_seconds, &attrs);
     }
 
     /// Record job wait duration (time from creation to claim).
@@ -1145,6 +1391,39 @@ impl AwaMetrics {
         self.storage_canonical_live_backlog.record(count, &[]);
     }
 
+    /// Record whether the runtime `instance_id` holds the maintenance leader
+    /// lock. Without an instance id, every client in the process shares one
+    /// series.
+    pub fn record_maintenance_leader(&self, instance_id: Option<&str>, leader: bool) {
+        match instance_id {
+            Some(instance_id) => self.maintenance_leader.record(
+                i64::from(leader),
+                &[opentelemetry::KeyValue::new(
+                    "awa.runtime.instance_id",
+                    instance_id.to_string(),
+                )],
+            ),
+            None => self.maintenance_leader.record(i64::from(leader), &[]),
+        }
+    }
+
+    /// Record whether the runtime `instance_id` contends for maintenance
+    /// leadership.
+    pub fn record_maintenance_leader_eligible(&self, instance_id: &str, eligible: bool) {
+        self.maintenance_leader_eligible.record(
+            i64::from(eligible),
+            &[opentelemetry::KeyValue::new(
+                "awa.runtime.instance_id",
+                instance_id.to_string(),
+            )],
+        );
+    }
+
+    /// Record how many live runtimes may take maintenance leadership.
+    pub fn record_maintenance_leader_eligible_runtimes(&self, count: i64) {
+        self.maintenance_leader_eligible_runtimes.record(count, &[]);
+    }
+
     /// Record the number of live runtimes reporting a given storage capability.
     pub fn record_storage_live_runtime_capability(&self, capability: &str, count: i64) {
         let attrs = [opentelemetry::KeyValue::new(
@@ -1284,12 +1563,34 @@ impl AwaMetrics {
     /// `"rescue_stale_heartbeats"`) so the attribute set stays bounded.
     /// Issue #242.
     pub fn record_maintenance_branch_duration(&self, branch: &'static str, duration: Duration) {
-        let attrs = [opentelemetry::KeyValue::new(
-            "awa.maintenance.branch",
-            branch,
-        )];
-        self.maintenance_branch_duration_seconds
-            .record(duration.as_secs_f64(), &attrs);
+        self.record_maintenance_branch_outcome(branch, duration, None);
+    }
+
+    /// Record one run of a maintenance branch body into
+    /// `awa.maintenance.branch.duration`, with `error.type` when the body
+    /// failed. `error_type` is a low-cardinality class such as
+    /// [`awa_model::AwaError::error_type`] gives, never a message; a branch
+    /// that fails on every tick then shows as
+    /// `rate(awa_maintenance_branch_duration_seconds_count{error_type!=""}[5m]) > 0`.
+    pub fn record_maintenance_branch_outcome(
+        &self,
+        branch: &'static str,
+        duration: Duration,
+        error_type: Option<&'static str>,
+    ) {
+        let branch = opentelemetry::KeyValue::new("awa.maintenance.branch", branch);
+        match error_type {
+            Some(error_type) => self.maintenance_branch_duration_seconds.record(
+                duration.as_secs_f64(),
+                &[
+                    branch,
+                    opentelemetry::KeyValue::new("error.type", error_type),
+                ],
+            ),
+            None => self
+                .maintenance_branch_duration_seconds
+                .record(duration.as_secs_f64(), &[branch]),
+        }
     }
 
     /// Record one maintenance branch overrun episode — a transition from
@@ -1304,22 +1605,44 @@ impl AwaMetrics {
         self.maintenance_branch_overrun_total.add(1, &attrs);
     }
 
-    /// Record one planner-statistics `ANALYZE` call. `scope` is `"heads"`,
-    /// `"ring_parent"` or `"pass"` (a pass-level probe or failure); `outcome` is `"ok"`, `"skipped_privilege"`,
-    /// `"skipped_lock"`, `"unavailable"` or `"failed"`.
-    pub fn record_statistics_analyze(
+    /// Record the age of the first pending ready row of a lane pinning the
+    /// oldest sealed queue ring slot. Record [`Duration::ZERO`] once the lane
+    /// no longer pins it.
+    pub fn record_queue_ring_pinned_ready_age(
         &self,
-        scope: &'static str,
-        outcome: &'static str,
-        duration: Duration,
+        queue: &str,
+        priority: i16,
+        enqueue_shard: i16,
+        age: Duration,
     ) {
         let attrs = [
-            opentelemetry::KeyValue::new("awa.analyze.scope", scope),
-            opentelemetry::KeyValue::new("awa.analyze.outcome", outcome),
+            opentelemetry::KeyValue::new("awa.ring", "queue"),
+            opentelemetry::KeyValue::new("awa.job.queue", queue.to_string()),
+            opentelemetry::KeyValue::new("awa.job.priority", i64::from(priority)),
+            opentelemetry::KeyValue::new("awa.queue.enqueue_shard", i64::from(enqueue_shard)),
         ];
-        self.maintenance_analyze_attempts.add(1, &attrs);
-        self.maintenance_analyze_duration_seconds
-            .record(duration.as_secs_f64(), &attrs);
+        self.maintenance_prune_pinned_ready_age_seconds
+            .record(age.as_secs_f64(), &attrs);
+    }
+
+    /// Record that the maintenance leader advanced (`outcome` `advanced`) or
+    /// failed to advance (`failed`) the claim cursor of a lane pinning the
+    /// oldest sealed queue ring slot over its spent head rows.
+    pub fn record_queue_ring_claim_cursor_advance(
+        &self,
+        queue: &str,
+        priority: i16,
+        enqueue_shard: i16,
+        outcome: &'static str,
+    ) {
+        let attrs = [
+            opentelemetry::KeyValue::new("awa.ring", "queue"),
+            opentelemetry::KeyValue::new("awa.ring.outcome", outcome),
+            opentelemetry::KeyValue::new("awa.job.queue", queue.to_string()),
+            opentelemetry::KeyValue::new("awa.job.priority", i64::from(priority)),
+            opentelemetry::KeyValue::new("awa.queue.enqueue_shard", i64::from(enqueue_shard)),
+        ];
+        self.maintenance_prune_claim_cursor_advances.add(1, &attrs);
     }
 
     /// Record a ring prune outcome.
@@ -1357,15 +1680,31 @@ impl AwaMetrics {
         }
     }
 
-    /// Record an idle maintenance tick that skipped destructive prune because
-    /// the exact sealed generation was already reclaimed by this leader.
-    pub fn record_prune_already_pruned(&self, ring: &'static str) {
+    /// Record a maintenance tick that skipped prune because the ring's
+    /// backoff after repeated `skipped_active` results had not yet elapsed.
+    pub fn record_prune_backed_off(&self, ring: &'static str) {
+        self.record_prune_attempt_without_reason(ring, "backed_off");
+    }
+
+    /// Record a prune attempt that failed with a database error rather than
+    /// returning an outcome.
+    pub fn record_prune_error(&self, ring: &'static str) {
+        self.record_prune_attempt_without_reason(ring, "error");
+    }
+
+    fn record_prune_attempt_without_reason(&self, ring: &'static str, outcome: &'static str) {
         let attrs = [
             opentelemetry::KeyValue::new("awa.ring", ring),
-            opentelemetry::KeyValue::new("awa.ring.outcome", "already_pruned"),
+            opentelemetry::KeyValue::new("awa.ring.outcome", outcome),
             opentelemetry::KeyValue::new("awa.ring.reason", "none"),
         ];
         self.maintenance_prune_attempts.add(1, &attrs);
+    }
+
+    /// Record an idle maintenance tick that skipped destructive prune because
+    /// the exact sealed generation was already reclaimed by this leader.
+    pub fn record_prune_already_pruned(&self, ring: &'static str) {
+        self.record_prune_attempt_without_reason(ring, "already_pruned");
     }
 }
 
@@ -1383,6 +1722,118 @@ mod tests {
     use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
     use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
     use std::collections::{BTreeMap, BTreeSet};
+
+    /// Each attribute set of `name`'s data points, with its value: a gauge's
+    /// last value or a histogram's sample count.
+    fn exported_points(
+        exporter: &InMemoryMetricExporter,
+        name: &str,
+    ) -> Vec<(BTreeMap<String, String>, f64)> {
+        let mut points = Vec::new();
+        for resource in exporter.get_finished_metrics().expect("read metrics") {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics().filter(|metric| metric.name() == name) {
+                    let attrs = |kvs: &mut dyn Iterator<Item = &opentelemetry::KeyValue>| {
+                        kvs.map(|kv| (kv.key.to_string(), kv.value.to_string()))
+                            .collect::<BTreeMap<_, _>>()
+                    };
+                    match metric.data() {
+                        AggregatedMetrics::F64(MetricData::Histogram(histogram)) => {
+                            for point in histogram.data_points() {
+                                points.push((attrs(&mut point.attributes()), point.count() as f64));
+                            }
+                        }
+                        AggregatedMetrics::F64(MetricData::Gauge(gauge)) => {
+                            for point in gauge.data_points() {
+                                points.push((attrs(&mut point.attributes()), point.value()));
+                            }
+                        }
+                        AggregatedMetrics::I64(MetricData::Gauge(gauge)) => {
+                            for point in gauge.data_points() {
+                                points.push((attrs(&mut point.attributes()), point.value() as f64));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        points.sort_by(|a, b| a.0.cmp(&b.0));
+        points
+    }
+
+    fn attrs(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn maintenance_health_metrics_carry_their_attributes() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let metrics = AwaMetrics::new(&provider.meter("awa-metrics-test"));
+
+        metrics.record_maintenance_branch_duration("promote_scheduled", Duration::from_millis(5));
+        metrics.record_maintenance_branch_outcome(
+            "promote_scheduled",
+            Duration::from_millis(5),
+            Some("bind_limit"),
+        );
+        metrics.record_promotion_batch("scheduled", 10, Duration::from_millis(5));
+        metrics.record_promotion_batch_failure("scheduled", Duration::from_millis(5), "timeout");
+        metrics.record_queue_due("email", "scheduled", 3, 42.0);
+        metrics.record_maintenance_leader(Some("leader"), true);
+        metrics.record_maintenance_leader(Some("follower"), false);
+        provider.force_flush().expect("flush metrics");
+
+        assert_eq!(
+            exported_points(&exporter, names::MAINTENANCE_BRANCH_DURATION),
+            vec![
+                (
+                    attrs(&[("awa.maintenance.branch", "promote_scheduled")]),
+                    1.0
+                ),
+                (
+                    attrs(&[
+                        ("awa.maintenance.branch", "promote_scheduled"),
+                        ("error.type", "bind_limit"),
+                    ]),
+                    1.0
+                ),
+            ]
+        );
+        assert_eq!(
+            exported_points(&exporter, names::MAINTENANCE_PROMOTE_DURATION),
+            vec![
+                (attrs(&[("awa.job.state", "scheduled")]), 1.0),
+                (
+                    attrs(&[("awa.job.state", "scheduled"), ("error.type", "timeout")]),
+                    1.0
+                ),
+            ]
+        );
+        let due = attrs(&[("awa.job.queue", "email"), ("awa.job.state", "scheduled")]);
+        assert_eq!(
+            exported_points(&exporter, names::QUEUE_DUE_DEPTH),
+            vec![(due.clone(), 3.0)]
+        );
+        assert_eq!(
+            exported_points(&exporter, names::QUEUE_DUE_LAG),
+            vec![(due, 42.0)]
+        );
+        assert_eq!(
+            exported_points(&exporter, names::MAINTENANCE_LEADER),
+            vec![
+                (attrs(&[("awa.runtime.instance_id", "follower")]), 0.0),
+                (attrs(&[("awa.runtime.instance_id", "leader")]), 1.0),
+            ],
+            "each runtime keeps its own series, so one runtime's 0 can't hide another's 1"
+        );
+    }
 
     /// The info gauges are no-op under a default (global) meter provider —
     /// this just confirms the method signatures build and don't panic when
@@ -1485,6 +1936,346 @@ mod tests {
         assert!(saw_already_pruned);
     }
 
+    #[test]
+    fn promotion_lane_contention_counts_each_outcome_per_state_and_queue() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let metrics = AwaMetrics::new(&provider.meter("awa-metrics-test"));
+
+        metrics.record_promotion_lane_contention("scheduled", "emails", "handed_off");
+        metrics.record_promotion_lane_contention("scheduled", "emails", "handed_off");
+        metrics.record_promotion_lane_contention("retryable", "emails", "waiter_limit");
+        metrics.record_promotion_lane_contention("scheduled", "billing", "waiter_timed_out");
+        provider.force_flush().expect("flush metrics");
+        let resource_metrics = exporter.get_finished_metrics().expect("read metrics");
+
+        let mut counts = BTreeMap::new();
+        for resource in &resource_metrics {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics() {
+                    if let (
+                        names::MAINTENANCE_PROMOTE_LANE_CONTENTION,
+                        AggregatedMetrics::U64(MetricData::Sum(sum)),
+                    ) = (metric.name(), metric.data())
+                    {
+                        for point in sum.data_points() {
+                            let label = |key: &str| {
+                                point
+                                    .attributes()
+                                    .find(|kv| kv.key.as_str() == key)
+                                    .map(|kv| kv.value.as_str().into_owned())
+                                    .unwrap_or_default()
+                            };
+                            counts.insert(
+                                (
+                                    label("awa.job.state"),
+                                    label("awa.job.queue"),
+                                    label("awa.promote.outcome"),
+                                ),
+                                point.value(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let key = |state: &str, queue: &str, outcome: &str| {
+            (state.to_string(), queue.to_string(), outcome.to_string())
+        };
+        assert_eq!(
+            counts,
+            BTreeMap::from([
+                (key("retryable", "emails", "waiter_limit"), 1),
+                (key("scheduled", "billing", "waiter_timed_out"), 1),
+                (key("scheduled", "emails", "handed_off"), 2),
+            ])
+        );
+    }
+
+    #[test]
+    fn queue_ring_pinned_ready_age_is_a_gauge_per_lane() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let metrics = AwaMetrics::new(&provider.meter("awa-metrics-test"));
+
+        metrics.record_queue_ring_pinned_ready_age("emails", 4, 0, Duration::from_secs(90));
+        metrics.record_queue_ring_pinned_ready_age("emails", 4, 0, Duration::from_secs(120));
+        metrics.record_queue_ring_pinned_ready_age("reports", 2, 3, Duration::ZERO);
+        provider.force_flush().expect("flush metrics");
+
+        let mut ages = BTreeMap::new();
+        for resource in &exporter.get_finished_metrics().expect("read metrics") {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics() {
+                    let (
+                        names::MAINTENANCE_PRUNE_PINNED_READY_AGE,
+                        AggregatedMetrics::F64(MetricData::Gauge(gauge)),
+                    ) = (metric.name(), metric.data())
+                    else {
+                        continue;
+                    };
+                    for point in gauge.data_points() {
+                        let attrs: BTreeMap<String, String> = point
+                            .attributes()
+                            .map(|kv| (kv.key.to_string(), kv.value.to_string()))
+                            .collect();
+                        ages.insert(attrs, point.value());
+                    }
+                }
+            }
+        }
+        let lane = |queue: &str, priority: &str, shard: &str| {
+            BTreeMap::from([
+                ("awa.ring".to_string(), "queue".to_string()),
+                ("awa.job.queue".to_string(), queue.to_string()),
+                ("awa.job.priority".to_string(), priority.to_string()),
+                ("awa.queue.enqueue_shard".to_string(), shard.to_string()),
+            ])
+        };
+        assert_eq!(
+            ages,
+            BTreeMap::from([
+                (lane("emails", "4", "0"), 120.0),
+                (lane("reports", "2", "3"), 0.0)
+            ])
+        );
+    }
+
+    #[test]
+    fn ring_pin_escalated_claims_count_per_queue() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let metrics = AwaMetrics::new(&provider.meter("awa-metrics-test"));
+
+        metrics.record_dispatch_ring_pin_escalated_claim("emails");
+        metrics.record_dispatch_ring_pin_escalated_claim("emails");
+        metrics.record_dispatch_ring_pin_escalated_claim("reports");
+        provider.force_flush().expect("flush metrics");
+
+        let mut claims = BTreeMap::new();
+        for resource in &exporter.get_finished_metrics().expect("read metrics") {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics() {
+                    let (
+                        names::DISPATCH_RING_PIN_ESCALATED_CLAIMS,
+                        AggregatedMetrics::U64(MetricData::Sum(sum)),
+                    ) = (metric.name(), metric.data())
+                    else {
+                        continue;
+                    };
+                    for point in sum.data_points() {
+                        let queue: Vec<String> = point
+                            .attributes()
+                            .map(|kv| format!("{}={}", kv.key, kv.value))
+                            .collect();
+                        claims.insert(queue, point.value());
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            claims,
+            BTreeMap::from([
+                (vec!["awa.job.queue=emails".to_string()], 2),
+                (vec!["awa.job.queue=reports".to_string()], 1),
+            ])
+        );
+    }
+
+    #[test]
+    fn ring_pin_escalation_overflows_count_per_queue() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let metrics = AwaMetrics::new(&provider.meter("awa-metrics-test"));
+
+        metrics.record_dispatch_ring_pin_escalation_overflow("emails");
+        metrics.record_dispatch_ring_pin_escalation_overflow("emails");
+        metrics.record_dispatch_ring_pin_escalation_overflow("reports");
+        provider.force_flush().expect("flush metrics");
+
+        let mut claims = BTreeMap::new();
+        for resource in &exporter.get_finished_metrics().expect("read metrics") {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics() {
+                    let (
+                        names::DISPATCH_RING_PIN_ESCALATION_OVERFLOWS,
+                        AggregatedMetrics::U64(MetricData::Sum(sum)),
+                    ) = (metric.name(), metric.data())
+                    else {
+                        continue;
+                    };
+                    for point in sum.data_points() {
+                        let queue: Vec<String> = point
+                            .attributes()
+                            .map(|kv| format!("{}={}", kv.key, kv.value))
+                            .collect();
+                        claims.insert(queue, point.value());
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            claims,
+            BTreeMap::from([
+                (vec!["awa.job.queue=emails".to_string()], 2),
+                (vec!["awa.job.queue=reports".to_string()], 1),
+            ])
+        );
+    }
+
+    #[test]
+    fn queue_ring_claim_cursor_advances_count_per_lane() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let metrics = AwaMetrics::new(&provider.meter("awa-metrics-test"));
+
+        metrics.record_queue_ring_claim_cursor_advance("emails", 4, 0, "advanced");
+        metrics.record_queue_ring_claim_cursor_advance("emails", 4, 0, "advanced");
+        metrics.record_queue_ring_claim_cursor_advance("reports", 2, 3, "failed");
+        provider.force_flush().expect("flush metrics");
+
+        let mut advances = BTreeMap::new();
+        for resource in &exporter.get_finished_metrics().expect("read metrics") {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics() {
+                    let (
+                        names::MAINTENANCE_PRUNE_CLAIM_CURSOR_ADVANCES,
+                        AggregatedMetrics::U64(MetricData::Sum(sum)),
+                    ) = (metric.name(), metric.data())
+                    else {
+                        continue;
+                    };
+                    assert!(sum.is_monotonic(), "advances are a counter");
+                    for point in sum.data_points() {
+                        let attrs: BTreeMap<String, String> = point
+                            .attributes()
+                            .map(|kv| (kv.key.to_string(), kv.value.to_string()))
+                            .collect();
+                        advances.insert(attrs, point.value());
+                    }
+                }
+            }
+        }
+        let lane = |queue: &str, priority: &str, shard: &str, outcome: &str| {
+            BTreeMap::from([
+                ("awa.ring".to_string(), "queue".to_string()),
+                ("awa.ring.outcome".to_string(), outcome.to_string()),
+                ("awa.job.queue".to_string(), queue.to_string()),
+                ("awa.job.priority".to_string(), priority.to_string()),
+                ("awa.queue.enqueue_shard".to_string(), shard.to_string()),
+            ])
+        };
+        assert_eq!(
+            advances,
+            BTreeMap::from([
+                (lane("emails", "4", "0", "advanced"), 2),
+                (lane("reports", "2", "3", "failed"), 1)
+            ])
+        );
+    }
+
+    #[test]
+    fn prune_attempts_count_every_outcome_per_ring() {
+        use awa_model::{PruneDurations, PruneOutcome, SkipReason};
+
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let metrics = AwaMetrics::new(&provider.meter("awa-metrics-test"));
+
+        for ring in ["queue", "lease", "claim"] {
+            metrics.record_prune_outcome(
+                ring,
+                &PruneOutcome::Pruned {
+                    slot: 0,
+                    generation: 1,
+                    carried_failed_rows: 0,
+                    durations: PruneDurations::default(),
+                },
+            );
+            metrics.record_prune_outcome(ring, &PruneOutcome::Blocked { slot: 0 });
+            metrics.record_prune_outcome(ring, &PruneOutcome::Noop);
+            metrics.record_prune_already_pruned(ring);
+            metrics.record_prune_backed_off(ring);
+            metrics.record_prune_error(ring);
+        }
+        metrics.record_prune_outcome("claim", &PruneOutcome::Blocked { slot: 1 });
+        metrics.record_prune_outcome(
+            "claim",
+            &PruneOutcome::SkippedActive {
+                slot: 0,
+                reason: SkipReason::ClaimOpen,
+                count: 3,
+            },
+        );
+        provider.force_flush().expect("flush metrics");
+        let resource_metrics = exporter.get_finished_metrics().expect("read metrics");
+
+        let mut counts: std::collections::BTreeMap<(String, String, String), u64> =
+            std::collections::BTreeMap::new();
+        for resource in &resource_metrics {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics() {
+                    let (
+                        names::MAINTENANCE_PRUNE_ATTEMPTS,
+                        AggregatedMetrics::U64(MetricData::Sum(sum)),
+                    ) = (metric.name(), metric.data())
+                    else {
+                        continue;
+                    };
+                    for point in sum.data_points() {
+                        let label = |key: &str| {
+                            point
+                                .attributes()
+                                .find(|attribute| attribute.key.as_str() == key)
+                                .map(|attribute| attribute.value.as_str().into_owned())
+                                .unwrap_or_default()
+                        };
+                        counts.insert(
+                            (
+                                label("awa.ring"),
+                                label("awa.ring.outcome"),
+                                label("awa.ring.reason"),
+                            ),
+                            point.value(),
+                        );
+                    }
+                }
+            }
+        }
+
+        let count = |ring: &str, outcome: &str, reason: &str| {
+            counts
+                .get(&(ring.to_string(), outcome.to_string(), reason.to_string()))
+                .copied()
+        };
+        for ring in ["queue", "lease", "claim"] {
+            for outcome in ["pruned", "noop", "already_pruned", "backed_off", "error"] {
+                assert_eq!(count(ring, outcome, "none"), Some(1), "{ring} {outcome}");
+            }
+            let expected_blocked = if ring == "claim" { 2 } else { 1 };
+            assert_eq!(
+                count(ring, "blocked", "none"),
+                Some(expected_blocked),
+                "{ring} blocked"
+            );
+        }
+        assert_eq!(count("claim", "skipped_active", "claim.open"), Some(1));
+        assert_eq!(count("queue", "skipped_active", "claim.open"), None);
+    }
+
     /// A second-scale observation must not fall in the SDK's default
     /// millisecond-scale buckets (upper bounds 5, 10, 25, ...), and every
     /// histogram must export the intended explicit boundaries.
@@ -1499,7 +2290,7 @@ mod tests {
             .build();
         let metrics = AwaMetrics::new(&provider.meter("awa-metrics-test"));
 
-        let seconds: [(&str, &Histogram<f64>, &[f64]); 10] = [
+        let seconds: [(&str, &Histogram<f64>, &[f64]); 9] = [
             (
                 names::ENQUEUE_DURATION,
                 &metrics.enqueue_duration_seconds,
@@ -1518,11 +2309,6 @@ mod tests {
             (
                 names::MAINTENANCE_BRANCH_DURATION,
                 &metrics.maintenance_branch_duration_seconds,
-                &WAIT_DURATION_BUCKETS_SECONDS,
-            ),
-            (
-                names::MAINTENANCE_ANALYZE_DURATION,
-                &metrics.maintenance_analyze_duration_seconds,
                 &WAIT_DURATION_BUCKETS_SECONDS,
             ),
             (
@@ -1551,7 +2337,7 @@ mod tests {
                 &JOB_DURATION_BUCKETS_SECONDS,
             ),
         ];
-        let counts: [(&str, &Histogram<u64>); 7] = [
+        let counts: [(&str, &Histogram<u64>); 8] = [
             (names::ENQUEUE_BATCH_SIZE, &metrics.enqueue_batch_size),
             (
                 names::DISPATCH_CAPACITY_AVAILABLE,
@@ -1565,6 +2351,10 @@ mod tests {
             (
                 names::MAINTENANCE_PROMOTE_BATCH_SIZE,
                 &metrics.promotion_batch_size,
+            ),
+            (
+                names::MAINTENANCE_RESCUE_PASS_SIZE,
+                &metrics.maintenance_rescue_pass_size,
             ),
             (
                 names::MAINTENANCE_ROTATE_SKIPPED_ROWS,

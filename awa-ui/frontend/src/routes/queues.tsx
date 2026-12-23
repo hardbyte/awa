@@ -1,23 +1,17 @@
+import { useManagedQuery } from "@/hooks/use-managed-query";
 import { useState } from "react";
-import {
-  useQuery,
-  useMutation,
-  useQueryClient,
-} from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import {
   fetchQueues,
   fetchQueueRuntime,
-  pauseQueue,
-  resumeQueue,
-  drainQueue,
 } from "@/lib/api";
-import { useReadOnly } from "@/hooks/use-read-only";
-import { toast } from "@/components/ui/toast";
+import { useQueueActions } from "@/hooks/use-queue-actions";
+import { AdminButton, DisabledReason, useAdminGate } from "@/components/AdminAction";
+import { DrainDialog } from "@/components/DrainDialog";
 import type { QueueRuntimeSummary, QueueStats } from "@/lib/api";
-import { Heading } from "@/components/ui/heading";
+import { Page, PageHeader } from "@/components/Page";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { PausedBadge } from "@/components/PausedBadge";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
 import {
   Table,
@@ -27,386 +21,342 @@ import {
   TableCell,
   TableColumn,
 } from "@/components/ui/table";
-import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { LagValue } from "@/components/LagValue";
-import { usePollInterval } from "@/hooks/use-poll-interval";
-import { timeAgo } from "@/lib/time";
+import { dlqDepthQuery } from "@/lib/shared-queries";
 import {
-  dlqPolicyIntent,
-  dlqPolicyLabel,
-} from "@/components/RuntimeDisplay";
+  formatQueueSort,
+  listQueues,
+  nextQueueSort,
+  parseQueueSort,
+  parseQueueView,
+  queueRows,
+  type QueueRow,
+  type QueueSortColumn,
+  type QueueView,
+} from "@/lib/queue-list";
+import { Segmented } from "@/components/Segmented";
+import { ShowMore, useSteppedList } from "@/components/ShowMore";
+import { SearchField, SearchInput } from "@/components/ui/search-field";
+import { formatNumber } from "@/lib/number";
+import { timeAgo } from "@/lib/time";
+import { DlqOnBadge } from "@/components/RuntimeDisplay";
+import { RowCards } from "@/components/RowCards";
+import { formatDuration } from "@/lib/time";
+
+/** A queue's dead-letter count as a link to its Dead letters tab. */
+function DlqCount({ queue, count }: { queue: string; count: number | null }) {
+  if (count === null) return <span className="text-muted-fg">—</span>;
+  if (count === 0) return <span className="text-muted-fg">0</span>;
+  return (
+    <Link
+      to="/queues/$name/dlq"
+      params={{ name: queue }}
+      className="text-warning-subtle-fg no-underline hover:underline"
+      aria-label={`${count} dead letters in ${queue}`}
+    >
+      {formatNumber(count)}
+    </Link>
+  );
+}
+
+/** Badges for the exceptions only: paused, DLQ on, descriptor trouble and config drift. */
+function QueueStatusBadges({ queue, runtime }: { queue: QueueStats; runtime: QueueRuntimeSummary | undefined }) {
+  const any =
+    queue.paused || runtime?.config?.dlq_enabled === true || queue.descriptor_stale || queue.descriptor_mismatch || runtime?.config_mismatch;
+  if (!any) return null;
+  return (
+    <span className="inline-flex flex-wrap gap-1">
+      {queue.paused && <PausedBadge queue={queue} />}
+      <DlqOnBadge config={runtime?.config} />
+      {queue.descriptor_stale && (
+        <Badge
+          intent="secondary"
+          title={queue.descriptor_last_seen_at ? `Last declared ${timeAgo(queue.descriptor_last_seen_at)}` : undefined}
+        >
+          Descriptor stale
+        </Badge>
+      )}
+      {queue.descriptor_mismatch && <Badge intent="warning">Descriptor drift</Badge>}
+      {runtime?.config_mismatch && <Badge intent="warning">Config mismatch</Badge>}
+    </span>
+  );
+}
+
+/** The one fact a phone card leads with. */
+function queueWhy({ queue: q, failed, deadLetters }: QueueRow): string {
+  const parts = [
+    failed === null ? q.failed > 0 && "failed: —" : failed > 0 && `${formatNumber(failed)} failed`,
+    deadLetters !== null && deadLetters > 0 && `${formatNumber(deadLetters)} dead letters`,
+    q.retryable > 0 && `${formatNumber(q.retryable)} retrying`,
+    q.available > 0 &&
+      `${formatNumber(q.available)} ready${q.lag_seconds !== null ? `, oldest ${formatDuration(q.lag_seconds)}` : ""}`,
+  ].filter(Boolean);
+  return parts.length > 0 ? parts.join(" · ") : "Nothing waiting";
+}
+
+/** The capacity each worker gives the queue, its rate limit, and how many serve it. */
+function Capacity({ row: { queue, runtime, unserved } }: { row: QueueRow }) {
+  if (unserved) {
+    return <span className={queue.available > 0 ? "text-warning-subtle-fg" : "text-muted-fg"}>No live worker</span>;
+  }
+  const config = runtime?.config;
+  if (!runtime || !config) return <span className="text-muted-fg">—</span>;
+  const weighted = config.mode === "weighted";
+  return (
+    <span className="text-muted-fg">
+      <span className="text-fg" title={weighted ? "Weighted share of the worker's capacity" : "Reserved capacity per worker"}>
+        {weighted ? `min ${config.min_workers ?? 0} / weight ${config.weight ?? 1}` : `max ${config.max_workers ?? 0}`}
+      </span>
+      {" · "}
+      <span
+        className={runtime.healthy_instances < runtime.live_instances ? "text-warning-subtle-fg" : undefined}
+      >
+        {runtime.healthy_instances}/{runtime.live_instances} healthy
+      </span>
+      {config.rate_limit && (
+        <span title={`Burst ${config.rate_limit.burst}`}> · {config.rate_limit.max_rate}/s</span>
+      )}
+    </span>
+  );
+}
+
+interface QueuesSearch {
+  q?: unknown;
+  view?: unknown;
+  sort?: unknown;
+}
 
 export function QueuesPage() {
-  const queryClient = useQueryClient();
   const [drainTarget, setDrainTarget] = useState<string | null>(null);
-  const poll = usePollInterval();
+  // Kept while the dialog animates out, so its title doesn't go blank.
+  const [lastDrainTarget, setLastDrainTarget] = useState("");
+  const openDrain = (queue: string) => {
+    setLastDrainTarget(queue);
+    setDrainTarget(queue);
+  };
 
-  const queuesQuery = useQuery<QueueStats[]>({
+  const queuesQuery = useManagedQuery<QueueStats[]>({
     queryKey: ["queues"],
     queryFn: fetchQueues,
-    refetchInterval: poll.interval, staleTime: poll.staleTime,
   });
 
-  const runtimeQuery = useQuery<QueueRuntimeSummary[]>({
+  const runtimeQuery = useManagedQuery<QueueRuntimeSummary[]>({
     queryKey: ["queue-runtime"],
     queryFn: fetchQueueRuntime,
-    refetchInterval: poll.interval, staleTime: poll.staleTime,
-  });
-  const readOnly = useReadOnly();
-
-  const pauseMutation = useMutation({
-    mutationFn: (queue: string) => pauseQueue(queue, "ui"),
-    onSuccess: (_data, queue) => {
-      void queryClient.invalidateQueries({ queryKey: ["queues"] });
-      toast.success(`Queue "${queue}" paused`);
-    },
-    onError: () => {
-      toast.error("Failed to pause queue");
-    },
   });
 
-  const resumeMutation = useMutation({
-    mutationFn: (queue: string) => resumeQueue(queue),
-    onSuccess: (_data, queue) => {
-      void queryClient.invalidateQueries({ queryKey: ["queues"] });
-      toast.success(`Queue "${queue}" resumed`);
-    },
-    onError: () => {
-      toast.error("Failed to resume queue");
-    },
-  });
+  const actions = useQueueActions();
+  const gate = useAdminGate();
 
-  const drainMutation = useMutation({
-    mutationFn: (queue: string) => drainQueue(queue),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["queues"] });
-      void queryClient.invalidateQueries({ queryKey: ["jobs"] });
-      toast.success(`Queue drained`);
-    },
-    onError: () => {
-      toast.error("Failed to drain queue");
-    },
-  });
+  const depthQuery = useManagedQuery(dlqDepthQuery);
+  // Null until the dead-letter depth loads, and while its read fails: the
+  // server's failed counts include dead letters, so they can't be shown as
+  // live failures without it.
+  const dlqByQueue = depthQuery.data && !depthQuery.isError
+    ? new Map(depthQuery.data.by_queue.map((entry) => [entry.queue, entry.count]))
+    : null;
+  const failedUnknownReason = depthQuery.isError
+    ? `Failed to load dead letters: ${depthQuery.error.message}`
+    : "Waiting for the dead-letter count";
 
-  const queues = queuesQuery.data ?? [];
-  const runtimeByQueue = new Map<string, QueueRuntimeSummary>(
-    (runtimeQuery.data ?? []).map(
-      (summary): [string, QueueRuntimeSummary] => [summary.queue, summary],
-    ),
-  );
+  const navigate = useNavigate();
+  const search = useSearch({ strict: false }) as QueuesSearch;
+  // The router reads a bare number in the URL as one.
+  const text = search.q === undefined ? "" : String(search.q);
+  const view = parseQueueView(search.view);
+  const sort = parseQueueSort(search.sort);
+  const setSearch = (next: { q?: string; view?: QueueView; sort?: string }) => {
+    void navigate({
+      to: "/queues",
+      search: (prev: Record<string, unknown>) => ({ ...prev, ...next }),
+      replace: true,
+    });
+  };
 
-  function capacityLabel(runtime: QueueRuntimeSummary | undefined): string {
-    if (!runtime?.config) return "—";
-    if (runtime.config.mode === "weighted") {
-      return `min ${runtime.config.min_workers ?? 0} / weight ${runtime.config.weight ?? 1}`;
-    }
-    return `max ${runtime.config.max_workers ?? 0}`;
-  }
-
-  function rateLimitLabel(runtime: QueueRuntimeSummary | undefined): string {
-    if (!runtime?.config?.rate_limit) return "—";
-    return `${runtime.config.rate_limit.max_rate}/s · burst ${runtime.config.rate_limit.burst}`;
-  }
-
-  function runtimeHealthLabel(runtime: QueueRuntimeSummary | undefined): string {
-    if (!runtime) return "—";
-    return `${runtime.healthy_instances}/${runtime.live_instances || runtime.instance_count}`;
-  }
-
-  function queueLabel(q: QueueStats): string {
-    // Treat empty display_name as missing — `??` alone would let
-    // `display_name: ""` render a blank label.
-    return q.display_name?.trim() ? q.display_name : q.queue;
-  }
-
-  // Only surfaces a line when the descriptor needs attention — drift, stale,
-  // or not declared. A fresh descriptor is implied by the row's presence.
-  function descriptorSyncLabel(q: QueueStats): string | null {
-    if (q.descriptor_mismatch) return "Descriptor drift across live runtimes";
-    if (!q.descriptor_last_seen_at) return "Descriptor not declared";
-    if (q.descriptor_stale) {
-      return `Descriptor stale · seen ${timeAgo(q.descriptor_last_seen_at)}`;
-    }
-    return null;
-  }
+  const runtimeByQueue = runtimeQuery.data
+    ? new Map(runtimeQuery.data.map((summary) => [summary.queue, summary]))
+    : null;
+  const { rows, counts } = listQueues(queueRows(queuesQuery.data ?? [], runtimeByQueue, dlqByQueue), { view, text, sort });
+  const list = useSteppedList(rows, JSON.stringify([view, text, sort]));
+  const emptyText = queuesQuery.isLoading
+    ? "Loading queues…"
+    : queuesQuery.isError
+      ? "Failed to load queues."
+      : queuesQuery.data?.length
+        ? "No queue matches this filter."
+        : "No queues found.";
 
   return (
-    <div className="space-y-4">
-      <Heading level={2}>Queues</Heading>
-
-      {/* Mobile card layout */}
-      {queues.length === 0 ? (
-        <div
-          className={`rounded-lg border p-6 text-center text-sm sm:hidden ${queuesQuery.isError ? "text-danger-fg" : "text-muted-fg"}`}
-        >
-          {queuesQuery.isLoading
-            ? "Loading queues…"
-            : queuesQuery.isError
-              ? "Failed to load queues."
-              : "No queues found."}
-        </div>
-      ) : (
-        <div className="space-y-3 sm:hidden">
-          {queues.map((q) => {
-            const runtime = runtimeByQueue.get(q.queue);
-            return (
-              <div key={q.queue} className="rounded-lg border p-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <Link
-                    to="/queues/$name"
-                    params={{ name: q.queue }}
-                    className="font-medium text-primary no-underline hover:underline"
-                  >
-                    {queueLabel(q)}
-                  </Link>
-                  {q.display_name?.trim() && (
-                    <div className="text-xs text-muted-fg">{q.queue}</div>
-                  )}
-                  {descriptorSyncLabel(q) && (
-                    <div className="mt-1 text-xs text-muted-fg">
-                      {descriptorSyncLabel(q)}
-                    </div>
-                  )}
-                </div>
-                <div className="flex flex-wrap gap-1">
-                  {q.paused ? (
-                    <Badge intent="warning">Paused</Badge>
-                  ) : (
-                    <Badge intent="success">Active</Badge>
-                  )}
-                  {q.descriptor_stale && (
-                    <Badge intent="warning">Descriptor stale</Badge>
-                  )}
-                  {q.descriptor_mismatch && (
-                    <Badge intent="danger">Descriptor drift</Badge>
-                  )}
-                </div>
-              </div>
-              {q.description && (
-                <p className="mt-2 text-sm text-muted-fg">{q.description}</p>
-              )}
-              <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-sm">
-                <span className="text-muted-fg">Total queued</span>
-                <span>{q.total_queued.toLocaleString()}</span>
-                <span className="text-muted-fg">Scheduled</span>
-                <span>{q.scheduled.toLocaleString()}</span>
-                <span className="text-muted-fg">Available</span>
-                <span>{q.available.toLocaleString()}</span>
-                <span className="text-muted-fg">Retryable</span>
-                <span>{q.retryable.toLocaleString()}</span>
-                <span className="text-muted-fg">Running</span>
-                <span>{q.running.toLocaleString()}</span>
-                <span className="text-muted-fg">Failed</span>
-                <span className={q.failed > 0 ? "text-danger" : ""}>{q.failed.toLocaleString()}</span>
-                {q.waiting_external > 0 && (
-                  <>
-                    <span className="text-muted-fg">Waiting</span>
-                    <span>{q.waiting_external.toLocaleString()}</span>
-                  </>
-                )}
-                <span className="text-muted-fg">Lag</span>
-                <span><LagValue seconds={q.lag_seconds} /> s</span>
-                <span className="text-muted-fg">Capacity</span>
-                <span>{capacityLabel(runtime)}</span>
-                <span className="text-muted-fg">Rate limit</span>
-                <span>{rateLimitLabel(runtime)}</span>
-                <span className="text-muted-fg">DLQ</span>
-                <span>{dlqPolicyLabel(runtime?.config)}</span>
-                <span className="text-muted-fg">Healthy nodes</span>
-                <span>{runtimeHealthLabel(runtime)}</span>
-                {runtime?.config_mismatch && (
-                  <>
-                    <span className="text-muted-fg">Config</span>
-                    <span className="text-warning-fg">Mismatch</span>
-                  </>
-                )}
-              </div>
-              <div className="mt-3 flex gap-2">
-                {q.paused ? (
-                  <Button
-                    intent="outline"
-                    size="xs"
-                    onPress={() => resumeMutation.mutate(q.queue)}
-                    isDisabled={readOnly}
-                  >
-                    Resume
-                  </Button>
-                ) : (
-                  <Button
-                    intent="outline"
-                    size="xs"
-                    onPress={() => pauseMutation.mutate(q.queue)}
-                    isDisabled={readOnly}
-                  >
-                    Pause
-                  </Button>
-                )}
-                <Button
-                  intent="outline"
-                  size="xs"
-                  className="text-danger"
-                  onPress={() => setDrainTarget(q.queue)}
-                  isDisabled={readOnly}
-                >
-                  Drain
-                </Button>
-              </div>
-              </div>
-            );
-          })}
-        </div>
+    <Page className="space-y-4">
+      <PageHeader title="Queues" />
+      {depthQuery.isError && (
+        <p className="text-sm text-warning-subtle-fg" role="alert" data-testid="queues-dlq-error">
+          Failed and dead-letter counts are unknown: {failedUnknownReason}.
+        </p>
       )}
 
+      <div className="flex flex-wrap items-center gap-3">
+        <SearchField
+          aria-label="Filter queues"
+          value={text}
+          onChange={(value) => setSearch({ q: value || undefined })}
+          className="w-full sm:w-72"
+        >
+          <SearchInput placeholder="Filter by name, owner or tag" />
+        </SearchField>
+        <Segmented
+          label="Queues shown"
+          value={view}
+          onChange={(next) => setSearch({ view: next === "all" ? undefined : next })}
+          options={[
+            { value: "all", label: "All", count: counts.all },
+            { value: "attention", label: "Needs attention", count: counts.attention },
+            { value: "paused", label: "Paused", count: counts.paused },
+          ]}
+        />
+      </div>
+
+      <RowCards
+        label="Queues"
+        placeholder={
+          <span className={queuesQuery.isError ? "text-danger-subtle-fg" : undefined}>{emptyText}</span>
+        }
+        items={list.shown.map((row) => {
+          const { queue: q, runtime } = row;
+          return {
+            key: q.queue,
+            title: row.label,
+            link: { to: "/queues/$name", params: { name: q.queue } },
+            status: <QueueStatusBadges queue={q} runtime={runtime} />,
+            why: queueWhy(row),
+            meta: (
+              <>
+                <span>{formatNumber(q.running)} running</span>
+                <span>{formatNumber(q.completed_last_hour)} completed/hr</span>
+              </>
+            ),
+            actions: (
+              <>
+                {q.paused ? (
+                  <AdminButton intent="outline" size="xs" onPress={() => actions.resume.mutate({ queue: q.queue })}>
+                    Resume
+                  </AdminButton>
+                ) : (
+                  <AdminButton intent="outline" size="xs" onPress={() => actions.pause.mutate({ queue: q.queue })}>
+                    Pause
+                  </AdminButton>
+                )}
+                <AdminButton intent="outline" size="xs" onPress={() => openDrain(q.queue)}>
+                  Drain…
+                </AdminButton>
+              </>
+            ),
+          };
+        })}
+      />
+
       {/* Desktop table layout */}
-      <Table aria-label="Queues" className="hidden sm:table">
+      <Table
+        aria-label="Queues"
+        className="hidden sm:block"
+        sortDescriptor={{ column: sort.column, direction: sort.descending ? "descending" : "ascending" }}
+        onSortChange={({ column }) =>
+          setSearch({ sort: formatQueueSort(nextQueueSort(sort, column as QueueSortColumn)) })
+        }
+      >
         <TableHeader>
-          <TableColumn isRowHeader>Queue</TableColumn>
-          <TableColumn className="text-right">Queued</TableColumn>
-          <TableColumn className="text-right">Running</TableColumn>
-          <TableColumn className="text-right">Retry</TableColumn>
-          <TableColumn className="text-right">Failed</TableColumn>
-          <TableColumn className="text-right">Completed/hr</TableColumn>
-          <TableColumn>Capacity</TableColumn>
-          <TableColumn>Status</TableColumn>
-          <TableColumn>Actions</TableColumn>
+          <TableColumn id="name" allowsSorting isRowHeader>Queue</TableColumn>
+          <TableColumn id="ready" allowsSorting className="text-right">Ready</TableColumn>
+          <TableColumn id="oldest" allowsSorting className="text-right">Oldest ready</TableColumn>
+          <TableColumn id="running" allowsSorting className="text-right">Running</TableColumn>
+          <TableColumn id="retrying" allowsSorting className="text-right">Retrying</TableColumn>
+          <TableColumn id="failed" allowsSorting className="text-right">Failed</TableColumn>
+          <TableColumn id="dead" allowsSorting className="text-right">Dead letters</TableColumn>
+          <TableColumn id="deferred" allowsSorting className="text-right">Deferred</TableColumn>
+          <TableColumn id="completed" allowsSorting className="text-right">Completed/hr</TableColumn>
+          <TableColumn id="capacity">Capacity</TableColumn>
+          <TableColumn id="actions">Actions</TableColumn>
         </TableHeader>
         <TableBody
           renderEmptyState={() => (
             <div
-              className={`p-6 text-center text-sm ${queuesQuery.isError ? "text-danger-fg" : "text-muted-fg"}`}
+              className={`p-6 text-center text-sm ${queuesQuery.isError ? "text-danger-subtle-fg" : "text-muted-fg"}`}
             >
-              {queuesQuery.isLoading
-                ? "Loading queues…"
-                : queuesQuery.isError
-                  ? "Failed to load queues."
-                  : "No queues found."}
+              {emptyText}
             </div>
           )}
         >
-          {queues.map((q) => {
-              const runtime = runtimeByQueue.get(q.queue);
+          {list.shown.map((row) => {
+              const { queue: q, runtime, failed } = row;
               return (
                 <TableRow key={q.queue} id={q.queue}>
-                  <TableCell className="max-w-[20rem] font-medium">
-                    <div className="min-w-0">
+                  <TableCell className="max-w-[17rem] font-medium min-[1800px]:max-w-[32rem]">
+                    <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
                       <Link
                         to="/queues/$name"
                         params={{ name: q.queue }}
-                        className="text-primary no-underline hover:underline"
+                        className="truncate text-link no-underline hover:underline"
+                        title={q.display_name?.trim() ? q.queue : undefined}
                       >
-                        {queueLabel(q)}
+                        {row.label}
                       </Link>
-                      {q.display_name && (
-                        <div className="truncate text-xs font-normal text-muted-fg">
-                          {q.queue}
-                        </div>
-                      )}
-                      {q.description && (
-                        <div
-                          className="mt-0.5 truncate text-xs font-normal text-muted-fg"
-                          title={q.description}
-                        >
-                          {q.description}
-                        </div>
-                      )}
-                      {q.waiting_external > 0 && (
-                        <div className="mt-0.5 text-xs text-muted-fg">
-                          {q.waiting_external.toLocaleString()} waiting · lag{" "}
-                          <LagValue seconds={q.lag_seconds} /> s
-                        </div>
-                      )}
-                      {descriptorSyncLabel(q) && (
-                        <div className="mt-0.5 truncate text-xs font-normal text-muted-fg">
-                          {descriptorSyncLabel(q)}
-                        </div>
-                      )}
+                      <QueueStatusBadges queue={q} runtime={runtime} />
                     </div>
+                    {q.description && (
+                      <div className="truncate text-xs font-normal text-muted-fg" title={q.description}>
+                        {q.description}
+                      </div>
+                    )}
+                    {q.descriptor_mismatch && (
+                      <div className="truncate text-xs font-normal text-muted-fg">
+                        Descriptor drift across live runtimes
+                      </div>
+                    )}
                   </TableCell>
-                  <TableCell
-                    className={`text-right tabular-nums ${
-                      q.total_queued === 0 ? "text-muted-fg/60" : ""
-                    }`}
-                  >
-                    {q.total_queued.toLocaleString()}
-                  </TableCell>
-                  <TableCell
-                    className={`text-right tabular-nums ${
-                      q.running === 0 ? "text-muted-fg/60" : ""
-                    }`}
-                  >
-                    {q.running.toLocaleString()}
-                  </TableCell>
-                  <TableCell
-                    className={`text-right tabular-nums ${
-                      q.retryable === 0 ? "text-muted-fg/60" : "text-warning-fg"
-                    }`}
-                  >
-                    {q.retryable.toLocaleString()}
-                  </TableCell>
-                  <TableCell
-                    className={`text-right tabular-nums ${
-                      q.failed === 0 ? "text-muted-fg/60" : "text-danger"
-                    }`}
-                  >
-                    {q.failed.toLocaleString()}
+                  <TableCell className={`text-right tabular-nums ${q.available === 0 ? "text-muted-fg" : ""}`}>
+                    {formatNumber(q.available)}
                   </TableCell>
                   <TableCell className="text-right tabular-nums text-muted-fg">
-                    {q.completed_last_hour.toLocaleString()}
+                    {q.available > 0 ? <LagValue seconds={q.lag_seconds} /> : "—"}
+                  </TableCell>
+                  <TableCell className={`text-right tabular-nums ${q.running === 0 ? "text-muted-fg" : ""}`}>
+                    {formatNumber(q.running)}
+                  </TableCell>
+                  <TableCell className={`text-right tabular-nums ${q.retryable === 0 ? "text-muted-fg" : ""}`}>
+                    {formatNumber(q.retryable)}
+                  </TableCell>
+                  <TableCell
+                    className={`text-right tabular-nums ${failed === null || failed === 0 ? "text-muted-fg" : "text-danger-subtle-fg"}`}
+                  >
+                    {failed === null ? (
+                      <span title={failedUnknownReason} data-testid="queue-failed-unknown">—</span>
+                    ) : (
+                      formatNumber(failed)
+                    )}
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">
+                    <DlqCount queue={q.queue} count={row.deadLetters} />
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums text-muted-fg">
+                    {formatNumber(q.scheduled)}
+                    {q.waiting_external > 0 && (
+                      <span className="text-xs"> +{formatNumber(q.waiting_external)} waiting</span>
+                    )}
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums text-muted-fg">
+                    {formatNumber(q.completed_last_hour)}
                   </TableCell>
                   <TableCell>
-                    <div className="flex flex-col gap-0.5 text-sm">
-                      <div>
-                        {runtime?.config ? (
-                          <span className="text-muted-fg">
-                            {runtime.config.mode === "weighted" ? "Weighted" : "Reserved"} ·{" "}
-                            <span className="text-fg">{capacityLabel(runtime)}</span>
-                          </span>
-                        ) : (
-                          <span className="text-muted-fg">—</span>
-                        )}
-                      </div>
-                      {rateLimitLabel(runtime) !== "—" && (
-                        <div className="text-xs text-muted-fg">
-                          rate {rateLimitLabel(runtime)}
-                        </div>
-                      )}
-                      {runtime && (
-                        <div className="text-xs text-muted-fg">
-                          {runtime.config_mismatch ? (
-                            <span className="text-warning-fg">Config mismatch</span>
-                          ) : (
-                            `${runtimeHealthLabel(runtime)} healthy`
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </TableCell>
-                  <TableCell>
-                    <div className="flex flex-wrap gap-1">
-                      {q.paused ? (
-                        <Badge intent="warning">Paused</Badge>
-                      ) : (
-                        <Badge intent="success">Active</Badge>
-                      )}
-                      {q.descriptor_stale && (
-                        <Badge intent="warning">Descriptor stale</Badge>
-                      )}
-                      {q.descriptor_mismatch && (
-                        <Badge intent="danger">Descriptor drift</Badge>
-                      )}
-                      {runtime?.config && (
-                        <Badge intent={dlqPolicyIntent(runtime.config)}>
-                          {dlqPolicyLabel(runtime.config)}
-                        </Badge>
-                      )}
-                    </div>
+                    <Capacity row={row} />
                   </TableCell>
                   <TableCell>
                     <div className="flex justify-end">
+                      <DisabledReason reason={gate.reason}>
+                      {(describedBy) => (
                       <Menu>
                         <MenuTrigger
-                          isDisabled={readOnly}
+                          isDisabled={gate.disabled}
+                          aria-describedby={describedBy}
                           aria-label={`Actions for ${q.queue}`}
                           className="inline-flex size-7 items-center justify-center rounded text-muted-fg hover:bg-muted hover:text-fg disabled:opacity-40"
                         >
@@ -421,22 +371,24 @@ export function QueuesPage() {
                         </MenuTrigger>
                         <MenuContent placement="bottom end">
                           {q.paused ? (
-                            <MenuItem onAction={() => resumeMutation.mutate(q.queue)}>
+                            <MenuItem onAction={() => actions.resume.mutate({ queue: q.queue })}>
                               Resume queue
                             </MenuItem>
                           ) : (
-                            <MenuItem onAction={() => pauseMutation.mutate(q.queue)}>
+                            <MenuItem onAction={() => actions.pause.mutate({ queue: q.queue })}>
                               Pause queue
                             </MenuItem>
                           )}
                           <MenuItem
                             intent="danger"
-                            onAction={() => setDrainTarget(q.queue)}
+                            onAction={() => openDrain(q.queue)}
                           >
                             Drain queue…
                           </MenuItem>
                         </MenuContent>
                       </Menu>
+                      )}
+                      </DisabledReason>
                     </div>
                   </TableCell>
                 </TableRow>
@@ -444,21 +396,16 @@ export function QueuesPage() {
             })}
         </TableBody>
       </Table>
+      <ShowMore list={list} noun="queues" />
 
-      <ConfirmDialog
+      <DrainDialog
+        queue={drainTarget ?? lastDrainTarget}
         isOpen={drainTarget !== null}
         onOpenChange={(open) => {
           if (!open) setDrainTarget(null);
         }}
-        title={`Drain queue "${drainTarget}"`}
-        description="This will cancel all available, scheduled, retryable, and waiting_external jobs in this queue. Running jobs will not be affected."
-        confirmLabel="Drain queue"
-        confirmIntent="danger"
-        onConfirm={() => {
-          if (drainTarget) drainMutation.mutate(drainTarget);
-        }}
-        isPending={drainMutation.isPending}
+        drain={actions.drain}
       />
-    </div>
+    </Page>
   );
 }

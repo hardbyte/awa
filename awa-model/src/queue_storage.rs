@@ -3,17 +3,16 @@ use crate::audited_sql;
 use crate::dlq::{ListDlqFilter, RetryFromDlqOpts};
 use crate::error::AwaError;
 use crate::insert::prepare_row_raw;
+use crate::isolation::BeginReadCommitted;
 use crate::output::AttemptError;
 use crate::storage_footprint_sql::brin_fsm_empty_pages_sql;
 use crate::{InsertParams, JobRow, JobState};
 use chrono::TimeDelta;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use sqlx::Acquire;
-use sqlx::{PgPool, Postgres};
-use std::collections::hash_map::DefaultHasher;
+use sqlx::{FromRow, PgPool, Postgres, Row};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -36,20 +35,60 @@ pub(crate) const COPY_MIN_ROWS: usize = 2048;
 /// Claim and claim-cursor transactions commit without waiting for the WAL
 /// flush. A claim lost to a server crash leaves its job claimable again, and
 /// any later synchronous commit flushes every earlier claim first.
-const CLAIM_TRANSACTION_BEGIN: &str = "BEGIN; SET LOCAL synchronous_commit = off";
+const CLAIM_TRANSACTION_BEGIN: &str =
+    crate::isolation::begin_read_committed_with!("SET LOCAL synchronous_commit = off");
 const TERMINAL_COUNTER_BUCKETS: i16 = 256;
 const RECEIPT_RESCUE_BATCH_LIMIT: i64 = 500;
+const RESCUED_DUPLICATE_ERROR: &str = "rescued as duplicate: unique claim held by a newer job";
+pub(crate) const SNOOZED_DUPLICATE_ERROR: &str =
+    "snoozed as duplicate: unique claim held by a newer job";
+pub(crate) const RETRIED_DUPLICATE_ERROR: &str =
+    "retried as duplicate: unique claim held by a newer job";
+pub(crate) const RESCHEDULED_DUPLICATE_ERROR: &str =
+    "rescheduled as duplicate: unique claim held by a newer job";
+/// The error a promotion writes when it cancels a due job as a duplicate.
+#[doc(hidden)]
+pub const PROMOTED_DUPLICATE_ERROR: &str =
+    "promoted as duplicate: unique claim held by another job";
+/// The errors canonical rescue writes when it cancels a stale, expired or
+/// timed-out attempt as a duplicate.
+#[doc(hidden)]
+pub const RESCUED_STALE_DUPLICATE_ERROR: &str =
+    "rescued as duplicate: heartbeat stale and unique claim held by a newer job";
+#[doc(hidden)]
+pub const RESCUED_EXPIRED_DUPLICATE_ERROR: &str =
+    "rescued as duplicate: deadline expired and unique claim held by a newer job";
+#[doc(hidden)]
+pub const RESCUED_TIMED_OUT_DUPLICATE_ERROR: &str =
+    "rescued as duplicate: callback timed out and unique claim held by a newer job";
 const DRAIN_BATCH_SIZE: i64 = 1_000;
 // The planner overestimates the drain statements enough to JIT-compile them,
 // which takes seconds against milliseconds of execution.
-const DRAIN_TRANSACTION_BEGIN: &str = "BEGIN; SET LOCAL jit = off";
+const DRAIN_TRANSACTION_BEGIN: &str =
+    crate::isolation::begin_read_committed_with!("SET LOCAL jit = off");
 const DRAIN_CLAIM_CHECK_ROWS: i64 = 64;
+/// How long a maintenance claim-cursor advance waits for any lock it does
+/// not take with `SKIP LOCKED` or `NOWAIT`.
+const CLAIM_CURSOR_ADVANCE_LOCK_TIMEOUT: Duration = Duration::from_millis(100);
+/// How long a time-budgeted claim-cursor advance may spend on the round that
+/// gives every lane its first window, when that is more than its budget.
+const SPENT_CLAIM_ADVANCE_FIRST_ROUND_LIMIT: Duration = Duration::from_secs(2);
+// Rescue cursor scans are estimated far above their real cost, enough to
+// JIT-compile them, which takes seconds against about 100 ms of execution.
+const RESCUE_TRANSACTION_BEGIN: &str =
+    crate::isolation::begin_read_committed_with!("SET LOCAL jit = off");
 const RECEIPT_RESCUE_CURSOR_SCAN_LIMIT: i64 = 10_000;
 const RECEIPT_DEADLINE_RESCUE_CURSOR_SCAN_LIMIT: i64 = 10_000;
 const DEFAULT_PRUNE_LOCK_TIMEOUT: Duration = Duration::from_millis(10);
+const QUEUE_PRUNE_UPGRADE_CEILING: Duration = Duration::from_millis(310);
+const QUEUE_PRUNE_RETRY_GAPS: [Duration; 2] =
+    [QUEUE_PRUNE_UPGRADE_CEILING, Duration::from_millis(450)];
+const PRUNE_UPGRADE_CEILING: Duration = Duration::from_millis(320);
+const CLAIM_PRUNE_PARTITIONS: u32 = 4;
 
-// Physical bytes above empty-index overhead on PostgreSQL 17/18. Installed
-// btree/GiST main forks retain one page; BRIN retains three main
+// Physical bytes above empty-index overhead on PostgreSQL 17 to 19. Installed
+// btree/GiST main forks retain one page; GIN (tag and claim-batch job indexes) retains its
+// metapage and root; BRIN retains three main
 // and three FSM pages (four below 4 KiB block size) when empty. Unknown
 // access methods conservatively count any allocation as reclaimable. Include
 // heap/TOAST/index forks: VACUUM can leave an empty heap with expanded indexes.
@@ -85,7 +124,7 @@ SELECT EXISTS (
        OR pg_relation_size(oid, 'vm') > 0
        OR pg_relation_size(oid) > current_setting('block_size')::bigint *
           CASE amname WHEN 'btree' THEN 1 WHEN 'gist' THEN 1
-                      WHEN 'brin' THEN 3 ELSE 0 END
+                      WHEN 'gin' THEN 2 WHEN 'brin' THEN 3 ELSE 0 END
 )
 "#
 );
@@ -115,6 +154,10 @@ SELECT EXISTS (
 /// indefinitely with no query in flight to bound it).
 const MVCC_HORIZON_PIN_MIN_AGE: Duration = Duration::from_secs(5);
 
+/// How long the job output column probe's catalog query may run once it has
+/// a connection.
+const JOB_OUTPUT_PROBE_QUERY_BUDGET: Duration = Duration::from_secs(10);
+
 /// Portable 64-bit hash over raw ordering-key bytes.
 ///
 /// This is intentionally simple enough to implement byte-for-byte in
@@ -128,6 +171,15 @@ pub fn ordering_key_hash64(ordering_key: &[u8]) -> u64 {
         hash = hash.wrapping_mul(PRIME).wrapping_add(*byte as u128) & MASK;
     }
     hash as u64
+}
+
+/// SplitMix64 finalizer over an [`ordering_key_hash64`] value, used to pick
+/// a queue stripe.
+fn stripe_hash(hash: u64) -> u64 {
+    let mut z = hash;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 /// Deterministically map an ordering key to a shard in `[0, shards)`.
@@ -231,6 +283,25 @@ pub struct ClaimedEntry {
     pub enqueue_shard: i16,
 }
 
+/// Whether a batch completion waits for each attempt's completion lock or
+/// leaves out attempts whose lock another transaction holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptLocks {
+    Wait,
+    Try,
+}
+
+/// The result of [`QueueStorage::complete_runtime_batch_isolating`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeBatchCompletion {
+    /// `(job_id, run_lease)` of attempts this batch completed.
+    pub updated: Vec<(i64, i64)>,
+    /// `(job_id, run_lease)` of attempts left out because another
+    /// transaction held their completion lock. They are neither completed
+    /// nor stale: the caller completes each again once that lock is free.
+    pub contended: Vec<(i64, i64)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ClaimedRuntimeJob {
     pub claim: ClaimedEntry,
@@ -275,6 +346,30 @@ impl ClaimHeartbeatRef {
 pub struct QueueClaimerLease {
     pub claimer_slot: i16,
     pub lease_epoch: i64,
+}
+
+/// Sum of `enqueue cursor - claim cursor` over the lanes of the physical
+/// queues bound as `$1`: the claimer signal (see
+/// `QueueStorage::queue_claimer_signal`).
+fn claimer_signal_sql(schema: &str) -> String {
+    format!(
+        r#"
+            SELECT COALESCE(
+                sum(GREATEST(
+                    {schema}.sequence_next_value(qe.seq_name)
+                        - {schema}.sequence_next_value(qc.seq_name),
+                    0
+                )),
+                0
+            )::bigint
+            FROM {schema}.queue_enqueue_heads AS qe
+            JOIN {schema}.queue_claim_heads AS qc
+              ON qc.queue = qe.queue
+             AND qc.priority = qe.priority
+             AND qc.enqueue_shard = qe.enqueue_shard
+            WHERE qe.queue = ANY($1)
+            "#
+    )
 }
 
 /// How long a claim may reuse this instance's cached claimer lease before
@@ -397,6 +492,15 @@ pub struct QueueCounts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AvailableSignal {
     pub available: i64,
+}
+
+/// Where a gated rotation learns whether its ring is idle.
+#[derive(Debug, Clone, Copy)]
+enum RingIdleProbe {
+    /// Probe inside the rotation transaction.
+    InRotation,
+    /// The caller probed the ring before the rotation began.
+    Observed(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -599,6 +703,116 @@ pub struct PruneDurations {
     pub commit: Duration,
 }
 
+/// Which claim slot a rescue batch visits first. A batch stops at its row
+/// limit, so whichever slot it visits first gets most of a busy batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RescueSlotOrder {
+    /// The oldest initialized claim slot, then the rest. The claim ring
+    /// cannot rotate back into that slot until its claims are closed.
+    #[default]
+    OldestFirst,
+    /// Every other slot, starting at this offset (modulo their count), then
+    /// the oldest, so a long drain of the oldest slot does not starve the rest.
+    OthersFirst(usize),
+}
+
+/// Options for one rescue batch ([`QueueStorage::rescue_stale_heartbeats_batch`]
+/// and its deadline and callback counterparts).
+#[derive(Debug, Clone, Default)]
+pub struct RescueBatchOptions {
+    pub slot_order: RescueSlotOrder,
+    /// Claim slots to leave out, typically ones an earlier batch of the same
+    /// pass found nothing in ([`RescueBatch::idle_slots`]).
+    pub skip_slots: Vec<i32>,
+    /// How many claims past its cursor each slot's stale-heartbeat or
+    /// row-local deadline walk examines (default 10,000). Every claim
+    /// examined costs its closure checks, so a batch that follows one that
+    /// filled up on a dense backlog can examine far fewer.
+    pub cursor_scan_limit: Option<usize>,
+    /// A stale-heartbeat batch takes only attempts last heartbeated before
+    /// this instant as well as before its staleness cutoff. The other
+    /// rescue kinds ignore it.
+    pub heartbeated_before: Option<DateTime<Utc>>,
+}
+
+/// The outcome of one rescue batch, which runs in one transaction.
+#[derive(Debug, Default)]
+pub struct RescueBatch {
+    pub rescued: Vec<JobRow>,
+    /// A scan window or rescue quota was exhausted, so another bounded
+    /// batch may find eligible attempts.
+    pub saturated: bool,
+    /// Claim slots whose bounded scans completed without eligible attempts.
+    pub idle_slots: Vec<i32>,
+    /// Last cursor reached by each bounded receipt scan. A caller continuing
+    /// batches can stop a sweep once its cursor returns to its first window.
+    pub scan_progress: Vec<RescueScanProgress>,
+}
+
+/// Cursor progress from a bounded receipt rescue scan.
+#[derive(Debug, Clone)]
+pub struct RescueScanProgress {
+    pub slot: i32,
+    /// One cursor per representation, in a stable order. A slot is drained
+    /// only after every representation has completed its sweep.
+    pub cursors: Vec<RescueScanCursor>,
+}
+
+/// Progress of one independently ordered receipt representation.
+#[derive(Debug, Clone)]
+pub struct RescueScanCursor {
+    pub position: Option<(DateTime<Utc>, i64, i64)>,
+    pub saturated: bool,
+}
+
+/// Receipt claims one rescue batch took, and what it found on the way.
+#[derive(Default)]
+struct ReceiptRescueBatch {
+    rescued: Vec<DeletedLeaseRow>,
+    saturated: bool,
+    idle_slots: Vec<i32>,
+    scan_progress: Vec<RescueScanProgress>,
+}
+
+type ReceiptRescueScan = (
+    Vec<DeletedLeaseRow>,
+    bool,
+    Option<(DateTime<Utc>, i64, i64)>,
+);
+type ReceiptRescueScanRow = (
+    sqlx::types::Json<Vec<DeletedLeaseRow>>,
+    bool,
+    Option<DateTime<Utc>>,
+    Option<i64>,
+    Option<i64>,
+);
+
+/// Where a rescue sends an exhausted attempt on a queue whose DLQ is enabled.
+struct RescueDlq<'a> {
+    reason: &'static str,
+    enabled: &'a (dyn Fn(&str) -> bool + Sync),
+}
+
+/// Split rescued attempts by the state they left, keeping first-seen order,
+/// because each terminal or deferred insert releases unique claims for one
+/// previous state.
+fn group_by_previous_state<T>(
+    rows: Vec<(LeaseTransitionRow, T)>,
+) -> Vec<(JobState, Vec<(LeaseTransitionRow, T)>)> {
+    let mut groups: Vec<(JobState, Vec<(LeaseTransitionRow, T)>)> = Vec::new();
+    for (row, settled) in rows {
+        let state = row.state;
+        match groups
+            .iter_mut()
+            .find(|(group_state, _)| *group_state == state)
+        {
+            Some((_, group)) => group.push((row, settled)),
+            None => groups.push((state, vec![(row, settled)])),
+        }
+    }
+    groups
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TerminalDeltaRollupOutcome {
     pub rolled_slots: usize,
@@ -641,6 +855,29 @@ pub struct RingLedgerFoldOutcome {
     pub skipped_mvcc_pinned: bool,
 }
 
+/// A `(queue, priority)` enqueue lane as promotion addresses it. Promotion
+/// picks the shard when it re-enqueues a row, so the shard is not part of it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PromotionLane {
+    pub queue: String,
+    pub priority: i16,
+}
+
+/// Outcome of [`QueueStorage::promote_due_lanes`] and
+/// [`QueueStorage::promote_due_lane`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PromoteOutcome {
+    /// Rows moved into the ready ring.
+    pub promoted: usize,
+    /// Due rows the batch selected, including those left deferred on a
+    /// contended lane. A batch that selected its full size may have left
+    /// further due rows behind.
+    pub selected: usize,
+    /// Lanes whose locks were held past `lock_timeout`, so their promotion
+    /// transaction rolled back. Their rows stay deferred.
+    pub contended: Vec<PromotionLane>,
+}
+
 /// Discriminator for [`PruneOutcome::SkippedActive`].
 ///
 /// Multiple gates can fire `SkippedActive` for the same ring (e.g. queue
@@ -681,6 +918,105 @@ impl SkipReason {
     }
 }
 
+/// A ready lane with rows at or past its claim cursor in the oldest sealed
+/// queue ring slot, which keeps queue prune from reclaiming that slot. See
+/// [`QueueStorage::queue_ring_pin`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct PendingReadyLane {
+    pub queue: String,
+    pub priority: i16,
+    pub enqueue_shard: i16,
+    /// `lane_seq` of the lane's first row at or past its claim cursor.
+    pub head_lane_seq: i64,
+    /// `run_at` of that row: when it became ready.
+    pub head_run_at: DateTime<Utc>,
+    /// How long that row has been ready, by the database clock.
+    pub head_age: Duration,
+    /// How long ago the lane's last ready segment in the slot was written, by
+    /// the database clock. Every row of the lane in the slot has `run_at` at
+    /// or before then: ready rows are due when written, and a promoted row
+    /// keeps the older `run_at` it had while deferred.
+    pub last_write_age: Duration,
+}
+
+/// What bounds one spent-claim-head advance call.
+#[derive(Debug, Clone, Copy)]
+enum SpentClaimAdvanceLimit {
+    WindowsPerLane(usize),
+    Budget(Duration),
+}
+
+/// A lane whose claim cursor [`QueueStorage::advance_spent_claim_heads`]
+/// moved over spent rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SpentClaimHeadAdvance {
+    pub queue: String,
+    pub priority: i16,
+    pub enqueue_shard: i16,
+    /// The lane's claim cursor before the advance.
+    pub from_seq: i64,
+    /// The lane's claim cursor after it: the lane's first unspent row, or
+    /// one past the last spent row the advance read.
+    pub to_seq: i64,
+}
+
+/// A lane [`QueueStorage::advance_spent_claim_heads`] could not advance
+/// because of an error other than lock contention. A failed connection ends
+/// the call: it fails the call when no lane has advanced, and is recorded here
+/// when one has, because the advances before it are committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SpentClaimHeadFailure {
+    pub queue: String,
+    pub priority: i16,
+    pub enqueue_shard: i16,
+    pub error: String,
+}
+
+/// What one [`QueueStorage::advance_spent_claim_heads`] call did, lane by
+/// lane. A lane skipped for lock contention appears in neither list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SpentClaimHeadAdvances {
+    pub advanced: Vec<SpentClaimHeadAdvance>,
+    pub failed: Vec<SpentClaimHeadFailure>,
+    /// Windows of [`DRAIN_BATCH_SIZE`] positions the call ran, one
+    /// transaction each, including windows that moved nothing.
+    pub windows: usize,
+    /// The time budget kept the call from running another window, so spent
+    /// rows may remain at a lane's head: the last window moved a full batch
+    /// of positions, or a lane was not reached. The next row is not checked.
+    /// Always `false` for a call bounded by a window count.
+    pub budget_exhausted: bool,
+}
+
+/// The oldest sealed queue ring slot and the lanes whose pending ready rows
+/// keep queue prune from reclaiming it. See [`QueueStorage::queue_ring_pin`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct QueueRingPin {
+    pub slot: i32,
+    pub generation: i64,
+    /// Oldest head first.
+    pub lanes: Vec<PendingReadyLane>,
+}
+
+/// Whether a queue is paused and whether a live runtime on queue storage
+/// serves it. See [`QueueStorage::queue_serving_states`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct QueueServingState {
+    pub paused: bool,
+    pub served: bool,
+}
+
+/// One row of the [`QueueStorage::queue_ring_pin`] read: queue, priority,
+/// enqueue shard, head `lane_seq` and `run_at`, and the ages in seconds of the
+/// head and of the lane's last ready segment write in the slot.
+type PendingReadyLaneRow = (String, i16, i16, i64, DateTime<Utc>, f64, f64);
+
 fn map_sqlx_error(err: sqlx::Error) -> AwaError {
     if let sqlx::Error::Database(ref db_err) = err {
         if db_err.code().as_deref() == Some("23505") {
@@ -693,13 +1029,25 @@ fn map_sqlx_error(err: sqlx::Error) -> AwaError {
 }
 
 fn is_lock_contention_error(err: &sqlx::Error) -> bool {
-    matches!(
-        err,
-        sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("55P03")
-    )
+    pg_session_lock::is_lock_not_available(err)
 }
 
-async fn set_prune_lock_timeout_tx(
+/// A failure of the connection itself, after which whether the statement
+/// took effect is unknown: an I/O, TLS or protocol error, or SQLSTATE class 08.
+fn is_connection_error(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) => true,
+        sqlx::Error::Database(db_err) => db_err.code().is_some_and(|code| code.starts_with("08")),
+        _ => false,
+    }
+}
+
+/// A lock timeout, or a deadlock in which the advance was the victim.
+fn is_prune_contention_error(err: &sqlx::Error) -> bool {
+    pg_session_lock::is_lock_not_available(err) || pg_session_lock::is_deadlock(err)
+}
+
+async fn set_lock_timeout_tx(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     timeout: Duration,
 ) -> Result<(), AwaError> {
@@ -713,15 +1061,96 @@ async fn set_prune_lock_timeout_tx(
     Ok(())
 }
 
+fn is_prune_contention(err: &sqlx::Error) -> bool {
+    is_lock_contention_error(err) || pg_session_lock::is_deadlock(err)
+}
+
+enum PruneUpgrade<'a> {
+    Queue {
+        segment: &'a str,
+        remaining: &'a str,
+    },
+    Claim {
+        partitions: &'a str,
+    },
+}
+
+// A queued ACCESS EXCLUSIVE request blocks new readers. Roll back the
+// whole request (including any earlier partitions it locked) and let
+// readers run between attempts, retaining the outer transaction's locks.
+async fn acquire_prune_exclusive_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    upgrade: PruneUpgrade<'_>,
+    base: Duration,
+) -> Result<(), AwaError> {
+    let (tables, nowait, ceiling) = match upgrade {
+        PruneUpgrade::Queue { segment, remaining } => (
+            segment,
+            Some(format!(
+                "LOCK TABLE {remaining} IN ACCESS EXCLUSIVE MODE NOWAIT"
+            )),
+            QUEUE_PRUNE_UPGRADE_CEILING,
+        ),
+        PruneUpgrade::Claim { partitions } => (partitions, None, PRUNE_UPGRADE_CEILING),
+    };
+    let mut retry_gaps = if nowait.is_some() && base < ceiling {
+        QUEUE_PRUNE_RETRY_GAPS.as_slice()
+    } else {
+        &[]
+    }
+    .iter();
+    let mut wait = base.max(Duration::from_millis(1));
+    let sql = format!("LOCK TABLE {tables} IN ACCESS EXCLUSIVE MODE");
+    loop {
+        let mut attempt = tx.begin().await.map_err(map_sqlx_error)?;
+        if wait > base {
+            set_lock_timeout_tx(&mut attempt, wait).await?;
+        }
+        let mut result = sqlx::query(audited_sql(&sql))
+            .persistent(false)
+            .execute(attempt.as_mut())
+            .await;
+        if let (Ok(_), Some(remaining)) = (&result, &nowait) {
+            result = sqlx::query(audited_sql(remaining))
+                .persistent(false)
+                .execute(attempt.as_mut())
+                .await;
+        }
+        match result {
+            Ok(_) => {
+                attempt.commit().await.map_err(map_sqlx_error)?;
+                if wait > base {
+                    set_lock_timeout_tx(tx, base).await?;
+                }
+                return Ok(());
+            }
+            Err(err) if is_prune_contention(&err) && wait < ceiling => {
+                attempt.rollback().await.map_err(map_sqlx_error)?;
+                tokio::time::sleep(base.max(wait / 4)).await;
+                wait = (wait * 2).min(ceiling);
+            }
+            Err(err) if is_lock_contention_error(&err) => {
+                // A timeout restarts queued readers together. Vary the gap
+                // so the next request sees a different phase of their cycle.
+                let Some(&gap) = retry_gaps.next() else {
+                    return Err(map_sqlx_error(err));
+                };
+                attempt.rollback().await.map_err(map_sqlx_error)?;
+                tokio::time::sleep(gap).await;
+            }
+            Err(err) => return Err(map_sqlx_error(err)),
+        }
+    }
+}
+
 /// Commit or roll back a maintenance transaction that has set the prune
 /// `lock_timeout`.
 ///
 /// The timeout applies to every later statement in the transaction, not only
 /// the explicit `LOCK TABLE`: an insert, update or read of another relation can
 /// also queue behind a conflicting lock (autovacuum's heap truncation takes
-/// `ACCESS EXCLUSIVE`, for example). A lock timeout anywhere therefore rolls the
-/// whole transaction back and reports `blocked`, so the caller backs off and
-/// retries instead of surfacing an error.
+/// `ACCESS EXCLUSIVE`, for example). A lock timeout or deadlock that reaches
+/// this point rolls back the transaction and reports `blocked`.
 async fn settle_prune_tx<T>(
     tx: sqlx::Transaction<'_, Postgres>,
     result: Result<T, AwaError>,
@@ -735,7 +1164,7 @@ async fn settle_prune_tx<T>(
         Err(err) => {
             let _ = tx.rollback().await;
             match err {
-                AwaError::Database(ref db_err) if is_lock_contention_error(db_err) => Ok(blocked),
+                AwaError::Database(ref db_err) if is_prune_contention(db_err) => Ok(blocked),
                 err => Err(err),
             }
         }
@@ -807,20 +1236,84 @@ fn terminal_delta_child_name(schema: &str, slot: usize) -> String {
 }
 
 fn done_ready_join(schema: &str, done_alias: &str, ready_alias: &str) -> String {
+    done_ready_join_from(
+        done_alias,
+        ready_alias,
+        &format!("{schema}.ready_entries"),
+        &format!("{schema}.ready_tombstones"),
+    )
+}
+
+// Old writers could store effective priority in a narrow terminal row. Prefer
+// the live body of that exact claimed attempt, while retaining same-lease,
+// exact-lane bodies tombstoned by an available-job cancellation. Choose one
+// body so moved source rows cannot multiply terminal mutations or counters.
+fn done_ready_join_from(
+    done_alias: &str,
+    ready_alias: &str,
+    ready_relation: &str,
+    tombstone_relation: &str,
+) -> String {
     format!(
         r#"
-            LEFT JOIN {schema}.ready_entries AS {ready_alias}
-              ON {ready_alias}.ready_slot = {done_alias}.ready_slot
-             AND {ready_alias}.ready_generation = {done_alias}.ready_generation
-             AND {ready_alias}.queue = {done_alias}.queue
-             AND {ready_alias}.priority = {done_alias}.priority
-             AND {ready_alias}.enqueue_shard = {done_alias}.enqueue_shard
-             AND {ready_alias}.lane_seq = {done_alias}.lane_seq
+            LEFT JOIN LATERAL (
+                SELECT candidate.*
+                FROM (
+                    SELECT body.*,
+                        (
+                            body.run_lease + 1 = {done_alias}.run_lease
+                            AND NOT EXISTS (
+                                SELECT 1 FROM {tombstone_relation} AS tomb
+                                WHERE tomb.ready_slot = body.ready_slot
+                                  AND tomb.ready_generation = body.ready_generation
+                                  AND tomb.queue = body.queue
+                                  AND tomb.priority = body.priority
+                                  AND tomb.enqueue_shard = body.enqueue_shard
+                                  AND tomb.lane_seq = body.lane_seq
+                                  AND tomb.job_id = body.job_id
+                            )
+                        ) AS live_attempt_body
+                    FROM {ready_relation} AS body
+                    WHERE body.ready_slot = {done_alias}.ready_slot
+                      AND body.ready_generation = {done_alias}.ready_generation
+                      AND body.queue = {done_alias}.queue
+                      AND body.enqueue_shard = {done_alias}.enqueue_shard
+                      AND body.lane_seq = {done_alias}.lane_seq
+                      AND body.job_id = {done_alias}.job_id
+                      AND (body.run_lease = {done_alias}.run_lease
+                           OR body.run_lease + 1 = {done_alias}.run_lease)
+                ) AS candidate
+                WHERE candidate.priority = {done_alias}.priority
+                   OR candidate.live_attempt_body
+                ORDER BY candidate.live_attempt_body DESC,
+                         (candidate.priority = {done_alias}.priority) DESC,
+                         candidate.priority
+                LIMIT 1
+            ) AS {ready_alias} ON TRUE
         "#
     )
 }
 
+fn done_payload_projection(done_alias: &str, ready_alias: &str) -> String {
+    // A narrow old terminal payload can lack metadata from its live moved
+    // body. Supply only metadata defaults; terminal errors/tags/progress and
+    // explicit metadata overrides remain authoritative. Keep default {} elision.
+    format!(
+        r#"CASE
+            WHEN {done_alias}.args IS NULL
+             AND {ready_alias}.live_attempt_body
+             AND COALESCE({ready_alias}.payload -> 'metadata', '{{}}'::jsonb) <> '{{}}'::jsonb
+            THEN COALESCE({done_alias}.payload, {ready_alias}.payload, '{{}}'::jsonb)
+                || jsonb_build_object('metadata',
+                    COALESCE({ready_alias}.payload -> 'metadata', '{{}}'::jsonb)
+                    || COALESCE({done_alias}.payload -> 'metadata', '{{}}'::jsonb))
+            ELSE COALESCE({done_alias}.payload, {ready_alias}.payload, '{{}}'::jsonb)
+        END"#
+    )
+}
+
 fn done_row_projection(done_alias: &str, ready_alias: &str) -> String {
+    let payload = done_payload_projection(done_alias, ready_alias);
     format!(
         r#"
                 {done_alias}.ready_slot,
@@ -842,7 +1335,7 @@ fn done_row_projection(done_alias: &str, ready_alias: &str) -> String {
                 COALESCE({done_alias}.created_at, {ready_alias}.created_at, {done_alias}.finalized_at) AS created_at,
                 COALESCE({done_alias}.unique_key, {ready_alias}.unique_key) AS unique_key,
                 COALESCE({done_alias}.unique_states, {ready_alias}.unique_states) AS unique_states,
-                COALESCE({done_alias}.payload, {ready_alias}.payload, '{{}}'::jsonb) AS payload
+                {payload} AS payload
         "#
     )
 }
@@ -877,12 +1370,41 @@ fn claim_closure_batch_child_name(schema: &str, slot: usize) -> String {
     format!("{schema}.lease_claim_closure_batches_{slot}")
 }
 
-fn ring_slot_index(slot: i32, slot_count: usize, ring: &str) -> Result<usize, AwaError> {
-    let index = usize::try_from(slot).map_err(|_| {
+/// The number of receipt claims a claim slot holds, row-local and compact.
+/// Reads only the slot's claim partitions.
+pub(crate) fn claim_slot_claimed_count_sql(schema: &str, slot: usize) -> String {
+    format!(
+        "SELECT (SELECT count(*) FROM {claims})::bigint \
+              + (SELECT COALESCE(sum(claimed_count), 0) FROM {batches})::bigint",
+        claims = claim_child_name(schema, slot),
+        batches = claim_batch_child_name(schema, slot),
+    )
+}
+
+/// The number of receipt claims the closure ledgers of a claim slot close,
+/// row-local and compact. When it equals [`claim_slot_claimed_count_sql`],
+/// every claim in the slot is closed: the proof claim prune makes before it
+/// truncates the slot (see `claim_prune_has_open_claims_tx`). Reads only the
+/// slot's closure partitions.
+pub(crate) fn claim_slot_closed_count_sql(schema: &str, slot: usize) -> String {
+    format!(
+        "SELECT (SELECT count(*) FROM {closures})::bigint \
+              + (SELECT COALESCE(sum(closed_count), 0) FROM {closure_batches})::bigint",
+        closures = closure_child_name(schema, slot),
+        closure_batches = claim_closure_batch_child_name(schema, slot),
+    )
+}
+
+pub(crate) fn ring_slot_number(slot: i32, ring: &str) -> Result<usize, AwaError> {
+    usize::try_from(slot).map_err(|_| {
         AwaError::Validation(format!(
             "invalid {ring} ring slot {slot}: slot must be non-negative"
         ))
-    })?;
+    })
+}
+
+fn ring_slot_index(slot: i32, slot_count: usize, ring: &str) -> Result<usize, AwaError> {
+    let index = ring_slot_number(slot, ring)?;
     if index >= slot_count {
         return Err(AwaError::Validation(format!(
             "invalid {ring} ring slot {slot}: configured slot count is {slot_count}"
@@ -891,42 +1413,76 @@ fn ring_slot_index(slot: i32, slot_count: usize, ring: &str) -> Result<usize, Aw
     Ok(index)
 }
 
+enum ReceiptEvidence {
+    Closed,
+    Open,
+}
+
 fn receipt_closed_evidence_sql(
     schema: &str,
     closure_rel: &str,
     closure_batch_rel: &str,
     claims_alias: &str,
 ) -> String {
-    // `receipt_id` is allocated from a global sequence, so it identifies a
-    // claim without a `claim_slot` predicate. Compact closure batches retain
-    // the raw receipt array for audit/debugging, but hot membership checks use
-    // the per-child GiST index on the derived multirange.
+    receipt_evidence_sql(
+        schema,
+        closure_rel,
+        closure_batch_rel,
+        claims_alias,
+        ReceiptEvidence::Closed,
+    )
+}
+
+fn receipt_evidence_sql(
+    schema: &str,
+    closure_rel: &str,
+    closure_batch_rel: &str,
+    claims_alias: &str,
+    evidence: ReceiptEvidence,
+) -> String {
+    let (null_test, join, exists, range_fence) = match evidence {
+        ReceiptEvidence::Closed => ("NOT NULL", "OR", "EXISTS", ""),
+        ReceiptEvidence::Open => (
+            "NULL",
+            "AND",
+            "NOT EXISTS",
+            "
+                -- Keep receipt membership correlated while the other closure
+                -- exclusions can use full-identity anti joins.
+                OFFSET 0",
+        ),
+    };
+    // `receipt_id` is allocated from a global sequence and identifies a claim.
+    // Closures retain that claim's slot; match it to prune unrelated partitions.
+    // Compact closure batches retain the raw receipt array for audit/debugging,
+    // but hot membership checks use the per-child GiST index on the multirange.
     format!(
         r#"
         (
-            {claims_alias}.closed_at IS NOT NULL
-            OR EXISTS (
+            {claims_alias}.closed_at IS {null_test}
+            {join} {exists} (
                 SELECT 1 FROM {closure_rel} AS closures
                 WHERE closures.claim_slot = {claims_alias}.claim_slot
                   AND closures.job_id = {claims_alias}.job_id
                   AND closures.run_lease = {claims_alias}.run_lease
             )
-            OR EXISTS (
+            {join} {exists} (
                 SELECT 1
                 FROM {closure_batch_rel} AS closure_batches
-                WHERE closure_batches.receipt_ranges @> {claims_alias}.receipt_id
+                WHERE closure_batches.claim_slot = {claims_alias}.claim_slot
+                  AND closure_batches.receipt_ranges @> {claims_alias}.receipt_id{range_fence}
             )
-            OR EXISTS (
+            {join} {exists} (
                 SELECT 1 FROM {schema}.done_entries AS done
                 WHERE done.job_id = {claims_alias}.job_id
                   AND done.run_lease = {claims_alias}.run_lease
             )
-            OR EXISTS (
+            {join} {exists} (
                 SELECT 1 FROM {schema}.deferred_jobs AS deferred
                 WHERE deferred.job_id = {claims_alias}.job_id
                   AND deferred.run_lease = {claims_alias}.run_lease
             )
-            OR EXISTS (
+            {join} {exists} (
                 SELECT 1 FROM {schema}.dlq_entries AS dlq
                 WHERE dlq.job_id = {claims_alias}.job_id
                   AND dlq.run_lease = {claims_alias}.run_lease
@@ -948,14 +1504,15 @@ fn receipt_closed_evidence_sql(
 /// `oldest_run_at` is the earliest `run_at` among those rows, not the first
 /// row's: a queue move or priority aging appends an older job behind newer
 /// ones.
+///
+/// This form reads each lane's head sequences live; the admin reads bind
+/// heads captured earlier in their snapshot through
+/// [`available_by_queue_sql_from`].
 pub fn available_by_queue_sql(schema: &str) -> String {
-    format!(
-        r#"
-        SELECT
-            heads.queue,
-            COALESCE(sum(lane.available), 0)::bigint AS available,
-            min(lane.oldest_run_at) AS oldest_run_at
-        FROM (
+    available_by_queue_sql_from(
+        schema,
+        &format!(
+            r#"
             SELECT
                 claims.queue,
                 claims.priority,
@@ -967,7 +1524,35 @@ pub fn available_by_queue_sql(schema: &str) -> String {
               ON enqueues.queue = claims.queue
              AND enqueues.priority = claims.priority
              AND enqueues.enqueue_shard = claims.enqueue_shard
-        ) AS heads
+            "#
+        ),
+    )
+}
+
+/// Each lane's head sequences captured earlier in a snapshot read, bound as
+/// `$1` to `$5`, as rows of `(queue, priority, enqueue_shard, claim_seq,
+/// next_seq)`.
+///
+/// Sequence values do not obey MVCC: a statement that reads them live in a
+/// snapshot taken earlier sees claims advance them that its snapshot cannot
+/// see, and a job claimed in between is neither available nor running. A
+/// read that runs several statements in one snapshot captures the heads in
+/// its first, which also takes the snapshot, and binds them to the rest.
+pub(crate) const CAPTURED_LANE_HEADS_SQL: &str =
+    "SELECT queue, priority, enqueue_shard, claim_seq, next_seq \
+     FROM unnest($1::text[], $2::smallint[], $3::smallint[], $4::bigint[], $5::bigint[]) \
+     AS captured(queue, priority, enqueue_shard, claim_seq, next_seq)";
+
+/// [`available_by_queue_sql`] over the lanes and head sequences of `heads`,
+/// a query yielding `(queue, priority, enqueue_shard, claim_seq, next_seq)`.
+pub(crate) fn available_by_queue_sql_from(schema: &str, heads: &str) -> String {
+    format!(
+        r#"
+        SELECT
+            heads.queue,
+            COALESCE(sum(lane.available), 0)::bigint AS available,
+            min(lane.oldest_run_at) AS oldest_run_at
+        FROM ({heads}) AS heads
         CROSS JOIN LATERAL (
             {lane_rows}
         ) AS lane
@@ -1053,13 +1638,20 @@ pub enum QueueSignalReads {
     /// Counts available rows exactly, and also counts receipt-backed running
     /// claims and completions in the last hour from completion batches and
     /// `done_entries`. For the admin queue views.
+    ///
+    /// Reads no claim-ring partition and no head sequence itself: `$1` to
+    /// `$5` are the lane heads captured earlier in the read's snapshot (see
+    /// [`CAPTURED_LANE_HEADS_SQL`]), and `$6` is the queue of each open
+    /// receipt claim, a `text[]` read one claim slot at a time.
     Admin,
 }
 
 /// Per-queue counts that never expand terminal history, ending in a
 /// `signals` CTE with `queue`, `available`, `running`, `waiting_external`,
-/// `scheduled`, `retryable`, `failed_done`, `failed_dlq`, `lag_seconds` and
-/// `completed_last_hour`.
+/// `scheduled`, `retryable`, `failed_done`, `failed_dlq`, `lag_seconds`,
+/// `completed_last_hour`, and the due, unpromoted deferred jobs:
+/// `due_scheduled`, `due_retryable` and the age of the oldest of each,
+/// `due_scheduled_lag` and `due_retryable_lag` (NULL when none is due).
 ///
 /// With [`QueueSignalReads::Gauge`], `available` is the sequence-head signal,
 /// an upper bound as in [`QueueStorage::queue_counts_fast`]; with
@@ -1067,8 +1659,23 @@ pub enum QueueSignalReads {
 /// whose completion batches expand and join back to `ready_entries`, so the
 /// cost follows live work rather than retained history.
 pub fn queue_signals_sql(schema: &str, reads: QueueSignalReads) -> String {
-    let (ready, lag, receipt_running, completed_recent) = match reads {
+    let (head_signal, ready, lag, receipt_running, completed_recent) = match reads {
         QueueSignalReads::Gauge => (
+            format!(
+                r#"
+            SELECT
+                enqueues.queue,
+                enqueues.priority,
+                enqueues.enqueue_shard,
+                {schema}.sequence_next_value(enqueues.seq_name) AS next_seq,
+                {schema}.sequence_next_value(claims.seq_name) AS claim_seq
+            FROM {schema}.queue_enqueue_heads AS enqueues
+            JOIN {schema}.queue_claim_heads AS claims
+              ON claims.queue = enqueues.queue
+             AND claims.priority = enqueues.priority
+             AND claims.enqueue_shard = enqueues.enqueue_shard
+            "#
+            ),
             // Enqueued minus claimed: an upper bound, since a tombstoned
             // row or a sequence gap still counts until the claimer passes.
             r#"
@@ -1133,7 +1740,8 @@ pub fn queue_signals_sql(schema: &str, reads: QueueSignalReads) -> String {
             "SELECT NULL::text AS queue, 0::bigint AS completed_last_hour WHERE false".to_string(),
         ),
         QueueSignalReads::Admin => (
-            available_by_queue_sql(schema),
+            CAPTURED_LANE_HEADS_SQL.to_string(),
+            available_by_queue_sql_from(schema, CAPTURED_LANE_HEADS_SQL),
             // The oldest available job, as before queue storage: it reads the
             // same backlog rows the exact count already reads.
             r#"
@@ -1145,10 +1753,11 @@ pub fn queue_signals_sql(schema: &str, reads: QueueSignalReads) -> String {
             WHERE oldest_run_at IS NOT NULL
             "#
             .to_string(),
-            format!(
-                "SELECT queue, count(*)::bigint AS running FROM ({}) AS open_claims GROUP BY queue",
-                open_receipt_running_claims_sql(schema)
-            ),
+            // Open receipt claims, read slot by slot beforehand and bound
+            // as `$6` (see `admin::queue_storage_open_claims`).
+            "SELECT queue, count(*)::bigint AS running \
+             FROM unnest($6::text[]) AS open_claims(queue) GROUP BY queue"
+                .to_string(),
             format!(
                 r#"
                 WITH recent_tombstones AS MATERIALIZED (
@@ -1210,17 +1819,7 @@ pub fn queue_signals_sql(schema: &str, reads: QueueSignalReads) -> String {
     format!(
         r#"
         WITH head_signal AS (
-            SELECT
-                enqueues.queue,
-                enqueues.priority,
-                enqueues.enqueue_shard,
-                {schema}.sequence_next_value(enqueues.seq_name) AS next_seq,
-                {schema}.sequence_next_value(claims.seq_name) AS claim_seq
-            FROM {schema}.queue_enqueue_heads AS enqueues
-            JOIN {schema}.queue_claim_heads AS claims
-              ON claims.queue = enqueues.queue
-             AND claims.priority = enqueues.priority
-             AND claims.enqueue_shard = enqueues.enqueue_shard
+            {head_signal}
         ),
         queues AS (
             SELECT DISTINCT queue
@@ -1269,7 +1868,17 @@ pub fn queue_signals_sql(schema: &str, reads: QueueSignalReads) -> String {
             SELECT
                 queue,
                 count(*) FILTER (WHERE state = 'scheduled')::bigint AS scheduled,
-                count(*) FILTER (WHERE state = 'retryable')::bigint AS retryable
+                count(*) FILTER (WHERE state = 'retryable')::bigint AS retryable,
+                count(*) FILTER (WHERE state = 'scheduled' AND run_at <= now())::bigint
+                    AS due_scheduled,
+                count(*) FILTER (WHERE state = 'retryable' AND run_at <= now())::bigint
+                    AS due_retryable,
+                EXTRACT(EPOCH FROM now() - min(run_at) FILTER (
+                    WHERE state = 'scheduled' AND run_at <= now()
+                ))::double precision AS due_scheduled_lag,
+                EXTRACT(EPOCH FROM now() - min(run_at) FILTER (
+                    WHERE state = 'retryable' AND run_at <= now()
+                ))::double precision AS due_retryable_lag
             FROM {schema}.deferred_jobs
             GROUP BY queue
         ),
@@ -1306,7 +1915,11 @@ pub fn queue_signals_sql(schema: &str, reads: QueueSignalReads) -> String {
                 COALESCE(terminal.failed_done, 0)::bigint AS failed_done,
                 COALESCE(dlq.failed_dlq, 0)::bigint AS failed_dlq,
                 lag.lag_seconds,
-                COALESCE(completed_recent.completed_last_hour, 0)::bigint AS completed_last_hour
+                COALESCE(completed_recent.completed_last_hour, 0)::bigint AS completed_last_hour,
+                COALESCE(deferred.due_scheduled, 0)::bigint AS due_scheduled,
+                COALESCE(deferred.due_retryable, 0)::bigint AS due_retryable,
+                deferred.due_scheduled_lag,
+                deferred.due_retryable_lag
             FROM queues
             LEFT JOIN ready ON ready.queue = queues.queue
             LEFT JOIN lag ON lag.queue = queues.queue
@@ -1348,14 +1961,62 @@ pub fn open_receipt_running_claims_sql(schema: &str) -> String {
 /// [`open_receipt_running_claims_sql`] restricted to the jobs in `job_ids`,
 /// an SQL expression yielding `bigint[]`. The restriction applies before the
 /// closure and materialisation checks. Row-local claims are found through the
-/// `job_id` index. Compact claim batches have no index on `job_ids`, so every
-/// retained batch header is read, but only batches holding one of the jobs
-/// are unnested and checked.
+/// `job_id` index. Compact claim batches are found through `job_ids && {ids}`,
+/// which uses a claim partition's GIN index on `job_ids` where it has one
+/// (see `ensure_claim_batch_job_index_tx`) and otherwise reads every retained
+/// batch header; only batches holding one of the jobs are unnested and checked.
 pub(crate) fn open_receipt_running_claims_sql_for(schema: &str, job_ids: Option<&str>) -> String {
-    let closure_rel = format!("{schema}.lease_claim_closures");
-    let closure_batch_rel = format!("{schema}.lease_claim_closure_batches");
-    let row_closed =
-        receipt_closed_evidence_sql(schema, &closure_rel, &closure_batch_rel, "claims");
+    open_receipt_running_claims_sql_from(schema, job_ids, None, false)
+}
+
+/// The same open-claim projection, scoped to one physical claim slot.
+/// Ready and terminal history are deliberately not restricted to that slot.
+pub(crate) fn open_receipt_running_claims_sql_in_slot(schema: &str, slot: usize) -> String {
+    open_receipt_running_claims_sql_from(schema, None, Some(slot), false)
+}
+
+/// [`open_receipt_running_claims_sql_in_slot`] with each claim's
+/// `deadline_at` and `claimed_at` after `job_id`, `run_lease` and `queue`. A
+/// compact batch's deadline and claim time are its members'.
+pub(crate) fn open_receipt_running_claim_times_sql_in_slot(schema: &str, slot: usize) -> String {
+    open_receipt_running_claims_sql_from(schema, None, Some(slot), true)
+}
+
+fn open_receipt_running_claims_sql_from(
+    schema: &str,
+    job_ids: Option<&str>,
+    slot: Option<usize>,
+    with_times: bool,
+) -> String {
+    let (row_times, batch_times) = if with_times {
+        (
+            ", claims.deadline_at, claims.claimed_at",
+            ", batches.deadline_at, batches.claimed_at",
+        )
+    } else {
+        ("", "")
+    };
+    let (claims_rel, batches_rel, closure_rel, closure_batch_rel) = match slot {
+        Some(slot) => (
+            claim_child_name(schema, slot),
+            claim_batch_child_name(schema, slot),
+            closure_child_name(schema, slot),
+            claim_closure_batch_child_name(schema, slot),
+        ),
+        None => (
+            format!("{schema}.lease_claims"),
+            format!("{schema}.lease_claim_batches"),
+            format!("{schema}.lease_claim_closures"),
+            format!("{schema}.lease_claim_closure_batches"),
+        ),
+    };
+    let row_open = receipt_evidence_sql(
+        schema,
+        &closure_rel,
+        &closure_batch_rel,
+        "claims",
+        ReceiptEvidence::Open,
+    );
     let (row_filter, batch_filter) = match job_ids {
         Some(ids) => (
             format!("claims.job_id = ANY({ids}) AND "),
@@ -1365,17 +2026,17 @@ pub(crate) fn open_receipt_running_claims_sql_for(schema: &str, job_ids: Option<
     };
     format!(
         r#"
-        SELECT claims.job_id, claims.run_lease, claims.queue
-        FROM {schema}.lease_claims AS claims
-        WHERE {row_filter}NOT {row_closed}
+        SELECT claims.job_id, claims.run_lease, claims.queue{row_times}
+        FROM {claims_rel} AS claims
+        WHERE {row_filter}{row_open}
           AND NOT EXISTS (
               SELECT 1 FROM {schema}.leases AS lease
               WHERE lease.job_id = claims.job_id
                 AND lease.run_lease = claims.run_lease
           )
         UNION ALL
-        SELECT items.job_id, items.run_lease, batches.queue
-        FROM {schema}.lease_claim_batches AS batches
+        SELECT items.job_id, items.run_lease, batches.queue{batch_times}
+        FROM {batches_rel} AS batches
         CROSS JOIN LATERAL unnest(
             batches.job_ids,
             batches.run_leases,
@@ -1386,22 +2047,25 @@ pub(crate) fn open_receipt_running_claims_sql_for(schema: &str, job_ids: Option<
         WHERE {batch_filter}NOT (
                   batches.receipt_ranges <@ COALESCE((
                       SELECT range_agg(closed)
-                      FROM {schema}.lease_claim_closure_batches AS closure_batches
+                      FROM {closure_batch_rel} AS closure_batches
                       CROSS JOIN LATERAL unnest(closure_batches.receipt_ranges) AS closed
                       WHERE closure_batches.claim_slot = batches.claim_slot
                         AND closure_batches.receipt_ranges && batches.receipt_ranges
                   ), '{{}}'::int8multirange)
               )
           AND NOT EXISTS (
-                  SELECT 1 FROM {schema}.lease_claim_closures AS closures
+                  SELECT 1 FROM {closure_rel} AS closures
                   WHERE closures.claim_slot = batches.claim_slot
                     AND closures.job_id = items.job_id
                     AND closures.run_lease = items.run_lease
               )
           AND NOT EXISTS (
-                  SELECT 1 FROM {schema}.lease_claim_closure_batches AS closure_batches
+                  SELECT 1 FROM {closure_batch_rel} AS closure_batches
                   WHERE closure_batches.claim_slot = batches.claim_slot
                     AND closure_batches.receipt_ranges @> items.receipt_id
+                  -- Keep the range lookup correlated: joining on claim_slot can
+                  -- multiply receipt members by retained closure batches.
+                  OFFSET 0
               )
           AND NOT EXISTS (
                   SELECT 1 FROM {schema}.leases AS lease
@@ -1435,11 +2099,15 @@ fn busy_indicator(has_rows: bool) -> i64 {
     }
 }
 
+/// Whether a lease still points at a ready row in the slot. Leases of any
+/// generation count, for the same reason as the pending-ready gate: a job
+/// written into an older generation before v062 (#847) can be claimed after
+/// the slot was reused, and truncating the slot would delete its ready row
+/// under the running attempt.
 async fn queue_prune_has_active_leases_tx(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     schema: &str,
     slot: i32,
-    generation: i64,
 ) -> Result<bool, AwaError> {
     sqlx::query_scalar(audited_sql(format!(
         r#"
@@ -1447,13 +2115,11 @@ async fn queue_prune_has_active_leases_tx(
             SELECT 1
             FROM {schema}.leases
             WHERE ready_slot = $1
-              AND ready_generation = $2
             LIMIT 1
         )
         "#
     )))
     .bind(slot)
-    .bind(generation)
     .fetch_one(tx.as_mut())
     .await
     .map_err(map_sqlx_error)
@@ -1463,11 +2129,15 @@ async fn queue_prune_has_active_leases_tx(
 /// cursor. The `ready_slot` predicate lets each per-lane probe use the
 /// partition primary key `(ready_slot, queue, priority, enqueue_shard,
 /// lane_seq)`.
+///
+/// Rows of any generation count. Before v062 a REPEATABLE READ or
+/// SERIALIZABLE producer could write a ready row into an older generation
+/// than the slot's (#847); truncating the slot would delete that unclaimed
+/// job, so it holds the slot instead.
 async fn queue_prune_has_pending_ready_tx(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     schema: &str,
     slot: i32,
-    generation: i64,
 ) -> Result<bool, AwaError> {
     let ready_child = ready_child_name(schema, slot as usize);
     sqlx::query_scalar(audited_sql(format!(
@@ -1486,8 +2156,7 @@ async fn queue_prune_has_pending_ready_tx(
             CROSS JOIN LATERAL (
                 SELECT 1
                 FROM {ready_child} AS ready
-                WHERE ready.ready_slot = $2
-                  AND ready.ready_generation = $1
+                WHERE ready.ready_slot = $1
                   AND ready.queue = claims.queue
                   AND ready.priority = claims.priority
                   AND ready.enqueue_shard = claims.enqueue_shard
@@ -1498,18 +2167,18 @@ async fn queue_prune_has_pending_ready_tx(
         )
         "#
     )))
-    .bind(generation)
     .bind(slot)
     .fetch_one(tx.as_mut())
     .await
     .map_err(map_sqlx_error)
 }
 
+/// Whether a claim on a ready row in the slot is not yet proven closed. Claims
+/// of any generation count, as in [`queue_prune_has_active_leases_tx`].
 async fn queue_prune_has_unclosed_claim_refs_tx(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     schema: &str,
     slot: i32,
-    generation: i64,
 ) -> Result<bool, AwaError> {
     let count_proves_claim_refs_closed: bool = sqlx::query_scalar(audited_sql(format!(
         r#"
@@ -1517,13 +2186,11 @@ async fn queue_prune_has_unclosed_claim_refs_tx(
             SELECT count(*)::bigint AS total
             FROM {schema}.lease_claims AS claims
             WHERE claims.ready_slot = $1
-              AND claims.ready_generation = $2
         ),
         compact_claim_count AS (
             SELECT COALESCE(sum(claimed_count), 0)::bigint AS total
             FROM {schema}.lease_claim_batches AS batches
             WHERE batches.ready_slot = $1
-              AND batches.ready_generation = $2
         ),
         explicit_count AS (
             SELECT count(*)::bigint AS total
@@ -1533,13 +2200,11 @@ async fn queue_prune_has_unclosed_claim_refs_tx(
              AND closures.job_id = claims.job_id
              AND closures.run_lease = claims.run_lease
             WHERE claims.ready_slot = $1
-              AND claims.ready_generation = $2
         ),
         compact_count AS (
             SELECT COALESCE(sum(closed_count), 0)::bigint AS total
             FROM {schema}.lease_claim_closure_batches AS batches
             WHERE batches.ready_slot = $1
-              AND batches.ready_generation = $2
         )
         SELECT claim_count.total + compact_claim_count.total =
                explicit_count.total + compact_count.total
@@ -1547,7 +2212,6 @@ async fn queue_prune_has_unclosed_claim_refs_tx(
         "#
     )))
     .bind(slot)
-    .bind(generation)
     .fetch_one(tx.as_mut())
     .await
     .map_err(map_sqlx_error)?;
@@ -1671,8 +2335,11 @@ impl RingFamily {
         }
     }
 
-    /// Per-slot table holding the row-lock targets and (in compat mode) the
-    /// per-slot `generation` a 0.6 rotator stamps on each advance.
+    /// Per-slot table holding the row-lock targets and a per-slot
+    /// `generation`. A 0.6 rotator stamps that column only for the queue
+    /// ring; for the lease and claim rings it keeps its install value (0 for
+    /// slot 0, -1 for the rest), so under compat authority derive those
+    /// rings' slot generations from the cursor instead.
     fn slots_relname(self) -> &'static str {
         match self {
             RingFamily::Queue => "queue_ring_slots",
@@ -1753,6 +2420,41 @@ fn initialized_sealed_ring_slots(
             )
         })
         .collect()
+}
+
+/// One statement returning `(slot, generation, slot_count)` for `family`'s
+/// current cursor as the schema's `ring_cursor_authority` names it: the
+/// ledger's max-generation row under `ledger`, the `{ring}_ring_state`
+/// singleton columns under `columns`. Reading the authority and the cursor
+/// in one statement keeps them from one snapshot. Takes no locks; for
+/// callers that need a cursor without holding the ring serializer.
+fn ring_cursor_with_slot_count_sql(schema: &str, family: RingFamily) -> String {
+    let ledger = family.ledger_relname();
+    let state = family.state_relname();
+    format!(
+        r#"
+        SELECT cursor.slot, cursor.generation, cursor.slot_count
+        FROM {schema}.ring_cursor_authority AS authority
+        CROSS JOIN LATERAL (
+            SELECT ledger.slot, ledger.generation, state.slot_count
+            FROM {schema}.{state} AS state
+            CROSS JOIN LATERAL (
+                SELECT slot, generation
+                FROM {schema}.{ledger}
+                ORDER BY generation DESC
+                LIMIT 1
+            ) AS ledger
+            WHERE state.singleton = TRUE
+              AND authority.authority = 'ledger'
+            UNION ALL
+            SELECT state.current_slot, state.generation, state.slot_count
+            FROM {schema}.{state} AS state
+            WHERE state.singleton = TRUE
+              AND authority.authority <> 'ledger'
+        ) AS cursor
+        WHERE authority.singleton = TRUE
+        "#
+    )
 }
 
 #[cfg(test)]
@@ -2237,6 +2939,250 @@ fn unique_state_claims(unique_states: Option<&str>, state: JobState) -> bool {
     bitmask.as_bytes().get(idx).is_some_and(|bit| *bit == b'1')
 }
 
+/// The key of a duplicate-cancellation error entry that holds the job's
+/// unique mask from before `cancelled` was cleared from it.
+pub(crate) const DUPLICATE_CANCEL_MASK_KEY: &str = "duplicate_unique_states";
+
+/// The messages of the error entries awa writes when it cancels a job as a
+/// duplicate. A recorded mask is trusted only on an entry with one of them.
+pub(crate) const DUPLICATE_CANCEL_ERRORS: [&str; 8] = [
+    SNOOZED_DUPLICATE_ERROR,
+    RETRIED_DUPLICATE_ERROR,
+    RESCUED_DUPLICATE_ERROR,
+    RESCHEDULED_DUPLICATE_ERROR,
+    PROMOTED_DUPLICATE_ERROR,
+    RESCUED_STALE_DUPLICATE_ERROR,
+    RESCUED_EXPIRED_DUPLICATE_ERROR,
+    RESCUED_TIMED_OUT_DUPLICATE_ERROR,
+];
+
+/// The messages releases before 0.6.19 wrote when they cancelled a duplicate
+/// and stored it without its unique key.
+const LEGACY_KEYLESS_DUPLICATE_ERRORS: [&str; 2] =
+    [RESCUED_DUPLICATE_ERROR, RESCHEDULED_DUPLICATE_ERROR];
+
+/// The unique mask a revived job takes. A row cancelled as a duplicate
+/// carries its original mask under [`DUPLICATE_CANCEL_MASK_KEY`] in the
+/// duplicate error entry, and gets it back. A cancelled duplicate that a
+/// release before 0.6.19 stored without its unique key cannot be revived:
+/// nothing would keep it from running beside the job that holds its key.
+/// Neither can a recorded duplicate whose key is gone.
+fn revived_unique_states(
+    state: JobState,
+    unique_key: Option<&[u8]>,
+    unique_states: Option<String>,
+    payload: &serde_json::Value,
+) -> Result<Option<String>, AwaError> {
+    if state != JobState::Cancelled {
+        return Ok(unique_states);
+    }
+    let errors = payload
+        .get("errors")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if let Some(original) = errors.iter().rev().find_map(|error| {
+        let message = error.get("error").and_then(serde_json::Value::as_str)?;
+        if !DUPLICATE_CANCEL_ERRORS.contains(&message) {
+            return None;
+        }
+        error
+            .get(DUPLICATE_CANCEL_MASK_KEY)
+            .and_then(serde_json::Value::as_str)
+    }) {
+        if unique_key.is_none() {
+            return Err(AwaError::UniqueConflict {
+                constraint: Some("idx_awa_jobs_unique".to_string()),
+            });
+        }
+        return Ok(Some(original.to_string()));
+    }
+    let legacy_keyless_duplicate = unique_key.is_none()
+        && unique_states.is_none()
+        && errors.last().is_some_and(|error| {
+            error.get("terminal") == Some(&serde_json::Value::Bool(true))
+                && error
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|message| LEGACY_KEYLESS_DUPLICATE_ERRORS.contains(&message))
+        });
+    if legacy_keyless_duplicate {
+        return Err(AwaError::UniqueConflict {
+            constraint: Some("idx_awa_jobs_unique".to_string()),
+        });
+    }
+    Ok(unique_states)
+}
+
+/// `entry` without the duplicate cancellation mask key, which only awa
+/// records.
+pub(crate) fn without_duplicate_mask(entry: &serde_json::Value) -> serde_json::Value {
+    let mut entry = entry.clone();
+    if let Some(object) = entry.as_object_mut() {
+        object.remove(DUPLICATE_CANCEL_MASK_KEY);
+    }
+    entry
+}
+
+/// A caller-supplied error entry as stored on a failed job, with the
+/// attempt, time and terminal flag filled in when absent. The duplicate
+/// cancellation mask key is dropped: only awa records it.
+fn caller_error_entry(error_entry: serde_json::Value, attempt: i16) -> serde_json::Value {
+    let mut error_obj = match error_entry {
+        serde_json::Value::Object(map) => map,
+        other => {
+            let mut map = serde_json::Map::new();
+            map.insert("error".to_string(), other);
+            map
+        }
+    };
+    error_obj.remove(DUPLICATE_CANCEL_MASK_KEY);
+    error_obj
+        .entry("attempt".to_string())
+        .or_insert_with(|| serde_json::Value::from(i64::from(attempt)));
+    error_obj
+        .entry("at".to_string())
+        .or_insert_with(|| serde_json::Value::String(Utc::now().to_rfc3339()));
+    error_obj
+        .entry("terminal".to_string())
+        .or_insert(serde_json::Value::Bool(true));
+    serde_json::Value::Object(error_obj)
+}
+
+/// Clear `cancelled` from `done`'s mask and record the original mask in its
+/// last error entry, the duplicate cancellation.
+fn clear_cancelled_claim(done: &mut DoneJobRow) -> Result<(), AwaError> {
+    let Some(original) = done.unique_states.clone() else {
+        return Ok(());
+    };
+    let mut payload = RuntimePayload::from_json(done.payload.clone())?;
+    if let Some(entry) = payload.errors.last_mut() {
+        entry[DUPLICATE_CANCEL_MASK_KEY] = serde_json::Value::String(original.clone());
+    }
+    done.payload = payload.into_json();
+    done.unique_states = unique_states_without(Some(original), JobState::Cancelled);
+    Ok(())
+}
+
+/// The cancelled done row for an attempt whose outcome's unique claim
+/// another job holds, with `duplicate_error` as its last error entry, and
+/// whether `cancelled` was cleared from its mask. The attempt held no claim,
+/// since its outcome's claim conflicted. A mask that claims `cancelled`
+/// would conflict again, so the row is written with `cancelled` cleared from
+/// its mask and the original mask recorded in its error entry. It keeps its
+/// unique key, so a later retry restores the mask and re-checks ownership.
+fn duplicate_cancelled_row(
+    row: LeaseTransitionRow,
+    payload: serde_json::Value,
+    duplicate_error: &str,
+    finalized_at: DateTime<Utc>,
+) -> Result<(DoneJobRow, bool), AwaError> {
+    let attempt = row.attempt;
+    let mut payload = RuntimePayload::from_json(payload)?;
+    payload.push_error(lifecycle_error(duplicate_error, attempt, true));
+    let mut done = row.into_done_row(JobState::Cancelled, finalized_at, payload.into_json());
+    let cleared = unique_state_claims(done.unique_states.as_deref(), JobState::Cancelled);
+    if cleared {
+        clear_cancelled_claim(&mut done)?;
+    }
+    Ok((done, cleared))
+}
+
+/// `unique_states` with `state`'s bit cleared.
+fn unique_states_without(unique_states: Option<String>, state: JobState) -> Option<String> {
+    let mut bitmask = unique_states?.into_bytes();
+    if let Some(bit) = bitmask.get_mut(state.bit_position() as usize) {
+        *bit = b'0';
+    }
+    String::from_utf8(bitmask).ok()
+}
+
+/// A change to one job's row in `awa.job_unique_claims`: `(key, claim,
+/// job_id)`, where `claim` takes the key for the job and otherwise releases
+/// it. The tuple order is the order every transaction applies changes in:
+/// unique key bytewise, a key's releases before its claims, then job ID.
+type UniqueClaimChange<'k> = (&'k [u8], bool, i64);
+
+/// The claim change a job moving from `old_state` to `new_state` makes, if
+/// any. `None` is a state outside job storage.
+fn unique_claim_change<'k>(
+    job_id: i64,
+    unique_key: Option<&'k [u8]>,
+    unique_states: Option<&str>,
+    old_state: Option<JobState>,
+    new_state: Option<JobState>,
+) -> Option<UniqueClaimChange<'k>> {
+    let key = unique_key?;
+    let old_claim = old_state.is_some_and(|state| unique_state_claims(unique_states, state));
+    let new_claim = new_state.is_some_and(|state| unique_state_claims(unique_states, state));
+    // A terminal row's mask can name its state while another job holds the
+    // key, as for a cancelled duplicate, so reviving it re-checks ownership
+    // through the claim upsert.
+    let recheck = new_claim
+        && old_state.is_some_and(|state| state.is_terminal())
+        && !new_state.is_some_and(|state| state.is_terminal());
+    (old_claim != new_claim || recheck).then_some((key, new_claim, job_id))
+}
+
+/// The claim changes writing `rows` as done rows makes.
+fn done_claim_changes(
+    rows: &[DoneJobRow],
+    old_state: Option<JobState>,
+) -> impl Iterator<Item = UniqueClaimChange<'_>> {
+    rows.iter().filter_map(move |row| {
+        unique_claim_change(
+            row.job_id,
+            row.unique_key.as_deref(),
+            row.unique_states.as_deref(),
+            old_state,
+            Some(row.state),
+        )
+    })
+}
+
+/// The claim change writing `row` as a done row makes, owning its key.
+fn owned_done_claim_change(
+    row: &DoneJobRow,
+    old_state: Option<JobState>,
+) -> Option<(Vec<u8>, bool, i64)> {
+    done_claim_changes(std::slice::from_ref(row), old_state)
+        .next()
+        .map(|(key, claim, job_id)| (key.to_vec(), claim, job_id))
+}
+
+/// The claim changes writing `rows` as DLQ rows makes. A DLQ row holds its
+/// claim as `failed`.
+fn dlq_claim_changes(
+    rows: &[DlqJobRow],
+    old_state: Option<JobState>,
+) -> impl Iterator<Item = UniqueClaimChange<'_>> {
+    rows.iter().filter_map(move |row| {
+        unique_claim_change(
+            row.job_id,
+            row.unique_key.as_deref(),
+            row.unique_states.as_deref(),
+            old_state,
+            Some(JobState::Failed),
+        )
+    })
+}
+
+/// The claim changes writing `rows` as deferred rows makes.
+fn deferred_claim_changes(
+    rows: &[DeferredJobRow],
+    old_state: Option<JobState>,
+) -> impl Iterator<Item = UniqueClaimChange<'_>> {
+    rows.iter().filter_map(move |row| {
+        unique_claim_change(
+            row.job_id,
+            row.unique_key.as_deref(),
+            row.unique_states.as_deref(),
+            old_state,
+            Some(row.state),
+        )
+    })
+}
+
 fn write_copy_field(buf: &mut Vec<u8>, value: &str) {
     if value.contains(',')
         || value.contains('"')
@@ -2538,6 +3484,89 @@ impl ReadyJobRow {
     }
 }
 
+#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+struct ReadyRowIdentity {
+    ready_slot: i32,
+    ready_generation: i64,
+    queue: String,
+    priority: i16,
+    enqueue_shard: i16,
+    lane_seq: i64,
+    job_id: i64,
+    run_lease: i64,
+}
+
+/// Attempts a rescue pass leaves for a later pass, as `(job_id, run_lease)`.
+struct BusyRetained {
+    attempts: Vec<(i64, i64)>,
+    /// The attempts stay unresolvable until their retained bodies are
+    /// repaired, rather than until a lock is released.
+    unresolvable: bool,
+}
+
+impl BusyRetained {
+    fn busy(attempts: Vec<(i64, i64)>) -> Self {
+        Self {
+            attempts,
+            unresolvable: false,
+        }
+    }
+
+    /// Leaves the attempts out of the rest of the pass. Busy attempts shrink
+    /// the pass's selection. Unresolvable attempts are replaced in it, so a
+    /// backlog of them, which every pass meets first, cannot fill each batch
+    /// and keep rescue from the attempts behind it.
+    fn exclude(
+        self,
+        excluded: &mut BTreeSet<(i64, i64)>,
+        selected: &mut Option<BTreeSet<(i64, i64)>>,
+    ) -> Result<(), AwaError> {
+        let previous = excluded.len();
+        excluded.extend(self.attempts);
+        if excluded.len() == previous {
+            return Err(AwaError::Validation(
+                "queue storage retained attempt retry made no progress".to_string(),
+            ));
+        }
+        if self.unresolvable {
+            *selected = None;
+        }
+        Ok(())
+    }
+}
+
+/// A failure hydrating deleted leases. `Ambiguous` names the attempts, as
+/// `(job_id, run_lease)`, whose retained ready bodies rank equally, so none
+/// can be chosen for them.
+enum HydrateError {
+    Ambiguous(Vec<(i64, i64)>),
+    Awa(AwaError),
+}
+
+impl From<AwaError> for HydrateError {
+    fn from(err: AwaError) -> Self {
+        Self::Awa(err)
+    }
+}
+
+impl From<HydrateError> for AwaError {
+    fn from(err: HydrateError) -> Self {
+        match err {
+            HydrateError::Ambiguous(attempts) => AwaError::Validation(match attempts.as_slice() {
+                [] => "queue storage ready body ambiguous for deleted lease".to_string(),
+                [(job_id, run_lease)] => format!(
+                    "queue storage ready body ambiguous for deleted lease job {job_id} run_lease {run_lease}"
+                ),
+                [(job_id, run_lease), rest @ ..] => format!(
+                    "queue storage ready body ambiguous for deleted lease job {job_id} run_lease {run_lease} and {} more",
+                    rest.len()
+                ),
+            }),
+            HydrateError::Awa(err) => err,
+        }
+    }
+}
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct ReadyTransitionRow {
     ready_slot: i32,
@@ -2558,6 +3587,18 @@ struct ReadyTransitionRow {
     unique_key: Option<Vec<u8>>,
     unique_states: Option<String>,
     payload: serde_json::Value,
+}
+
+/// A lane whose claim cursor a spent-prefix advance moved.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct SpentPrefixAdvance {
+    queue: String,
+    priority: i16,
+    enqueue_shard: i16,
+    claim_seq: i64,
+    next_seq: i64,
+    /// Every row in the window was spent and the lane has rows past it.
+    unfinished: bool,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -2643,7 +3684,23 @@ enum CancelStep {
 
 struct CancelJobTxResult {
     row: JobRow,
+    /// The cancellation's claim change, for the caller to apply with the
+    /// rest of its transaction's.
+    claim_change: Option<(Vec<u8>, bool, i64)>,
     claim_cursor_advance: Option<ClaimCursorAdvance>,
+    /// Shard-0 lane of a cancelled deferred job, to be ensured after the
+    /// transaction's unique claims change.
+    lane: Option<(String, i16)>,
+}
+
+/// What a by-ids bulk action did inside its transaction: the jobs it acted
+/// on, and the wakeups and claim-cursor advances
+/// [`QueueStorage::finish_bulk_action`] applies once the transaction commits.
+#[derive(Default)]
+pub(crate) struct BulkActionOutcome {
+    pub(crate) job_ids: BTreeSet<i64>,
+    wake_queues: BTreeSet<String>,
+    claim_cursor_advances: Vec<ClaimCursorAdvance>,
 }
 
 struct ReadyBatchMoveResult {
@@ -2876,161 +3933,9 @@ struct ReadySegmentInsert {
     first_run_at: DateTime<Utc>,
 }
 
-/// Argument types of `{schema}.enqueue_ready_rows`, as `to_regprocedure`
-/// spells them.
-const ENQUEUE_READY_ROWS_ARGUMENT_TYPES: &str = "text[], smallint[], smallint[], bigint[], \
-     bigint[], text[], jsonb[], smallint[], bigint[], smallint[], timestamptz[], \
-     timestamptz[], timestamptz[], bytea[], text[], jsonb[], integer[], bigint[], bigint[], \
-     timestamptz[], text[]";
-
-/// How long an "enqueue_ready_rows is unavailable" observation stands before
-/// the store probes again, so a runtime started before v056 picks the
-/// function up once the migration lands.
-const ENQUEUE_FUNCTION_REPROBE: Duration = Duration::from_secs(60);
-
-fn enqueue_function_unavailable(error: &AwaError) -> bool {
-    matches!(error, AwaError::Database(error) if matches!(
-        error.as_database_error().and_then(|db| db.code()).as_deref(),
-        Some("42883" | "42501")
-    ))
-}
-
-/// One ready row as `{schema}.enqueue_ready_rows` takes it. Queue, priority
-/// and shard come from the row's lane; `lane_seq` from the lane's
-/// reservation; a `None` job id from the schema's job id sequence.
-struct EnqueueReadyRow<'r> {
-    job_id: Option<i64>,
-    kind: &'r str,
-    args: &'r serde_json::Value,
-    attempt: i16,
-    run_lease: i64,
-    max_attempts: i16,
-    run_at: DateTime<Utc>,
-    attempted_at: Option<DateTime<Utc>>,
-    created_at: DateTime<Utc>,
-    unique_key: Option<&'r [u8]>,
-    unique_states: Option<&'r str>,
-    payload: &'r serde_json::Value,
-}
-
-impl<'r> EnqueueReadyRow<'r> {
-    fn from_ready_row(row: &'r RuntimeReadyRow) -> Self {
-        Self {
-            job_id: row.job_id,
-            kind: &row.kind,
-            args: &row.args,
-            attempt: row.attempt,
-            run_lease: row.run_lease,
-            max_attempts: row.max_attempts,
-            run_at: row.run_at,
-            attempted_at: row.attempted_at,
-            created_at: row.created_at,
-            unique_key: row.unique_key.as_deref(),
-            unique_states: row.unique_states.as_deref(),
-            payload: &row.payload,
-        }
-    }
-
-    fn from_insert(row: &'r RuntimeReadyInsert) -> Self {
-        Self {
-            job_id: Some(row.job_id),
-            kind: &row.kind,
-            args: &row.args,
-            attempt: row.attempt,
-            run_lease: row.run_lease,
-            max_attempts: row.max_attempts,
-            run_at: row.run_at,
-            attempted_at: row.attempted_at,
-            created_at: row.created_at,
-            unique_key: row.unique_key.as_deref(),
-            unique_states: row.unique_states.as_deref(),
-            payload: &row.payload,
-        }
-    }
-}
-
-/// Column arrays for one `{schema}.enqueue_ready_rows` call. Lanes are pushed
-/// in lock order with their rows contiguous; segment offsets are relative to
-/// the start the function reserves for the lane.
-#[derive(Default)]
-struct EnqueueReadyRowsCall<'r> {
-    lane_queues: Vec<&'r str>,
-    lane_priorities: Vec<i16>,
-    lane_shards: Vec<i16>,
-    lane_counts: Vec<i64>,
-    job_ids: Vec<Option<i64>>,
-    kinds: Vec<&'r str>,
-    args: Vec<&'r serde_json::Value>,
-    attempts: Vec<i16>,
-    run_leases: Vec<i64>,
-    max_attempts: Vec<i16>,
-    run_ats: Vec<DateTime<Utc>>,
-    attempted_ats: Vec<Option<DateTime<Utc>>>,
-    created_ats: Vec<DateTime<Utc>>,
-    unique_keys: Vec<Option<&'r [u8]>>,
-    unique_states: Vec<Option<&'r str>>,
-    payloads: Vec<Option<&'r serde_json::Value>>,
-    segment_lanes: Vec<i32>,
-    segment_first_offsets: Vec<i64>,
-    segment_next_offsets: Vec<i64>,
-    segment_run_ats: Vec<DateTime<Utc>>,
-}
-
-impl<'r> EnqueueReadyRowsCall<'r> {
-    fn push_lane(
-        &mut self,
-        queue: &'r str,
-        priority: i16,
-        enqueue_shard: i16,
-        rows: impl IntoIterator<Item = EnqueueReadyRow<'r>>,
-    ) {
-        let first_row = self.run_ats.len();
-        for row in rows {
-            self.job_ids.push(row.job_id);
-            self.kinds.push(row.kind);
-            self.args.push(row.args);
-            self.attempts.push(row.attempt);
-            self.run_leases.push(row.run_lease);
-            self.max_attempts.push(row.max_attempts);
-            self.run_ats.push(row.run_at);
-            self.attempted_ats.push(row.attempted_at);
-            self.created_ats.push(row.created_at);
-            self.unique_keys.push(row.unique_key);
-            self.unique_states.push(row.unique_states);
-            self.payloads.push(storage_payload(row.payload));
-        }
-        let count = self.run_ats.len() - first_row;
-        if count == 0 {
-            return;
-        }
-        self.lane_queues.push(queue);
-        self.lane_priorities.push(priority);
-        self.lane_shards.push(enqueue_shard);
-        self.lane_counts.push(count as i64);
-
-        // Same split as `ready_segments_from_rows` within one lane, whose
-        // sequence numbers are contiguous: a new segment at each `run_at`
-        // change.
-        let lane_number = self.lane_queues.len() as i32;
-        let mut segment_start = 0usize;
-        for offset in 1..=count {
-            if offset == count
-                || self.run_ats[first_row + offset] != self.run_ats[first_row + segment_start]
-            {
-                self.segment_lanes.push(lane_number);
-                self.segment_first_offsets.push(segment_start as i64);
-                self.segment_next_offsets.push(offset as i64);
-                self.segment_run_ats
-                    .push(self.run_ats[first_row + segment_start]);
-                segment_start = offset;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod ready_segment_tests {
-    use super::{EnqueueReadyRow, EnqueueReadyRowsCall, QueueStorage, RuntimeReadyInsert};
+    use super::{QueueStorage, RuntimeReadyInsert};
     use chrono::{Duration, TimeZone, Utc};
 
     fn ready_row(lane_seq: i64, run_at: chrono::DateTime<Utc>) -> RuntimeReadyInsert {
@@ -3052,6 +3957,247 @@ mod ready_segment_tests {
             unique_states: None,
             payload: serde_json::json!({}),
         }
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn concurrent_job_output_probes_share_one_catalog_read(pool: sqlx::PgPool) {
+        use super::QueueStorageConfig;
+
+        crate::migrations::run(&pool).await.unwrap();
+        let store = std::sync::Arc::new(QueueStorage::new(QueueStorageConfig::default()).unwrap());
+        let probes = (0..16).map(|_| {
+            let (store, pool) = (store.clone(), pool.clone());
+            tokio::spawn(async move { store.supports_job_output_from_pool(&pool).await })
+        });
+        for probe in probes.collect::<Vec<_>>() {
+            assert!(probe.await.unwrap().unwrap());
+        }
+        assert_eq!(store.job_output_probe_count(), 1);
+    }
+
+    /// Callers waiting on a probe that fails do not each probe again, so an
+    /// unreachable database costs about one acquire timeout, not one per
+    /// waiting caller.
+    #[tokio::test]
+    async fn callers_waiting_on_a_failed_probe_fail_without_probing_again() {
+        use super::QueueStorageConfig;
+        use std::time::{Duration, Instant};
+
+        let unreachable = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(300))
+            .connect_lazy("postgres://awa@127.0.0.1:1/awa")
+            .unwrap();
+        let store = std::sync::Arc::new(QueueStorage::new(QueueStorageConfig::default()).unwrap());
+        let started = Instant::now();
+        let probes: Vec<_> = (0..8)
+            .map(|_| {
+                let (store, pool) = (store.clone(), unreachable.clone());
+                tokio::spawn(async move { store.supports_job_output_from_pool(&pool).await })
+            })
+            .collect();
+        for probe in probes {
+            assert!(probe.await.unwrap().is_err());
+        }
+        assert!(
+            store.job_output_probe_count() < 8,
+            "waiting callers probed again: {} probes",
+            store.job_output_probe_count()
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(1_500),
+            "eight callers took {:?}, about one acquire timeout each",
+            started.elapsed()
+        );
+    }
+
+    /// A probe whose catalog query stalls on an open connection gives up
+    /// after its budget instead of holding the single-flight lock while every
+    /// other pool caller waits behind it.
+    #[sqlx::test(migrations = false)]
+    async fn a_stalled_probe_query_releases_the_single_flight_lock(pool: sqlx::PgPool) {
+        use super::QueueStorageConfig;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        crate::migrations::run(&pool).await.unwrap();
+        let options = (*pool.connect_options()).clone();
+        let (db_host, db_port) = (options.get_host().to_string(), options.get_port());
+
+        // A relay to the database that stops forwarding once `stall` is set,
+        // leaving the pool's connection open but unanswered.
+        let stall = std::sync::Arc::new(AtomicBool::new(false));
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_port = relay.local_addr().unwrap().port();
+        {
+            let stall = stall.clone();
+            tokio::spawn(async move {
+                while let Ok((client, _)) = relay.accept().await {
+                    let server = tokio::net::TcpStream::connect((db_host.as_str(), db_port))
+                        .await
+                        .unwrap();
+                    let (client_rx, client_tx) = client.into_split();
+                    let (server_rx, server_tx) = server.into_split();
+                    for (mut from, mut to) in [
+                        (
+                            Box::new(client_rx) as Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+                            Box::new(server_tx) as Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+                        ),
+                        (Box::new(server_rx) as _, Box::new(client_tx) as _),
+                    ] {
+                        let stall = stall.clone();
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 8192];
+                            loop {
+                                let read = match from.read(&mut buf).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(read) => read,
+                                };
+                                while stall.load(Ordering::SeqCst) {
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                }
+                                if to.write_all(&buf[..read]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        }
+
+        let relayed = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_millis(300))
+            .test_before_acquire(false)
+            .connect_with(options.host("127.0.0.1").port(relay_port))
+            .await
+            .unwrap();
+        sqlx::query("SELECT 1").execute(&relayed).await.unwrap();
+        // Let the connection finish returning to the pool before stalling.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(relayed.num_idle(), 1);
+        stall.store(true, Ordering::SeqCst);
+
+        let store = std::sync::Arc::new(QueueStorage::new(QueueStorageConfig::default()).unwrap());
+        let started = Instant::now();
+        let first = {
+            let (store, relayed) = (store.clone(), relayed.clone());
+            tokio::spawn(async move { store.supports_job_output_from_pool(&relayed).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let waiter = {
+            let (store, relayed) = (store.clone(), relayed.clone());
+            tokio::spawn(async move { store.supports_job_output_from_pool(&relayed).await })
+        };
+        let limit = Duration::from_millis(300) + super::JOB_OUTPUT_PROBE_QUERY_BUDGET;
+        let first = tokio::time::timeout(limit + Duration::from_secs(5), first)
+            .await
+            .expect("a stalled probe must give up within its budget")
+            .unwrap();
+        assert!(first.is_err(), "{first:?}");
+        let waiter = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("a caller waiting on the stalled probe must not wait again")
+            .unwrap();
+        assert!(waiter.is_err(), "{waiter:?}");
+        assert!(
+            started.elapsed() < limit + Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(store.job_output_probe_count(), 1);
+    }
+
+    /// A pool probe holding the single-flight lock while it waits for the
+    /// only connection must not block a transaction holding that connection
+    /// from probing on it.
+    #[sqlx::test(migrations = false)]
+    async fn a_transaction_probe_does_not_wait_for_a_pool_probe(pool: sqlx::PgPool) {
+        use super::QueueStorageConfig;
+        use std::time::Duration;
+
+        crate::migrations::run(&pool).await.unwrap();
+        let single = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(30))
+            .connect_with((*pool.connect_options()).clone())
+            .await
+            .unwrap();
+        let store = std::sync::Arc::new(QueueStorage::new(QueueStorageConfig::default()).unwrap());
+        let mut tx = single.begin().await.unwrap();
+        let pool_probe = {
+            let (store, single) = (store.clone(), single.clone());
+            tokio::spawn(async move { store.supports_job_output_from_pool(&single).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let in_tx = tokio::time::timeout(
+            Duration::from_secs(5),
+            store.supports_job_output(tx.as_mut()),
+        )
+        .await
+        .expect("the transaction's probe waited for the pool probe");
+        assert!(in_tx.unwrap());
+        tx.commit().await.unwrap();
+        assert!(pool_probe.await.unwrap().unwrap());
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn enqueue_batch_writes_more_segments_than_the_old_bind_limit(pool: sqlx::PgPool) {
+        use super::{QueueStorageConfig, RuntimeReadyRow};
+        use crate::audited_sql;
+
+        crate::migrations::run(&pool).await.unwrap();
+        let store = QueueStorage::new(QueueStorageConfig {
+            schema: "awa_qs_segment_bind_limit".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        store.install(&pool).await.unwrap();
+
+        // Distinct microsecond timestamps guarantee one segment per row.
+        // Reading the clock for every row can coalesce adjacent timestamps
+        // and fail to exercise the old 8,191-segment bind limit.
+        const JOBS: i64 = 9_000;
+        let first_run_at = Utc::now() - Duration::seconds(1);
+        let rows = (0..JOBS)
+            .map(|seq| RuntimeReadyRow {
+                job_id: None,
+                kind: "segment_test".into(),
+                queue: "segment-q".into(),
+                args: serde_json::json!({"seq": seq}),
+                priority: 2,
+                attempt: 0,
+                run_lease: 0,
+                max_attempts: 25,
+                run_at: first_run_at + Duration::microseconds(seq),
+                attempted_at: None,
+                created_at: first_run_at,
+                unique_key: None,
+                unique_states: None,
+                payload: serde_json::json!({}),
+                ordering_key: None,
+            })
+            .collect();
+        assert_eq!(
+            store.enqueue_runtime_rows(&pool, rows).await.unwrap(),
+            JOBS as usize
+        );
+        let counts: (i64, i64) = sqlx::query_as(audited_sql(format!(
+            "SELECT (SELECT count(*) FROM {}.ready_entries), \
+                    (SELECT count(*) FROM {}.ready_segments)",
+            store.schema(),
+            store.schema()
+        )))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(counts, (JOBS, JOBS));
+        let claimed = store
+            .claim_runtime_batch(&pool, "segment-q", 100, std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 100);
     }
 
     #[test]
@@ -3081,52 +4227,6 @@ mod ready_segment_tests {
             .collect();
 
         assert_eq!(ranges, vec![(1, 3, first), (3, 4, second), (4, 5, first)]);
-    }
-
-    #[test]
-    fn enqueue_function_segments_match_rust_segments_after_reservation() {
-        let first = Utc
-            .with_ymd_and_hms(2026, 6, 14, 12, 0, 0)
-            .single()
-            .expect("valid test timestamp");
-        let second = first + Duration::seconds(1);
-        let reserved_start = 41;
-        let rows: Vec<_> = [first, first, second, first, first, second]
-            .into_iter()
-            .enumerate()
-            .map(|(offset, run_at)| ready_row(reserved_start + offset as i64, run_at))
-            .collect();
-
-        let mut call = EnqueueReadyRowsCall::default();
-        call.push_lane(
-            "segment-q",
-            2,
-            0,
-            rows.iter().map(EnqueueReadyRow::from_insert),
-        );
-        let function_ranges: Vec<_> = (0..call.segment_lanes.len())
-            .map(|index| {
-                assert_eq!(call.segment_lanes[index], 1);
-                (
-                    reserved_start + call.segment_first_offsets[index],
-                    reserved_start + call.segment_next_offsets[index],
-                    call.segment_run_ats[index],
-                )
-            })
-            .collect();
-        let rust_ranges: Vec<_> = QueueStorage::ready_segments_from_rows(&rows)
-            .iter()
-            .map(|segment| {
-                (
-                    segment.first_lane_seq,
-                    segment.next_lane_seq,
-                    segment.first_run_at,
-                )
-            })
-            .collect();
-
-        assert_eq!(function_ranges, rust_ranges);
-        assert_eq!(call.lane_counts, vec![6]);
     }
 }
 
@@ -3160,6 +4260,15 @@ struct DoneJobRow {
     /// that do not load it.
     #[sqlx(default)]
     output: Option<serde_json::Value>,
+}
+
+// Keep the stored terminal priority for decrementing its old counter key.
+// Manual retry and terminal-to-DLQ moves recover the retained physical lane.
+#[derive(Debug, sqlx::FromRow)]
+struct HydratedTerminalRow {
+    #[sqlx(flatten)]
+    terminal: DoneJobRow,
+    body_priority: i16,
 }
 
 impl DoneJobRow {
@@ -3221,6 +4330,55 @@ impl DoneJobRow {
         }
     }
 }
+
+/// One pass of DLQ retention for [`QueueStorage::delete_expired_dlq_rows`].
+#[derive(Debug, Clone, Copy)]
+pub struct DlqExpiry<'a> {
+    /// Rows older than this are deleted.
+    pub retention: std::time::Duration,
+    /// At most this many rows are deleted.
+    pub limit: i64,
+    /// With a queue, the pass covers that queue; without one, every queue
+    /// except `overridden_queues`.
+    pub queue: Option<&'a str>,
+    /// Queues with a retention of their own. A pass without a queue leaves
+    /// them alone; a pass for a queue leaves its stripes that are listed here
+    /// alone.
+    pub overridden_queues: &'a [&'a str],
+    /// Treat a queue's stripes `q#N` as part of `q`, by the rule the store
+    /// routes with, while the store stripes its queues.
+    pub stripe_families: bool,
+    /// Delete in `(dlq_at, job_id)` order.
+    pub oldest_first: bool,
+}
+
+/// SQL that is true when `queue` is a stripe name of `logical`, by the rule
+/// `QueueStorage` routes with: `logical`, the stripe delimiter `#`, then a
+/// suffix that parses as `usize` (ASCII digits, an optional leading `+`, a
+/// value no greater than `usize_max`). The stripe count does not bound the
+/// suffix, so stripes left over from a larger former stripe count stay
+/// stripes, and a suffix too large for `usize` names an independent queue.
+fn stripe_of_sql(queue: &str, logical: &str, usize_max: &str) -> String {
+    let suffix = format!("substr({queue}, char_length({logical}) + 2)");
+    format!(
+        "(left({queue}, char_length({logical}) + 1) = {logical} || '#' \
+         AND CASE WHEN {suffix} ~ '^\\+?[0-9]+$' \
+                  THEN ltrim({suffix}, '+')::numeric <= {usize_max}::numeric \
+                  ELSE false END)"
+    )
+}
+
+/// The unique-claim fields and attempt of a deleted DLQ row.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct DeletedDlqRow {
+    job_id: i64,
+    state: JobState,
+    unique_key: Option<Vec<u8>>,
+    unique_states: Option<String>,
+    run_lease: i64,
+}
+
+const DELETED_DLQ_COLUMNS: &str = "job_id, state, unique_key, unique_states, run_lease";
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct DlqJobRow {
@@ -3351,7 +4509,23 @@ struct ExistingReadyRow {
     payload: serde_json::Value,
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+/// What one lane's promotion transaction did.
+#[derive(Debug, Default)]
+struct LanePromotion {
+    promoted: usize,
+    cancelled: Vec<JobRow>,
+}
+
+/// Which of a lane's due rows one promotion transaction takes.
+#[derive(Debug, Clone, Copy)]
+enum DueLaneRows<'a> {
+    /// These rows, picked by a batch across lanes, where still due.
+    Selected(&'a [i64]),
+    /// The oldest due rows, up to this many.
+    Oldest(i64),
+}
+
+#[derive(Debug, Clone, serde::Deserialize, sqlx::FromRow)]
 struct DeletedLeaseRow {
     ready_slot: i32,
     ready_generation: i64,
@@ -3375,6 +4549,7 @@ struct ReadySnapshotRow {
     kind: String,
     queue: String,
     args: serde_json::Value,
+    priority: i16,
     lane_seq: i64,
     enqueue_shard: i16,
     run_at: DateTime<Utc>,
@@ -3382,6 +4557,55 @@ struct ReadySnapshotRow {
     unique_key: Option<Vec<u8>>,
     unique_states: Option<String>,
     payload: serde_json::Value,
+    run_lease: i64,
+    live_body: bool,
+}
+
+type ReadyBodyKey = (i32, i64, String, i16, i64, i64, i64);
+type ReadyBodyLaneKey = (i32, i64, String, i16, i64, i64, i64, i16);
+
+fn select_claimed_ready_body<'a>(
+    candidates: &'a [ReadySnapshotRow],
+    claimed_lanes: &BTreeSet<ReadyBodyLaneKey>,
+    reference: &DeletedLeaseRow,
+) -> Result<(&'a ReadySnapshotRow, bool), HydrateError> {
+    // Emitted physical-lane evidence wins over a live replacement.
+    // Without it, retain the live-body compatibility fallback; it
+    // cannot identify a legacy claim's original colliding lane.
+    let emitted = |row: &ReadySnapshotRow| {
+        claimed_lanes.contains(&(
+            row.ready_slot,
+            row.ready_generation,
+            row.queue.clone(),
+            row.enqueue_shard,
+            row.lane_seq,
+            row.job_id,
+            row.run_lease + 1,
+            row.priority,
+        ))
+    };
+    let has_emitted = candidates.iter().any(&emitted);
+    let rank = |row: &ReadySnapshotRow| {
+        if has_emitted {
+            emitted(row)
+        } else {
+            row.live_body
+        }
+    };
+    let strongest = candidates
+        .iter()
+        .map(&rank)
+        .max()
+        .expect("ready body group is nonempty");
+    let mut best = candidates.iter().filter(|row| rank(row) == strongest);
+    let ready = best.next().expect("ready body rank has a candidate");
+    if best.next().is_some() {
+        return Err(HydrateError::Ambiguous(vec![(
+            reference.job_id,
+            reference.run_lease,
+        )]));
+    }
+    Ok((ready, has_emitted))
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -3406,6 +4630,7 @@ struct LeaseTransitionRow {
     args: serde_json::Value,
     state: JobState,
     priority: i16,
+    ready_priority: i16,
     attempt: i16,
     run_lease: i64,
     max_attempts: i16,
@@ -3418,6 +4643,7 @@ struct LeaseTransitionRow {
     unique_states: Option<String>,
     payload: serde_json::Value,
     progress: Option<serde_json::Value>,
+    self_contained_terminal: bool,
 }
 
 impl LeaseTransitionRow {
@@ -3435,11 +4661,19 @@ impl LeaseTransitionRow {
             queue: self.queue,
             args: self.args,
             state,
-            priority: self.priority,
+            // Terminal rows retain their ready-lane identity for body hydration.
+            // The effective attempt priority is still used by deferred/DLQ rows.
+            priority: self.ready_priority,
             attempt: self.attempt,
             run_lease: self.run_lease,
             max_attempts: self.max_attempts,
-            lane_seq: self.lane_seq,
+            // A competing live copy must not replace this recovered body
+            // when later terminal reads resolve retained ready rows.
+            lane_seq: if self.self_contained_terminal {
+                -self.job_id
+            } else {
+                self.lane_seq
+            },
             enqueue_shard: self.enqueue_shard,
             run_at: self.run_at,
             attempted_at: self.attempted_at,
@@ -3668,6 +4902,10 @@ impl DeferredJobRow {
 pub struct QueueStorage {
     config: QueueStorageConfig,
     next_stripe_probe: AtomicUsize,
+    /// Stripe for the next enqueued job that has neither an ordering key
+    /// nor a unique key. Randomly seeded so single-job producers spread
+    /// across stripes instead of all starting at stripe 0.
+    next_enqueue_stripe: AtomicUsize,
     /// Per-store rotor that selects the enqueue shard for the next batch.
     /// Rotated once per `shard_for_enqueue` call so producers spread their
     /// writes across the per-`(queue, priority)` shard rows.
@@ -3680,40 +4918,59 @@ pub struct QueueStorage {
     /// This instance's claimer lease per queue, as last read or written, so a
     /// claim does not re-read the lease and claimer target on every call.
     claimer_gates: Mutex<HashMap<(String, Uuid), CachedClaimerGate>>,
-    /// Lane-presence cache: `(physical_queue, priority, enqueue_shard)`
-    /// triples whose three lane rows (queue_lanes, queue_enqueue_heads,
-    /// queue_claim_heads) we have previously inserted. Skips the three
-    /// `INSERT … ON CONFLICT DO NOTHING` round-trips on subsequent enqueue
-    /// batches to a known lane/shard. Cleared on `reset()` because reset
-    /// TRUNCATEs queue_lanes; `advance_enqueue_head` repairs a stale entry
-    /// (head row gone after a rolled-back ensure_lane).
-    ensured_lanes: Mutex<HashSet<(String, i16, i16)>>,
     /// Whether `{schema}.provision_lane` (migration v053) was callable the
     /// last time a lane was created. Only a positive answer is kept: lane
     /// creation is rare, and the probe rides on the lane-lock round trip.
     lane_provisioner_present: AtomicBool,
     /// Set once a provisioner failure has been logged.
     lane_provisioner_warned: AtomicBool,
+    /// Set once `{schema}.enqueue_ring_cursor()` (migration v062) was found
+    /// callable. A negative answer is not kept: until the function appears,
+    /// each enqueue checks again, so producers start using the floor with the
+    /// first enqueue after v062 commits rather than some time later.
+    enqueue_ring_cursor_present: AtomicBool,
     slot_fill_observations: Mutex<HashMap<RingFamily, SlotFillObservation>>,
     prune_lock_timeout: Duration,
-    /// Last probe of whether the schema has an executable
-    /// `enqueue_ready_rows` (v056), and when it ran. A missing function is
-    /// probed again after `ENQUEUE_FUNCTION_REPROBE`; an available one until
-    /// a call fails for want of it. An owned enqueue transaction then rolls
-    /// back and retries its original input once without the function. Cleared
-    /// by `prepare_schema` and `reset`.
-    enqueue_function: Mutex<Option<(bool, Instant)>>,
-    enqueue_function_disabled: bool,
     cancel_phase_hook: CancelPhaseHookSlot,
     /// Whether this schema has migration v052's output columns (ADR-048),
     /// and when that was last checked.
     job_output_columns: Mutex<Option<(bool, std::time::Instant)>>,
+    /// Held while one caller probes for the output columns, so concurrent
+    /// cache misses wait for its answer instead of probing on their own.
+    job_output_probe: tokio::sync::Mutex<()>,
+    /// When a pool probe last failed, so callers that waited on it fail at
+    /// once instead of each probing again during an outage.
+    job_output_probe_failed_at: Mutex<Option<std::time::Instant>>,
+    job_output_probes: AtomicU64,
+    /// Whether each sealed claim slot's claims were all closed when rescue
+    /// last counted them; see [`Self::rescue_slot_order_tx`].
+    claim_slot_proofs: Mutex<HashMap<i32, ClaimSlotProof>>,
 }
 
 /// How long a negative answer about the output columns is trusted before
 /// the catalog is checked again, so a binary that started before the
 /// migration picks the columns up without a restart.
 const JOB_OUTPUT_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Whether a sealed claim slot's claims were all closed, by the counts claim
+/// prune proves before it truncates a slot, at its ring generation.
+#[derive(Debug, Clone, Copy)]
+struct ClaimSlotProof {
+    generation: i64,
+    closed: bool,
+    proven_at: Instant,
+}
+
+/// How long rescue trusts a sealed claim slot's [`ClaimSlotProof`] before it
+/// counts the slot again.
+///
+/// A claim reads the current claim slot without a lock, so a claim
+/// transaction in flight when the ring rotates can still commit into the slot
+/// just sealed. A slot proven closed before such a claim commits looks closed
+/// to rescue until it is counted again, so the claim's rescue waits at most
+/// this long. Prune does not use these proofs: it counts under its
+/// `ACCESS EXCLUSIVE` lock, which waits for every such claim.
+const CLAIM_SLOT_PROOF_TTL: Duration = Duration::from_secs(30);
 
 impl QueueStorage {
     pub fn new(config: QueueStorageConfig) -> Result<Self, AwaError> {
@@ -3753,27 +5010,22 @@ impl QueueStorage {
         Ok(Self {
             config,
             next_stripe_probe: AtomicUsize::new(0),
+            next_enqueue_stripe: AtomicUsize::new(Uuid::new_v4().as_u128() as usize),
             shard_rotor: AtomicU16::new(0),
             enqueue_shards_cache: Mutex::new(HashMap::new()),
             claimer_gates: Mutex::new(HashMap::new()),
-            ensured_lanes: Mutex::new(HashSet::new()),
             lane_provisioner_present: AtomicBool::new(false),
             lane_provisioner_warned: AtomicBool::new(false),
+            enqueue_ring_cursor_present: AtomicBool::new(false),
             slot_fill_observations: Mutex::new(HashMap::new()),
             prune_lock_timeout: DEFAULT_PRUNE_LOCK_TIMEOUT,
-            enqueue_function: Mutex::new(None),
-            enqueue_function_disabled: false,
             cancel_phase_hook: CancelPhaseHookSlot(None),
             job_output_columns: Mutex::new(None),
+            job_output_probe: tokio::sync::Mutex::new(()),
+            job_output_probe_failed_at: Mutex::new(None),
+            job_output_probes: AtomicU64::new(0),
+            claim_slot_proofs: Mutex::new(HashMap::new()),
         })
-    }
-
-    /// Enqueue through the multi-statement path even when the schema has
-    /// `enqueue_ready_rows`, as a binary without the function would.
-    #[doc(hidden)]
-    pub fn without_enqueue_function(mut self) -> Self {
-        self.enqueue_function_disabled = true;
-        self
     }
 
     /// Whether this schema can store job outputs (ADR-048, migration v052).
@@ -3793,19 +5045,90 @@ impl QueueStorage {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
+    /// How many catalog probes [`Self::supports_job_output`] has run.
+    #[doc(hidden)]
+    pub fn job_output_probe_count(&self) -> u64 {
+        self.job_output_probes.load(Ordering::Relaxed)
+    }
+
+    fn cached_job_output_columns(&self) -> Option<bool> {
+        let cached = *self
+            .job_output_columns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cached.and_then(|(supported, checked_at)| {
+            (supported || checked_at.elapsed() < JOB_OUTPUT_PROBE_INTERVAL).then_some(supported)
+        })
+    }
+
+    /// Whether this schema has migration v052's job output columns.
+    ///
+    /// This probes on `executor` whenever the cache misses, without waiting
+    /// for a concurrent probe: a caller inside a transaction must not wait on
+    /// a pool probe that may need its connection. Pool callers should use
+    /// [`Self::supports_job_output_from_pool`].
     pub async fn supports_job_output<'e, E>(&self, executor: E) -> Result<bool, AwaError>
     where
         E: sqlx::PgExecutor<'e>,
     {
-        if let Some((supported, checked_at)) = *self
-            .job_output_columns
+        if let Some(supported) = self.cached_job_output_columns() {
+            return Ok(supported);
+        }
+        self.probe_job_output_columns(executor).await
+    }
+
+    /// [`Self::supports_job_output`] for a pool caller: concurrent cache
+    /// misses wait for one probe instead of each taking a connection for
+    /// their own. The probe holds the single-flight lock while it waits for a
+    /// connection; transaction callers never wait on that lock, so the
+    /// connection they hold is always released. A caller that waited while
+    /// the probe failed gets a retryable error at once rather than probing
+    /// again, so an outage costs one probe's wait rather than one per caller.
+    /// The probe gets the pool's acquire timeout plus
+    /// `JOB_OUTPUT_PROBE_QUERY_BUDGET`; a probe whose query stalls on an open
+    /// connection fails then, so it cannot hold the lock indefinitely.
+    pub async fn supports_job_output_from_pool(&self, pool: &PgPool) -> Result<bool, AwaError> {
+        if let Some(supported) = self.cached_job_output_columns() {
+            return Ok(supported);
+        }
+        let waiting_since = std::time::Instant::now();
+        let _probe = self.job_output_probe.lock().await;
+        if let Some(supported) = self.cached_job_output_columns() {
+            return Ok(supported);
+        }
+        let failed_while_waiting = self
+            .job_output_probe_failed_at
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-        {
-            if supported || checked_at.elapsed() < JOB_OUTPUT_PROBE_INTERVAL {
-                return Ok(supported);
-            }
+            .is_some_and(|failed_at| failed_at >= waiting_since);
+        if failed_while_waiting {
+            return Err(AwaError::Database(sqlx::Error::Protocol(
+                "the job output column probe failed while this call waited for it".into(),
+            )));
         }
+        let deadline = pool.options().get_acquire_timeout() + JOB_OUTPUT_PROBE_QUERY_BUDGET;
+        let probed = match tokio::time::timeout(deadline, self.probe_job_output_columns(pool)).await
+        {
+            Ok(probed) => probed,
+            Err(_) => Err(AwaError::Database(sqlx::Error::Protocol(format!(
+                "the job output column probe did not finish within {deadline:?}"
+            )))),
+        };
+        if probed.is_err() {
+            *self
+                .job_output_probe_failed_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(std::time::Instant::now());
+        }
+        probed
+    }
+
+    async fn probe_job_output_columns<'e, E>(&self, executor: E) -> Result<bool, AwaError>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        self.job_output_probes.fetch_add(1, Ordering::Relaxed);
         let supported: bool = sqlx::query_scalar(
             r#"
             SELECT count(*) = 2
@@ -3844,15 +5167,59 @@ impl QueueStorage {
         }
     }
 
-    #[doc(hidden)]
+    /// Set the base PostgreSQL `lock_timeout` for ring prune and terminal
+    /// delta rollup. Queue prune doubles the exclusive wait up to 310 ms
+    /// and claim prune up to 320 ms. A longer base takes precedence. If the
+    /// base is below 310 ms, queue prune can retry twice at the ceiling
+    /// with reader gaps of 310 and 450 ms. Queue prune waits only on the
+    /// segment and takes the remaining partitions with `NOWAIT`. A segment
+    /// timeout or busy child during the upgrade releases the exclusive
+    /// locks before retrying from the segment.
+    ///
+    /// Each acquisition gets its own timeout, with a minimum of 1 ms.
+    /// After the final attempt, contention rolls back the prune and reports
+    /// [`PruneOutcome::Blocked`]. Keep the longest wait below
+    /// `deadlock_timeout` and the statement budget below `statement_timeout`.
+    ///
+    /// Returns a validation error for a zero timeout or one above PostgreSQL's
+    /// `lock_timeout` maximum (`i32::MAX` milliseconds, about 24.8 days).
     pub fn with_prune_lock_timeout(mut self, timeout: Duration) -> Result<Self, AwaError> {
+        self.set_prune_lock_timeout(timeout)?;
+        Ok(self)
+    }
+
+    /// In-place form of [`Self::with_prune_lock_timeout`].
+    pub fn set_prune_lock_timeout(&mut self, timeout: Duration) -> Result<(), AwaError> {
         if timeout.is_zero() {
             return Err(AwaError::Validation(
                 "queue storage prune lock timeout must be greater than zero".into(),
             ));
         }
+        if timeout.as_millis() > i32::MAX as u128 {
+            return Err(AwaError::Validation(format!(
+                "queue storage prune lock timeout must not exceed {} ms",
+                i32::MAX
+            )));
+        }
         self.prune_lock_timeout = timeout;
-        Ok(self)
+        Ok(())
+    }
+
+    /// The base `lock_timeout` for prune (default 10 ms).
+    pub fn prune_lock_timeout(&self) -> Duration {
+        self.prune_lock_timeout
+    }
+
+    /// Longest single lock wait during prune, including exclusive retries.
+    pub fn prune_lock_wait_ceiling(&self) -> Duration {
+        self.prune_lock_timeout.max(PRUNE_UPGRADE_CEILING)
+    }
+
+    /// Claim prune locks four partitions in one statement. PostgreSQL
+    /// applies `lock_timeout` separately to each partition.
+    pub fn prune_lock_statement_wait_ceiling(&self) -> Duration {
+        self.prune_lock_wait_ceiling()
+            .saturating_mul(CLAIM_PRUNE_PARTITIONS)
     }
 
     pub fn from_existing_schema(schema: impl Into<String>) -> Result<Self, AwaError> {
@@ -3913,12 +5280,19 @@ impl QueueStorage {
         format!("{queue}{QUEUE_STRIPE_DELIMITER}{stripe}")
     }
 
+    /// Physical queues that hold jobs for `queue`: each stripe, then the
+    /// unstriped queue itself. Producers that do not stripe (the SQL compat
+    /// insert path, cron, a store configured with one stripe) write the
+    /// unstriped queue, so a striped store reads it as well. The striped
+    /// claim loops probe this list round-robin, so the unstriped queue
+    /// takes one turn in `stripes + 1`.
     pub(crate) fn physical_queues_for_logical(&self, queue: &str) -> Vec<String> {
         if !self.uses_queue_striping() || self.is_physical_stripe_queue(queue) {
             return vec![queue.to_string()];
         }
         (0..self.queue_stripe_count())
             .map(|stripe| self.physical_queue_for_stripe(queue, stripe))
+            .chain(std::iter::once(queue.to_string()))
             .collect()
     }
 
@@ -3929,7 +5303,8 @@ impl QueueStorage {
         self.next_stripe_probe.fetch_add(1, Ordering::Relaxed) % stripe_count
     }
 
-    fn logical_queue_name<'a>(&self, queue: &'a str) -> &'a str {
+    /// `queue` without the stripe suffix of a physical stripe queue.
+    pub fn logical_queue_name<'a>(&self, queue: &'a str) -> &'a str {
         if !self.uses_queue_striping() {
             return queue;
         }
@@ -3939,22 +5314,34 @@ impl QueueStorage {
             .unwrap_or(queue)
     }
 
+    /// Physical stripe for a job enqueued to `queue`.
+    ///
+    /// A job with an `ordering_key` goes to the stripe its key hashes to,
+    /// so jobs sharing a key share a stripe and keep their claim order;
+    /// otherwise a `unique_key` picks the stripe the same way. The stripe
+    /// uses [`stripe_hash`] of [`ordering_key_hash64`] and the enqueue
+    /// shard ([`shard_for_ordering_key`]) uses the raw hash modulo the shard
+    /// count, so the keys on one stripe still spread across every shard.
+    /// A job with neither key takes `spread` when given (a job id),
+    /// else the next value of the store's enqueue-stripe counter.
     fn queue_stripe_for_enqueue(
         &self,
         queue: &str,
-        unique_key: &Option<Vec<u8>>,
-        salt: i64,
+        ordering_key: Option<&[u8]>,
+        unique_key: Option<&[u8]>,
+        spread: Option<i64>,
     ) -> String {
         if !self.uses_queue_striping() || self.is_physical_stripe_queue(queue) {
             return queue.to_string();
         }
 
-        let stripe = if let Some(key) = unique_key {
-            let mut hasher = DefaultHasher::new();
-            key.hash(&mut hasher);
-            (hasher.finish() as usize) % self.queue_stripe_count()
-        } else {
-            salt.rem_euclid(self.queue_stripe_count() as i64) as usize
+        let stripes = self.queue_stripe_count();
+        let stripe = match ordering_key.or(unique_key) {
+            Some(key) => (stripe_hash(ordering_key_hash64(key)) % stripes as u64) as usize,
+            None => match spread {
+                Some(value) => value.rem_euclid(stripes as i64) as usize,
+                None => self.next_enqueue_stripe.fetch_add(1, Ordering::Relaxed) % stripes,
+            },
         };
         self.physical_queue_for_stripe(queue, stripe)
     }
@@ -4071,20 +5458,94 @@ impl QueueStorage {
         .into_json())
     }
 
-    async fn sync_unique_claim<'a>(
+    /// Apply `changes` to `awa.job_unique_claims` in one pass, in
+    /// [`UniqueClaimChange`] order. A run of consecutive releases goes in one
+    /// statement, and so does a run of consecutive claims. Each transaction
+    /// changes its claims in a single such pass, before it reserves any lane.
+    /// Returns the job IDs whose key another job holds; without
+    /// `skip_conflicts` any such job is an error.
+    async fn apply_unique_claim_changes_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
-        job_id: i64,
-        unique_key: &Option<Vec<u8>>,
-        unique_states: Option<&str>,
-        old_state: Option<JobState>,
-        new_state: Option<JobState>,
-    ) -> Result<(), AwaError> {
-        let old_claim = old_state.is_some_and(|state| unique_state_claims(unique_states, state));
-        let new_claim = new_state.is_some_and(|state| unique_state_claims(unique_states, state));
+        mut changes: Vec<UniqueClaimChange<'_>>,
+        skip_conflicts: bool,
+    ) -> Result<HashSet<i64>, AwaError> {
+        let mut conflicts = HashSet::new();
+        if changes.is_empty() {
+            return Ok(conflicts);
+        }
+        changes.sort_unstable();
+        changes.dedup();
 
-        if old_claim && !new_claim {
-            if let Some(key) = unique_key {
+        let contested: Vec<&[u8]> = changes
+            .windows(2)
+            .filter(|pair| pair[0].1 && pair[1].1 && pair[0].0 == pair[1].0)
+            .map(|pair| pair[0].0)
+            .collect();
+        let owners: HashMap<Vec<u8>, i64> = if contested.is_empty() {
+            HashMap::new()
+        } else {
+            sqlx::query_as::<_, (Vec<u8>, i64)>(
+                "SELECT unique_key, job_id FROM awa.job_unique_claims WHERE unique_key = ANY($1)",
+            )
+            .bind(&contested)
+            .fetch_all(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?
+            .into_iter()
+            .collect()
+        };
+        // Among jobs claiming the same key, the one that owns it wins;
+        // otherwise the lowest job ID does.
+        let mut winners: HashMap<&[u8], i64> = HashMap::new();
+        for (key, claim, job_id) in &changes {
+            if !*claim {
+                continue;
+            }
+            let winner = winners.entry(*key).or_insert(*job_id);
+            if owners.get(*key) == Some(job_id) {
+                *winner = *job_id;
+            }
+        }
+
+        let mut claiming: Vec<(&[u8], i64)> = Vec::new();
+        let mut releasing: Vec<(&[u8], i64)> = Vec::new();
+        for (key, claim, job_id) in changes {
+            if claim {
+                if winners.get(key) == Some(&job_id) {
+                    self.release_unique_keys_tx(tx, &mut releasing).await?;
+                    claiming.push((key, job_id));
+                } else {
+                    conflicts.insert(job_id);
+                }
+            } else {
+                self.claim_unique_keys_tx(tx, &mut claiming, &mut conflicts)
+                    .await?;
+                releasing.push((key, job_id));
+            }
+        }
+        self.claim_unique_keys_tx(tx, &mut claiming, &mut conflicts)
+            .await?;
+        self.release_unique_keys_tx(tx, &mut releasing).await?;
+
+        if !skip_conflicts && !conflicts.is_empty() {
+            return Err(AwaError::UniqueConflict {
+                constraint: Some("idx_awa_jobs_unique".to_string()),
+            });
+        }
+        Ok(conflicts)
+    }
+
+    /// Release the `pending` claims each job holds, locking them in the given
+    /// order, and clear `pending`.
+    async fn release_unique_keys_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        pending: &mut Vec<(&[u8], i64)>,
+    ) -> Result<(), AwaError> {
+        match pending.as_slice() {
+            [] => return Ok(()),
+            [(key, job_id)] => {
                 sqlx::query(
                     "DELETE FROM awa.job_unique_claims WHERE unique_key = $1 AND job_id = $2",
                 )
@@ -4094,33 +5555,35 @@ impl QueueStorage {
                 .await
                 .map_err(map_sqlx_error)?;
             }
-        }
-
-        if new_claim && !old_claim {
-            if let Some(key) = unique_key {
-                let result = sqlx::query(
+            _ => {
+                let (keys, job_ids): (Vec<&[u8]>, Vec<i64>) = pending.iter().copied().unzip();
+                // The locking clause applies after ORDER BY, so the CTE locks
+                // the rows in key order; the DELETE only reaches rows the CTE
+                // has already locked.
+                sqlx::query(
                     r#"
-                    INSERT INTO awa.job_unique_claims (unique_key, job_id)
-                    VALUES ($1, $2)
-                    ON CONFLICT (unique_key)
-                    DO UPDATE SET job_id = EXCLUDED.job_id
-                    WHERE awa.job_unique_claims.job_id = EXCLUDED.job_id
+                    WITH released AS MATERIALIZED (
+                        SELECT claims.unique_key
+                        FROM unnest($1::bytea[], $2::bigint[]) AS input(unique_key, job_id)
+                        JOIN awa.job_unique_claims AS claims
+                          ON claims.unique_key = input.unique_key
+                         AND claims.job_id = input.job_id
+                        ORDER BY claims.unique_key
+                        FOR UPDATE OF claims
+                    )
+                    DELETE FROM awa.job_unique_claims AS claims
+                    USING released
+                    WHERE claims.unique_key = released.unique_key
                     "#,
                 )
-                .bind(key)
-                .bind(job_id)
+                .bind(&keys)
+                .bind(&job_ids)
                 .execute(tx.as_mut())
                 .await
                 .map_err(map_sqlx_error)?;
-
-                if result.rows_affected() == 0 {
-                    return Err(AwaError::UniqueConflict {
-                        constraint: Some("idx_awa_jobs_unique".to_string()),
-                    });
-                }
             }
         }
-
+        pending.clear();
         Ok(())
     }
 
@@ -4178,7 +5641,8 @@ impl QueueStorage {
 
     // Enqueue inserts have no prior storage state, so uniqueness only needs to
     // add claims for states included in the row's unique-state bitmask. State
-    // transitions still use `sync_unique_claim`, which can release old claims.
+    // transitions use `apply_unique_claim_changes_tx`, which can release old
+    // claims.
     async fn sync_ready_enqueue_unique_claims<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
@@ -4246,10 +5710,15 @@ impl QueueStorage {
     /// upgrade get built; the rest are no-ops.
     #[tracing::instrument(skip(self, pool), name = "queue_storage.prepare_schema")]
     pub async fn prepare_schema(&self, pool: &PgPool) -> Result<(), AwaError> {
-        self.forget_schema_observations();
         let schema = self.schema();
         let install_lock_name = format!("awa.queue_storage.install:{schema}");
-        let mut install_tx = pool.begin().await.map_err(map_sqlx_error)?;
+        // Runs on a pool connection that is closed inline after the install
+        // and the tag-index pass instead of returned; the pool permit is held
+        // until the close completes.
+        let mut install_conn = pool.acquire().await.map_err(map_sqlx_error)?;
+        let mut install_tx = crate::isolation::begin_read_committed_on(&mut install_conn)
+            .await
+            .map_err(map_sqlx_error)?;
 
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(&install_lock_name)
@@ -4458,14 +5927,13 @@ impl QueueStorage {
 
             let legacy_claim_slot: Option<i32> =
                 if lease_claims_legacy_exists || closures_legacy_exists {
-                    Some(
-                        sqlx::query_scalar(audited_sql(format!(
-                            "SELECT slot FROM {schema}.claim_ring_rotations ORDER BY generation DESC LIMIT 1"
-                        )))
-                        .fetch_one(install_tx.as_mut())
-                        .await
-                        .map_err(map_sqlx_error)?,
+                    let (slot, _generation, _slot_count): (i32, i64, i32) = sqlx::query_as(
+                        audited_sql(ring_cursor_with_slot_count_sql(schema, RingFamily::Claim)),
                     )
+                    .fetch_one(install_tx.as_mut())
+                    .await
+                    .map_err(map_sqlx_error)?;
+                    Some(slot)
                 } else {
                     None
                 };
@@ -4543,13 +6011,28 @@ impl QueueStorage {
         }
         .await;
 
-        match install_result {
-            Ok(()) => install_tx.commit().await.map_err(map_sqlx_error),
+        let outcome = match install_result {
+            Ok(()) => match install_tx.commit().await {
+                Ok(()) => {
+                    // Best-effort (ADR-049): empty partitions get their tag
+                    // index on the spot; populated ones wait for the migrator's
+                    // `awa storage build-tag-index`.
+                    if let Err(error) =
+                        crate::tag_index::index_empty_partitions(&mut install_conn).await
+                    {
+                        tracing::warn!(%error, "Skipped creating tag indexes");
+                    }
+                    Ok(())
+                }
+                Err(err) => Err(map_sqlx_error(err)),
+            },
             Err(err) => {
                 let _ = install_tx.rollback().await;
                 Err(err)
             }
-        }
+        };
+        let _ = install_conn.close().await;
+        outcome
     }
 
     #[tracing::instrument(skip(self, pool), name = "queue_storage.activate_backend")]
@@ -4557,7 +6040,7 @@ impl QueueStorage {
         let schema = self.schema();
         let details = serde_json::json!({ "schema": schema });
 
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
 
         // Mark queue storage active only after the full schema, partitions,
         // indexes, and helper functions are in place. The explicit install
@@ -4638,7 +6121,7 @@ impl QueueStorage {
     pub async fn reset(&self, pool: &PgPool) -> Result<(), AwaError> {
         let schema = self.schema();
         let install_lock_name = format!("awa.queue_storage.install:{schema}");
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
 
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(&install_lock_name)
@@ -4660,6 +6143,14 @@ impl QueueStorage {
             .execute(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
+        }
+        let authority = self.ring_authority_tx(&mut tx).await?;
+
+        let (slots, has_routes) = self.queue_ring_layout_tx(&mut tx).await?;
+        if has_routes && slots != self.queue_slot_count() as i32 {
+            return Err(AwaError::Validation(format!(
+                "compact claim routing fixes the queue slot count at {slots}"
+            )));
         }
 
         // Drop any partial-migration leftover tables before the main
@@ -4727,16 +6218,38 @@ impl QueueStorage {
         .await
         .map_err(map_sqlx_error)?;
 
+        // The ring restarts at generation 0, and so does its generation
+        // floor (#847). The next enqueue or rotation raises it again.
+        let has_generation_floor: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(format!("{schema}.queue_ring_generation_floor"))
+            .fetch_one(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        if has_generation_floor {
+            sqlx::query(audited_sql(format!(
+                "ALTER SEQUENCE {schema}.queue_ring_generation_floor RESTART WITH 0"
+            )))
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        }
+
         for (family, slot_count) in [
             (RingFamily::Queue, self.queue_slot_count()),
             (RingFamily::Lease, self.lease_slot_count()),
             (RingFamily::Claim, self.claim_slot_count()),
         ] {
             let state = family.state_relname();
+            // Under compat authority the singleton columns are the cursor and
+            // restart with the ledger.
+            let cursor_columns = match authority {
+                RingAuthority::Columns => ", current_slot = 0, generation = 0",
+                RingAuthority::Ledger => "",
+            };
             sqlx::query(audited_sql(format!(
                 r#"
                 UPDATE {schema}.{state}
-                SET slot_count = $1
+                SET slot_count = $1{cursor_columns}
                 WHERE singleton = TRUE
                 "#
             )))
@@ -4756,44 +6269,47 @@ impl QueueStorage {
             .map_err(map_sqlx_error)?;
         }
 
-        for slot in 0..self.queue_slot_count() {
-            sqlx::query(audited_sql(format!(
-                "INSERT INTO {schema}.queue_ring_slots (slot) VALUES ($1)"
-            )))
-            .bind(slot as i32)
-            .execute(tx.as_mut())
-            .await
-            .map_err(map_sqlx_error)?;
+        // Per-slot generations as 0.6 seeds them under compat authority, and
+        // as the installer seeds them under ledger authority.
+        for (family, slot_count) in [
+            (RingFamily::Queue, self.queue_slot_count()),
+            (RingFamily::Lease, self.lease_slot_count()),
+            (RingFamily::Claim, self.claim_slot_count()),
+        ] {
+            let slots = family.slots_relname();
+            for slot in 0..slot_count {
+                let generation: i64 = match authority {
+                    RingAuthority::Columns if slot == 0 => 0,
+                    _ => -1,
+                };
+                sqlx::query(audited_sql(format!(
+                    "INSERT INTO {schema}.{slots} (slot, generation) VALUES ($1, $2)"
+                )))
+                .bind(slot as i32)
+                .bind(generation)
+                .execute(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
+            }
         }
 
-        for slot in 0..self.lease_slot_count() {
-            sqlx::query(audited_sql(format!(
-                "INSERT INTO {schema}.lease_ring_slots (slot) VALUES ($1)"
-            )))
-            .bind(slot as i32)
-            .execute(tx.as_mut())
-            .await
-            .map_err(map_sqlx_error)?;
-        }
-
-        for slot in 0..self.claim_slot_count() {
-            sqlx::query(audited_sql(format!(
-                "INSERT INTO {schema}.claim_ring_slots (slot) VALUES ($1)"
-            )))
-            .bind(slot as i32)
-            .execute(tx.as_mut())
-            .await
-            .map_err(map_sqlx_error)?;
+        if has_routes {
+            sqlx::query(audited_sql(format!("DELETE FROM {schema}.route_ends")))
+                .execute(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
+            sqlx::query(audited_sql(format!("SELECT {schema}.sync_route_guards()")))
+                .execute(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
         }
 
         tx.commit().await.map_err(map_sqlx_error)?;
 
         // queue_lanes and queue_claimer_leases were TRUNCATEd above and
         // queue_meta may have a new shard configuration for the next round.
-        // Clear the caches so the next ensure_lane / shard_for_enqueue /
-        // claim calls re-observe DB state.
-        self.clear_lane_cache();
-        self.forget_schema_observations();
+        // Clear the caches so the next shard_for_enqueue / claim calls
+        // re-observe DB state.
         self.enqueue_shards_cache
             .lock()
             .expect("enqueue_shards_cache poisoned")
@@ -4801,6 +6317,12 @@ impl QueueStorage {
         self.claimer_gates
             .lock()
             .expect("claimer gate cache poisoned")
+            .clear();
+        // Generations restart at zero, so a proof kept from before the reset
+        // could match a slot's new generation.
+        self.claim_slot_proofs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         self.reset_rotation_observations();
         Ok(())
@@ -4813,55 +6335,37 @@ impl QueueStorage {
         priority: i16,
         enqueue_shard: i16,
     ) -> Result<(), AwaError> {
-        // Fast path: this store has previously written the three lane
-        // rows for this `(queue, priority, shard)` triple. The cache is
-        // optimistic: another transaction may have marked the lane before
-        // commit, or the marking transaction may later roll back. Verify the
-        // head row is visible in this transaction before trusting the cache.
-        if self.lane_is_cached(queue, priority, enqueue_shard) {
-            let schema = self.schema();
-            let visible: bool = sqlx::query_scalar(audited_sql(format!(
-                r#"
-                SELECT EXISTS (
-                    SELECT 1
-                    FROM {schema}.queue_enqueue_heads
-                    WHERE queue = $1
-                      AND priority = $2
-                      AND enqueue_shard = $3
-                )
-                "#
-            )))
-            .bind(queue)
-            .bind(priority)
-            .bind(enqueue_shard)
-            .fetch_one(tx.as_mut())
-            .await
-            .map_err(map_sqlx_error)?;
+        // A lane whose head row and lane row this transaction can see needs
+        // no provisioning. `reset` truncates `queue_lanes` and keeps the heads.
+        let schema = self.schema();
+        let visible: bool = sqlx::query_scalar(audited_sql(format!(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM {schema}.queue_enqueue_heads
+                WHERE queue = $1
+                  AND priority = $2
+                  AND enqueue_shard = $3
+            )
+            AND EXISTS (
+                SELECT 1
+                FROM {schema}.queue_lanes
+                WHERE queue = $1
+                  AND priority = $2
+            )
+            "#
+        )))
+        .bind(queue)
+        .bind(priority)
+        .bind(enqueue_shard)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
 
-            if visible {
-                return Ok(());
-            }
-
-            self.invalidate_cached_lane(queue, priority, enqueue_shard);
-        }
-
-        self.ensure_lane_inserts(tx, queue, priority, enqueue_shard)
-            .await
-    }
-
-    /// Lane rows for a caller that reserves through `advance_enqueue_head`
-    /// next. A cached lane needs no visibility probe here: the reserve reads
-    /// the head row itself and repairs a stale cache entry when it is missing.
-    async fn ensure_lane_for_reserve<'a>(
-        &self,
-        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
-        queue: &str,
-        priority: i16,
-        enqueue_shard: i16,
-    ) -> Result<(), AwaError> {
-        if self.lane_is_cached(queue, priority, enqueue_shard) {
+        if visible {
             return Ok(());
         }
+
         self.ensure_lane_inserts(tx, queue, priority, enqueue_shard)
             .await
     }
@@ -4881,7 +6385,7 @@ impl QueueStorage {
                 "prepare_queue requires a nonempty queue and 1..=64 enqueue shards".into(),
             ));
         }
-        let mut transaction = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut transaction = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let mut physical_queues = self.physical_queues_for_logical(queue);
         physical_queues.sort_unstable();
         for physical_queue in physical_queues {
@@ -4896,11 +6400,8 @@ impl QueueStorage {
         Ok(())
     }
 
-    /// Run the three lane-row inserts unconditionally and mark the
-    /// `(queue, priority)` pair as cached on success. Skips the cache
-    /// fast path so callers in the rollback-recovery path can force a
-    /// re-insert without racing another transaction that has marked
-    /// the lane but not yet committed its inserts.
+    /// Run the three lane-row inserts unconditionally under the lane's
+    /// provisioning lock.
     async fn ensure_lane_inserts<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
@@ -4909,6 +6410,22 @@ impl QueueStorage {
         enqueue_shard: i16,
     ) -> Result<(), AwaError> {
         let schema = self.schema();
+        // The lane row comes before the lane lock, the order every producer
+        // takes them in: SQL inserts write the row, then take the lock in the
+        // head-table trigger that provisions the lane's sequences.
+        sqlx::query(audited_sql(format!(
+            r#"
+            INSERT INTO {schema}.queue_lanes (queue, priority)
+            VALUES ($1, $2)
+            ON CONFLICT (queue, priority) DO NOTHING
+            "#
+        )))
+        .bind(queue)
+        .bind(priority)
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+
         let lane_lock_key = format!("{schema}:{queue}:{priority}:{enqueue_shard}");
         let provisioner_callable = if self.lane_provisioner_present.load(Ordering::Relaxed) {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -4936,22 +6453,8 @@ impl QueueStorage {
                 .provision_lane(tx, queue, priority, enqueue_shard)
                 .await?
         {
-            self.mark_lane_ensured(queue, priority, enqueue_shard);
             return Ok(());
         }
-
-        sqlx::query(audited_sql(format!(
-            r#"
-            INSERT INTO {schema}.queue_lanes (queue, priority)
-            VALUES ($1, $2)
-            ON CONFLICT (queue, priority) DO NOTHING
-            "#
-        )))
-        .bind(queue)
-        .bind(priority)
-        .execute(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?;
 
         // The head tables' BEFORE INSERT triggers run even for a row that
         // ON CONFLICT then skips, and they read and set the lane's sequence.
@@ -5005,7 +6508,6 @@ impl QueueStorage {
         .await
         .map_err(map_sqlx_error)?;
 
-        self.mark_lane_ensured(queue, priority, enqueue_shard);
         Ok(())
     }
 
@@ -5138,173 +6640,11 @@ impl QueueStorage {
         }
     }
 
-    fn lane_is_cached(&self, queue: &str, priority: i16, enqueue_shard: i16) -> bool {
-        let cache = self.ensured_lanes.lock().expect("ensured_lanes mutex");
-        cache.contains(&(queue.to_string(), priority, enqueue_shard))
-    }
-
-    fn mark_lane_ensured(&self, queue: &str, priority: i16, enqueue_shard: i16) {
-        self.ensured_lanes
-            .lock()
-            .expect("ensured_lanes mutex")
-            .insert((queue.to_string(), priority, enqueue_shard));
-    }
-
-    fn invalidate_cached_lane(&self, queue: &str, priority: i16, enqueue_shard: i16) {
-        self.ensured_lanes
-            .lock()
-            .expect("ensured_lanes mutex")
-            .remove(&(queue.to_string(), priority, enqueue_shard));
-    }
-
-    fn forget_schema_observations(&self) {
-        *self
-            .enqueue_function
-            .lock()
-            .expect("enqueue function observation mutex") = None;
-    }
-
-    async fn enqueue_function_available(
-        &self,
-        executor: impl sqlx::PgExecutor<'_>,
-    ) -> Result<bool, AwaError> {
-        if self.enqueue_function_disabled {
-            return Ok(false);
-        }
-        let observed = *self
-            .enqueue_function
-            .lock()
-            .expect("enqueue function observation mutex");
-        match observed {
-            Some((true, _)) => return Ok(true),
-            Some((false, at)) if at.elapsed() < ENQUEUE_FUNCTION_REPROBE => return Ok(false),
-            _ => {}
-        }
-        // The function calls ring_cursor, whose EXECUTE is revoked from PUBLIC.
-        let available: bool = sqlx::query_scalar(
-            "SELECT COALESCE(has_function_privilege(to_regprocedure($1), 'EXECUTE'), FALSE) \
-                AND COALESCE(has_function_privilege(to_regprocedure($2), 'EXECUTE'), FALSE)",
-        )
-        .bind(format!(
-            "{}.enqueue_ready_rows({ENQUEUE_READY_ROWS_ARGUMENT_TYPES})",
-            self.schema()
-        ))
-        .bind(format!("{}.ring_cursor(text)", self.schema()))
-        .fetch_one(executor)
-        .await
-        .map_err(map_sqlx_error)?;
-        *self
-            .enqueue_function
-            .lock()
-            .expect("enqueue function observation mutex") = Some((available, Instant::now()));
-        Ok(available)
-    }
-
-    async fn execute_enqueue_ready_rows(
-        &self,
-        connection: &mut sqlx::PgConnection,
-        call: &EnqueueReadyRowsCall<'_>,
-        notify_channels: &[String],
-    ) -> Result<usize, AwaError> {
-        let schema = self.schema();
-        let inserted: i64 = sqlx::query_scalar(audited_sql(format!(
-            r#"
-            SELECT {schema}.enqueue_ready_rows(
-                $1::text[], $2::smallint[], $3::smallint[], $4::bigint[],
-                $5::bigint[], $6::text[], $7::jsonb[], $8::smallint[], $9::bigint[],
-                $10::smallint[], $11::timestamptz[], $12::timestamptz[], $13::timestamptz[],
-                $14::bytea[], $15::text[], $16::jsonb[],
-                $17::integer[], $18::bigint[], $19::bigint[], $20::timestamptz[],
-                $21::text[]
-            )
-            "#
-        )))
-        .bind(&call.lane_queues)
-        .bind(&call.lane_priorities)
-        .bind(&call.lane_shards)
-        .bind(&call.lane_counts)
-        .bind(&call.job_ids)
-        .bind(&call.kinds)
-        .bind(&call.args)
-        .bind(&call.attempts)
-        .bind(&call.run_leases)
-        .bind(&call.max_attempts)
-        .bind(&call.run_ats)
-        .bind(&call.attempted_ats)
-        .bind(&call.created_ats)
-        .bind(&call.unique_keys)
-        .bind(&call.unique_states)
-        .bind(&call.payloads)
-        .bind(&call.segment_lanes)
-        .bind(&call.segment_first_offsets)
-        .bind(&call.segment_next_offsets)
-        .bind(&call.segment_run_ats)
-        .bind(notify_channels)
-        .fetch_one(connection)
-        .await
-        .map_err(|err| {
-            // The probe can have run in a transaction that created the
-            // function and rolled back, or privileges can since have been
-            // revoked; forget it so the next enqueue probes again.
-            if matches!(
-                err.as_database_error().and_then(|db| db.code()).as_deref(),
-                Some("42883" | "42501")
-            ) {
-                self.forget_schema_observations();
-            }
-            map_sqlx_error(err)
-        })?;
-        Ok(inserted as usize)
-    }
-
-    /// Ready-only enqueue with no uniqueness claims in one autocommit
-    /// statement: lane reservation, ring cursor, ready rows, segments and
-    /// NOTIFY all run inside `enqueue_ready_rows`.
-    async fn enqueue_ready_rows_autocommit(
-        &self,
-        pool: &PgPool,
-        rows: Vec<RuntimeReadyRow>,
-    ) -> Result<usize, AwaError> {
-        let notify_channels = self.notify_channels(rows.iter().map(|row| row.queue.clone()));
-        let mut connection = pool.acquire().await.map_err(map_sqlx_error)?;
-        let grouped = self
-            .group_ready_rows_by_shard(&mut connection, rows)
-            .await?;
-        let mut call = EnqueueReadyRowsCall::default();
-        for ((queue, priority, enqueue_shard), lane_rows) in &grouped {
-            call.push_lane(
-                queue,
-                *priority,
-                *enqueue_shard,
-                lane_rows.iter().map(EnqueueReadyRow::from_ready_row),
-            );
-        }
-        self.execute_enqueue_ready_rows(&mut connection, &call, &notify_channels)
-            .await
-    }
-
-    fn ready_rows_take_unique_claims(rows: &[RuntimeReadyRow]) -> bool {
-        rows.iter().any(|row| {
-            row.unique_key.is_some()
-                && unique_state_claims(row.unique_states.as_deref(), JobState::Available)
-        })
-    }
-
-    fn clear_lane_cache(&self) {
-        self.ensured_lanes
-            .lock()
-            .expect("ensured_lanes mutex")
-            .clear();
-    }
-
     // Reserve lane sequence numbers for a specific
     // `(queue, priority, shard)` triple and return the lane sequence at
-    // which the caller's range starts. If the head row is missing —
-    // typically because a previous ensure_lane ran inside a transaction
-    // that ultimately rolled back, leaving a stale cache entry behind —
-    // the cache entry is invalidated, ensure_lane is re-run, and the reserve
-    // is retried exactly once. A second miss surfaces as
-    // RowNotFound.
+    // which the caller's range starts. If the head row is missing, the lane
+    // rows are inserted again and the reserve is retried exactly once. A
+    // second miss surfaces as RowNotFound.
     async fn advance_enqueue_head<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
@@ -5335,14 +6675,7 @@ impl QueueStorage {
             return Ok(start);
         }
 
-        // Recovery path: a prior ensure_lane marked the cache and
-        // then rolled back, leaving the head row missing. Bypass the
-        // cache fast path here and run the inserts unconditionally —
-        // calling `ensure_lane` would re-take the fast path if
-        // another concurrent transaction has re-marked the cache but
-        // not yet committed its inserts, leaving us in the same
-        // failure state.
-        self.invalidate_cached_lane(queue, priority, enqueue_shard);
+        // Recovery path: the head row was removed after ensure_lane saw it.
         self.ensure_lane_inserts(tx, queue, priority, enqueue_shard)
             .await?;
         let start: i64 = sqlx::query_scalar(audited_sql(sql))
@@ -5423,6 +6756,62 @@ impl QueueStorage {
         .fetch_one(tx.as_mut())
         .await
         .map_err(map_sqlx_error)
+    }
+
+    async fn queue_ring_layout_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<(i32, bool), AwaError> {
+        let schema = self.schema();
+        sqlx::query_as(audited_sql(format!(
+            "SELECT slot_count, to_regclass('{schema}.claim_route_state') IS NOT NULL
+             FROM {schema}.queue_ring_state WHERE singleton"
+        )))
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)
+    }
+
+    async fn commit_queue_tick(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        has_routes: bool,
+    ) -> Result<(), AwaError> {
+        // A guarded current slot is a pending reopen, even on ticks
+        // that leave the cursor in place. Take DDL locks last.
+        let schema = self.schema();
+        if has_routes {
+            sqlx::query(audited_sql(format!(
+                "SELECT {schema}.sync_route_guards(true)"
+            )))
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        }
+        tx.commit().await.map_err(map_sqlx_error)
+    }
+
+    async fn refresh_claim_routes(&self, pool: &PgPool) -> Result<(), AwaError> {
+        let schema = self.schema();
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let (_, acquired) = self
+            .acquire_ring_serializer_tx(&mut tx, RingFamily::Queue)
+            .await?;
+        if acquired {
+            sqlx::query(audited_sql(format!("SELECT {schema}.sync_route_guards()")))
+                .execute(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
+        }
+        tx.commit().await.map_err(map_sqlx_error)?;
+
+        // Release the DDL locks and ring serializer before scanning any child.
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        sqlx::query(audited_sql(format!("SELECT {schema}.summarize_routes()")))
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)
     }
 
     /// Wait for the per-ring rotation advisory locks, in a fixed ring order.
@@ -5560,9 +6949,11 @@ impl QueueStorage {
                     // Lost the CAS to an interleaved rotator (0.6 or 0.7).
                     return Ok(false);
                 }
-                // Stamp the incoming slot's per-slot generation, as 0.6 did,
-                // so a mixed-fleet 0.6 binary's sealed-slot logic stays
-                // consistent.
+                // Stamp the incoming slot's per-slot generation, as 0.6 does
+                // for the queue ring, so a mixed-fleet 0.6 binary's
+                // sealed-slot logic stays consistent. 0.6 does not stamp the
+                // lease and claim rings' column; stamping them here is
+                // harmless.
                 sqlx::query(audited_sql(format!(
                     "UPDATE {schema}.{slots} SET generation = $1 WHERE slot = $2"
                 )))
@@ -5596,41 +6987,63 @@ impl QueueStorage {
         }
     }
 
-    /// Current queue-ring cursor for the Rust-side enqueue paths, under the
-    /// authority in force for this statement (#371 staged upgrade), read in
-    /// one round trip. Callers that already hold an authority for the
-    /// transaction should use `ring_cursor_tx` directly.
+    /// The queue-ring cursor that ready and terminal rows are written into.
+    ///
+    /// `{schema}.enqueue_ring_cursor()` (#847) returns the newer of the
+    /// cursor this transaction can see and the schema's generation floor, and
+    /// raises the floor to the former. Enqueues call this after reserving
+    /// their lane positions, while they hold the lane locks, so a REPEATABLE
+    /// READ or SERIALIZABLE producer whose snapshot predates a rotation still
+    /// writes into a generation no older than any earlier enqueue in its lane.
+    ///
+    /// A schema before v062, or a role that may not execute the function,
+    /// reads the cursor through the schema's authority (#371) as before.
     async fn current_queue_ring<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
     ) -> Result<(i32, i64), AwaError> {
-        let schema = self.schema();
-        sqlx::query_as(audited_sql(format!(
-            r#"
-            WITH authority AS (
-                SELECT authority = 'ledger' AS ledger
-                FROM {schema}.ring_cursor_authority
-                WHERE singleton = TRUE
-            )
-            (
-                SELECT ledger.slot, ledger.generation
-                FROM {schema}.queue_ring_rotations AS ledger
-                WHERE (SELECT authority.ledger FROM authority)
-                ORDER BY ledger.generation DESC
-                LIMIT 1
-            )
-            UNION ALL
-            (
-                SELECT state.current_slot, state.generation
-                FROM {schema}.queue_ring_state AS state
-                WHERE state.singleton = TRUE
-                  AND NOT (SELECT authority.ledger FROM authority)
-            )
-            "#
-        )))
-        .fetch_one(tx.as_mut())
+        if self.enqueue_ring_cursor_callable(tx.as_mut()).await? {
+            let schema = self.schema();
+            return sqlx::query_as(audited_sql(format!(
+                "SELECT slot, generation FROM {schema}.enqueue_ring_cursor()"
+            )))
+            .fetch_one(tx.as_mut())
+            .await
+            .map_err(|err| {
+                // Gone or no longer executable since it was probed: probe
+                // again next time rather than fail every enqueue.
+                if let sqlx::Error::Database(db) = &err {
+                    if matches!(db.code().as_deref(), Some("42883" | "42501")) {
+                        self.enqueue_ring_cursor_present
+                            .store(false, Ordering::Relaxed);
+                    }
+                }
+                map_sqlx_error(err)
+            });
+        }
+        let authority = self.ring_authority_tx(tx).await?;
+        self.ring_cursor_tx(tx, RingFamily::Queue, authority).await
+    }
+
+    async fn enqueue_ring_cursor_callable<'e, E>(&self, executor: E) -> Result<bool, AwaError>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        if self.enqueue_ring_cursor_present.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        let callable: bool = sqlx::query_scalar(
+            "SELECT COALESCE(has_function_privilege(to_regprocedure($1), 'EXECUTE'), false)",
+        )
+        .bind(format!("{}.enqueue_ring_cursor()", self.schema()))
+        .fetch_one(executor)
         .await
-        .map_err(map_sqlx_error)
+        .map_err(map_sqlx_error)?;
+        if callable {
+            self.enqueue_ring_cursor_present
+                .store(true, Ordering::Relaxed);
+        }
+        Ok(callable)
     }
 
     async fn next_job_ids<'a>(
@@ -6114,13 +7527,12 @@ impl QueueStorage {
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         rows: Vec<RuntimeReadyRow>,
         unique_claims_synced: bool,
-        allow_enqueue_function: bool,
     ) -> Result<usize, AwaError> {
         if rows.is_empty() {
             return Ok(0);
         }
 
-        let grouped = self.group_ready_rows_by_shard(tx.as_mut(), rows).await?;
+        let grouped = self.group_ready_rows_by_shard(tx, rows).await?;
         let total_rows: usize = grouped.values().map(Vec::len).sum();
         let missing_job_ids = grouped
             .values()
@@ -6177,13 +7589,8 @@ impl QueueStorage {
             self.sync_ready_enqueue_unique_claims(tx, &ready_rows)
                 .await?;
         }
-        if allow_enqueue_function && self.enqueue_function_available(tx.as_mut()).await? {
-            return self
-                .enqueue_lane_ranges_tx(tx, &lane_ranges, &ready_rows)
-                .await;
-        }
         for (queue, priority, enqueue_shard, range_start, range_end) in lane_ranges {
-            self.ensure_lane_for_reserve(tx, &queue, priority, enqueue_shard)
+            self.ensure_lane(tx, &queue, priority, enqueue_shard)
                 .await?;
 
             let count = (range_end - range_start) as i64;
@@ -6199,27 +7606,6 @@ impl QueueStorage {
         self.execute_ready_inserts_tx(tx, ring, &ready_rows).await?;
         self.insert_ready_segments_tx(tx, ring, &ready_rows).await?;
         Ok(total_rows)
-    }
-
-    async fn enqueue_lane_ranges_tx<'a>(
-        &self,
-        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
-        lane_ranges: &[(String, i16, i16, usize, usize)],
-        ready_rows: &[RuntimeReadyInsert],
-    ) -> Result<usize, AwaError> {
-        let mut call = EnqueueReadyRowsCall::default();
-        for (queue, priority, enqueue_shard, range_start, range_end) in lane_ranges {
-            call.push_lane(
-                queue,
-                *priority,
-                *enqueue_shard,
-                ready_rows[*range_start..*range_end]
-                    .iter()
-                    .map(EnqueueReadyRow::from_insert),
-            );
-        }
-        self.execute_enqueue_ready_rows(tx.as_mut(), &call, &[])
-            .await
     }
 
     /// Re-group rows by `(queue, priority, enqueue_shard)` so each
@@ -6247,9 +7633,9 @@ impl QueueStorage {
     /// order callers reserve lanes in. It is the canonical lane-lock order
     /// that `insert_many` and `insert_many_copy` also follow, so batches
     /// from either path cannot deadlock on each other's lane locks.
-    async fn group_ready_rows_by_shard(
+    async fn group_ready_rows_by_shard<'a>(
         &self,
-        connection: &mut sqlx::PgConnection,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         rows: Vec<RuntimeReadyRow>,
     ) -> Result<BTreeMap<(String, i16, i16), Vec<RuntimeReadyRow>>, AwaError> {
         // Partition by (queue, priority) first so the rotor pick for
@@ -6269,7 +7655,7 @@ impl QueueStorage {
             for row in bucket {
                 if row.ordering_key.is_some() {
                     let shard = self
-                        .shard_for_enqueue(&mut *connection, &queue, row.ordering_key.as_deref())
+                        .shard_for_enqueue(tx.as_mut(), &queue, row.ordering_key.as_deref())
                         .await?;
                     grouped
                         .entry((queue.clone(), priority, shard))
@@ -6280,9 +7666,7 @@ impl QueueStorage {
                 }
             }
             if !rotor_rows.is_empty() {
-                let shard = self
-                    .shard_for_enqueue(&mut *connection, &queue, None)
-                    .await?;
+                let shard = self.shard_for_enqueue(tx.as_mut(), &queue, None).await?;
                 grouped
                     .entry((queue.clone(), priority, shard))
                     .or_default()
@@ -6297,13 +7681,12 @@ impl QueueStorage {
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         rows: Vec<RuntimeReadyRow>,
         unique_claims_synced: bool,
-        allow_enqueue_function: bool,
     ) -> Result<usize, AwaError> {
         if rows.is_empty() {
             return Ok(0);
         }
 
-        let grouped = self.group_ready_rows_by_shard(tx.as_mut(), rows).await?;
+        let grouped = self.group_ready_rows_by_shard(tx, rows).await?;
 
         let total_rows: usize = grouped.values().map(Vec::len).sum();
         let missing_job_ids = grouped
@@ -6361,16 +7744,8 @@ impl QueueStorage {
             self.sync_ready_enqueue_unique_claims(tx, &ready_rows)
                 .await?;
         }
-        if allow_enqueue_function
-            && ready_rows.len() < COPY_MIN_ROWS
-            && self.enqueue_function_available(tx.as_mut()).await?
-        {
-            return self
-                .enqueue_lane_ranges_tx(tx, &lane_ranges, &ready_rows)
-                .await;
-        }
         for (queue, priority, enqueue_shard, range_start, range_end) in lane_ranges {
-            self.ensure_lane_for_reserve(tx, &queue, priority, enqueue_shard)
+            self.ensure_lane(tx, &queue, priority, enqueue_shard)
                 .await?;
 
             let count = (range_end - range_start) as i64;
@@ -6394,28 +7769,51 @@ impl QueueStorage {
         rows: Vec<ExistingReadyRow>,
         old_state: Option<JobState>,
     ) -> Result<usize, AwaError> {
-        if rows.is_empty() {
-            return Ok(0);
-        }
-
-        let mut unique_rows: Vec<&ExistingReadyRow> = rows.iter().collect();
-        unique_rows.sort_unstable_by(|left, right| {
-            left.unique_key
-                .cmp(&right.unique_key)
-                .then(left.job_id.cmp(&right.job_id))
-        });
-        for row in unique_rows {
-            self.sync_unique_claim(
-                tx,
-                row.job_id,
-                &row.unique_key,
-                row.unique_states.as_deref(),
-                old_state,
-                Some(JobState::Available),
-            )
+        let rows = rows.into_iter().map(|row| (row, old_state)).collect();
+        let (inserted, _) = self
+            .insert_existing_ready_rows_inner_tx(tx, rows, false)
             .await?;
+        Ok(inserted)
+    }
+
+    /// Re-enqueue `rows`, each paired with the state it leaves. Every row's
+    /// unique claim is synced before any lane is reserved, the order every
+    /// enqueue path takes them in. With `skip_conflicts`, a row whose unique
+    /// key a live job holds gets no lane position and its job ID is returned.
+    async fn insert_existing_ready_rows_inner_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        rows: Vec<(ExistingReadyRow, Option<JobState>)>,
+        skip_conflicts: bool,
+    ) -> Result<(usize, Vec<i64>), AwaError> {
+        if rows.is_empty() {
+            return Ok((0, Vec::new()));
         }
 
+        let conflicts = self
+            .sync_reenqueue_unique_claims(tx, &rows, skip_conflicts)
+            .await?;
+
+        let mut claimed = Vec::with_capacity(rows.len());
+        let mut skipped = Vec::with_capacity(conflicts.len());
+        for (row, _) in rows {
+            if conflicts.contains(&row.job_id) {
+                skipped.push(row.job_id);
+            } else {
+                claimed.push(row);
+            }
+        }
+        let inserted = self.insert_claimed_ready_rows_tx(tx, claimed).await?;
+        Ok((inserted, skipped))
+    }
+
+    /// Reserve lane positions for `rows` and write them to the ready ring.
+    /// Their unique claims must already be synced.
+    async fn insert_claimed_ready_rows_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        rows: Vec<ExistingReadyRow>,
+    ) -> Result<usize, AwaError> {
         let mut grouped: BTreeMap<(String, i16), Vec<ExistingReadyRow>> = BTreeMap::new();
         for row in rows {
             grouped
@@ -6437,7 +7835,7 @@ impl QueueStorage {
             // retries must re-enqueue with the original key from the
             // application layer.
             let enqueue_shard = self.shard_for_enqueue(tx.as_mut(), &queue, None).await?;
-            self.ensure_lane_for_reserve(tx, &queue, priority, enqueue_shard)
+            self.ensure_lane(tx, &queue, priority, enqueue_shard)
                 .await?;
 
             let count = lane_rows.len() as i64;
@@ -6467,10 +7865,76 @@ impl QueueStorage {
             }
         }
 
+        if ready_rows.is_empty() {
+            return Ok(0);
+        }
         let ring = self.current_queue_ring(tx).await?;
         self.execute_ready_inserts_tx(tx, ring, &ready_rows).await?;
         self.insert_ready_segments_tx(tx, ring, &ready_rows).await?;
-        Ok(total_rows)
+        Ok(ready_rows.len())
+    }
+
+    /// Sync the unique claims of rows moving to `available` through
+    /// [`Self::apply_unique_claim_changes_tx`].
+    async fn sync_reenqueue_unique_claims<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        rows: &[(ExistingReadyRow, Option<JobState>)],
+        skip_conflicts: bool,
+    ) -> Result<HashSet<i64>, AwaError> {
+        let changes = rows
+            .iter()
+            .filter_map(|(row, old_state)| {
+                unique_claim_change(
+                    row.job_id,
+                    row.unique_key.as_deref(),
+                    row.unique_states.as_deref(),
+                    *old_state,
+                    Some(JobState::Available),
+                )
+            })
+            .collect();
+        self.apply_unique_claim_changes_tx(tx, changes, skip_conflicts)
+            .await
+    }
+
+    /// Claim distinct `pending` keys in the given order, adding the job IDs
+    /// whose key another job holds to `conflicts`, and clear `pending`.
+    async fn claim_unique_keys_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        pending: &mut Vec<(&[u8], i64)>,
+        conflicts: &mut HashSet<i64>,
+    ) -> Result<(), AwaError> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let (keys, job_ids): (Vec<&[u8]>, Vec<i64>) = pending.drain(..).unzip();
+        let claimed: HashSet<i64> = sqlx::query_scalar::<_, i64>(
+            r#"
+            INSERT INTO awa.job_unique_claims (unique_key, job_id)
+            SELECT input.unique_key, input.job_id
+            FROM unnest($1::bytea[], $2::bigint[]) WITH ORDINALITY AS input(unique_key, job_id, ord)
+            ORDER BY input.ord
+            ON CONFLICT (unique_key)
+            DO UPDATE SET job_id = EXCLUDED.job_id
+            WHERE awa.job_unique_claims.job_id = EXCLUDED.job_id
+            RETURNING job_id
+            "#,
+        )
+        .bind(&keys)
+        .bind(&job_ids)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?
+        .into_iter()
+        .collect();
+        conflicts.extend(
+            job_ids
+                .into_iter()
+                .filter(|job_id| !claimed.contains(job_id)),
+        );
+        Ok(())
     }
 
     async fn insert_deferred_rows_tx<'a>(
@@ -6486,23 +7950,9 @@ impl QueueStorage {
         if old_state.is_none() {
             self.sync_deferred_enqueue_unique_claims(tx, &rows).await?;
         } else {
-            let mut unique_rows: Vec<&DeferredJobRow> = rows.iter().collect();
-            unique_rows.sort_unstable_by(|left, right| {
-                left.unique_key
-                    .cmp(&right.unique_key)
-                    .then(left.job_id.cmp(&right.job_id))
-            });
-            for row in unique_rows {
-                self.sync_unique_claim(
-                    tx,
-                    row.job_id,
-                    &row.unique_key,
-                    row.unique_states.as_deref(),
-                    old_state,
-                    Some(row.state),
-                )
+            let changes = deferred_claim_changes(&rows, old_state).collect();
+            self.apply_unique_claim_changes_tx(tx, changes, false)
                 .await?;
-            }
         }
 
         self.execute_deferred_inserts_tx(tx, &rows).await
@@ -6611,23 +8061,21 @@ impl QueueStorage {
         if rows.is_empty() {
             return Ok(0);
         }
-
-        let mut unique_rows: Vec<&DoneJobRow> = rows.iter().collect();
-        unique_rows.sort_unstable_by(|left, right| {
-            left.unique_key
-                .cmp(&right.unique_key)
-                .then(left.job_id.cmp(&right.job_id))
-        });
-        for row in unique_rows {
-            self.sync_unique_claim(
-                tx,
-                row.job_id,
-                &row.unique_key,
-                row.unique_states.as_deref(),
-                old_state,
-                Some(row.state),
-            )
+        let changes = done_claim_changes(rows, old_state).collect();
+        self.apply_unique_claim_changes_tx(tx, changes, false)
             .await?;
+        self.write_done_rows_tx(tx, rows, old_state).await
+    }
+
+    /// Write `rows` into `done_entries` without touching unique claims.
+    async fn write_done_rows_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        rows: &[DoneJobRow],
+        old_state: Option<JobState>,
+    ) -> Result<usize, AwaError> {
+        if rows.is_empty() {
+            return Ok(0);
         }
 
         let schema = self.schema();
@@ -7114,23 +8562,20 @@ impl QueueStorage {
         if rows.is_empty() {
             return Ok(0);
         }
-
-        let mut unique_rows: Vec<&DlqJobRow> = rows.iter().collect();
-        unique_rows.sort_unstable_by(|left, right| {
-            left.unique_key
-                .cmp(&right.unique_key)
-                .then(left.job_id.cmp(&right.job_id))
-        });
-        for row in unique_rows {
-            self.sync_unique_claim(
-                tx,
-                row.job_id,
-                &row.unique_key,
-                row.unique_states.as_deref(),
-                old_state,
-                Some(JobState::Failed),
-            )
+        let changes = dlq_claim_changes(rows, old_state).collect();
+        self.apply_unique_claim_changes_tx(tx, changes, false)
             .await?;
+        self.write_dlq_rows_tx(tx, rows).await
+    }
+
+    /// Write `rows` into `dlq_entries` without touching unique claims.
+    async fn write_dlq_rows_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        rows: &[DlqJobRow],
+    ) -> Result<usize, AwaError> {
+        if rows.is_empty() {
+            return Ok(0);
         }
 
         let schema = self.schema();
@@ -7331,40 +8776,17 @@ impl QueueStorage {
         pool: &PgPool,
         rows: Vec<RuntimeReadyRow>,
     ) -> Result<usize, AwaError> {
-        match self.enqueue_runtime_rows_attempt(pool, &rows, true).await {
-            Err(error) if enqueue_function_unavailable(&error) => {
-                self.enqueue_runtime_rows_attempt(pool, &rows, false).await
-            }
-            result => result,
-        }
-    }
-
-    async fn enqueue_runtime_rows_attempt(
-        &self,
-        pool: &PgPool,
-        rows: &[RuntimeReadyRow],
-        allow_enqueue_function: bool,
-    ) -> Result<usize, AwaError> {
         if rows.is_empty() {
             return Ok(0);
         }
 
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
-        let inserted = self
-            .insert_ready_rows_tx(&mut tx, rows.to_vec(), false, allow_enqueue_function)
-            .await;
-        let total_rows = match inserted {
-            Ok(count) => count,
-            Err(error) => {
-                tx.rollback().await.map_err(map_sqlx_error)?;
-                return Err(error);
-            }
-        };
-
-        let queues_to_notify: Vec<String> = rows.iter().map(|row| row.queue.clone()).collect();
-        self.notify_queues_tx(&mut tx, queues_to_notify).await?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let total_rows = self
+            .insert_ready_rows_tx(&mut tx, rows.clone(), false)
+            .await?;
 
         tx.commit().await.map_err(map_sqlx_error)?;
+        self.wake_queues_after_commit(pool, rows.into_iter().map(|row| row.queue));
         Ok(total_rows)
     }
 
@@ -7415,20 +8837,6 @@ impl QueueStorage {
         pool: &PgPool,
         jobs: &[InsertParams],
     ) -> Result<usize, AwaError> {
-        match self.enqueue_params_batch_attempt(pool, jobs, true).await {
-            Err(error) if enqueue_function_unavailable(&error) => {
-                self.enqueue_params_batch_attempt(pool, jobs, false).await
-            }
-            result => result,
-        }
-    }
-
-    async fn enqueue_params_batch_attempt(
-        &self,
-        pool: &PgPool,
-        jobs: &[InsertParams],
-        allow_enqueue_function: bool,
-    ) -> Result<usize, AwaError> {
         if jobs.is_empty() {
             return Ok(0);
         }
@@ -7437,11 +8845,15 @@ impl QueueStorage {
         let mut ready_rows = Vec::new();
         let mut deferred_rows = Vec::new();
 
-        for (idx, job) in jobs.iter().enumerate() {
+        for job in jobs {
             let prepared = prepare_row_raw(job.kind.clone(), job.args.clone(), job.opts.clone())?;
             let payload = Self::payload_from_parts(prepared.metadata, prepared.tags, None, None)?;
-            let queue =
-                self.queue_stripe_for_enqueue(&prepared.queue, &prepared.unique_key, idx as i64);
+            let queue = self.queue_stripe_for_enqueue(
+                &prepared.queue,
+                prepared.ordering_key.as_deref(),
+                prepared.unique_key.as_deref(),
+                None,
+            );
 
             let ready_row = RuntimeReadyRow {
                 job_id: None,
@@ -7489,18 +8901,10 @@ impl QueueStorage {
             }
         }
 
-        if allow_enqueue_function
-            && deferred_rows.is_empty()
-            && !Self::ready_rows_take_unique_claims(&ready_rows)
-            && self.enqueue_function_available(pool).await?
-        {
-            return self.enqueue_ready_rows_autocommit(pool, ready_rows).await;
-        }
-
         let queues_to_notify: Vec<String> =
             ready_rows.iter().map(|row| row.queue.clone()).collect();
 
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let job_ids = self
             .next_job_ids(&mut tx, ready_rows.len() + deferred_rows.len())
             .await?;
@@ -7519,16 +8923,9 @@ impl QueueStorage {
 
         let mut total = 0usize;
         if !ready_rows.is_empty() {
-            let inserted = self
-                .insert_ready_rows_tx(&mut tx, ready_rows.clone(), true, allow_enqueue_function)
-                .await;
-            total += match inserted {
-                Ok(count) => count,
-                Err(error) => {
-                    tx.rollback().await.map_err(map_sqlx_error)?;
-                    return Err(error);
-                }
-            };
+            total += self
+                .insert_ready_rows_tx(&mut tx, ready_rows.clone(), true)
+                .await?;
         }
         if !deferred_rows.is_empty() {
             total += self
@@ -7536,9 +8933,8 @@ impl QueueStorage {
                 .await?;
         }
 
-        self.notify_queues_tx(&mut tx, queues_to_notify).await?;
-
         tx.commit().await.map_err(map_sqlx_error)?;
+        self.wake_queues_after_commit(pool, queues_to_notify);
         Ok(total)
     }
 
@@ -7554,20 +8950,6 @@ impl QueueStorage {
         pool: &PgPool,
         jobs: &[InsertParams],
     ) -> Result<usize, AwaError> {
-        match self.enqueue_params_copy_attempt(pool, jobs, true).await {
-            Err(error) if enqueue_function_unavailable(&error) => {
-                self.enqueue_params_copy_attempt(pool, jobs, false).await
-            }
-            result => result,
-        }
-    }
-
-    async fn enqueue_params_copy_attempt(
-        &self,
-        pool: &PgPool,
-        jobs: &[InsertParams],
-        allow_enqueue_function: bool,
-    ) -> Result<usize, AwaError> {
         if jobs.is_empty() {
             return Ok(0);
         }
@@ -7576,11 +8958,15 @@ impl QueueStorage {
         let mut ready_rows = Vec::new();
         let mut deferred_rows = Vec::new();
 
-        for (idx, job) in jobs.iter().enumerate() {
+        for job in jobs {
             let prepared = prepare_row_raw(job.kind.clone(), job.args.clone(), job.opts.clone())?;
             let payload = Self::payload_from_parts(prepared.metadata, prepared.tags, None, None)?;
-            let queue =
-                self.queue_stripe_for_enqueue(&prepared.queue, &prepared.unique_key, idx as i64);
+            let queue = self.queue_stripe_for_enqueue(
+                &prepared.queue,
+                prepared.ordering_key.as_deref(),
+                prepared.unique_key.as_deref(),
+                None,
+            );
 
             let ready_row = RuntimeReadyRow {
                 job_id: None,
@@ -7628,19 +9014,10 @@ impl QueueStorage {
             }
         }
 
-        if allow_enqueue_function
-            && deferred_rows.is_empty()
-            && ready_rows.len() < COPY_MIN_ROWS
-            && !Self::ready_rows_take_unique_claims(&ready_rows)
-            && self.enqueue_function_available(pool).await?
-        {
-            return self.enqueue_ready_rows_autocommit(pool, ready_rows).await;
-        }
-
         let queues_to_notify: Vec<String> =
             ready_rows.iter().map(|row| row.queue.clone()).collect();
 
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let mut total = 0usize;
         let job_ids = self
             .next_job_ids(&mut tx, ready_rows.len() + deferred_rows.len())
@@ -7659,16 +9036,9 @@ impl QueueStorage {
             .await?;
 
         if !ready_rows.is_empty() {
-            let inserted = self
-                .insert_ready_rows_copy_tx(&mut tx, ready_rows, true, allow_enqueue_function)
-                .await;
-            total += match inserted {
-                Ok(count) => count,
-                Err(error) => {
-                    tx.rollback().await.map_err(map_sqlx_error)?;
-                    return Err(error);
-                }
-            };
+            total += self
+                .insert_ready_rows_copy_tx(&mut tx, ready_rows, true)
+                .await?;
         }
         if !deferred_rows.is_empty() {
             total += self
@@ -7676,9 +9046,8 @@ impl QueueStorage {
                 .await?;
         }
 
-        self.notify_queues_tx(&mut tx, queues_to_notify).await?;
-
         tx.commit().await.map_err(map_sqlx_error)?;
+        self.wake_queues_after_commit(pool, queues_to_notify);
         Ok(total)
     }
 
@@ -7830,23 +9199,20 @@ impl QueueStorage {
                 .await?,
         );
 
-        let mut unique_claimed: Vec<&ReadyJobLeaseRow> = claimed.iter().collect();
-        unique_claimed.sort_unstable_by(|left, right| {
-            left.unique_key
-                .cmp(&right.unique_key)
-                .then(left.job_id.cmp(&right.job_id))
-        });
-        for row in unique_claimed {
-            self.sync_unique_claim(
-                &mut tx,
-                row.job_id,
-                &row.unique_key,
-                row.unique_states.as_deref(),
-                Some(JobState::Available),
-                Some(JobState::Running),
-            )
+        let changes = claimed
+            .iter()
+            .filter_map(|row| {
+                unique_claim_change(
+                    row.job_id,
+                    row.unique_key.as_deref(),
+                    row.unique_states.as_deref(),
+                    Some(JobState::Available),
+                    Some(JobState::Running),
+                )
+            })
+            .collect();
+        self.apply_unique_claim_changes_tx(&mut tx, changes, false)
             .await?;
-        }
 
         let use_lease_claim_receipts = self.use_lease_claim_receipts_for_runtime(deadline_duration);
         if !use_lease_claim_receipts && deadline_duration.is_zero() {
@@ -8131,6 +9497,17 @@ impl QueueStorage {
         }
     }
 
+    /// The queue's shared claimer target, recomputed from the claimer signal
+    /// once the stored value is older than `control_interval`.
+    ///
+    /// A recomputed target is written only when it differs from the stored
+    /// one, and with a plain `UPDATE` whose `WHERE` excludes the stored value.
+    /// Such an `UPDATE` takes no row lock on a row it skips, so steady-state
+    /// refreshes from every instance neither write nor wait on each other.
+    /// (`INSERT ... ON CONFLICT DO UPDATE ... WHERE` would lock the existing
+    /// row even when its `WHERE` is false.) `updated_at` therefore records
+    /// the last change, and a change stands for `control_interval` before
+    /// anyone recomputes it.
     async fn queue_claimer_target(
         &self,
         pool: &PgPool,
@@ -8144,64 +9521,78 @@ impl QueueStorage {
             - TimeDelta::from_std(control_interval).map_err(|err| {
                 AwaError::Validation(format!("invalid claimer control interval: {err}"))
             })?;
+        let clamp = |target: i16| target.clamp(1, max_claimers.max(1));
 
-        if let Some(target) = sqlx::query_scalar::<_, i16>(audited_sql(format!(
+        let stored: Option<(i16, bool)> = sqlx::query_as(audited_sql(format!(
             r#"
-            SELECT target_claimers
+            SELECT target_claimers, updated_at > $2
             FROM {schema}.queue_claimer_state
             WHERE queue = $1
-              AND updated_at > $2
             "#
         )))
         .bind(queue)
         .bind(stale_cutoff)
-        .fetch_optional(pool)
-        .await
-        .map_err(map_sqlx_error)?
-        {
-            return Ok(target.clamp(1, max_claimers.max(1)));
-        }
-
-        let current_target = sqlx::query_scalar::<_, i16>(audited_sql(format!(
-            r#"
-            SELECT target_claimers
-            FROM {schema}.queue_claimer_state
-            WHERE queue = $1
-            "#
-        )))
-        .bind(queue)
         .fetch_optional(pool)
         .await
         .map_err(map_sqlx_error)?;
+        if let Some((target, true)) = stored {
+            return Ok(clamp(target));
+        }
+        let current_target = stored.map(|(target, _)| target);
 
         let signal = self.queue_claimer_signal(pool, queue).await?;
         let desired = self.desired_queue_claimer_target(current_target, &signal, max_claimers);
-
-        if let Some(updated) = sqlx::query_scalar::<_, i16>(audited_sql(format!(
-            r#"
-            INSERT INTO {schema}.queue_claimer_state (queue, target_claimers, updated_at)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (queue) DO UPDATE
-            SET target_claimers = EXCLUDED.target_claimers,
-                updated_at = EXCLUDED.updated_at
-            WHERE {schema}.queue_claimer_state.updated_at <= $4
-            RETURNING target_claimers
-            "#
-        )))
-        .bind(queue)
-        .bind(desired)
-        .bind(now)
-        .bind(stale_cutoff)
-        .fetch_optional(pool)
-        .await
-        .map_err(map_sqlx_error)?
-        {
-            return Ok(updated.clamp(1, max_claimers.max(1)));
+        if current_target == Some(desired) {
+            return Ok(clamp(desired));
         }
 
-        Ok(current_target
-            .unwrap_or(desired)
-            .clamp(1, max_claimers.max(1)))
+        let written = match current_target {
+            None => sqlx::query_scalar::<_, i16>(audited_sql(format!(
+                r#"
+                INSERT INTO {schema}.queue_claimer_state (queue, target_claimers, updated_at)
+                VALUES ($1, $2, $3)
+                ON CONFLICT (queue) DO NOTHING
+                RETURNING target_claimers
+                "#
+            )))
+            .bind(queue)
+            .bind(desired)
+            .bind(now)
+            .fetch_optional(pool)
+            .await
+            .map_err(map_sqlx_error)?,
+            Some(_) => sqlx::query_scalar::<_, i16>(audited_sql(format!(
+                r#"
+                UPDATE {schema}.queue_claimer_state
+                SET target_claimers = $2,
+                    updated_at = $3
+                WHERE queue = $1
+                  AND target_claimers IS DISTINCT FROM $2
+                  AND updated_at <= $4
+                RETURNING target_claimers
+                "#
+            )))
+            .bind(queue)
+            .bind(desired)
+            .bind(now)
+            .bind(stale_cutoff)
+            .fetch_optional(pool)
+            .await
+            .map_err(map_sqlx_error)?,
+        };
+
+        // Another instance changed or created the row first; its target
+        // stands until the next recompute.
+        Ok(clamp(written.or(current_target).unwrap_or(desired)))
+    }
+
+    /// Whether a claim of `queue` could find a ready row, from the same
+    /// head-table read as the claimer signal. `false` is exact: every lane's
+    /// claim cursor has reached its enqueue cursor, so no ready row is
+    /// committed or reserved. `true` is an upper bound and may be stale (see
+    /// [`Self::queue_claimer_signal`]); the caller still claims to find out.
+    pub async fn queue_may_have_ready(&self, pool: &PgPool, queue: &str) -> Result<bool, AwaError> {
+        Ok(self.queue_claimer_signal(pool, queue).await?.available > 0)
     }
 
     /// Cheap, dispatcher-grade available-count signal.
@@ -8224,28 +9615,11 @@ impl QueueStorage {
     ) -> Result<AvailableSignal, AwaError> {
         let schema = self.schema();
         let queues = self.physical_queues_for_logical(queue);
-        let available: i64 = sqlx::query_scalar(audited_sql(format!(
-            r#"
-            SELECT COALESCE(
-                sum(GREATEST(
-                    {schema}.sequence_next_value(qe.seq_name)
-                        - {schema}.sequence_next_value(qc.seq_name),
-                    0
-                )),
-                0
-            )::bigint
-            FROM {schema}.queue_enqueue_heads AS qe
-            JOIN {schema}.queue_claim_heads AS qc
-              ON qc.queue = qe.queue
-             AND qc.priority = qe.priority
-             AND qc.enqueue_shard = qe.enqueue_shard
-            WHERE qe.queue = ANY($1)
-            "#
-        )))
-        .bind(&queues)
-        .fetch_one(pool)
-        .await
-        .map_err(map_sqlx_error)?;
+        let available: i64 = sqlx::query_scalar(audited_sql(claimer_signal_sql(schema)))
+            .bind(&queues)
+            .fetch_one(pool)
+            .await
+            .map_err(map_sqlx_error)?;
 
         Ok(AvailableSignal { available })
     }
@@ -8315,24 +9689,39 @@ impl QueueStorage {
 
         let now = Utc::now();
         if !claimed.is_empty() && lease.needs_refresh(now, lease_ttl, idle_threshold) {
-            let still_owned = self
+            // The claim has committed, so a failed refresh leaves the claimed
+            // jobs with this runtime; the cached lease is dropped instead.
+            let refreshed = match self
                 .mark_queue_claimer_active(pool, queue, instance_id, lease.lease(), lease_ttl)
-                .await?;
-            if still_owned {
-                let refreshed = QueueClaimerLeaseRow {
-                    last_claimed_at: now,
-                    expires_at: now
-                        + TimeDelta::from_std(lease_ttl).map_err(|err| {
-                            AwaError::Validation(format!("invalid claimer lease ttl: {err}"))
-                        })?,
-                    ..lease
-                };
-                self.cache_claimer_gate(gate_key, refreshed);
-            } else {
-                self.claimer_gates
-                    .lock()
-                    .expect("claimer gate cache poisoned")
-                    .remove(&gate_key);
+                .await
+            {
+                Ok(true) => TimeDelta::from_std(lease_ttl)
+                    .ok()
+                    .map(|ttl| QueueClaimerLeaseRow {
+                        last_claimed_at: now,
+                        expires_at: now + ttl,
+                        ..lease
+                    }),
+                Ok(false) => None,
+                Err(err) => {
+                    tracing::warn!(
+                        error = ?err,
+                        queue,
+                        claimed = claimed.len(),
+                        "failed to refresh the queue claimer lease after a committed claim; \
+                         dispatching the claimed jobs"
+                    );
+                    None
+                }
+            };
+            match refreshed {
+                Some(refreshed) => self.cache_claimer_gate(gate_key, refreshed),
+                None => {
+                    self.claimer_gates
+                        .lock()
+                        .expect("claimer gate cache poisoned")
+                        .remove(&gate_key);
+                }
             }
         }
 
@@ -8377,7 +9766,7 @@ impl QueueStorage {
         }
 
         let schema = self.schema();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
 
         let lease_slots: Vec<i32> = claimed.iter().map(|entry| entry.lease_slot).collect();
         let queues: Vec<String> = claimed.iter().map(|entry| entry.queue.clone()).collect();
@@ -8478,15 +9867,49 @@ impl QueueStorage {
         &self,
         pool: &PgPool,
         claimed: &[ClaimedRuntimeJob],
-    ) -> Result<Vec<(i64, i64)>, AwaError> {
+        locks: AttemptLocks,
+    ) -> Result<RuntimeBatchCompletion, AwaError> {
         if claimed.is_empty() {
-            return Ok(Vec::new());
+            return Ok(RuntimeBatchCompletion::default());
         }
+
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        // Without the per-job closure-row insert,
+        // lease_claim_closure_batches become the idempotence evidence.
+        // Serialize duplicate completion attempts before the main statement
+        // so a waiter takes its statement snapshot after the first
+        // transaction commits and sees that evidence. With `Try`, an attempt
+        // another transaction holds is left out instead of waited for.
+        let locked = match locks {
+            AttemptLocks::Wait => {
+                let receipt_pairs: Vec<(i64, i64)> = claimed
+                    .iter()
+                    .map(|entry| (entry.job.id, entry.job.run_lease))
+                    .collect();
+                self.lock_receipt_attempt_keys_tx(&mut tx, &receipt_pairs)
+                    .await
+                    .map(|()| (claimed.to_vec(), Vec::new()))
+            }
+            AttemptLocks::Try => self.try_lock_runtime_attempts_tx(&mut tx, claimed).await,
+        };
+        let (held, contended) = match locked {
+            Ok(split) => split,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        };
+        if held.is_empty() {
+            let _ = tx.rollback().await;
+            return Ok(RuntimeBatchCompletion {
+                updated: Vec::new(),
+                contended,
+            });
+        }
+        let claimed = held.as_slice();
 
         let schema = self.schema();
         let finalized_at = Utc::now();
-        let job_ids: Vec<i64> = claimed.iter().map(|entry| entry.job.id).collect();
-        let run_leases: Vec<i64> = claimed.iter().map(|entry| entry.job.run_lease).collect();
         let mut by_partition: BTreeMap<usize, Vec<&ClaimedRuntimeJob>> = BTreeMap::new();
         for entry in claimed {
             let claim_slot_index =
@@ -8495,26 +9918,6 @@ impl QueueStorage {
                 .entry(claim_slot_index)
                 .or_default()
                 .push(entry);
-        }
-
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
-
-        // Without the per-job closure-row insert,
-        // lease_claim_closure_batches become the idempotence evidence.
-        // Serialize duplicate completion attempts before the main statement
-        // so a waiter takes its statement snapshot after the first
-        // transaction commits and sees that evidence.
-        let receipt_pairs: Vec<(i64, i64)> = job_ids
-            .iter()
-            .zip(run_leases.iter())
-            .map(|(job_id, run_lease)| (*job_id, *run_lease))
-            .collect();
-        if let Err(err) = self
-            .lock_receipt_attempt_keys_tx(&mut tx, &receipt_pairs)
-            .await
-        {
-            let _ = tx.rollback().await;
-            return Err(err);
         }
 
         let mut rows = Vec::with_capacity(claimed.len());
@@ -8527,14 +9930,10 @@ impl QueueStorage {
             }
         }
         for (claim_slot_index, group) in groups {
-            let claim_rel = claim_child_name(schema, claim_slot_index);
             let claim_batch_rel = claim_batch_child_name(schema, claim_slot_index);
             let closure_rel = closure_child_name(schema, claim_slot_index);
             let closure_batch_rel = claim_closure_batch_child_name(schema, claim_slot_index);
             let receipt_batch_rel = format!("{schema}.receipt_completion_batches");
-            let closed_evidence =
-                receipt_closed_evidence_sql(schema, &closure_rel, &closure_batch_rel, "claims");
-
             let claim_slots: Vec<i32> = group.iter().map(|entry| entry.claim.claim_slot).collect();
             let ready_slots: Vec<i32> = group.iter().map(|entry| entry.claim.ready_slot).collect();
             let ready_generations: Vec<i64> = group
@@ -8596,6 +9995,35 @@ impl QueueStorage {
                 ("", "", "", "")
             };
 
+            // Planning the row-receipt branch locks every done partition
+            // even when the input contains only batch receipts.
+            let row_claim_refs = if claim_batch_ids.iter().any(Option::is_none) {
+                let claim_rel = claim_child_name(schema, claim_slot_index);
+                let closed_evidence =
+                    receipt_closed_evidence_sql(schema, &closure_rel, &closure_batch_rel, "claims");
+                format!(
+                    r#"
+                    SELECT claims.claim_slot, claims.job_id, claims.run_lease, claims.receipt_id
+                    FROM {claim_rel} AS claims
+                    JOIN completed
+                      ON completed.claim_slot = claims.claim_slot
+                     AND completed.job_id = claims.job_id
+                     AND completed.run_lease = claims.run_lease
+                     AND completed.receipt_id = claims.receipt_id
+                     AND completed.claim_batch_id IS NULL
+                    WHERE NOT {closed_evidence}
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM {schema}.leases AS lease
+                          WHERE lease.job_id = claims.job_id
+                            AND lease.run_lease = claims.run_lease
+                      )
+                    UNION ALL"#
+                )
+            } else {
+                String::new()
+            };
+
             let query = sqlx::query_as(audited_sql(format!(
                 r#"
                 WITH completed(
@@ -8633,23 +10061,6 @@ impl QueueStorage {
                         $14::timestamptz[],
                         $15::timestamptz[]{output_unnest}
                     )
-                ),
-                row_claim_refs AS (
-                    SELECT claims.claim_slot, claims.job_id, claims.run_lease, claims.receipt_id
-                    FROM {claim_rel} AS claims
-                    JOIN completed
-                      ON completed.claim_slot = claims.claim_slot
-                     AND completed.job_id = claims.job_id
-                     AND completed.run_lease = claims.run_lease
-                     AND completed.receipt_id = claims.receipt_id
-                     AND completed.claim_batch_id IS NULL
-                    WHERE NOT {closed_evidence}
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM {schema}.leases AS lease
-                        WHERE lease.job_id = claims.job_id
-                            AND lease.run_lease = claims.run_lease
-                      )
                 ),
                 batch_claim_refs AS (
                     SELECT
@@ -8698,8 +10109,7 @@ impl QueueStorage {
                       )
                 ),
                 claim_refs AS (
-                    SELECT claim_slot, job_id, run_lease, receipt_id FROM row_claim_refs
-                    UNION ALL
+                    {row_claim_refs}
                     SELECT claim_slot, job_id, run_lease, receipt_id FROM batch_claim_refs
                 ),
                 deleted_attempts AS (
@@ -8831,7 +10241,10 @@ impl QueueStorage {
         }
 
         tx.commit().await.map_err(map_sqlx_error)?;
-        Ok(rows)
+        Ok(RuntimeBatchCompletion {
+            updated: rows,
+            contended,
+        })
     }
 
     #[tracing::instrument(
@@ -8843,45 +10256,141 @@ impl QueueStorage {
         pool: &PgPool,
         claimed: &[ClaimedRuntimeJob],
     ) -> Result<Vec<(i64, i64)>, AwaError> {
+        Ok(self
+            .complete_runtime_batch_inner(pool, claimed, AttemptLocks::Wait)
+            .await?
+            .updated)
+    }
+
+    /// [`Self::complete_runtime_batch`] for a batch of unrelated attempts: an
+    /// attempt whose completion lock another transaction holds is left out
+    /// and returned in [`RuntimeBatchCompletion::contended`] instead of
+    /// holding up the rest of the batch. `admin::cancel_tx` run inside an
+    /// application's transaction, for example, holds that lock until the
+    /// application commits. With receipts off the batch still waits.
+    #[tracing::instrument(
+        skip(self, pool, claimed),
+        name = "queue_storage.complete_runtime_batch_isolating"
+    )]
+    pub async fn complete_runtime_batch_isolating(
+        &self,
+        pool: &PgPool,
+        claimed: &[ClaimedRuntimeJob],
+    ) -> Result<RuntimeBatchCompletion, AwaError> {
+        self.complete_runtime_batch_inner(pool, claimed, AttemptLocks::Try)
+            .await
+    }
+
+    async fn complete_runtime_batch_inner(
+        &self,
+        pool: &PgPool,
+        claimed: &[ClaimedRuntimeJob],
+        locks: AttemptLocks,
+    ) -> Result<RuntimeBatchCompletion, AwaError> {
         if claimed.is_empty() {
-            return Ok(Vec::new());
+            return Ok(RuntimeBatchCompletion::default());
         }
 
         if self.lease_claim_receipts() && claimed.iter().all(Self::receipt_fast_complete_candidate)
         {
-            let mut updated = self
-                .complete_receipt_runtime_batch_fast(pool, claimed)
+            let mut outcome = self
+                .complete_receipt_runtime_batch_fast(pool, claimed, locks)
                 .await?;
-            if updated.len() == claimed.len() {
-                return Ok(updated);
+            if outcome.updated.len() + outcome.contended.len() == claimed.len() {
+                return Ok(outcome);
             }
 
-            let updated_pairs: BTreeSet<(i64, i64)> = updated.iter().copied().collect();
+            let settled: BTreeSet<(i64, i64)> = outcome
+                .updated
+                .iter()
+                .chain(outcome.contended.iter())
+                .copied()
+                .collect();
             let missed: Vec<_> = claimed
                 .iter()
-                .filter(|entry| !updated_pairs.contains(&(entry.job.id, entry.job.run_lease)))
+                .filter(|entry| !settled.contains(&(entry.job.id, entry.job.run_lease)))
                 .cloned()
                 .collect();
             if !missed.is_empty() {
-                updated.extend(self.complete_runtime_batch_slow(pool, &missed).await?);
+                let slow = self
+                    .complete_runtime_batch_slow(pool, &missed, locks)
+                    .await?;
+                outcome.updated.extend(slow.updated);
+                outcome.contended.extend(slow.contended);
             }
-            return Ok(updated);
+            return Ok(outcome);
         }
 
-        self.complete_runtime_batch_slow(pool, claimed).await
+        self.complete_runtime_batch_slow(pool, claimed, locks).await
     }
 
     async fn complete_runtime_batch_slow(
         &self,
         pool: &PgPool,
         claimed: &[ClaimedRuntimeJob],
-    ) -> Result<Vec<(i64, i64)>, AwaError> {
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
-        let result = self
-            .complete_runtime_batch_slow_in_tx(&mut tx, claimed)
+        locks: AttemptLocks,
+    ) -> Result<RuntimeBatchCompletion, AwaError> {
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        // With `Try`, the attempts this transaction could lock stay locked to
+        // commit; the slow path's own `lock_receipt_attempts_tx` then takes
+        // them again, which does not wait on this transaction's own locks.
+        let (claimed, contended) = match locks {
+            AttemptLocks::Try if self.lease_claim_receipts() => {
+                match self.try_lock_runtime_attempts_tx(&mut tx, claimed).await {
+                    Ok(split) => split,
+                    Err(err) => {
+                        let _ = tx.rollback().await;
+                        return Err(err);
+                    }
+                }
+            }
+            AttemptLocks::Wait | AttemptLocks::Try => (claimed.to_vec(), Vec::new()),
+        };
+        if claimed.is_empty() {
+            let _ = tx.rollback().await;
+            return Ok(RuntimeBatchCompletion {
+                updated: Vec::new(),
+                contended,
+            });
+        }
+        let updated = self
+            .complete_runtime_batch_slow_in_tx(&mut tx, &claimed)
             .await?;
         tx.commit().await.map_err(map_sqlx_error)?;
-        Ok(result)
+        Ok(RuntimeBatchCompletion { updated, contended })
+    }
+
+    /// Try to take the completion lock of each attempt in `claimed` without
+    /// waiting. Returns the attempts this transaction now holds and the
+    /// `(job_id, run_lease)` pairs another transaction holds.
+    async fn try_lock_runtime_attempts_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        claimed: &[ClaimedRuntimeJob],
+    ) -> Result<(Vec<ClaimedRuntimeJob>, Vec<(i64, i64)>), AwaError> {
+        let pairs: Vec<(i64, i64)> = claimed
+            .iter()
+            .map(|entry| (entry.job.id, entry.job.run_lease))
+            .collect();
+        let acquired: BTreeSet<(i64, i64)> = self
+            .try_lock_receipt_attempt_keys_tx(tx, &pairs)
+            .await?
+            .into_iter()
+            .collect();
+        if acquired.len() == pairs.iter().collect::<BTreeSet<_>>().len() {
+            return Ok((claimed.to_vec(), Vec::new()));
+        }
+        let (held, contended): (Vec<_>, Vec<_>) = claimed
+            .iter()
+            .cloned()
+            .partition(|entry| acquired.contains(&(entry.job.id, entry.job.run_lease)));
+        Ok((
+            held,
+            contended
+                .iter()
+                .map(|entry| (entry.job.id, entry.job.run_lease))
+                .collect(),
+        ))
     }
 
     /// Same as [`Self::complete_runtime_batch_slow`] but runs on the caller's
@@ -8912,6 +10421,9 @@ impl QueueStorage {
                 .cloned()
                 .partition(|entry| entry.claim.lease_claim_receipt);
             let mut updated_all = Vec::new();
+            // Both groups' done rows are written together, so their unique
+            // claims change in one key-ordered pass.
+            let mut done_rows = Vec::new();
 
             if !receipt_claimed.is_empty() {
                 let receipt_pairs: Vec<(i64, i64)> = receipt_claimed
@@ -9136,16 +10648,12 @@ impl QueueStorage {
 
                 if !updated.is_empty() {
                     let finalized_at = Utc::now();
-                    let mut done_rows = Vec::with_capacity(updated.len());
                     for (job_id, run_lease) in &updated {
                         if let Some(runtime_job) = claimed_map.get(&(*job_id, *run_lease)).cloned()
                         {
                             done_rows.push(runtime_job.into_done_row(finalized_at)?);
                         }
                     }
-
-                    self.insert_done_rows_tx(tx, &done_rows, Some(JobState::Running))
-                        .await?;
                     updated_all.extend(updated);
                 }
 
@@ -9280,7 +10788,6 @@ impl QueueStorage {
                         .await?;
 
                     let finalized_at = Utc::now();
-                    let mut done_rows = Vec::with_capacity(deleted.len());
                     for deleted_row in deleted {
                         if let Some(runtime_job) = claimed_map
                             .get(&(deleted_row.job_id, deleted_row.run_lease))
@@ -9290,12 +10797,11 @@ impl QueueStorage {
                             updated_all.push((deleted_row.job_id, deleted_row.run_lease));
                         }
                     }
-
-                    self.insert_done_rows_tx(tx, &done_rows, Some(JobState::Running))
-                        .await?;
                 }
             }
 
+            self.insert_done_rows_tx(tx, &done_rows, Some(JobState::Running))
+                .await?;
             return Ok(updated_all);
         }
 
@@ -9428,7 +10934,7 @@ impl QueueStorage {
         if completions.is_empty() {
             return Ok(Vec::new());
         }
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let result = self
             .complete_job_batch_by_id_in_tx(&mut tx, completions)
             .await?;
@@ -9772,72 +11278,75 @@ impl QueueStorage {
     ) -> Result<QueueCounts, AwaError> {
         let schema = self.schema();
         let queues = self.physical_queues_for_logical(queue);
-        // available: dispatcher signal — already an index-only sum over
-        // the (queue, priority, enqueue_shard) head tables.
-        let available = self.queue_claimer_signal(pool, queue).await?.available;
+        let signal_sql = claimer_signal_sql(schema);
+        // The three counts come from one statement and one snapshot.
+        //
+        // available: dispatcher signal — an index-only sum over the
+        // (queue, priority, enqueue_shard) head tables.
         // running: leases.state = 'running' only, matching
         // queue_counts_exact's strict definition. Receipt-plane claims
         // that haven't materialised a lease row yet are documented as
         // omitted in the method-level doc.
-        let running: i64 = sqlx::query_scalar(audited_sql(format!(
-            r#"
-            SELECT COALESCE(count(*)::bigint, 0)
-            FROM {schema}.leases
-            WHERE queue = ANY($1)
-              AND state = 'running'
-            "#
-        )))
-        .bind(&queues)
-        .fetch_one(pool)
-        .await
-        .map_err(map_sqlx_error)?;
         // terminal: denormalised rollup plus unfolded prune deltas
         // (#371). Live (un-rolled-up) done_entries rows are excluded —
         // see method-level docs. The GREATEST legacy dedupe applies to
         // the completed column only: queue_lanes never carried a failed
         // column.
-        let (pruned_completed, pruned_failed): (i64, i64) = sqlx::query_as(audited_sql(format!(
-            r#"
+        let (available, running, pruned_completed, pruned_failed): (i64, i64, i64, i64) =
+            sqlx::query_as(audited_sql(format!(
+                r#"
             SELECT
-                COALESCE(sum(
-                    GREATEST(
-                        COALESCE(lanes.pruned_completed_count, 0),
-                        COALESCE(rollups.pruned_completed_count, 0)
-                    )
-                    + COALESCE(pending.pruned_completed_delta, 0)
-                ), 0)::bigint,
-                COALESCE(sum(
-                    COALESCE(rollups.pruned_failed_count, 0)
-                    + COALESCE(pending.pruned_failed_delta, 0)
-                ), 0)::bigint
+                ({signal_sql}) AS available,
+                (
+                    SELECT COALESCE(count(*)::bigint, 0)
+                    FROM {schema}.leases
+                    WHERE queue = ANY($1)
+                      AND state = 'running'
+                ) AS running,
+                terminal.pruned_completed,
+                terminal.pruned_failed
             FROM (
-                SELECT queue, priority, pruned_completed_count
-                FROM {schema}.queue_lanes
-                WHERE queue = ANY($1)
-            ) AS lanes
-            FULL OUTER JOIN (
-                SELECT queue, priority, pruned_completed_count, pruned_failed_count
-                FROM {schema}.queue_terminal_rollups
-                WHERE queue = ANY($1)
-            ) AS rollups
-            USING (queue, priority)
-            FULL OUTER JOIN (
                 SELECT
-                    queue,
-                    priority,
-                    sum(pruned_completed_delta)::bigint AS pruned_completed_delta,
-                    sum(pruned_failed_delta)::bigint AS pruned_failed_delta
-                FROM {schema}.queue_terminal_rollup_deltas
-                WHERE queue = ANY($1)
-                GROUP BY queue, priority
-            ) AS pending
-            USING (queue, priority)
+                    COALESCE(sum(
+                        GREATEST(
+                            COALESCE(lanes.pruned_completed_count, 0),
+                            COALESCE(rollups.pruned_completed_count, 0)
+                        )
+                        + COALESCE(pending.pruned_completed_delta, 0)
+                    ), 0)::bigint AS pruned_completed,
+                    COALESCE(sum(
+                        COALESCE(rollups.pruned_failed_count, 0)
+                        + COALESCE(pending.pruned_failed_delta, 0)
+                    ), 0)::bigint AS pruned_failed
+                FROM (
+                    SELECT queue, priority, pruned_completed_count
+                    FROM {schema}.queue_lanes
+                    WHERE queue = ANY($1)
+                ) AS lanes
+                FULL OUTER JOIN (
+                    SELECT queue, priority, pruned_completed_count, pruned_failed_count
+                    FROM {schema}.queue_terminal_rollups
+                    WHERE queue = ANY($1)
+                ) AS rollups
+                USING (queue, priority)
+                FULL OUTER JOIN (
+                    SELECT
+                        queue,
+                        priority,
+                        sum(pruned_completed_delta)::bigint AS pruned_completed_delta,
+                        sum(pruned_failed_delta)::bigint AS pruned_failed_delta
+                    FROM {schema}.queue_terminal_rollup_deltas
+                    WHERE queue = ANY($1)
+                    GROUP BY queue, priority
+                ) AS pending
+                USING (queue, priority)
+            ) AS terminal
             "#
-        )))
-        .bind(&queues)
-        .fetch_one(pool)
-        .await
-        .map_err(map_sqlx_error)?;
+            )))
+            .bind(&queues)
+            .fetch_one(pool)
+            .await
+            .map_err(map_sqlx_error)?;
         Ok(QueueCounts {
             available,
             running,
@@ -9888,6 +11397,41 @@ impl QueueStorage {
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         job_id: i64,
     ) -> Result<Option<JobRow>, AwaError> {
+        let Some((ready_row, old_state)) = self.take_retry_row_tx(tx, job_id).await? else {
+            return Ok(None);
+        };
+        let row = Self::retried_job_row(ready_row.clone())?;
+        self.insert_existing_ready_rows_tx(tx, vec![ready_row], Some(old_state))
+            .await?;
+        Ok(Some(row))
+    }
+
+    fn retried_job_row(ready_row: ExistingReadyRow) -> Result<JobRow, AwaError> {
+        ReadyJobRow {
+            job_id: ready_row.job_id,
+            kind: ready_row.kind,
+            queue: ready_row.queue,
+            args: ready_row.args,
+            priority: ready_row.priority,
+            attempt: ready_row.attempt,
+            run_lease: ready_row.run_lease,
+            max_attempts: ready_row.max_attempts,
+            run_at: ready_row.run_at,
+            attempted_at: ready_row.attempted_at,
+            created_at: ready_row.created_at,
+            unique_key: ready_row.unique_key,
+            payload: ready_row.payload,
+        }
+        .into_job_row()
+    }
+
+    /// Remove a waiting, failed or cancelled job from where it sits and
+    /// return its ready row and the state it leaves, without enqueueing it.
+    async fn take_retry_row_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        job_id: i64,
+    ) -> Result<Option<(ExistingReadyRow, JobState)>, AwaError> {
         let schema = self.schema();
         let deleted_waiting: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
             r#"
@@ -9935,33 +11479,24 @@ impl QueueStorage {
                 attempted_at: None,
                 ..waiting.clone().into_ready_row(Utc::now(), ready_payload)
             };
-            self.insert_existing_ready_rows_tx(tx, vec![ready_row.clone()], Some(waiting.state))
-                .await?;
-            self.notify_queues_tx(tx, std::iter::once(waiting.queue.clone()))
-                .await?;
-            return Ok(Some(
-                ReadyJobRow {
-                    job_id: ready_row.job_id,
-                    kind: ready_row.kind,
-                    queue: ready_row.queue,
-                    args: ready_row.args,
-                    priority: ready_row.priority,
-                    attempt: ready_row.attempt,
-                    run_lease: ready_row.run_lease,
-                    max_attempts: ready_row.max_attempts,
-                    run_at: ready_row.run_at,
-                    attempted_at: ready_row.attempted_at,
-                    created_at: ready_row.created_at,
-                    unique_key: ready_row.unique_key,
-                    payload: ready_row.payload,
-                }
-                .into_job_row()?,
-            ));
+            return Ok(Some((ready_row, waiting.state)));
         }
 
+        self.take_terminal_retry_row_tx(tx, job_id).await
+    }
+
+    /// Remove a failed or cancelled job's terminal row and return its ready
+    /// row and the state it leaves, without enqueueing it. A terminal row
+    /// another transaction holds locked is left alone.
+    async fn take_terminal_retry_row_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        job_id: i64,
+    ) -> Result<Option<(ExistingReadyRow, JobState)>, AwaError> {
+        let schema = self.schema();
         let done_projection = done_row_projection("done", "ready");
         let ready_join = done_ready_join(schema, "done", "ready");
-        let terminal: Option<DoneJobRow> = sqlx::query_as(audited_sql(format!(
+        let terminal: Option<HydratedTerminalRow> = sqlx::query_as(audited_sql(format!(
             r#"
             WITH deleted AS (
                 DELETE FROM {schema}.done_entries
@@ -9976,7 +11511,7 @@ impl QueueStorage {
             )
                 RETURNING *
             )
-            SELECT {done_projection}
+            SELECT {done_projection}, COALESCE(ready.priority, done.priority) AS body_priority
             FROM deleted AS done
             {ready_join}
             "#
@@ -9986,7 +11521,9 @@ impl QueueStorage {
         .await
         .map_err(map_sqlx_error)?;
 
-        if let Some(terminal) = terminal {
+        if let Some(hydrated) = terminal {
+            let body_priority = hydrated.body_priority;
+            let terminal = hydrated.terminal;
             self.ensure_terminal_removed_receipt_closures_tx(tx, std::slice::from_ref(&terminal))
                 .await?;
             // The DELETE FROM done_entries above removes one terminal row;
@@ -10001,48 +11538,35 @@ impl QueueStorage {
                 kind: terminal.kind,
                 queue: terminal.queue.clone(),
                 args: terminal.args,
-                priority: terminal.priority,
+                priority: body_priority,
                 attempt: 0,
                 run_lease: terminal.run_lease,
                 max_attempts: terminal.max_attempts,
                 run_at: Utc::now(),
                 attempted_at: None,
                 created_at: terminal.created_at,
+                unique_states: revived_unique_states(
+                    terminal.state,
+                    terminal.unique_key.as_deref(),
+                    terminal.unique_states,
+                    &terminal.payload,
+                )?,
                 unique_key: terminal.unique_key,
-                unique_states: terminal.unique_states,
                 payload: terminal.payload,
             };
-            self.insert_existing_ready_rows_tx(tx, vec![ready_row.clone()], Some(terminal.state))
-                .await?;
-            self.notify_queues_tx(tx, std::iter::once(terminal.queue.clone()))
-                .await?;
-            return Ok(Some(
-                ReadyJobRow {
-                    job_id: ready_row.job_id,
-                    kind: ready_row.kind,
-                    queue: ready_row.queue,
-                    args: ready_row.args,
-                    priority: ready_row.priority,
-                    attempt: ready_row.attempt,
-                    run_lease: ready_row.run_lease,
-                    max_attempts: ready_row.max_attempts,
-                    run_at: ready_row.run_at,
-                    attempted_at: ready_row.attempted_at,
-                    created_at: ready_row.created_at,
-                    unique_key: ready_row.unique_key,
-                    payload: ready_row.payload,
-                }
-                .into_job_row()?,
-            ));
+            return Ok(Some((ready_row, terminal.state)));
         }
 
         Ok(None)
     }
 
     pub async fn retry_job(&self, pool: &PgPool, job_id: i64) -> Result<Option<JobRow>, AwaError> {
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let row = self.retry_job_tx(&mut tx, job_id).await?;
         tx.commit().await.map_err(map_sqlx_error)?;
+        if let Some(row) = &row {
+            self.wake_queues_after_commit(pool, [row.queue.clone()]);
+        }
         Ok(row)
     }
 
@@ -10063,15 +11587,60 @@ impl QueueStorage {
             return Ok((Vec::new(), 0));
         }
 
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
-        let mut rows = Vec::with_capacity(unique_ids.len());
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let mut taken = Vec::with_capacity(unique_ids.len());
         for job_id in &unique_ids {
-            if let Some(row) = self.retry_job_tx(&mut tx, *job_id).await? {
-                rows.push(row);
+            if let Some((ready_row, old_state)) = self.take_retry_row_tx(&mut tx, *job_id).await? {
+                taken.push((ready_row, Some(old_state)));
             }
         }
+        let rows = taken
+            .iter()
+            .map(|(ready_row, _)| Self::retried_job_row(ready_row.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.insert_existing_ready_rows_inner_tx(&mut tx, taken, false)
+            .await?;
         tx.commit().await.map_err(map_sqlx_error)?;
+        self.wake_queues_after_commit(pool, rows.iter().map(|row| row.queue.clone()));
         Ok((rows, unique_ids.len() as u64))
+    }
+
+    /// Retry the failed and cancelled jobs among `ids` on the caller's
+    /// transaction. Waiting jobs and jobs in any other state are left alone.
+    /// The retried rows' unique claims change in one key-ordered pass before
+    /// any lane is reserved; a key held by another job fails the call with
+    /// [`AwaError::UniqueConflict`], after which the transaction must be
+    /// rolled back.
+    pub(crate) async fn retry_terminal_jobs_by_ids_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        ids: &[i64],
+    ) -> Result<BulkActionOutcome, AwaError> {
+        let unique_ids: BTreeSet<i64> = ids.iter().copied().collect();
+        let mut outcome = BulkActionOutcome::default();
+        let mut taken = Vec::with_capacity(unique_ids.len());
+        for job_id in &unique_ids {
+            if let Some((ready_row, old_state)) =
+                self.take_terminal_retry_row_tx(tx, *job_id).await?
+            {
+                outcome.job_ids.insert(ready_row.job_id);
+                outcome.wake_queues.insert(ready_row.queue.clone());
+                taken.push((ready_row, Some(old_state)));
+            }
+        }
+        self.insert_existing_ready_rows_inner_tx(tx, taken, false)
+            .await?;
+        Ok(outcome)
+    }
+
+    /// Wake the queues and advance the claim cursors a committed bulk
+    /// action left behind.
+    pub(crate) async fn finish_bulk_action(&self, pool: &PgPool, outcome: BulkActionOutcome) {
+        self.wake_queues_after_commit(pool, outcome.wake_queues);
+        if !outcome.claim_cursor_advances.is_empty() {
+            self.advance_claim_cursors(pool, &outcome.claim_cursor_advances)
+                .await;
+        }
     }
 
     /// Write a `<outcome>` closure row for any matching open receipt.
@@ -10156,7 +11725,8 @@ impl QueueStorage {
                 JOIN refs
                   ON refs.job_id = items.job_id
                  AND refs.run_lease = items.run_lease
-                WHERE NOT EXISTS (
+                WHERE claim_batches.job_ids && $1::bigint[]
+                  AND NOT EXISTS (
                       SELECT 1
                       FROM {schema}.lease_claim_closures AS closures
                       WHERE closures.claim_slot = claim_batches.claim_slot
@@ -10345,7 +11915,8 @@ impl QueueStorage {
         let done = lease
             .clone()
             .into_done_row(JobState::Cancelled, Utc::now(), done_payload);
-        self.insert_done_rows_tx(tx, std::slice::from_ref(&done), Some(lease.state))
+        let claim_change = owned_done_claim_change(&done, Some(lease.state));
+        self.write_done_rows_tx(tx, std::slice::from_ref(&done), Some(lease.state))
             .await?;
         // Receipt-plane consistency: close any matching open
         // receipt so the ADR-023 anti-join no longer considers this
@@ -10357,7 +11928,9 @@ impl QueueStorage {
             .await?;
         Ok(Some(CancelJobTxResult {
             row: done.into_job_row()?,
+            claim_change,
             claim_cursor_advance: None,
+            lane: None,
         }))
     }
 
@@ -10495,7 +12068,8 @@ impl QueueStorage {
                 claim_batches.attempts,
                 claim_batches.max_attempts
             ) AS items(job_id, run_lease, receipt_id, lane_seq, attempt, max_attempts)
-            WHERE items.job_id = $1
+            WHERE claim_batches.job_ids @> ARRAY[$1::bigint]
+              AND items.job_id = $1
               AND NOT EXISTS (
                   SELECT 1
                   FROM {schema}.lease_claim_closures AS closures
@@ -10671,10 +12245,10 @@ impl QueueStorage {
                 }
             }
         }
-        let receipt = match locked_receipt {
+        match locked_receipt {
             Err(err) if is_lock_contention_error(&err) => return Ok(CancelStep::Busy),
             Err(err) => return Err(map_sqlx_error(err)),
-            Ok(Some(receipt)) if receipt.1 == run_lease => receipt,
+            Ok(Some(receipt)) if receipt.1 == run_lease => {}
             Ok(Some(_)) => return Ok(CancelStep::Again),
             Ok(None) => {
                 // Closed by another closer, or materialized before this
@@ -10696,161 +12270,25 @@ impl QueueStorage {
                 });
             }
         };
-        let (
-            claim_slot,
-            run_lease,
-            ready_slot,
-            ready_generation,
-            queue,
-            priority,
-            attempt,
-            max_attempts,
-            lane_seq,
-            claimed_at,
-            receipt_id,
-            compact_batch,
-        ) = receipt;
-        // Hydrate the ready row so we can synthesize the done
-        // row with the original args/payload.
-        let ready_match: Option<ReadyTransitionRow> = sqlx::query_as(audited_sql(format!(
-            r#"
-                SELECT
-                    ready_slot,
-                    ready_generation,
-                    job_id,
-                    kind,
-                    queue,
-                    args,
-                    priority,
-                    attempt,
-                    run_lease,
-                    max_attempts,
-                    lane_seq,
-                    enqueue_shard,
-                    run_at,
-                    attempted_at,
-                    created_at,
-                    unique_key,
-                    unique_states,
-                    COALESCE(payload, '{{}}'::jsonb) AS payload
-                FROM {schema}.ready_entries
-                WHERE job_id = $1
-                  AND ready_slot = $2
-                  AND ready_generation = $3
-                  AND queue = $4
-                  AND lane_seq = $5
-                "#
-        )))
-        .bind(job_id)
-        .bind(ready_slot)
-        .bind(ready_generation)
-        .bind(&queue)
-        .bind(lane_seq)
-        .fetch_optional(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?;
-
-        let Some(ready) = ready_match else {
-            // Shouldn't happen: the claim references a ready row.
-            return Ok(CancelStep::Done(RunningAttemptCancel::Left));
+        let Some(lease) = self
+            .close_open_receipt_claim_tx(tx, job_id, run_lease, "cancelled", None)
+            .await?
+        else {
+            return Ok(CancelStep::Again);
         };
-
-        let done = DoneJobRow {
-            ready_slot,
-            ready_generation,
-            job_id,
-            kind: ready.kind,
-            queue: queue.clone(),
-            args: ready.args,
-            state: JobState::Cancelled,
-            priority,
-            attempt,
-            run_lease,
-            max_attempts,
-            lane_seq,
-            enqueue_shard: ready.enqueue_shard,
-            run_at: ready.run_at,
-            attempted_at: Some(claimed_at),
-            finalized_at: Utc::now(),
-            created_at: ready.created_at,
-            unique_key: ready.unique_key,
-            unique_states: ready.unique_states,
-            payload: ready.payload,
-            output: None,
-        };
-        self.insert_done_rows_tx(tx, std::slice::from_ref(&done), Some(JobState::Running))
+        let done_payload =
+            Self::payload_with_attempt_state(lease.payload.clone(), lease.progress.clone())?;
+        let done = lease.into_done_row(JobState::Cancelled, Utc::now(), done_payload);
+        let claim_change = owned_done_claim_change(&done, Some(JobState::Running));
+        self.write_done_rows_tx(tx, std::slice::from_ref(&done), Some(JobState::Running))
             .await?;
-        // Write the closure into the same claim partition. A
-        // compact batch-sourced claim has no lease_claims row, so
-        // it closes into the batch ledger the queue prune gate
-        // counts via compact_count; a deadline lease claim keeps
-        // its explicit closure so the gate balances it against the
-        // lease_claims row.
-        if compact_batch {
-            sqlx::query(audited_sql(format!(
-                r#"
-                    INSERT INTO {schema}.lease_claim_closure_batches (
-                        claim_slot,
-                        ready_slot,
-                        ready_generation,
-                        outcome,
-                        closed_count,
-                        receipt_ids,
-                        receipt_ranges,
-                        closed_at
-                    )
-                    VALUES (
-                        $1,
-                        $2,
-                        $3,
-                        'cancelled',
-                        1,
-                        ARRAY[$4::bigint],
-                        int8multirange(int8range($4::bigint, $4::bigint + 1, '[)')),
-                        clock_timestamp()
-                    )
-                    "#
-            )))
-            .bind(claim_slot)
-            .bind(ready_slot)
-            .bind(ready_generation)
-            .bind(receipt_id)
-            .execute(tx.as_mut())
-            .await
-            .map_err(map_sqlx_error)?;
-        } else {
-            sqlx::query(audited_sql(format!(
-                    r#"
-                    WITH inserted AS (
-                        INSERT INTO {schema}.lease_claim_closures (claim_slot, job_id, run_lease, outcome, closed_at)
-                        VALUES ($1, $2, $3, 'cancelled', clock_timestamp())
-                        ON CONFLICT (claim_slot, job_id, run_lease) DO NOTHING
-                        RETURNING claim_slot, job_id, run_lease, closed_at
-                    ),
-                    marked AS (
-                        UPDATE {schema}.lease_claims AS claims
-                        SET closed_at = COALESCE(claims.closed_at, inserted.closed_at)
-                        FROM inserted
-                        WHERE claims.claim_slot = inserted.claim_slot
-                          AND claims.job_id = inserted.job_id
-                          AND claims.run_lease = inserted.run_lease
-                        RETURNING claims.job_id
-                    )
-                    SELECT count(*) FROM marked
-                    "#
-                )))
-                .bind(claim_slot)
-                .bind(job_id)
-                .bind(run_lease)
-                .execute(tx.as_mut())
-                .await
-                .map_err(map_sqlx_error)?;
-        }
         self.notify_cancellation_tx(tx, job_id, run_lease).await?;
         Ok(CancelStep::Done(RunningAttemptCancel::Cancelled(Box::new(
             CancelJobTxResult {
                 row: done.into_job_row()?,
+                claim_change,
                 claim_cursor_advance: None,
+                lane: None,
             },
         ))))
     }
@@ -10892,19 +12330,7 @@ impl QueueStorage {
     /// callers build the store with default configuration.
     fn ready_row_claimed_sql(&self, alias: &str) -> String {
         let schema = self.schema();
-        let mut sql = format!(
-            "EXISTS (
-                SELECT 1 FROM {schema}.ready_claim_attempt_batches AS attempts
-                WHERE attempts.ready_slot = {alias}.ready_slot
-                  AND attempts.ready_generation = {alias}.ready_generation
-                  AND attempts.queue = {alias}.queue
-                  AND attempts.priority = {alias}.priority
-                  AND attempts.enqueue_shard = {alias}.enqueue_shard
-                  AND attempts.first_lane_seq <= {alias}.lane_seq
-                  AND attempts.next_lane_seq > {alias}.lane_seq
-                  AND attempts.lane_ranges @> int8range({alias}.lane_seq, {alias}.lane_seq + 1, '[)')
-            )"
-        );
+        let mut sql = self.ready_row_attempt_batch_sql(alias);
         for table in [
             "leases",
             "done_entries",
@@ -10923,6 +12349,37 @@ impl QueueStorage {
         sql
     }
 
+    /// SQL true when the ready row `alias` is covered by a claim-attempt
+    /// batch, the only claim evidence `claim_ready_runtime` trusts in
+    /// receipts mode.
+    fn ready_row_attempt_batch_sql(&self, alias: &str) -> String {
+        let schema = self.schema();
+        format!(
+            "EXISTS (
+                SELECT 1 FROM {schema}.ready_claim_attempt_batches AS attempts
+                WHERE attempts.ready_slot = {alias}.ready_slot
+                  AND attempts.ready_generation = {alias}.ready_generation
+                  AND attempts.queue = {alias}.queue
+                  AND attempts.priority = {alias}.priority
+                  AND attempts.enqueue_shard = {alias}.enqueue_shard
+                  AND attempts.first_lane_seq <= {alias}.lane_seq
+                  AND attempts.next_lane_seq > {alias}.lane_seq
+                  AND attempts.lane_ranges @> int8range({alias}.lane_seq, {alias}.lane_seq + 1, '[)')
+            )"
+        )
+    }
+
+    /// SQL true when the ready row `alias` was claimed, by the evidence the
+    /// schema's claim function trusts: claim-attempt batches with receipts,
+    /// [`Self::ready_row_claimed_sql`] without.
+    fn ready_row_claimed_for_mode_sql(&self, alias: &str, receipts: bool) -> String {
+        if receipts {
+            self.ready_row_attempt_batch_sql(alias)
+        } else {
+            self.ready_row_claimed_sql(alias)
+        }
+    }
+
     async fn cancel_job_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
@@ -10930,6 +12387,16 @@ impl QueueStorage {
     ) -> Result<Option<CancelJobTxResult>, AwaError> {
         let schema = self.schema();
         self.lock_claim_heads_of_jobs_tx(tx, &[job_id]).await?;
+        if self.lease_claim_receipts() {
+            match self.cancel_running_attempt_tx(tx, job_id).await? {
+                RunningAttemptCancel::Cancelled(result) => return Ok(Some(*result)),
+                RunningAttemptCancel::Left => return Ok(None),
+                RunningAttemptCancel::NotRunning => {}
+            }
+        } else if let Some(result) = self.cancel_materialized_lease_tx(tx, job_id, None).await? {
+            return Ok(Some(result));
+        }
+
         let claimed = self.ready_row_claimed_sql("ready");
         let ready: Option<ReadyTransitionRow> = sqlx::query_as(audited_sql(format!(
             r#"
@@ -10996,7 +12463,8 @@ impl QueueStorage {
                 ready
                     .clone()
                     .into_done_row(JobState::Cancelled, Utc::now(), ready.payload.clone());
-            self.insert_done_rows_tx(tx, std::slice::from_ref(&done), Some(JobState::Available))
+            let claim_change = owned_done_claim_change(&done, Some(JobState::Available));
+            self.write_done_rows_tx(tx, std::slice::from_ref(&done), Some(JobState::Available))
                 .await?;
             // If the cancelled lane was *exactly* at the claim head,
             // advance the head past it so the derived cursor-difference count
@@ -11016,18 +12484,10 @@ impl QueueStorage {
             };
             return Ok(Some(CancelJobTxResult {
                 row: done.into_job_row()?,
+                claim_change,
                 claim_cursor_advance: Some(claim_cursor_advance),
+                lane: None,
             }));
-        }
-
-        if self.lease_claim_receipts() {
-            match self.cancel_running_attempt_tx(tx, job_id).await? {
-                RunningAttemptCancel::Cancelled(result) => return Ok(Some(*result)),
-                RunningAttemptCancel::Left => return Ok(None),
-                RunningAttemptCancel::NotRunning => {}
-            }
-        } else if let Some(result) = self.cancel_materialized_lease_tx(tx, job_id, None).await? {
-            return Ok(Some(result));
         }
 
         let deferred: Option<DeferredJobRow> = sqlx::query_as(audited_sql(format!(
@@ -11066,10 +12526,10 @@ impl QueueStorage {
             // is parked on shard 0 with a synthetic negative `lane_seq`
             // that keeps the `done_entries` PK
             // `(ready_slot, queue, priority, enqueue_shard, lane_seq)`
-            // unique. `ensure_lane` registers shard 0 for the queue so
-            // the lane row exists regardless of producer activity.
-            self.ensure_lane(tx, &deferred.queue, deferred.priority, 0)
-                .await?;
+            // unique. The caller ensures shard 0 of the lane so the lane
+            // row exists regardless of producer activity, after the
+            // transaction's unique claims change.
+            let lane = (deferred.queue.clone(), deferred.priority);
             let done = DoneJobRow {
                 ready_slot,
                 ready_generation,
@@ -11093,11 +12553,14 @@ impl QueueStorage {
                 payload: deferred.payload,
                 output: None,
             };
-            self.insert_done_rows_tx(tx, std::slice::from_ref(&done), Some(deferred.state))
+            let claim_change = owned_done_claim_change(&done, Some(deferred.state));
+            self.write_done_rows_tx(tx, std::slice::from_ref(&done), Some(deferred.state))
                 .await?;
             return Ok(Some(CancelJobTxResult {
                 row: done.into_job_row()?,
+                claim_change,
                 claim_cursor_advance: None,
+                lane: Some(lane),
             }));
         }
 
@@ -11105,8 +12568,13 @@ impl QueueStorage {
     }
 
     pub async fn cancel_job(&self, pool: &PgPool, job_id: i64) -> Result<Option<JobRow>, AwaError> {
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let result = self.cancel_job_tx(&mut tx, job_id).await?;
+        self.apply_cancel_claim_changes_tx(&mut tx, result.as_slice())
+            .await?;
+        if let Some((queue, priority)) = result.as_ref().and_then(|result| result.lane.as_ref()) {
+            self.ensure_lane(&mut tx, queue, *priority, 0).await?;
+        }
         tx.commit().await.map_err(map_sqlx_error)?;
         if let Some(result) = result {
             if let Some(advance) = result.claim_cursor_advance.as_ref() {
@@ -11129,10 +12597,31 @@ impl QueueStorage {
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         job_id: i64,
     ) -> Result<Option<JobRow>, AwaError> {
-        Ok(self
-            .cancel_job_tx(tx, job_id)
-            .await?
-            .map(|result| result.row))
+        let Some(result) = self.cancel_job_tx(tx, job_id).await? else {
+            return Ok(None);
+        };
+        self.apply_cancel_claim_changes_tx(tx, std::slice::from_ref(&result))
+            .await?;
+        if let Some((queue, priority)) = &result.lane {
+            self.ensure_lane(tx, queue, *priority, 0).await?;
+        }
+        Ok(Some(result.row))
+    }
+
+    /// Apply the claim changes of `results` in one key-ordered pass.
+    async fn apply_cancel_claim_changes_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        results: &[CancelJobTxResult],
+    ) -> Result<(), AwaError> {
+        let changes = results
+            .iter()
+            .filter_map(|result| result.claim_change.as_ref())
+            .map(|(key, claim, job_id)| (key.as_slice(), *claim, *job_id))
+            .collect();
+        self.apply_unique_claim_changes_tx(tx, changes, false)
+            .await?;
+        Ok(())
     }
 
     pub async fn cancel_jobs_by_ids(
@@ -11144,22 +12633,59 @@ impl QueueStorage {
             return Ok(Vec::new());
         }
 
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
-        self.lock_claim_heads_of_jobs_tx(&mut tx, ids).await?;
-        let mut rows = Vec::with_capacity(ids.len());
-        let mut claim_cursor_advances = Vec::new();
-        for job_id in ids {
-            if let Some(result) = self.cancel_job_tx(&mut tx, *job_id).await? {
-                if let Some(advance) = result.claim_cursor_advance {
-                    claim_cursor_advances.push(advance);
-                }
-                rows.push(result.row);
-            }
-        }
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let (rows, claim_cursor_advances) = self.cancel_jobs_by_ids_inner_tx(&mut tx, ids).await?;
         tx.commit().await.map_err(map_sqlx_error)?;
         self.advance_claim_cursors(pool, &claim_cursor_advances)
             .await;
         Ok(rows)
+    }
+
+    /// [`Self::cancel_jobs_by_ids`] on the caller's transaction. The claim
+    /// cursors advance in [`Self::finish_bulk_action`] after it commits.
+    pub(crate) async fn cancel_jobs_by_ids_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        ids: &[i64],
+    ) -> Result<BulkActionOutcome, AwaError> {
+        if ids.is_empty() {
+            return Ok(BulkActionOutcome::default());
+        }
+        let (rows, claim_cursor_advances) = self.cancel_jobs_by_ids_inner_tx(tx, ids).await?;
+        Ok(BulkActionOutcome {
+            job_ids: rows.iter().map(|row| row.id).collect(),
+            wake_queues: BTreeSet::new(),
+            claim_cursor_advances,
+        })
+    }
+
+    /// Cancel `ids` with one key-ordered unique-claim pass, after locking the
+    /// claim heads of their lanes and before ensuring any lane.
+    async fn cancel_jobs_by_ids_inner_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        ids: &[i64],
+    ) -> Result<(Vec<JobRow>, Vec<ClaimCursorAdvance>), AwaError> {
+        self.lock_claim_heads_of_jobs_tx(tx, ids).await?;
+        let mut results = Vec::with_capacity(ids.len());
+        for job_id in ids {
+            results.extend(self.cancel_job_tx(tx, *job_id).await?);
+        }
+        self.apply_cancel_claim_changes_tx(tx, &results).await?;
+        let mut rows = Vec::with_capacity(results.len());
+        let mut claim_cursor_advances = Vec::new();
+        let mut lanes = BTreeSet::new();
+        for result in results {
+            if let Some(advance) = result.claim_cursor_advance {
+                claim_cursor_advances.push(advance);
+            }
+            lanes.extend(result.lane);
+            rows.push(result.row);
+        }
+        for (queue, priority) in &lanes {
+            self.ensure_lane(tx, queue, *priority, 0).await?;
+        }
+        Ok((rows, claim_cursor_advances))
     }
 
     /// Cancel every available, scheduled, retryable and waiting job in
@@ -11325,9 +12851,6 @@ impl QueueStorage {
             .iter()
             .map(|row| (row.queue.clone(), row.priority))
             .collect();
-        for (queue, priority) in &lanes {
-            self.ensure_lane(tx, queue, *priority, 0).await?;
-        }
 
         let finalized_at = Utc::now();
         let mut by_state: HashMap<JobState, Vec<DoneJobRow>> = HashMap::new();
@@ -11359,8 +12882,17 @@ impl QueueStorage {
             };
             by_state.entry(deferred.state).or_default().push(done);
         }
-        for (old_state, rows) in by_state {
-            self.insert_done_rows_tx(tx, &rows, Some(old_state)).await?;
+        let changes = by_state
+            .iter()
+            .flat_map(|(old_state, rows)| done_claim_changes(rows, Some(*old_state)))
+            .collect();
+        self.apply_unique_claim_changes_tx(tx, changes, false)
+            .await?;
+        for (old_state, rows) in &by_state {
+            self.write_done_rows_tx(tx, rows, Some(*old_state)).await?;
+        }
+        for (queue, priority) in &lanes {
+            self.ensure_lane(tx, queue, *priority, 0).await?;
         }
 
         Ok((cancelled, last_job_id))
@@ -11534,7 +13066,18 @@ impl QueueStorage {
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         job_ids: &[i64],
     ) -> Result<(), AwaError> {
+        self.lock_claim_heads_of_jobs_with_wait_tx(tx, job_ids, false)
+            .await
+    }
+
+    async fn lock_claim_heads_of_jobs_with_wait_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        job_ids: &[i64],
+        nowait: bool,
+    ) -> Result<(), AwaError> {
         let schema = self.schema();
+        let wait_clause = if nowait { "NOWAIT" } else { "" };
         sqlx::query(audited_sql(format!(
             r#"
             SELECT 1
@@ -11545,7 +13088,7 @@ impl QueueStorage {
                 WHERE ready.job_id = ANY($1)
             )
             ORDER BY claims.queue COLLATE "C", claims.priority, claims.enqueue_shard
-            FOR UPDATE OF claims
+            FOR UPDATE OF claims {wait_clause}
             "#
         )))
         .bind(job_ids)
@@ -11606,8 +13149,8 @@ impl QueueStorage {
         pool: &PgPool,
         lanes: &[DrainLane],
     ) -> Result<(), AwaError> {
-        let schema = self.schema();
         let claimed = self.ready_row_claimed_sql("ready");
+        let sql = self.spent_claim_prefix_advance_sql(&claimed);
         let mut lanes = lanes.to_vec();
         while !lanes.is_empty() {
             let mut tx = pool
@@ -11615,24 +13158,51 @@ impl QueueStorage {
                 .await
                 .map_err(map_sqlx_error)?;
             self.lock_claim_heads_tx(&mut tx, &lanes).await?;
-            // Each window is a range of positions, so a live row inside it is
-            // always seen. Untombstoned rows are checked for a claim only from
-            // the first, a few at a time: claims past the cursor are the few
-            // whose claimer has not yet moved it. The tombstone check is a
-            // column behind OFFSET 0, so it is not pushed down as a NOT EXISTS,
-            // for the reason given in `cancel_available_chunk_tx`. A gap before a visible row
-            // is an enqueue that rolled back: enqueues on a lane commit in
-            // position order.
-            let unfinished: Vec<(String, i16, i16)> = sqlx::query_as(audited_sql(format!(
-                r#"
-                WITH windows AS (
+            let advanced = Self::advance_spent_claim_prefixes_tx(&mut tx, &sql, &lanes).await?;
+            tx.commit().await.map_err(map_sqlx_error)?;
+            lanes.retain(|lane| {
+                advanced.iter().any(|advance| {
+                    advance.unfinished
+                        && lane.queue == advance.queue
+                        && lane.priority == advance.priority
+                        && lane.enqueue_shard == advance.enqueue_shard
+                })
+            });
+        }
+        Ok(())
+    }
+
+    /// The statement behind [`Self::skip_spent_claim_prefixes`] and
+    /// [`Self::advance_spent_claim_heads`], for lanes whose claim heads the
+    /// transaction holds. `claimed` is the SQL predicate, over the ready row
+    /// `ready`, that the row's attempt was already claimed.
+    ///
+    /// Each window is a range of positions, so a live row inside it is
+    /// always seen. Untombstoned rows are checked for a claim only from the
+    /// first, a few at a time: claims past the cursor are the few whose
+    /// claimer has not yet moved it. The tombstone check is a column behind
+    /// OFFSET 0, so it is not pushed down as a NOT EXISTS, for the reason
+    /// given in `cancel_available_chunk_tx`. A gap before a visible row is an
+    /// enqueue that rolled back: enqueues on a lane commit in position order.
+    /// So each window starts at the lane's first visible row at or after the
+    /// cursor, however many rolled-back positions lie before it, and a lane
+    /// with no visible row there does not move. A lane's segments cover
+    /// disjoint position ranges, so that row is the first one in the first
+    /// segment, by `next_lane_seq`, that has a row at or after the cursor.
+    /// The cursor moves to the first unclaimed checked row, else one past the
+    /// last checked row when the check limit was reached, else one past the
+    /// last visible row, and never moves back.
+    fn spent_claim_prefix_advance_sql(&self, claimed: &str) -> String {
+        let schema = self.schema();
+        format!(
+            r#"
+                WITH cursors AS (
                     SELECT
                         lanes.queue,
                         lanes.priority,
                         lanes.enqueue_shard,
                         claims.seq_name,
                         {schema}.sequence_next_value(claims.seq_name) AS claim_seq,
-                        LEAST({schema}.sequence_next_value(claims.seq_name) + $5, lanes.to_seq) AS window_end,
                         lanes.to_seq
                     FROM unnest($1::text[], $2::smallint[], $3::smallint[], $4::bigint[])
                         AS lanes(queue, priority, enqueue_shard, to_seq)
@@ -11640,6 +13210,39 @@ impl QueueStorage {
                       ON claims.queue = lanes.queue
                      AND claims.priority = lanes.priority
                      AND claims.enqueue_shard = lanes.enqueue_shard
+                ),
+                windows AS (
+                    SELECT
+                        cursors.*,
+                        LEAST(first_visible.lane_seq + $5, cursors.to_seq) AS window_end
+                    FROM cursors
+                    -- A lane's segments cover disjoint position ranges, so
+                    -- the first segment in position order with a visible row
+                    -- at or after the cursor holds the lane's first one.
+                    JOIN LATERAL (
+                        SELECT head.lane_seq
+                        FROM {schema}.ready_segments AS segment
+                        CROSS JOIN LATERAL (
+                            SELECT ready.lane_seq
+                            FROM {schema}.ready_entries AS ready
+                            WHERE ready.ready_slot = segment.ready_slot
+                              AND ready.ready_generation = segment.ready_generation
+                              AND ready.queue = cursors.queue
+                              AND ready.priority = cursors.priority
+                              AND ready.enqueue_shard = cursors.enqueue_shard
+                              AND ready.lane_seq >= GREATEST(segment.first_lane_seq, cursors.claim_seq)
+                              AND ready.lane_seq < LEAST(segment.next_lane_seq, cursors.to_seq)
+                            ORDER BY ready.lane_seq
+                            LIMIT 1
+                        ) AS head
+                        WHERE segment.queue = cursors.queue
+                          AND segment.priority = cursors.priority
+                          AND segment.enqueue_shard = cursors.enqueue_shard
+                          AND segment.next_lane_seq > cursors.claim_seq
+                          AND segment.first_lane_seq < cursors.to_seq
+                        ORDER BY segment.next_lane_seq
+                        LIMIT 1
+                    ) AS first_visible ON TRUE
                 ),
                 scanned AS (
                     SELECT
@@ -11724,31 +13327,474 @@ impl QueueStorage {
                     FROM scanned
                     WHERE scanned.next_seq > scanned.claim_seq
                 )
-                SELECT queue, priority, enqueue_shard
+                SELECT queue, priority, enqueue_shard, claim_seq, next_seq,
+                       first_live IS NULL AND next_seq < to_seq AS unfinished
                 FROM advanced
-                WHERE first_live IS NULL
-                  AND next_seq < to_seq
                 "#
-            )))
-            .bind(lanes.iter().map(|lane| lane.queue.as_str()).collect::<Vec<_>>())
+        )
+    }
+
+    /// Run [`Self::spent_claim_prefix_advance_sql`] for `lanes`, binding
+    /// [`DRAIN_BATCH_SIZE`] as the window and [`DRAIN_CLAIM_CHECK_ROWS`] as
+    /// the claim-check limit. Returns the lanes whose cursor moved.
+    async fn advance_spent_claim_prefixes_tx(
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        sql: &str,
+        lanes: &[DrainLane],
+    ) -> Result<Vec<SpentPrefixAdvance>, AwaError> {
+        sqlx::query_as(audited_sql(sql))
+            .bind(
+                lanes
+                    .iter()
+                    .map(|lane| lane.queue.as_str())
+                    .collect::<Vec<_>>(),
+            )
             .bind(lanes.iter().map(|lane| lane.priority).collect::<Vec<_>>())
-            .bind(lanes.iter().map(|lane| lane.enqueue_shard).collect::<Vec<_>>())
+            .bind(
+                lanes
+                    .iter()
+                    .map(|lane| lane.enqueue_shard)
+                    .collect::<Vec<_>>(),
+            )
             .bind(lanes.iter().map(|lane| lane.to_seq).collect::<Vec<_>>())
             .bind(DRAIN_BATCH_SIZE)
             .bind(DRAIN_CLAIM_CHECK_ROWS)
             .fetch_all(tx.as_mut())
             .await
-            .map_err(map_sqlx_error)?;
-            tx.commit().await.map_err(map_sqlx_error)?;
-            lanes.retain(|lane| {
-                unfinished.iter().any(|(queue, priority, enqueue_shard)| {
-                    &lane.queue == queue
-                        && lane.priority == *priority
-                        && lane.enqueue_shard == *enqueue_shard
-                })
-            });
+            .map_err(map_sqlx_error)
+    }
+
+    /// Move the claim cursors of `lanes` over the spent rows at their heads,
+    /// outside any claim, so a lane whose head rows were cancelled, moved,
+    /// reprioritised, or claimed without the cursor following, stops keeping
+    /// queue prune from reclaiming the slot that holds them (#779).
+    ///
+    /// Only a lane whose head row, read without a row lock, is tombstoned or
+    /// claimed is advanced, so a lane that is merely behind is left alone.
+    /// Each such lane is advanced in its own transactions, at most
+    /// `max_windows` windows of [`DRAIN_BATCH_SIZE`] positions per call. A
+    /// transaction takes the lane's claim head with `SKIP LOCKED` and the
+    /// queue-slot tables it reads with `NOWAIT`, in queue prune's lock order,
+    /// under a short lock timeout: a lane a claim, cancel or move holds, or a
+    /// table prune holds, is skipped for this call instead of waited for.
+    ///
+    /// The cursor moves only over committed tombstones and committed claim
+    /// evidence of the kind the claim path trusts in this store's mode, and
+    /// never past a row that is or may become claimable: see
+    /// `correctness/storage/AwaMaintenanceCursorAdvance.tla`. Returns the
+    /// lanes whose cursor moved.
+    #[tracing::instrument(skip_all, name = "queue_storage.advance_spent_claim_heads")]
+    pub async fn advance_spent_claim_heads(
+        &self,
+        pool: &PgPool,
+        lanes: &[PendingReadyLane],
+        max_windows: usize,
+    ) -> Result<SpentClaimHeadAdvances, AwaError> {
+        self.advance_spent_claim_heads_limited(
+            pool,
+            lanes,
+            SpentClaimAdvanceLimit::WindowsPerLane(max_windows),
+        )
+        .await
+    }
+
+    /// Like [`Self::advance_spent_claim_heads`], bounded by time instead of a
+    /// window count: a lane keeps advancing, one transaction per window,
+    /// while each window moves a full [`DRAIN_BATCH_SIZE`] positions, until
+    /// `budget` has elapsed. Lanes take one window each in turn, in
+    /// (queue, priority, shard) order, so a lane with a long spent prefix
+    /// does not keep the lanes after it waiting. Every lane gets its first
+    /// window whatever the budget, unless those take more than two seconds,
+    /// and the window in flight when the budget elapses finishes, so a call
+    /// can overrun the budget.
+    /// [`SpentClaimHeadAdvances::budget_exhausted`] says whether spent rows
+    /// may remain.
+    #[tracing::instrument(skip_all, name = "queue_storage.advance_spent_claim_heads_within")]
+    pub async fn advance_spent_claim_heads_within(
+        &self,
+        pool: &PgPool,
+        lanes: &[PendingReadyLane],
+        budget: Duration,
+    ) -> Result<SpentClaimHeadAdvances, AwaError> {
+        self.advance_spent_claim_heads_limited(pool, lanes, SpentClaimAdvanceLimit::Budget(budget))
+            .await
+    }
+
+    async fn advance_spent_claim_heads_limited(
+        &self,
+        pool: &PgPool,
+        lanes: &[PendingReadyLane],
+        limit: SpentClaimAdvanceLimit,
+    ) -> Result<SpentClaimHeadAdvances, AwaError> {
+        let started = std::time::Instant::now();
+        let max_windows = match limit {
+            SpentClaimAdvanceLimit::WindowsPerLane(max_windows) => max_windows,
+            SpentClaimAdvanceLimit::Budget(_) => usize::MAX,
+        };
+        let over_budget = |first_round: bool| match limit {
+            SpentClaimAdvanceLimit::Budget(budget) if first_round => {
+                started.elapsed() >= budget.max(SPENT_CLAIM_ADVANCE_FIRST_ROUND_LIMIT)
+            }
+            SpentClaimAdvanceLimit::Budget(budget) => started.elapsed() >= budget,
+            SpentClaimAdvanceLimit::WindowsPerLane(_) => false,
+        };
+        let mut outcome = SpentClaimHeadAdvances::default();
+        if lanes.is_empty() || max_windows == 0 {
+            return Ok(outcome);
         }
-        Ok(())
+        let schema = self.schema();
+        let mut probe = pool
+            .begin_with(DRAIN_TRANSACTION_BEGIN)
+            .await
+            .map_err(map_sqlx_error)?;
+        set_lock_timeout_tx(&mut probe, CLAIM_CURSOR_ADVANCE_LOCK_TIMEOUT).await?;
+        let receipts = self.schema_uses_lease_claim_receipts_tx(&mut probe).await?;
+        let claimed = self.ready_row_claimed_for_mode_sql("ready", receipts);
+        let candidates: Result<Vec<(String, i16, i16)>, sqlx::Error> =
+            sqlx::query_as(audited_sql(format!(
+                r#"
+            WITH heads AS MATERIALIZED (
+                SELECT
+                    lanes.queue,
+                    lanes.priority,
+                    lanes.enqueue_shard,
+                    {schema}.sequence_next_value(claims.seq_name) AS claim_seq
+                FROM unnest($1::text[], $2::smallint[], $3::smallint[])
+                    AS lanes(queue, priority, enqueue_shard)
+                JOIN {schema}.queue_claim_heads AS claims
+                  ON claims.queue = lanes.queue
+                 AND claims.priority = lanes.priority
+                 AND claims.enqueue_shard = lanes.enqueue_shard
+            )
+            SELECT heads.queue, heads.priority, heads.enqueue_shard
+            FROM heads
+            CROSS JOIN LATERAL (
+                SELECT head.*
+                FROM {schema}.ready_segments AS segment
+                CROSS JOIN LATERAL (
+                    SELECT
+                        entry.ready_slot,
+                        entry.ready_generation,
+                        entry.queue,
+                        entry.priority,
+                        entry.enqueue_shard,
+                        entry.lane_seq,
+                        entry.job_id,
+                        entry.run_lease
+                    FROM {schema}.ready_entries AS entry
+                    WHERE entry.ready_slot = segment.ready_slot
+                      AND entry.ready_generation = segment.ready_generation
+                      AND entry.queue = heads.queue
+                      AND entry.priority = heads.priority
+                      AND entry.enqueue_shard = heads.enqueue_shard
+                      AND entry.lane_seq >= GREATEST(segment.first_lane_seq, heads.claim_seq)
+                      AND entry.lane_seq < segment.next_lane_seq
+                    ORDER BY entry.lane_seq
+                    LIMIT 1
+                ) AS head
+                WHERE segment.queue = heads.queue
+                  AND segment.priority = heads.priority
+                  AND segment.enqueue_shard = heads.enqueue_shard
+                  AND segment.next_lane_seq > heads.claim_seq
+                ORDER BY segment.next_lane_seq
+                LIMIT 1
+            ) AS ready
+            WHERE EXISTS (
+                    SELECT 1 FROM {schema}.ready_tombstones AS tomb
+                    WHERE tomb.ready_slot = ready.ready_slot
+                      AND tomb.ready_generation = ready.ready_generation
+                      AND tomb.queue = ready.queue
+                      AND tomb.priority = ready.priority
+                      AND tomb.enqueue_shard = ready.enqueue_shard
+                      AND tomb.lane_seq = ready.lane_seq
+                )
+               OR {claimed}
+            ORDER BY heads.queue COLLATE "C", heads.priority, heads.enqueue_shard
+            "#
+            )))
+            .bind(
+                lanes
+                    .iter()
+                    .map(|lane| lane.queue.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .bind(lanes.iter().map(|lane| lane.priority).collect::<Vec<_>>())
+            .bind(
+                lanes
+                    .iter()
+                    .map(|lane| lane.enqueue_shard)
+                    .collect::<Vec<_>>(),
+            )
+            .fetch_all(probe.as_mut())
+            .await;
+        let candidates = match candidates {
+            Ok(candidates) => candidates,
+            Err(err) if is_prune_contention_error(&err) => {
+                tracing::debug!(
+                    error = %err,
+                    "Skipped claim-cursor advances behind a locked queue-storage table"
+                );
+                return Ok(outcome);
+            }
+            Err(err) => return Err(map_sqlx_error(err)),
+        };
+        probe.commit().await.map_err(map_sqlx_error)?;
+
+        struct LaneProgress {
+            queue: String,
+            priority: i16,
+            enqueue_shard: i16,
+            moved: Option<SpentClaimHeadAdvance>,
+            windows: usize,
+            active: bool,
+        }
+
+        let sql = self.spent_claim_prefix_advance_sql(&claimed);
+        let mut lanes: Vec<LaneProgress> = candidates
+            .into_iter()
+            .map(|(queue, priority, enqueue_shard)| LaneProgress {
+                queue,
+                priority,
+                enqueue_shard,
+                moved: None,
+                windows: 0,
+                active: true,
+            })
+            .collect();
+        // Lanes take one window each in turn, and every lane gets its first
+        // window before the budget is checked, so a lane with a long spent
+        // prefix cannot hold the whole budget, call after call, while the
+        // lanes after it wait. That round has its own limit, because any
+        // number of lanes can pin the ring.
+        let mut first_round = true;
+        let mut any_moved = false;
+        'rounds: while lanes.iter().any(|lane| lane.active) {
+            for lane in lanes.iter_mut().filter(|lane| lane.active) {
+                if lane.windows == max_windows {
+                    lane.active = false;
+                    continue;
+                }
+                if outcome.windows > 0 && over_budget(first_round) {
+                    outcome.budget_exhausted = true;
+                    break 'rounds;
+                }
+                outcome.windows += 1;
+                lane.windows += 1;
+                let step = self
+                    .advance_spent_claim_head_window(
+                        pool,
+                        &sql,
+                        receipts,
+                        &lane.queue,
+                        lane.priority,
+                        lane.enqueue_shard,
+                    )
+                    .await;
+                let step = match step {
+                    Ok(step) => step,
+                    Err(AwaError::Database(err)) if is_prune_contention_error(&err) => {
+                        tracing::debug!(
+                            queue = %lane.queue,
+                            priority = lane.priority,
+                            enqueue_shard = lane.enqueue_shard,
+                            error = %err,
+                            "Skipped a claim-cursor advance on a locked queue-storage table"
+                        );
+                        lane.active = false;
+                        continue;
+                    }
+                    Err(AwaError::Database(err)) if is_connection_error(&err) => {
+                        if !any_moved {
+                            return Err(AwaError::Database(err));
+                        }
+                        outcome.failed.push(SpentClaimHeadFailure {
+                            queue: lane.queue.clone(),
+                            priority: lane.priority,
+                            enqueue_shard: lane.enqueue_shard,
+                            error: err.to_string(),
+                        });
+                        break 'rounds;
+                    }
+                    Err(err) => {
+                        outcome.failed.push(SpentClaimHeadFailure {
+                            queue: lane.queue.clone(),
+                            priority: lane.priority,
+                            enqueue_shard: lane.enqueue_shard,
+                            error: err.to_string(),
+                        });
+                        lane.active = false;
+                        continue;
+                    }
+                };
+                let Some(step) = step else {
+                    lane.active = false;
+                    continue;
+                };
+                any_moved = true;
+                match lane.moved.as_mut() {
+                    Some(moved) => moved.to_seq = step.next_seq,
+                    None => {
+                        lane.moved = Some(SpentClaimHeadAdvance {
+                            queue: lane.queue.clone(),
+                            priority: lane.priority,
+                            enqueue_shard: lane.enqueue_shard,
+                            from_seq: step.claim_seq,
+                            to_seq: step.next_seq,
+                        })
+                    }
+                }
+                if !step.unfinished {
+                    lane.active = false;
+                }
+            }
+            first_round = false;
+        }
+        outcome
+            .advanced
+            .extend(lanes.into_iter().filter_map(|lane| lane.moved));
+        Ok(outcome)
+    }
+
+    /// Whether this store's schema claims with lease-claim receipts, read from
+    /// its installed claim functions the way the schema migrations read it:
+    /// the claim allocator and its first per-slot function carry the mode
+    /// marker and the receipt inserts. Falls back to this store's
+    /// configuration when the allocator is missing.
+    async fn schema_uses_lease_claim_receipts_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+    ) -> Result<bool, AwaError> {
+        // `%I` quotes the schema under `quote_all_identifiers`, and the
+        // installed bodies name it unquoted.
+        sqlx::query("SET LOCAL quote_all_identifiers = off")
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        let receipts: Option<bool> = sqlx::query_scalar(
+            r#"
+            WITH definitions AS (
+                SELECT
+                    pg_get_functiondef(to_regprocedure(format(
+                        '%I.claim_ready_runtime(text,bigint,double precision,double precision)',
+                        $1::text
+                    ))) AS runtime,
+                    pg_get_functiondef(to_regprocedure(format(
+                        '%I.claim_ready_slot_0(text,int,bigint,smallint,smallint,bigint,bigint,double precision,timestamptz,timestamptz,double precision,bigint)',
+                        $1::text
+                    ))) AS slot
+            )
+            SELECT CASE
+                WHEN $1 = 'awa' THEN TRUE
+                WHEN runtime IS NULL THEN NULL
+                ELSE position(format('INSERT INTO %I.lease_claims', $1::text)
+                              IN runtime || COALESCE(slot, '')) > 0
+                  OR position(format('INSERT INTO %I.lease_claim_batches', $1::text)
+                              IN runtime || COALESCE(slot, '')) > 0
+            END
+            FROM definitions
+            "#,
+        )
+        .bind(self.schema())
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(receipts.unwrap_or_else(|| self.lease_claim_receipts()))
+    }
+
+    /// One window of [`Self::advance_spent_claim_heads`] for one lane, in its
+    /// own transaction. `None` when the lane's head is held by another
+    /// transaction or the cursor did not move.
+    async fn advance_spent_claim_head_window(
+        &self,
+        pool: &PgPool,
+        sql: &str,
+        receipts: bool,
+        queue: &str,
+        priority: i16,
+        enqueue_shard: i16,
+    ) -> Result<Option<SpentPrefixAdvance>, AwaError> {
+        let schema = self.schema();
+        let mut tx = pool
+            .begin_with(DRAIN_TRANSACTION_BEGIN)
+            .await
+            .map_err(map_sqlx_error)?;
+        set_lock_timeout_tx(&mut tx, CLAIM_CURSOR_ADVANCE_LOCK_TIMEOUT).await?;
+        let locked: Option<i32> = sqlx::query_scalar(audited_sql(format!(
+            r#"
+            SELECT 1
+            FROM {schema}.queue_claim_heads
+            WHERE queue = $1 AND priority = $2 AND enqueue_shard = $3
+            FOR UPDATE SKIP LOCKED
+            "#
+        )))
+        .bind(queue)
+        .bind(priority)
+        .bind(enqueue_shard)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        if locked.is_none() {
+            tx.rollback().await.map_err(map_sqlx_error)?;
+            return Ok(None);
+        }
+        // The tables the advance statement reads in the schema's claim mode,
+        // locked up front without waiting: a table another transaction holds
+        // exclusively ends this window instead of queueing behind it.
+        let tables: &[&str] = if receipts {
+            &[
+                "ready_segments",
+                "ready_entries",
+                "ready_claim_attempt_batches",
+                "ready_tombstones",
+            ]
+        } else {
+            &[
+                "leases",
+                "ready_segments",
+                "done_entries",
+                "ready_entries",
+                "ready_claim_attempt_batches",
+                "ready_tombstones",
+            ]
+        };
+        let tables = tables
+            .iter()
+            .map(|table| format!("{schema}.{table}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        sqlx::query(audited_sql(format!(
+            "LOCK TABLE {tables} IN ACCESS SHARE MODE NOWAIT"
+        )))
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        let to_seq: i64 = sqlx::query_scalar(audited_sql(format!(
+            r#"
+            SELECT {schema}.sequence_next_value(seq_name)
+            FROM {schema}.queue_enqueue_heads
+            WHERE queue = $1 AND priority = $2 AND enqueue_shard = $3
+            "#
+        )))
+        .bind(queue)
+        .bind(priority)
+        .bind(enqueue_shard)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        let lane = DrainLane {
+            queue: queue.to_string(),
+            priority,
+            enqueue_shard,
+            from_seq: 0,
+            to_seq,
+        };
+        let advance =
+            Self::advance_spent_claim_prefixes_tx(&mut tx, sql, std::slice::from_ref(&lane))
+                .await?
+                .into_iter()
+                .next();
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(advance)
     }
 
     pub async fn set_priority(
@@ -11763,7 +13809,7 @@ impl QueueStorage {
             ));
         }
 
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let result = self.set_priority_tx(&mut tx, job_id, priority).await?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(result)
@@ -11814,7 +13860,7 @@ impl QueueStorage {
             }
         }
 
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let result = self.move_queue_tx(&mut tx, job_id, queue, priority).await?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(result)
@@ -11903,7 +13949,13 @@ impl QueueStorage {
             && requested_queue != old_queue
             && requested_queue != old_logical_queue
         {
-            self.queue_stripe_for_enqueue(requested_queue, &row.unique_key, row.job_id)
+            // Stored rows do not retain the ordering key.
+            self.queue_stripe_for_enqueue(
+                requested_queue,
+                None,
+                row.unique_key.as_deref(),
+                Some(row.job_id),
+            )
         } else {
             old_queue.clone()
         };
@@ -12019,7 +14071,13 @@ impl QueueStorage {
             && requested_queue != old_queue
             && requested_queue != old_logical_queue
         {
-            self.queue_stripe_for_enqueue(requested_queue, &ready.unique_key, ready.job_id)
+            // Stored rows do not retain the ordering key.
+            self.queue_stripe_for_enqueue(
+                requested_queue,
+                None,
+                ready.unique_key.as_deref(),
+                Some(ready.job_id),
+            )
         } else {
             old_queue.clone()
         };
@@ -12086,13 +14144,69 @@ impl QueueStorage {
             - TimeDelta::from_std(aging_interval)
                 .map_err(|err| AwaError::Validation(format!("invalid aging interval: {err}")))?;
         let schema = self.schema();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let claimed = self.ready_row_claimed_sql("ready");
 
+        // Claims commit before their cursor advance. Select only a bounded
+        // set of identities before taking heads, without locking ready rows in
+        // the reverse order to a claimer. A later statement rechecks these same
+        // identities after every in-flight claim on their lanes has committed.
+        let candidates: Vec<ReadyRowIdentity> = sqlx::query_as(audited_sql(format!(
+            r#"
+            SELECT ready.ready_slot, ready.ready_generation, ready.queue,
+                   ready.priority, ready.enqueue_shard, ready.lane_seq,
+                   ready.job_id, ready.run_lease
+            FROM {schema}.ready_entries AS ready
+            JOIN {schema}.queue_claim_heads AS claims
+              ON claims.queue = ready.queue
+             AND claims.priority = ready.priority
+             AND claims.enqueue_shard = ready.enqueue_shard
+            WHERE ready.lane_seq >= {schema}.sequence_next_value(claims.seq_name)
+              AND ready.priority > 1
+              AND ready.run_at <= $1
+              AND NOT ({claimed})
+              AND NOT EXISTS (
+                  SELECT 1 FROM {schema}.ready_tombstones AS tomb
+                  WHERE tomb.queue = ready.queue
+                    AND tomb.priority = ready.priority
+                    AND tomb.enqueue_shard = ready.enqueue_shard
+                    AND tomb.lane_seq = ready.lane_seq
+                    AND tomb.ready_slot = ready.ready_slot
+                    AND tomb.ready_generation = ready.ready_generation
+              )
+            ORDER BY ready.run_at ASC, ready.lane_seq ASC
+            LIMIT $2
+            "#
+        )))
+        .bind(cutoff)
+        .bind(limit)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        if candidates.is_empty() {
+            tx.commit().await.map_err(map_sqlx_error)?;
+            return Ok(Vec::new());
+        }
+        let job_ids: Vec<i64> = candidates.iter().map(|row| row.job_id).collect();
+        self.lock_claim_heads_of_jobs_tx(&mut tx, &job_ids).await?;
         let moved: Vec<ReadyTransitionRow> = sqlx::query_as(audited_sql(format!(
             r#"
-            WITH target AS (
+            WITH candidates(ready_slot, ready_generation, queue, priority,
+                            enqueue_shard, lane_seq, job_id, run_lease) AS (
+                SELECT * FROM unnest($3::int[], $4::bigint[], $5::text[], $6::smallint[],
+                                    $7::smallint[], $8::bigint[], $9::bigint[], $10::bigint[])
+            ), target AS (
                 SELECT ready.*
-                FROM {schema}.ready_entries AS ready
+                FROM candidates
+                JOIN {schema}.ready_entries AS ready
+                  ON ready.ready_slot = candidates.ready_slot
+                 AND ready.ready_generation = candidates.ready_generation
+                 AND ready.queue = candidates.queue
+                 AND ready.priority = candidates.priority
+                 AND ready.enqueue_shard = candidates.enqueue_shard
+                 AND ready.lane_seq = candidates.lane_seq
+                 AND ready.job_id = candidates.job_id
+                 AND ready.run_lease = candidates.run_lease
                 JOIN {schema}.queue_claim_heads AS claims
                   ON claims.queue = ready.queue
                  AND claims.priority = ready.priority
@@ -12100,6 +14214,7 @@ impl QueueStorage {
                 WHERE ready.lane_seq >= {schema}.sequence_next_value(claims.seq_name)
                   AND ready.priority > 1
                   AND ready.run_at <= $1
+                  AND NOT ({claimed})
                   AND NOT EXISTS (
                       SELECT 1 FROM {schema}.ready_tombstones AS tomb
                       WHERE tomb.queue = ready.queue
@@ -12145,6 +14260,14 @@ impl QueueStorage {
         )))
         .bind(cutoff)
         .bind(limit)
+        .bind(candidates.iter().map(|row| row.ready_slot).collect::<Vec<_>>())
+        .bind(candidates.iter().map(|row| row.ready_generation).collect::<Vec<_>>())
+        .bind(candidates.iter().map(|row| row.queue.clone()).collect::<Vec<_>>())
+        .bind(candidates.iter().map(|row| row.priority).collect::<Vec<_>>())
+        .bind(candidates.iter().map(|row| row.enqueue_shard).collect::<Vec<_>>())
+        .bind(candidates.iter().map(|row| row.lane_seq).collect::<Vec<_>>())
+        .bind(&job_ids)
+        .bind(candidates.iter().map(|row| row.run_lease).collect::<Vec<_>>())
         .fetch_all(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
@@ -12196,8 +14319,8 @@ impl QueueStorage {
         // The drift is bounded by aging rate × poll interval.
         self.insert_existing_ready_rows_tx(&mut tx, ready_rows, Some(JobState::Available))
             .await?;
-        self.notify_queues_tx(&mut tx, queues).await?;
         tx.commit().await.map_err(map_sqlx_error)?;
+        self.wake_queues_after_commit(pool, queues);
         Ok(ids)
     }
 
@@ -12216,7 +14339,7 @@ impl QueueStorage {
         job_id: i64,
         run_lease: i64,
     ) -> Result<serde_json::Value, AwaError> {
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let mut row: Option<AttemptStateRow> = sqlx::query_as(audited_sql(format!(
             r#"
             SELECT
@@ -12296,15 +14419,17 @@ impl QueueStorage {
             .map_err(map_sqlx_error)
     }
 
-    /// Logical-queue NOTIFY channels, deduplicated so a transaction never
-    /// emits the same NOTIFY twice.
-    fn notify_channels(&self, queues: impl IntoIterator<Item = String>) -> Vec<String> {
-        queues
-            .into_iter()
-            .map(|queue| format!("awa:{}", self.logical_queue_name(&queue)))
-            .collect::<BTreeSet<String>>()
-            .into_iter()
-            .collect()
+    /// Wake the claimers of `queues` once the caller's transaction has
+    /// committed, coalesced per pool (see [`crate::wakeup`]). Paths that
+    /// commit their own transaction use this; the public `*_tx` methods,
+    /// whose caller commits, notify inside the transaction instead.
+    fn wake_queues_after_commit(&self, pool: &PgPool, queues: impl IntoIterator<Item = String>) {
+        crate::wakeup::wake_after_commit(
+            pool,
+            queues
+                .into_iter()
+                .map(|queue| format!("awa:{}", self.logical_queue_name(&queue))),
+        );
     }
 
     async fn notify_queues_tx<'a>(
@@ -12312,9 +14437,15 @@ impl QueueStorage {
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         queues: impl IntoIterator<Item = String>,
     ) -> Result<(), AwaError> {
-        // Multi-queue enqueues fold into a single round-trip via
+        // BTreeSet dedups so we never emit the same NOTIFY twice per
+        // transaction. Multi-queue enqueues fold into a single round-trip via
         // `unnest($1::text[])` rather than one round-trip per channel.
-        let channels = self.notify_channels(queues);
+        let channels: Vec<String> = queues
+            .into_iter()
+            .map(|queue| format!("awa:{}", self.logical_queue_name(&queue)))
+            .collect::<BTreeSet<String>>()
+            .into_iter()
+            .collect();
         if channels.is_empty() {
             return Ok(());
         }
@@ -12418,6 +14549,47 @@ impl QueueStorage {
         Ok(())
     }
 
+    /// Take the closers' attempt locks without waiting, returning the attempts
+    /// locked. A heartbeat must not queue behind a closer: an attempt whose lock
+    /// is held is being finalized or rescued right now, and rescue skips it for
+    /// as long as the lock is held. Taking the locks in a statement of their own
+    /// means the statement that then decides what is still open starts after
+    /// every closer that held a lock first has committed (#614), so a heartbeat
+    /// cannot recreate state for an attempt that has just been closed.
+    async fn try_lock_receipt_attempt_keys_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        jobs: &[(i64, i64)],
+    ) -> Result<Vec<(i64, i64)>, AwaError> {
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let job_ids: Vec<i64> = jobs.iter().map(|(job_id, _)| *job_id).collect();
+        let run_leases: Vec<i64> = jobs.iter().map(|(_, run_lease)| *run_lease).collect();
+        sqlx::query_as::<_, (i64, i64)>(
+            r#"
+            WITH attempts AS MATERIALIZED (
+                SELECT DISTINCT
+                    input.job_id,
+                    input.run_lease,
+                    pg_catalog.hashtextextended(
+                        format('awa.receipt.complete:%s:%s', input.job_id, input.run_lease),
+                        0
+                    ) AS lock_key
+                FROM unnest($1::bigint[], $2::bigint[]) AS input(job_id, run_lease)
+            )
+            SELECT job_id, run_lease
+            FROM attempts
+            WHERE pg_catalog.pg_try_advisory_xact_lock(lock_key)
+            "#,
+        )
+        .bind(&job_ids)
+        .bind(&run_leases)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)
+    }
+
     async fn ensure_running_leases_from_receipts_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
@@ -12436,24 +14608,27 @@ impl QueueStorage {
             receipt_closed_evidence_sql(schema, &closure_rel, &closure_batch_rel, "claims");
         let job_ids: Vec<i64> = jobs.iter().map(|(job_id, _)| *job_id).collect();
         let run_leases: Vec<i64> = jobs.iter().map(|(_, run_lease)| *run_lease).collect();
+        // The lease cursor the schema's authority names: the ledger's
+        // max-generation row, or under compat authority the singleton
+        // columns a 0.6 rotator advances without touching the ledger. The
+        // authority and the cursor are read in one statement, so a flip that
+        // commits mid-transaction cannot pair compat authority with the
+        // fenced columns. The read takes no row or advisory lock, so this
+        // path never waits on a rotator or prune holding the lease-ring
+        // serializer.
+        let (lease_slot, lease_generation, _) = sqlx::query_as::<_, (i32, i64, i32)>(audited_sql(
+            ring_cursor_with_slot_count_sql(schema, RingFamily::Lease),
+        ))
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
         let inserted: i64 = sqlx::query_scalar(audited_sql(format!(
             r#"
             WITH inflight(job_id, run_lease) AS (
                 SELECT * FROM unnest($1::bigint[], $2::bigint[])
             ),
-            -- #371: MATERIALIZED pins the max-generation ledger read to a
-            -- single evaluation. Without it PG18 inlines this one-reference
-            -- CTE into the `CROSS JOIN lease_ring` below, and the planner
-            -- re-runs the `ORDER BY generation DESC LIMIT 1` index descent
-            -- once per materialized claim row (loops=N). The pre-ledger
-            -- `lease_ring_state` singleton was a single cached heap read; the
-            -- ledger descent cost scales with unfolded ledger depth, so the
-            -- per-row re-execution regressed the completion hot path.
-            lease_ring AS MATERIALIZED (
-                SELECT slot AS lease_slot, generation AS lease_generation
-                FROM {schema}.lease_ring_rotations
-                ORDER BY generation DESC
-                LIMIT 1
+            lease_ring AS (
+                SELECT $3::int AS lease_slot, $4::bigint AS lease_generation
             ),
             row_claim_refs AS (
                 -- Source claim metadata directly from the partitioned
@@ -12507,7 +14682,8 @@ impl QueueStorage {
                 JOIN inflight
                   ON inflight.job_id = items.job_id
                  AND inflight.run_lease = items.run_lease
-                WHERE NOT EXISTS (
+                WHERE claim_batches.job_ids && $1::bigint[]
+                  AND NOT EXISTS (
                       SELECT 1
                       FROM {schema}.lease_claim_closures AS closures
                       WHERE closures.claim_slot = claim_batches.claim_slot
@@ -12628,6 +14804,8 @@ impl QueueStorage {
         )))
         .bind(&job_ids)
         .bind(&run_leases)
+        .bind(lease_slot)
+        .bind(lease_generation)
         .fetch_one(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
@@ -12693,7 +14871,8 @@ impl QueueStorage {
                 JOIN inflight
                   ON inflight.job_id = items.job_id
                  AND inflight.run_lease = items.run_lease
-                WHERE NOT EXISTS (
+                WHERE claim_batches.job_ids && $1::bigint[]
+                  AND NOT EXISTS (
                       SELECT 1
                       FROM {schema}.lease_claim_closures AS closures
                       WHERE closures.claim_slot = claim_batches.claim_slot
@@ -12721,7 +14900,6 @@ impl QueueStorage {
                       WHERE dlq.job_id = items.job_id
                         AND dlq.run_lease = items.run_lease
                   )
-                FOR UPDATE OF claim_batches
             ),
             claim_refs AS (
                 SELECT * FROM row_claim_refs
@@ -12757,10 +14935,14 @@ impl QueueStorage {
         Ok(updated as usize)
     }
 
+    /// With `skip_locked`, attempts whose lock another transaction holds are
+    /// left out, as a heartbeat batch wants. Without it the call waits for
+    /// each attempt's lock, so an explicit flush is never dropped.
     async fn upsert_attempt_state_progress_from_receipts_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         jobs: &[(i64, i64, serde_json::Value)],
+        skip_locked: bool,
     ) -> Result<usize, AwaError> {
         if jobs.is_empty() {
             return Ok(0);
@@ -12770,9 +14952,32 @@ impl QueueStorage {
             .iter()
             .map(|(job_id, run_lease, _)| (*job_id, *run_lease))
             .collect();
+        let locked: Option<HashSet<_>> = if skip_locked {
+            Some(
+                self.try_lock_receipt_attempt_keys_tx(tx, &receipt_jobs)
+                    .await?
+                    .into_iter()
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let jobs: Vec<_> = jobs
+            .iter()
+            .filter(|(job_id, run_lease, _)| {
+                locked
+                    .as_ref()
+                    .is_none_or(|locked| locked.contains(&(*job_id, *run_lease)))
+            })
+            .collect();
+        if jobs.is_empty() {
+            return Ok(0);
+        }
+        let receipt_jobs: Vec<_> = jobs.iter().map(|(id, lease, _)| (*id, *lease)).collect();
         self.lock_receipt_attempts_tx(tx, &receipt_jobs).await?;
 
         let schema = self.schema();
+        let leases = self.leases_table();
         let closure_rel = format!("{schema}.lease_claim_closures");
         let closure_batch_rel = format!("{schema}.lease_claim_closure_batches");
         let closed_evidence =
@@ -12810,7 +15015,8 @@ impl QueueStorage {
                 JOIN inflight
                   ON inflight.job_id = items.job_id
                  AND inflight.run_lease = items.run_lease
-                WHERE NOT EXISTS (
+                WHERE claim_batches.job_ids && $1::bigint[]
+                  AND NOT EXISTS (
                       SELECT 1
                       FROM {schema}.lease_claim_closures AS closures
                       WHERE closures.claim_slot = claim_batches.claim_slot
@@ -12838,7 +15044,6 @@ impl QueueStorage {
                       WHERE dlq.job_id = items.job_id
                         AND dlq.run_lease = items.run_lease
                   )
-                FOR UPDATE OF claim_batches
             ),
             claim_refs AS (
                 SELECT * FROM row_claim_refs
@@ -12860,6 +15065,13 @@ impl QueueStorage {
                     claim_refs.progress,
                     clock_timestamp()
                 FROM claim_refs
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM {leases} AS parked
+                    WHERE parked.job_id = claim_refs.job_id
+                      AND parked.run_lease = claim_refs.run_lease
+                      AND parked.state = 'waiting_external'
+                )
                 ON CONFLICT (job_id, run_lease)
                 DO UPDATE SET
                     heartbeat_at = clock_timestamp(),
@@ -12913,9 +15125,172 @@ impl QueueStorage {
             "TRUNCATE TABLE {}",
             targets.join(", ")
         )))
+        .persistent(false)
         .execute(tx.as_mut())
         .await?;
         Ok(targets.len())
+    }
+
+    async fn load_ready_snapshot_candidates_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        deleted: &[DeletedLeaseRow],
+    ) -> Result<
+        (
+            BTreeMap<ReadyBodyKey, Vec<ReadySnapshotRow>>,
+            BTreeSet<ReadyBodyLaneKey>,
+        ),
+        AwaError,
+    > {
+        let schema = self.schema();
+        let ready_slots: Vec<i32> = deleted.iter().map(|row| row.ready_slot).collect();
+        let ready_generations: Vec<i64> = deleted.iter().map(|row| row.ready_generation).collect();
+        let queues: Vec<String> = deleted.iter().map(|row| row.queue.clone()).collect();
+        let enqueue_shards: Vec<i16> = deleted.iter().map(|row| row.enqueue_shard).collect();
+        let lane_seqs: Vec<i64> = deleted.iter().map(|row| row.lane_seq).collect();
+        let job_ids: Vec<i64> = deleted.iter().map(|row| row.job_id).collect();
+        let run_leases: Vec<i64> = deleted.iter().map(|row| row.run_lease).collect();
+
+        // Resolve moved ready bodies without opening the whole tombstone ring.
+        let slots = ready_slots
+            .iter()
+            .map(|&slot| ring_slot_number(slot, "queue"))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        let tombstone_sources = slots
+            .iter()
+            .map(|&slot| format!("SELECT * FROM {}", ready_tombstone_child_name(schema, slot)))
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+
+        let ready_rows: Vec<ReadySnapshotRow> = sqlx::query_as(audited_sql(format!(
+            r#"
+            WITH refs(ready_slot, ready_generation, queue, enqueue_shard, lane_seq, job_id, run_lease) AS (
+                SELECT * FROM unnest($1::int[], $2::bigint[], $3::text[], $4::smallint[], $5::bigint[], $6::bigint[], $7::bigint[])
+            )
+            SELECT
+                ready.ready_slot,
+                ready.ready_generation,
+                ready.job_id,
+                ready.kind,
+                ready.queue,
+                ready.args,
+                ready.priority,
+                ready.lane_seq,
+                ready.enqueue_shard,
+                ready.run_at,
+                ready.created_at,
+                ready.unique_key,
+                ready.unique_states,
+                COALESCE(ready.payload, '{{}}'::jsonb) AS payload,
+                ready.run_lease,
+                NOT EXISTS (
+                    SELECT 1 FROM ({tombstone_sources}) AS tomb
+                    WHERE tomb.ready_slot = ready.ready_slot
+                      AND tomb.ready_generation = ready.ready_generation
+                      AND tomb.queue = ready.queue
+                      AND tomb.priority = ready.priority
+                      AND tomb.enqueue_shard = ready.enqueue_shard
+                      AND tomb.lane_seq = ready.lane_seq
+                      AND tomb.job_id = ready.job_id
+                ) AS live_body
+            FROM refs
+            JOIN {schema}.ready_entries AS ready
+              ON ready.ready_slot = refs.ready_slot
+             AND ready.ready_generation = refs.ready_generation
+             AND ready.queue = refs.queue
+             AND ready.enqueue_shard = refs.enqueue_shard
+             AND ready.lane_seq = refs.lane_seq
+             AND ready.job_id = refs.job_id
+             AND ready.run_lease + 1 = refs.run_lease
+            "#
+        )))
+        .bind(&ready_slots)
+        .bind(&ready_generations)
+        .bind(&queues)
+        .bind(&enqueue_shards)
+        .bind(&lane_seqs)
+        .bind(&job_ids)
+        .bind(&run_leases)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+
+        let mut ready_map: BTreeMap<ReadyBodyKey, Vec<ReadySnapshotRow>> = BTreeMap::new();
+        for row in ready_rows {
+            ready_map
+                .entry((
+                    row.ready_slot,
+                    row.ready_generation,
+                    row.queue.clone(),
+                    row.enqueue_shard,
+                    row.lane_seq,
+                    row.job_id,
+                    row.run_lease + 1,
+                ))
+                .or_default()
+                .push(row);
+        }
+
+        let mut claimed_lanes: BTreeSet<ReadyBodyLaneKey> = BTreeSet::new();
+        let ambiguous: Vec<&ReadySnapshotRow> = ready_map
+            .values()
+            .filter(|rows| rows.len() > 1)
+            .flatten()
+            .collect();
+        if !ambiguous.is_empty() {
+            // A unique body needs no extra relation lookup. Multiple bodies
+            // need the emitted physical lane even if a replacement is live;
+            // scope that evidence to the referenced ready slots.
+            let attempt_sources = ambiguous
+                .iter()
+                .map(|row| row.ready_slot)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|slot| ring_slot_number(slot, "queue"))
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .map(|slot| {
+                    format!(
+                        "SELECT * FROM {}",
+                        ready_claim_attempt_batch_child_name(schema, slot)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" UNION ALL ");
+            let lanes: Vec<ReadyBodyLaneKey> = sqlx::query_as(audited_sql(format!(
+                r#"
+                WITH refs(ready_slot,ready_generation,queue,enqueue_shard,lane_seq,job_id,run_lease,priority) AS (
+                    SELECT * FROM unnest($1::int[], $2::bigint[], $3::text[], $4::smallint[],
+                                        $5::bigint[], $6::bigint[], $7::bigint[], $8::smallint[])
+                )
+                SELECT ready_slot,ready_generation,queue,enqueue_shard,lane_seq,job_id,run_lease,priority
+                FROM refs
+                WHERE EXISTS (
+                    SELECT 1 FROM ({attempt_sources}) AS attempts
+                    WHERE attempts.ready_slot = refs.ready_slot
+                      AND attempts.ready_generation = refs.ready_generation
+                      AND attempts.queue = refs.queue
+                      AND attempts.priority = refs.priority
+                      AND attempts.enqueue_shard = refs.enqueue_shard
+                      AND attempts.first_lane_seq <= refs.lane_seq
+                      AND attempts.next_lane_seq > refs.lane_seq
+                      AND attempts.lane_ranges @> int8range(refs.lane_seq,refs.lane_seq + 1,'[)')
+                )
+                "#
+            )))
+            .bind(ambiguous.iter().map(|row| row.ready_slot).collect::<Vec<_>>())
+            .bind(ambiguous.iter().map(|row| row.ready_generation).collect::<Vec<_>>())
+            .bind(ambiguous.iter().map(|row| row.queue.clone()).collect::<Vec<_>>())
+            .bind(ambiguous.iter().map(|row| row.enqueue_shard).collect::<Vec<_>>())
+            .bind(ambiguous.iter().map(|row| row.lane_seq).collect::<Vec<_>>())
+            .bind(ambiguous.iter().map(|row| row.job_id).collect::<Vec<_>>())
+            .bind(ambiguous.iter().map(|row| row.run_lease + 1).collect::<Vec<_>>())
+            .bind(ambiguous.iter().map(|row| row.priority).collect::<Vec<_>>())
+            .fetch_all(tx.as_mut()).await.map_err(map_sqlx_error)?;
+            claimed_lanes.extend(lanes);
+        }
+
+        Ok((ready_map, claimed_lanes))
     }
 
     /// `write_receipt_closures` is false when the caller has already closed
@@ -12926,57 +15301,101 @@ impl QueueStorage {
         deleted: Vec<DeletedLeaseRow>,
         write_receipt_closures: bool,
     ) -> Result<Vec<LeaseTransitionRow>, AwaError> {
+        let (hydrated, sources) = self
+            .hydrate_deleted_leases_with_sources_tx(tx, deleted, write_receipt_closures)
+            .await?;
+        if !sources.is_empty() {
+            self.retire_retained_attempt_copies_tx(tx, &sources, false)
+                .await?;
+        }
+        Ok(hydrated)
+    }
+
+    async fn try_hydrate_deleted_leases_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        deleted: Vec<DeletedLeaseRow>,
+        write_receipt_closures: bool,
+    ) -> Result<Result<Vec<LeaseTransitionRow>, BusyRetained>, AwaError> {
+        let hydrated = async {
+            let (hydrated, sources) = self
+                .hydrate_deleted_leases_with_sources_tx(tx, deleted, write_receipt_closures)
+                .await?;
+            if sources.is_empty() {
+                return Ok(Ok(hydrated));
+            }
+            if let Some(busy) = self
+                .retire_retained_attempt_copies_tx(tx, &sources, true)
+                .await?
+            {
+                return Ok(Err(busy));
+            }
+            Ok(Ok(hydrated))
+        }
+        .await;
+        match hydrated {
+            Ok(hydrated) => Ok(hydrated),
+            // One unresolvable attempt must not stop the rescue of the others.
+            Err(HydrateError::Ambiguous(attempts)) => {
+                for (job_id, run_lease) in &attempts {
+                    tracing::error!(
+                        schema = self.schema(),
+                        job_id,
+                        run_lease,
+                        "Rescue skipped an attempt: queue storage ready body ambiguous for deleted lease; it stays running until its retained bodies are repaired"
+                    );
+                }
+                Ok(Err(BusyRetained {
+                    attempts,
+                    unresolvable: true,
+                }))
+            }
+            Err(HydrateError::Awa(err)) => Err(err),
+        }
+    }
+
+    async fn hydrate_deleted_leases_with_sources_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        deleted: Vec<DeletedLeaseRow>,
+        write_receipt_closures: bool,
+    ) -> Result<(Vec<LeaseTransitionRow>, Vec<ReadyRowIdentity>), HydrateError> {
         if deleted.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
 
         let schema = self.schema();
-        let ready_slots: Vec<i32> = deleted.iter().map(|row| row.ready_slot).collect();
-        let ready_generations: Vec<i64> = deleted.iter().map(|row| row.ready_generation).collect();
-        let queues: Vec<String> = deleted.iter().map(|row| row.queue.clone()).collect();
-        let enqueue_shards: Vec<i16> = deleted.iter().map(|row| row.enqueue_shard).collect();
-        let lane_seqs: Vec<i64> = deleted.iter().map(|row| row.lane_seq).collect();
         let job_ids: Vec<i64> = deleted.iter().map(|row| row.job_id).collect();
         let run_leases: Vec<i64> = deleted.iter().map(|row| row.run_lease).collect();
-
-        let ready_rows: Vec<ReadySnapshotRow> = sqlx::query_as(audited_sql(format!(
-            r#"
-            WITH refs(ready_slot, ready_generation, queue, enqueue_shard, lane_seq, job_id) AS (
-                SELECT * FROM unnest($1::int[], $2::bigint[], $3::text[], $4::smallint[], $5::bigint[], $6::bigint[])
-            )
-            SELECT
-                ready.ready_slot,
-                ready.ready_generation,
-                ready.job_id,
-                ready.kind,
-                ready.queue,
-                ready.args,
-                ready.lane_seq,
-                ready.enqueue_shard,
-                ready.run_at,
-                ready.created_at,
-                ready.unique_key,
-                ready.unique_states,
-                COALESCE(ready.payload, '{{}}'::jsonb) AS payload
-            FROM refs
-            JOIN {schema}.ready_entries AS ready
-              ON ready.ready_slot = refs.ready_slot
-             AND ready.ready_generation = refs.ready_generation
-             AND ready.queue = refs.queue
-             AND ready.enqueue_shard = refs.enqueue_shard
-             AND ready.lane_seq = refs.lane_seq
-             AND ready.job_id = refs.job_id
-            "#
-        )))
-        .bind(&ready_slots)
-        .bind(&ready_generations)
-        .bind(&queues)
-        .bind(&enqueue_shards)
-        .bind(&lane_seqs)
-        .bind(&job_ids)
-        .fetch_all(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?;
+        let (ready_map, claimed_lanes) =
+            self.load_ready_snapshot_candidates_tx(tx, &deleted).await?;
+        // Report every ambiguous attempt at once, before any write, so a
+        // caller that sets them aside needs one retry for all of them.
+        let ambiguous: Vec<(i64, i64)> = deleted
+            .iter()
+            .filter(|row| {
+                ready_map
+                    .get(&(
+                        row.ready_slot,
+                        row.ready_generation,
+                        row.queue.clone(),
+                        row.enqueue_shard,
+                        row.lane_seq,
+                        row.job_id,
+                        row.run_lease,
+                    ))
+                    .is_some_and(|candidates| {
+                        matches!(
+                            select_claimed_ready_body(candidates, &claimed_lanes, row),
+                            Err(HydrateError::Ambiguous(_))
+                        )
+                    })
+            })
+            .map(|row| (row.job_id, row.run_lease))
+            .collect();
+        if !ambiguous.is_empty() {
+            return Err(HydrateError::Ambiguous(ambiguous));
+        }
 
         let attempt_rows: Vec<AttemptStateRow> = sqlx::query_as(audited_sql(format!(
             r#"
@@ -13055,7 +15474,8 @@ impl QueueStorage {
                 JOIN refs
                   ON refs.job_id = items.job_id
                  AND refs.run_lease = items.run_lease
-                WHERE NOT EXISTS (
+                WHERE claim_batches.job_ids && $1::bigint[]
+                  AND NOT EXISTS (
                       SELECT 1
                       FROM {schema}.lease_claim_closures AS closures
                       WHERE closures.claim_slot = claim_batches.claim_slot
@@ -13124,31 +15544,15 @@ impl QueueStorage {
         .map_err(map_sqlx_error)?;
         }
 
-        let ready_map: BTreeMap<(i32, i64, String, i16, i64, i64), ReadySnapshotRow> = ready_rows
-            .into_iter()
-            .map(|row| {
-                (
-                    (
-                        row.ready_slot,
-                        row.ready_generation,
-                        row.queue.clone(),
-                        row.enqueue_shard,
-                        row.lane_seq,
-                        row.job_id,
-                    ),
-                    row,
-                )
-            })
-            .collect();
-
         let attempt_map: BTreeMap<(i64, i64), AttemptStateRow> = attempt_rows
             .into_iter()
             .map(|row| ((row.job_id, row.run_lease), row))
             .collect();
 
         let mut hydrated = Vec::with_capacity(deleted.len());
+        let mut retained_sources = Vec::new();
         for deleted_row in deleted {
-            let ready = ready_map
+            let candidates = ready_map
                 .get(&(
                     deleted_row.ready_slot,
                     deleted_row.ready_generation,
@@ -13156,6 +15560,7 @@ impl QueueStorage {
                     deleted_row.enqueue_shard,
                     deleted_row.lane_seq,
                     deleted_row.job_id,
+                    deleted_row.run_lease,
                 ))
                 .ok_or_else(|| {
                     AwaError::Validation(format!(
@@ -13163,6 +15568,45 @@ impl QueueStorage {
                         deleted_row.job_id, deleted_row.run_lease
                     ))
                 })?;
+            let (ready, has_emitted) =
+                select_claimed_ready_body(candidates, &claimed_lanes, &deleted_row)?;
+            if !ready.live_body {
+                retained_sources.push(ReadyRowIdentity {
+                    ready_slot: ready.ready_slot,
+                    ready_generation: ready.ready_generation,
+                    queue: ready.queue.clone(),
+                    priority: ready.priority,
+                    enqueue_shard: ready.enqueue_shard,
+                    lane_seq: ready.lane_seq,
+                    job_id: ready.job_id,
+                    run_lease: ready.run_lease,
+                });
+            }
+            // Claim-time aging adds this provenance to the returned JobRow,
+            // not the immutable ready payload. Recovery must reconstruct the
+            // same default when it reads that retained body after the claim.
+            // Mutate the cloned JSON so unrelated payload fields survive.
+            let mut payload = ready.payload.clone();
+            if deleted_row.priority < ready.priority {
+                let metadata = payload
+                    .as_object_mut()
+                    .ok_or_else(|| {
+                        AwaError::Validation(
+                            "queue storage payload must be a JSON object".to_string(),
+                        )
+                    })?
+                    .entry("metadata")
+                    .or_insert_with(|| serde_json::json!({}))
+                    .as_object_mut()
+                    .ok_or_else(|| {
+                        AwaError::Validation(
+                            "queue storage payload metadata must be a JSON object".to_string(),
+                        )
+                    })?;
+                metadata
+                    .entry("_awa_original_priority")
+                    .or_insert_with(|| serde_json::Value::from(i64::from(ready.priority)));
+            }
             let attempt = attempt_map.get(&(deleted_row.job_id, deleted_row.run_lease));
 
             hydrated.push(LeaseTransitionRow {
@@ -13174,6 +15618,7 @@ impl QueueStorage {
                 args: ready.args.clone(),
                 state: deleted_row.state,
                 priority: deleted_row.priority,
+                ready_priority: ready.priority,
                 attempt: deleted_row.attempt,
                 run_lease: deleted_row.run_lease,
                 max_attempts: deleted_row.max_attempts,
@@ -13184,12 +15629,193 @@ impl QueueStorage {
                 created_at: ready.created_at,
                 unique_key: ready.unique_key.clone(),
                 unique_states: ready.unique_states.clone(),
-                payload: ready.payload.clone(),
+                payload,
                 progress: attempt.and_then(|row| row.progress.clone()),
+                self_contained_terminal: has_emitted
+                    && !ready.live_body
+                    && candidates.iter().any(|row| row.live_body),
             });
         }
 
-        Ok(hydrated)
+        Ok((hydrated, retained_sources))
+    }
+
+    async fn retire_retained_attempt_copies_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        sources: &[ReadyRowIdentity],
+        skip_busy: bool,
+    ) -> Result<Option<BusyRetained>, HydrateError> {
+        let schema = self.schema();
+        let mut expected = BTreeMap::new();
+        for source in sources {
+            if expected
+                .insert((source.job_id, source.run_lease), source)
+                .is_some()
+            {
+                return Err(HydrateError::Ambiguous(vec![(
+                    source.job_id,
+                    source.run_lease + 1,
+                )]));
+            }
+        }
+        let job_ids: Vec<i64> = sources.iter().map(|row| row.job_id).collect();
+        let run_leases: Vec<i64> = sources.iter().map(|row| row.run_lease).collect();
+        if skip_busy {
+            let busy = sqlx::query_as::<_, (i64, i64)>(audited_sql(format!(
+                r#"
+                WITH refs(job_id, run_lease) AS (
+                    SELECT * FROM unnest($1::bigint[], $2::bigint[])
+                ), locked_heads AS MATERIALIZED (
+                    SELECT heads.queue, heads.priority, heads.enqueue_shard
+                    FROM {schema}.queue_claim_heads AS heads
+                    WHERE EXISTS (
+                        SELECT 1
+                        FROM refs
+                        JOIN {schema}.ready_entries AS ready
+                          ON ready.job_id = refs.job_id AND ready.run_lease = refs.run_lease
+                        WHERE ready.queue = heads.queue AND ready.priority = heads.priority
+                          AND ready.enqueue_shard = heads.enqueue_shard
+                    )
+                    ORDER BY heads.queue COLLATE "C", heads.priority, heads.enqueue_shard
+                    FOR UPDATE OF heads SKIP LOCKED
+                )
+                SELECT refs.job_id, refs.run_lease + 1
+                FROM refs
+                WHERE EXISTS (
+                    SELECT 1
+                    FROM {schema}.ready_entries AS ready
+                    JOIN {schema}.queue_claim_heads AS heads
+                      ON heads.queue = ready.queue AND heads.priority = ready.priority
+                     AND heads.enqueue_shard = ready.enqueue_shard
+                    WHERE ready.job_id = refs.job_id AND ready.run_lease = refs.run_lease
+                      AND NOT EXISTS (
+                          SELECT 1 FROM locked_heads
+                          WHERE locked_heads.queue = heads.queue
+                            AND locked_heads.priority = heads.priority
+                            AND locked_heads.enqueue_shard = heads.enqueue_shard
+                      )
+                )
+                "#
+            )))
+            .bind(&job_ids)
+            .bind(&run_leases)
+            .fetch_all(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+            if !busy.is_empty() {
+                return Ok(Some(BusyRetained::busy(busy)));
+            }
+        } else {
+            self.lock_claim_heads_of_jobs_with_wait_tx(tx, &job_ids, true)
+                .await?;
+        }
+        let copies: Vec<ReadyRowIdentity> = sqlx::query_as(audited_sql(format!(
+            r#"
+            WITH refs(job_id, run_lease) AS (
+                SELECT * FROM unnest($1::bigint[], $2::bigint[])
+            )
+            SELECT ready.ready_slot, ready.ready_generation, ready.queue, ready.priority,
+                   ready.enqueue_shard, ready.lane_seq, ready.job_id, ready.run_lease
+            FROM refs
+            JOIN {schema}.ready_entries AS ready
+              ON ready.job_id = refs.job_id AND ready.run_lease = refs.run_lease
+            "#
+        )))
+        .bind(&job_ids)
+        .bind(&run_leases)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        let attempt_sources = copies
+            .iter()
+            .map(|row| ring_slot_number(row.ready_slot, "queue"))
+            .collect::<Result<BTreeSet<_>, _>>()?
+            .into_iter()
+            .map(|slot| {
+                format!(
+                    "SELECT * FROM {}",
+                    ready_claim_attempt_batch_child_name(schema, slot)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+        if copies.is_empty() {
+            return Err(AwaError::Validation(
+                "queue storage ready row missing for deleted lease during retirement".to_string(),
+            )
+            .into());
+        }
+        let slots: Vec<i32> = copies.iter().map(|row| row.ready_slot).collect();
+        let generations: Vec<i64> = copies.iter().map(|row| row.ready_generation).collect();
+        let queues: Vec<String> = copies.iter().map(|row| row.queue.clone()).collect();
+        let priorities: Vec<i16> = copies.iter().map(|row| row.priority).collect();
+        let shards: Vec<i16> = copies.iter().map(|row| row.enqueue_shard).collect();
+        let sequences: Vec<i64> = copies.iter().map(|row| row.lane_seq).collect();
+        let copy_job_ids: Vec<i64> = copies.iter().map(|row| row.job_id).collect();
+        let copy_leases: Vec<i64> = copies.iter().map(|row| row.run_lease).collect();
+        let emitted: Vec<ReadyRowIdentity> = sqlx::query_as(audited_sql(format!(
+            r#"
+            WITH refs(ready_slot, ready_generation, queue, priority, enqueue_shard,
+                      lane_seq, job_id, run_lease) AS (
+                SELECT * FROM unnest($1::int[], $2::bigint[], $3::text[], $4::smallint[],
+                                    $5::smallint[], $6::bigint[], $7::bigint[], $8::bigint[])
+            )
+            SELECT * FROM refs
+            WHERE EXISTS (
+                SELECT 1 FROM ({attempt_sources}) AS attempts
+                WHERE attempts.ready_slot = refs.ready_slot
+                  AND attempts.ready_generation = refs.ready_generation
+                  AND attempts.queue = refs.queue AND attempts.priority = refs.priority
+                  AND attempts.enqueue_shard = refs.enqueue_shard
+                  AND attempts.first_lane_seq <= refs.lane_seq
+                  AND attempts.next_lane_seq > refs.lane_seq
+                  AND attempts.lane_ranges @> int8range(refs.lane_seq, refs.lane_seq + 1, '[)')
+            )
+            "#
+        )))
+        .bind(&slots)
+        .bind(&generations)
+        .bind(&queues)
+        .bind(&priorities)
+        .bind(&shards)
+        .bind(&sequences)
+        .bind(&copy_job_ids)
+        .bind(&copy_leases)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        let mut seen = BTreeSet::new();
+        for row in &emitted {
+            let key = (row.job_id, row.run_lease);
+            if !seen.insert(key) || expected.get(&key).copied() != Some(row) {
+                return Err(HydrateError::Ambiguous(vec![(
+                    row.job_id,
+                    row.run_lease + 1,
+                )]));
+            }
+        }
+        sqlx::query(audited_sql(format!(
+            r#"
+            INSERT INTO {schema}.ready_tombstones (
+                ready_slot, ready_generation, queue, priority, enqueue_shard, lane_seq, job_id
+            )
+            SELECT * FROM unnest($1::int[], $2::bigint[], $3::text[], $4::smallint[],
+                                $5::smallint[], $6::bigint[], $7::bigint[])
+            ON CONFLICT DO NOTHING
+            "#
+        )))
+        .bind(&slots)
+        .bind(&generations)
+        .bind(&queues)
+        .bind(&priorities)
+        .bind(&shards)
+        .bind(&sequences)
+        .bind(&copy_job_ids)
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(None)
     }
 
     /// Close one compact receipt claim by its batch identity. The claim
@@ -13447,7 +16073,8 @@ impl QueueStorage {
                     claim_batches.attempts,
                     claim_batches.max_attempts
                 ) AS items(job_id, run_lease, receipt_id, lane_seq, attempt, max_attempts)
-                WHERE items.job_id = $1
+                WHERE claim_batches.job_ids @> ARRAY[$1::bigint]
+                  AND items.job_id = $1
                   AND items.run_lease = $2
                   AND NOT EXISTS (
                       SELECT 1 FROM {schema}.lease_claim_closures AS closures
@@ -13640,53 +16267,264 @@ impl QueueStorage {
         Ok(moved.into_iter().next())
     }
 
+    // Both rescue walks read compact batches first. Claim prune takes
+    // the row-local partition first, before it locks batches or the cursor.
+    async fn lock_rescue_claim_child_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        slot: i32,
+    ) -> Result<(), AwaError> {
+        let claims = claim_child_name(self.schema(), ring_slot_number(slot, "claim")?);
+        sqlx::query(audited_sql(format!(
+            "LOCK TABLE {claims} IN ACCESS SHARE MODE"
+        )))
+        .persistent(false)
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(())
+    }
+
     async fn rescue_stale_receipt_claims_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         cutoff: DateTime<Utc>,
-    ) -> Result<Vec<DeletedLeaseRow>, AwaError> {
-        let mut rescued = Vec::new();
+        options: &RescueBatchOptions,
+        excluded: &BTreeSet<(i64, i64)>,
+        selected: Option<&BTreeSet<(i64, i64)>>,
+        batch: &mut ReceiptRescueBatch,
+    ) -> Result<(), AwaError> {
         let mut remaining = RECEIPT_RESCUE_BATCH_LIMIT;
-        let preferred_slot = self.oldest_initialized_claim_slot_tx(tx).await?;
-
-        if let Some(slot) = preferred_slot {
-            let mut slot_rescued = self
-                .rescue_stale_receipt_claims_for_slot_tx(tx, slot, cutoff, remaining)
+        for slot in self.rescue_slot_order_tx(tx, options).await? {
+            self.lock_rescue_claim_child_tx(tx, slot).await?;
+            let (slot_rescued, scan_full, cursor) = self
+                .rescue_stale_receipt_claims_for_slot_tx(
+                    tx,
+                    slot,
+                    cutoff,
+                    options
+                        .cursor_scan_limit
+                        .map_or(RECEIPT_RESCUE_CURSOR_SCAN_LIMIT, |limit| {
+                            limit.max(1) as i64
+                        }),
+                    remaining,
+                    excluded,
+                    selected,
+                )
                 .await?;
-            remaining = remaining.saturating_sub(slot_rescued.len() as i64);
-            rescued.append(&mut slot_rescued);
-            if remaining == 0 {
-                return Ok(rescued);
+            batch.saturated |= scan_full;
+            if !scan_full && slot_rescued.is_empty() {
+                batch.idle_slots.push(slot);
             }
-        }
-
-        for slot in 0..self.claim_slot_count() {
-            let slot = slot as i32;
-            if Some(slot) == preferred_slot {
-                continue;
-            }
-
-            let mut slot_rescued = self
-                .rescue_stale_receipt_claims_for_slot_tx(tx, slot, cutoff, remaining)
-                .await?;
+            batch.scan_progress.push(RescueScanProgress {
+                slot,
+                cursors: vec![RescueScanCursor {
+                    position: cursor,
+                    saturated: scan_full,
+                }],
+            });
             remaining = remaining.saturating_sub(slot_rescued.len() as i64);
-            rescued.append(&mut slot_rescued);
-
+            batch.rescued.extend(slot_rescued);
             if remaining == 0 {
+                batch.saturated = true;
                 break;
             }
         }
-
-        Ok(rescued)
+        Ok(())
     }
 
+    /// The claim slots one rescue batch visits, in order. Slots go from the
+    /// oldest initialized one to the current one, so older claims come first.
+    async fn rescue_slot_order_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        options: &RescueBatchOptions,
+    ) -> Result<Vec<i32>, AwaError> {
+        let (oldest, by_age) = self.claim_slots_by_age_tx(tx).await?;
+        let others: Vec<i32> = by_age
+            .into_iter()
+            .filter(|slot| Some(*slot) != oldest)
+            .collect();
+        let mut slots = Vec::with_capacity(self.claim_slot_count());
+        match options.slot_order {
+            RescueSlotOrder::OldestFirst => {
+                slots.extend(oldest);
+                slots.extend(others);
+            }
+            RescueSlotOrder::OthersFirst(offset) => {
+                if !others.is_empty() {
+                    let start = offset % others.len();
+                    slots.extend(others[start..].iter().chain(&others[..start]));
+                }
+                slots.extend(oldest);
+            }
+        }
+        slots.retain(|slot| !options.skip_slots.contains(slot));
+        let closed = self.closed_sealed_claim_slots_tx(tx, &slots).await?;
+        slots.retain(|slot| !closed.contains(slot));
+        Ok(slots)
+    }
+
+    /// The sealed slots among `slots` whose claims are all closed, so rescue
+    /// has nothing to find in them.
+    ///
+    /// Each rotation leaves a sealed slot of every claim taken in it, most of
+    /// them closed, and the slot stays until prune reclaims it. Rescue walks a
+    /// slot's claims from a cursor, a bounded window per batch, so without
+    /// this it walked the closed claims of every large sealed slot ahead of
+    /// the slot holding a dead worker's claims, and found those minutes late.
+    ///
+    /// A slot is proven by counts, as claim prune proves it before truncating:
+    /// claims in the slot against closures in its ledgers. Each count runs in
+    /// a savepoint rolled back at once, so the slot's partitions are not held
+    /// for the rest of the rescue transaction. A proof is kept for its slot's
+    /// generation for [`CLAIM_SLOT_PROOF_TTL`]. The current slot is never
+    /// skipped.
+    async fn closed_sealed_claim_slots_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        slots: &[i32],
+    ) -> Result<HashSet<i32>, AwaError> {
+        let schema = self.schema();
+        // A slot at or past the cursor read here is current or became current
+        // during this call, so it is never proven. Under ledger authority a
+        // slot with no ledger row has never been current and takes
+        // generation -1 until the ring first rotates into it.
+        //
+        // Under compat authority each slot's generation is derived from the
+        // column cursor read here. A 0.6 rotator advances only
+        // `claim_ring_state`, never `claim_ring_slots.generation`, so that
+        // column would keep a proof's key unchanged while the ring rotated
+        // into the slot and out again.
+        let authority = self.ring_authority_tx(tx).await?;
+        let (current_slot, current_generation) = self
+            .ring_cursor_tx(tx, RingFamily::Claim, authority)
+            .await?;
+        let generations: HashMap<i32, i64> = match authority {
+            RingAuthority::Ledger => sqlx::query_as::<_, (i32, i64)>(audited_sql(format!(
+                "SELECT slot, max(generation) FROM {schema}.claim_ring_rotations \
+                 WHERE slot = ANY($1) GROUP BY slot"
+            )))
+            .bind(slots)
+            .fetch_all(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?
+            .into_iter()
+            .collect(),
+            RingAuthority::Columns => {
+                let slot_count = self.ring_slot_count_tx(tx, RingFamily::Claim).await?;
+                slots
+                    .iter()
+                    .filter_map(|&slot| {
+                        ring_slot_generation(current_slot, current_generation, slot_count, slot)
+                            .map(|generation| (slot, generation))
+                    })
+                    .collect()
+            }
+        };
+
+        let mut closed = HashSet::new();
+        for &slot in slots {
+            let generation = generations.get(&slot).copied().unwrap_or(-1);
+            if slot == current_slot || generation >= current_generation {
+                continue;
+            }
+            let cached = self
+                .claim_slot_proofs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&slot)
+                .copied()
+                .filter(|proof| {
+                    proof.generation == generation
+                        && proof.proven_at.elapsed() < CLAIM_SLOT_PROOF_TTL
+                });
+            let is_closed = match cached {
+                Some(proof) => proof.closed,
+                None => {
+                    let is_closed = self.claim_slot_proven_closed_tx(tx, slot).await?;
+                    self.claim_slot_proofs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(
+                            slot,
+                            ClaimSlotProof {
+                                generation,
+                                closed: is_closed,
+                                proven_at: Instant::now(),
+                            },
+                        );
+                    is_closed
+                }
+            };
+            if is_closed {
+                closed.insert(slot);
+            }
+        }
+        Ok(closed)
+    }
+
+    /// Whether every claim in claim slot `slot` is closed, by counts: see
+    /// [`claim_slot_closed_count_sql`]. A slot with no claims is closed
+    /// without reading its closure partitions.
+    async fn claim_slot_proven_closed_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        slot: i32,
+    ) -> Result<bool, AwaError> {
+        let schema = self.schema();
+        let slot_index = ring_slot_number(slot, "claim")?;
+        sqlx::query("SAVEPOINT awa_rescue_slot_proof")
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        // Unprepared, like the rescue walks: each statement names one slot's
+        // partitions, and a pooled connection would keep every one of them.
+        let proven = async {
+            let claimed: i64 = sqlx::query_scalar(audited_sql(claim_slot_claimed_count_sql(
+                schema, slot_index,
+            )))
+            .persistent(false)
+            .fetch_one(tx.as_mut())
+            .await?;
+            if claimed == 0 {
+                return Ok::<_, sqlx::Error>(true);
+            }
+            let closed: i64 =
+                sqlx::query_scalar(audited_sql(claim_slot_closed_count_sql(schema, slot_index)))
+                    .persistent(false)
+                    .fetch_one(tx.as_mut())
+                    .await?;
+            Ok(claimed == closed)
+        }
+        .await;
+        sqlx::query("ROLLBACK TO SAVEPOINT awa_rescue_slot_proof")
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        sqlx::query("RELEASE SAVEPOINT awa_rescue_slot_proof")
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        proven.map_err(map_sqlx_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn rescue_stale_receipt_claims_for_slot_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         slot: i32,
         cutoff: DateTime<Utc>,
+        scan_limit: i64,
         rescue_limit: i64,
-    ) -> Result<Vec<DeletedLeaseRow>, AwaError> {
+        excluded: &BTreeSet<(i64, i64)>,
+        selected: Option<&BTreeSet<(i64, i64)>>,
+    ) -> Result<ReceiptRescueScan, AwaError> {
+        let (excluded_job_ids, excluded_run_leases): (Vec<_>, Vec<_>) =
+            excluded.iter().copied().unzip();
+        let (selected_job_ids, selected_run_leases): (Vec<i64>, Vec<i64>) = selected
+            .map(|pairs| pairs.iter().copied().unzip())
+            .unwrap_or_default();
         let schema = self.schema();
         let claim_child = claim_child_name(schema, slot as usize);
         let claim_batch_child = claim_batch_child_name(schema, slot as usize);
@@ -13703,8 +16541,32 @@ impl QueueStorage {
                 WHERE slot = $1
                 FOR UPDATE
             ),
-            claim_source AS MATERIALIZED (
-                SELECT
+            -- The walk takes the first $3 claims after the cursor in
+            -- (claimed_at, job_id, run_lease) order, then wraps to the
+            -- first claims at or before it. Each side reads only the claims
+            -- it can return: row-local claims through the cursor index, and
+            -- compact batches (whose members share claimed_at) only up to
+            -- the batch at which $3 members are certainly covered.
+            after_batch_bound AS (
+                SELECT min(running.claimed_at) AS claimed_at
+                FROM (
+                    SELECT
+                        claim_batches.claimed_at,
+                        sum(claim_batches.claimed_count) FILTER (
+                            WHERE claim_batches.claimed_at > (SELECT rescue_cursor_claimed_at FROM cursor_row)
+                        ) OVER (
+                            ORDER BY claim_batches.claimed_at, claim_batches.batch_id
+                        ) AS covered
+                    FROM {claim_batch_child} AS claim_batches
+                    WHERE claim_batches.claim_slot = $1
+                      AND claim_batches.claimed_at < $2
+                      AND claim_batches.claimed_at >= (SELECT rescue_cursor_claimed_at FROM cursor_row)
+                ) AS running
+                WHERE running.covered >= $3
+            ),
+            after_source AS (
+                (
+                    SELECT
                     claims.claim_slot,
                     NULL::bigint AS batch_id,
                     claims.ready_slot,
@@ -13721,8 +16583,18 @@ impl QueueStorage {
                     claims.claimed_at,
                     claims.closed_at,
                     false AS compact_batch
-                FROM {claim_child} AS claims
-                WHERE claims.claim_slot = $1
+                    FROM {claim_child} AS claims
+                    WHERE claims.claim_slot = $1
+                      AND claims.claimed_at < $2
+                      AND (claims.claimed_at, claims.job_id, claims.run_lease)
+                          > (
+                          (SELECT rescue_cursor_claimed_at FROM cursor_row),
+                          (SELECT rescue_cursor_job_id FROM cursor_row),
+                          (SELECT rescue_cursor_run_lease FROM cursor_row)
+                        )
+                    ORDER BY claims.claimed_at, claims.job_id, claims.run_lease
+                    LIMIT $3
+                )
                 UNION ALL
                 SELECT
                     claim_batches.claim_slot,
@@ -13742,6 +16614,7 @@ impl QueueStorage {
                     NULL::timestamptz AS closed_at,
                     true AS compact_batch
                 FROM {claim_batch_child} AS claim_batches
+                CROSS JOIN after_batch_bound
                 CROSS JOIN LATERAL unnest(
                     claim_batches.job_ids,
                     claim_batches.run_leases,
@@ -13751,119 +16624,194 @@ impl QueueStorage {
                     claim_batches.max_attempts
                 ) AS items(job_id, run_lease, receipt_id, lane_seq, attempt, max_attempts)
                 WHERE claim_batches.claim_slot = $1
+                  AND claim_batches.claimed_at < $2
+                  AND claim_batches.claimed_at >= (SELECT rescue_cursor_claimed_at FROM cursor_row)
+                  AND claim_batches.claimed_at
+                      <= COALESCE(after_batch_bound.claimed_at, 'infinity'::timestamptz)
+                  AND (claim_batches.claimed_at, items.job_id, items.run_lease)
+                      > (
+                          (SELECT rescue_cursor_claimed_at FROM cursor_row),
+                          (SELECT rescue_cursor_job_id FROM cursor_row),
+                          (SELECT rescue_cursor_run_lease FROM cursor_row)
+                        )
             ),
             after_cursor AS MATERIALIZED (
                 SELECT
-                    claim_source.claim_slot,
-                    claim_source.job_id,
-                    claim_source.run_lease,
+                    after_source.*,
                     row_number() OVER (
-                        ORDER BY claim_source.claimed_at, claim_source.job_id, claim_source.run_lease
+                        ORDER BY after_source.claimed_at, after_source.job_id, after_source.run_lease
                     ) AS rn
-                FROM claim_source
-                CROSS JOIN cursor_row
-                WHERE claim_source.claimed_at < $2
-                  AND (claim_source.claimed_at, claim_source.job_id, claim_source.run_lease)
-                      > (
-                          cursor_row.rescue_cursor_claimed_at,
-                          cursor_row.rescue_cursor_job_id,
-                          cursor_row.rescue_cursor_run_lease
-                        )
-                ORDER BY claim_source.claimed_at, claim_source.job_id, claim_source.run_lease
+                FROM after_source
+                ORDER BY after_source.claimed_at, after_source.job_id, after_source.run_lease
                 LIMIT $3
             ),
-            after_count AS (
+            after_count AS MATERIALIZED (
                 SELECT count(*)::bigint AS count FROM after_cursor
+            ),
+            before_batch_bound AS (
+                SELECT min(running.claimed_at) AS claimed_at
+                FROM (
+                    SELECT
+                        claim_batches.claimed_at,
+                        sum(claim_batches.claimed_count) FILTER (
+                            WHERE claim_batches.claimed_at < (SELECT rescue_cursor_claimed_at FROM cursor_row)
+                        ) OVER (
+                            ORDER BY claim_batches.claimed_at, claim_batches.batch_id
+                        ) AS covered
+                    FROM {claim_batch_child} AS claim_batches
+                    WHERE claim_batches.claim_slot = $1
+                      AND claim_batches.claimed_at < $2
+                      AND claim_batches.claimed_at <= (SELECT rescue_cursor_claimed_at FROM cursor_row)
+                ) AS running
+                WHERE running.covered >= $3
+            ),
+            before_source AS (
+                (
+                    SELECT
+                    claims.claim_slot,
+                    NULL::bigint AS batch_id,
+                    claims.ready_slot,
+                    claims.ready_generation,
+                    claims.job_id,
+                    claims.queue,
+                    claims.priority,
+                    claims.attempt,
+                    claims.run_lease,
+                    claims.max_attempts,
+                    claims.lane_seq,
+                    claims.enqueue_shard,
+                    claims.receipt_id,
+                    claims.claimed_at,
+                    claims.closed_at,
+                    false AS compact_batch
+                    FROM {claim_child} AS claims
+                    WHERE (SELECT count FROM after_count) < $3
+                      AND claims.claim_slot = $1
+                      AND claims.claimed_at < $2
+                      AND (claims.claimed_at, claims.job_id, claims.run_lease)
+                          <= (
+                          (SELECT rescue_cursor_claimed_at FROM cursor_row),
+                          (SELECT rescue_cursor_job_id FROM cursor_row),
+                          (SELECT rescue_cursor_run_lease FROM cursor_row)
+                        )
+                    ORDER BY claims.claimed_at, claims.job_id, claims.run_lease
+                    LIMIT $3
+                )
+                UNION ALL
+                SELECT
+                    claim_batches.claim_slot,
+                    claim_batches.batch_id,
+                    claim_batches.ready_slot,
+                    claim_batches.ready_generation,
+                    items.job_id,
+                    claim_batches.queue,
+                    claim_batches.priority,
+                    items.attempt,
+                    items.run_lease,
+                    items.max_attempts,
+                    items.lane_seq,
+                    claim_batches.enqueue_shard,
+                    items.receipt_id,
+                    claim_batches.claimed_at,
+                    NULL::timestamptz AS closed_at,
+                    true AS compact_batch
+                FROM {claim_batch_child} AS claim_batches
+                CROSS JOIN before_batch_bound
+                CROSS JOIN LATERAL unnest(
+                    claim_batches.job_ids,
+                    claim_batches.run_leases,
+                    claim_batches.receipt_ids,
+                    claim_batches.lane_seqs,
+                    claim_batches.attempts,
+                    claim_batches.max_attempts
+                ) AS items(job_id, run_lease, receipt_id, lane_seq, attempt, max_attempts)
+                WHERE (SELECT count FROM after_count) < $3
+                  AND claim_batches.claim_slot = $1
+                  AND claim_batches.claimed_at < $2
+                  AND claim_batches.claimed_at <= (SELECT rescue_cursor_claimed_at FROM cursor_row)
+                  AND claim_batches.claimed_at
+                      <= COALESCE(before_batch_bound.claimed_at, 'infinity'::timestamptz)
+                  AND (claim_batches.claimed_at, items.job_id, items.run_lease)
+                      <= (
+                          (SELECT rescue_cursor_claimed_at FROM cursor_row),
+                          (SELECT rescue_cursor_job_id FROM cursor_row),
+                          (SELECT rescue_cursor_run_lease FROM cursor_row)
+                        )
             ),
             before_cursor AS MATERIALIZED (
                 SELECT
-                    claim_source.claim_slot,
-                    claim_source.job_id,
-                    claim_source.run_lease,
+                    before_source.*,
                     after_count.count + row_number() OVER (
-                        ORDER BY claim_source.claimed_at, claim_source.job_id, claim_source.run_lease
+                        ORDER BY before_source.claimed_at, before_source.job_id, before_source.run_lease
                     ) AS rn
-                FROM claim_source
-                CROSS JOIN cursor_row
+                FROM before_source
                 CROSS JOIN after_count
-                WHERE after_count.count < $3
-                  AND claim_source.claimed_at < $2
-                  AND (claim_source.claimed_at, claim_source.job_id, claim_source.run_lease)
-                      <= (
-                          cursor_row.rescue_cursor_claimed_at,
-                          cursor_row.rescue_cursor_job_id,
-                          cursor_row.rescue_cursor_run_lease
-                        )
-                ORDER BY claim_source.claimed_at, claim_source.job_id, claim_source.run_lease
+                ORDER BY before_source.claimed_at, before_source.job_id, before_source.run_lease
                 LIMIT (SELECT GREATEST($3 - count, 0) FROM after_count)
             ),
-            candidate_keys AS MATERIALIZED (
-                SELECT claim_slot, job_id, run_lease, rn FROM after_cursor
+            candidate_rows AS MATERIALIZED (
+                SELECT * FROM after_cursor
                 UNION ALL
-                SELECT claim_slot, job_id, run_lease, rn FROM before_cursor
+                SELECT * FROM before_cursor
             ),
             candidates AS MATERIALIZED (
                 SELECT
-                    claim_source.claim_slot,
-                    claim_source.batch_id,
-                    claim_source.ready_slot,
-                    claim_source.ready_generation,
-                    claim_source.job_id,
-                    claim_source.queue,
-                    claim_source.priority,
-                    claim_source.attempt,
-                    claim_source.run_lease,
-                    claim_source.max_attempts,
-                    claim_source.lane_seq,
-                    claim_source.enqueue_shard,
-                    claim_source.receipt_id,
-                    claim_source.claimed_at,
-                    claim_source.closed_at,
-                    claim_source.compact_batch,
-                    COALESCE(attempt.heartbeat_at, claim_source.claimed_at) < $2 AS is_stale,
+                    candidate_rows.claim_slot,
+                    candidate_rows.batch_id,
+                    candidate_rows.ready_slot,
+                    candidate_rows.ready_generation,
+                    candidate_rows.job_id,
+                    candidate_rows.queue,
+                    candidate_rows.priority,
+                    candidate_rows.attempt,
+                    candidate_rows.run_lease,
+                    candidate_rows.max_attempts,
+                    candidate_rows.lane_seq,
+                    candidate_rows.enqueue_shard,
+                    candidate_rows.receipt_id,
+                    candidate_rows.claimed_at,
+                    candidate_rows.closed_at,
+                    candidate_rows.compact_batch,
+                    COALESCE(attempt.heartbeat_at, candidate_rows.claimed_at) < $2 AS is_stale,
                     (
-                        claim_source.closed_at IS NOT NULL
+                        candidate_rows.closed_at IS NOT NULL
                         OR EXISTS (
                             SELECT 1 FROM {closure_child} AS closures
-                            WHERE closures.claim_slot = claim_source.claim_slot
-                              AND closures.job_id = claim_source.job_id
-                              AND closures.run_lease = claim_source.run_lease
+                            WHERE closures.claim_slot = candidate_rows.claim_slot
+                              AND closures.job_id = candidate_rows.job_id
+                              AND closures.run_lease = candidate_rows.run_lease
                         )
                         OR EXISTS (
                             SELECT 1
                             FROM {closure_batch_child} AS closure_batches
-                            WHERE closure_batches.receipt_ranges @> claim_source.receipt_id
+                            WHERE closure_batches.receipt_ranges @> candidate_rows.receipt_id
                         )
                         OR EXISTS (
                             SELECT 1 FROM {schema}.done_entries AS done
-                            WHERE done.job_id = claim_source.job_id
-                              AND done.run_lease = claim_source.run_lease
+                            WHERE done.job_id = candidate_rows.job_id
+                              AND done.run_lease = candidate_rows.run_lease
                         )
                         OR EXISTS (
                             SELECT 1 FROM {schema}.deferred_jobs AS deferred
-                            WHERE deferred.job_id = claim_source.job_id
-                              AND deferred.run_lease = claim_source.run_lease
+                            WHERE deferred.job_id = candidate_rows.job_id
+                              AND deferred.run_lease = candidate_rows.run_lease
                         )
                         OR EXISTS (
                             SELECT 1 FROM {schema}.dlq_entries AS dlq
-                            WHERE dlq.job_id = claim_source.job_id
-                              AND dlq.run_lease = claim_source.run_lease
+                            WHERE dlq.job_id = candidate_rows.job_id
+                              AND dlq.run_lease = candidate_rows.run_lease
                         )
                     ) AS is_closed,
                     EXISTS (
                         SELECT 1 FROM {schema}.leases AS lease
-                        WHERE lease.job_id = claim_source.job_id
-                          AND lease.run_lease = claim_source.run_lease
+                        WHERE lease.job_id = candidate_rows.job_id
+                          AND lease.run_lease = candidate_rows.run_lease
                     ) AS is_lease_managed,
-                    candidate_keys.rn
-                FROM candidate_keys
-                JOIN claim_source
-                  ON claim_source.claim_slot = candidate_keys.claim_slot
-                 AND claim_source.job_id = candidate_keys.job_id
-                 AND claim_source.run_lease = candidate_keys.run_lease
+                    candidate_rows.rn
+                FROM candidate_rows
                 LEFT JOIN {schema}.attempt_state AS attempt
-                  ON attempt.job_id = claim_source.job_id
-                 AND attempt.run_lease = claim_source.run_lease
+                  ON attempt.job_id = candidate_rows.job_id
+                 AND attempt.run_lease = candidate_rows.run_lease
             ),
             stale_candidates AS (
                 SELECT candidates.*
@@ -13871,6 +16819,14 @@ impl QueueStorage {
                 WHERE NOT is_closed
                   AND NOT is_lease_managed
                   AND is_stale
+                  AND NOT EXISTS (
+                      SELECT 1 FROM unnest($5::bigint[], $6::bigint[]) AS excluded(job_id, run_lease)
+                      WHERE excluded.job_id = candidates.job_id AND excluded.run_lease = candidates.run_lease
+                  )
+                  AND ($7::boolean OR EXISTS (
+                      SELECT 1 FROM unnest($8::bigint[], $9::bigint[]) AS selected(job_id, run_lease)
+                      WHERE selected.job_id = candidates.job_id AND selected.run_lease = candidates.run_lease
+                  ))
                 ORDER BY rn
                 LIMIT $4
             )"#
@@ -13894,16 +16850,22 @@ impl QueueStorage {
                 )
                 "#
             )))
+            .persistent(false)
             .bind(slot)
             .bind(cutoff)
-            .bind(RECEIPT_RESCUE_CURSOR_SCAN_LIMIT)
+            .bind(scan_limit)
             .bind(rescue_limit)
+            .bind(&excluded_job_ids)
+            .bind(&excluded_run_leases)
+            .bind(selected.is_none())
+            .bind(&selected_job_ids)
+            .bind(&selected_run_leases)
             .fetch_all(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?
             .into_iter()
             .unzip();
-        let rescued: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
+        let (rescued, scan_full, cursor_at, cursor_job_id, cursor_run_lease): ReceiptRescueScanRow = sqlx::query_as(audited_sql(format!(
             r#"
             WITH {candidate_ctes},
             stale_row_locked AS (
@@ -13943,7 +16905,7 @@ impl QueueStorage {
                   )
                   AND (claims.job_id, claims.run_lease) IN (
                       SELECT locked.job_id, locked.run_lease
-                      FROM unnest($5::bigint[], $6::bigint[]) AS locked(job_id, run_lease)
+                      FROM unnest($10::bigint[], $11::bigint[]) AS locked(job_id, run_lease)
                   )
                   -- A claim that already materialized into `leases` is
                   -- on the lease-side heartbeat-rescue path (see
@@ -13992,7 +16954,7 @@ impl QueueStorage {
                   )
                   AND (stale_candidates.job_id, stale_candidates.run_lease) IN (
                       SELECT locked.job_id, locked.run_lease
-                      FROM unnest($5::bigint[], $6::bigint[]) AS locked(job_id, run_lease)
+                      FROM unnest($10::bigint[], $11::bigint[]) AS locked(job_id, run_lease)
                   )
                   AND NOT EXISTS (
                       SELECT 1 FROM {schema}.leases AS lease
@@ -14099,11 +17061,9 @@ impl QueueStorage {
                     rescue_cursor_run_lease = advance_target.run_lease
                 FROM advance_target
                 WHERE slots.slot = $1
-                RETURNING slots.slot
+                RETURNING slots.rescue_cursor_claimed_at, slots.rescue_cursor_job_id, slots.rescue_cursor_run_lease
             ),
-            cursor_advance AS (
-                SELECT count(*) FROM advance_cursor
-            )
+            rescued_rows AS (
             SELECT
                 stale_locked.ready_slot,
                 stale_locked.ready_generation,
@@ -14122,19 +17082,39 @@ impl QueueStorage {
               ON closed_locked.claim_slot = stale_locked.claim_slot
              AND closed_locked.job_id = stale_locked.job_id
              AND closed_locked.run_lease = stale_locked.run_lease
-            CROSS JOIN cursor_advance
+            )
+            SELECT
+                COALESCE((SELECT jsonb_agg(to_jsonb(rescued_rows)) FROM rescued_rows), '[]'::jsonb),
+                (SELECT count(*) >= $3 FROM candidates),
+                (SELECT rescue_cursor_claimed_at FROM advance_cursor),
+                (SELECT rescue_cursor_job_id FROM advance_cursor),
+                (SELECT rescue_cursor_run_lease FROM advance_cursor)
             "#
         )))
+        .persistent(false)
         .bind(slot)
         .bind(cutoff)
-        .bind(RECEIPT_RESCUE_CURSOR_SCAN_LIMIT)
+        .bind(scan_limit)
         .bind(rescue_limit)
+        .bind(&excluded_job_ids)
+        .bind(&excluded_run_leases)
+        .bind(selected.is_none())
+        .bind(&selected_job_ids)
+        .bind(&selected_run_leases)
         .bind(&locked_job_ids)
         .bind(&locked_run_leases)
-        .fetch_all(tx.as_mut())
+        .fetch_one(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
-        Ok(rescued)
+        let scan_full = scan_full || rescued.0.len() as i64 >= rescue_limit;
+        Ok((
+            rescued.0,
+            scan_full,
+            cursor_at
+                .zip(cursor_job_id)
+                .zip(cursor_run_lease)
+                .map(|((at, id), lease)| (at, id, lease)),
+        ))
     }
 
     /// Receipt-side counterpart to `rescue_expired_deadlines`: scans both
@@ -14166,85 +17146,114 @@ impl QueueStorage {
     async fn rescue_expired_receipt_deadlines_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
-    ) -> Result<Vec<DeletedLeaseRow>, AwaError> {
-        let mut rescued = Vec::new();
+        options: &RescueBatchOptions,
+        excluded: &BTreeSet<(i64, i64)>,
+        selected: Option<&BTreeSet<(i64, i64)>>,
+        batch: &mut ReceiptRescueBatch,
+    ) -> Result<(), AwaError> {
         let mut remaining = RECEIPT_RESCUE_BATCH_LIMIT;
-        let preferred_slot = self.oldest_initialized_claim_slot_tx(tx).await?;
-
-        let mut slots: Vec<i32> = Vec::with_capacity(self.claim_slot_count() + 1);
-        if let Some(slot) = preferred_slot {
-            slots.push(slot);
-        }
-        for slot in 0..self.claim_slot_count() {
-            let slot = slot as i32;
-            if Some(slot) != preferred_slot {
-                slots.push(slot);
-            }
-        }
-
-        for slot in slots {
-            let mut slot_rescued = self
-                .rescue_expired_batch_deadlines_for_slot_tx(tx, slot, remaining)
+        for slot in self.rescue_slot_order_tx(tx, options).await? {
+            self.lock_rescue_claim_child_tx(tx, slot).await?;
+            let scan_limit = options
+                .cursor_scan_limit
+                .map_or(RECEIPT_DEADLINE_RESCUE_CURSOR_SCAN_LIMIT, |limit| {
+                    limit.max(1) as i64
+                });
+            let (compact, compact_full, compact_cursor) = self
+                .rescue_expired_batch_deadlines_for_slot_tx(
+                    tx, slot, scan_limit, remaining, excluded, selected,
+                )
                 .await?;
-            remaining = remaining.saturating_sub(slot_rescued.len() as i64);
-            rescued.append(&mut slot_rescued);
+            remaining = remaining.saturating_sub(compact.len() as i64);
+            let compact_found = !compact.is_empty();
+            batch.rescued.extend(compact);
+            batch.saturated |= compact_full;
+            let (row_local, row_full, row_cursor) = self
+                .rescue_expired_receipt_deadlines_for_slot_tx(
+                    tx, slot, scan_limit, remaining, excluded, selected,
+                )
+                .await?;
+            batch.saturated |= row_full;
+            batch.scan_progress.push(RescueScanProgress {
+                slot,
+                cursors: vec![
+                    RescueScanCursor {
+                        position: compact_cursor,
+                        saturated: compact_full,
+                    },
+                    RescueScanCursor {
+                        position: row_cursor,
+                        saturated: row_full,
+                    },
+                ],
+            });
+            if !compact_found && row_local.is_empty() && !compact_full && !row_full {
+                batch.idle_slots.push(slot);
+            }
+            remaining = remaining.saturating_sub(row_local.len() as i64);
+            batch.rescued.extend(row_local);
             if remaining == 0 {
+                batch.saturated = true;
                 break;
             }
-
-            let mut slot_rescued = self
-                .rescue_expired_receipt_deadlines_for_slot_tx(tx, slot, remaining)
-                .await?;
-            remaining = remaining.saturating_sub(slot_rescued.len() as i64);
-            rescued.append(&mut slot_rescued);
-            if remaining == 0 {
-                break;
-            }
         }
-
-        Ok(rescued)
+        Ok(())
     }
 
-    async fn oldest_initialized_claim_slot_tx<'a>(
+    /// The oldest initialized claim slot, and every slot ordered from it
+    /// around the ring to the current one, then any not yet initialized.
+    async fn claim_slots_by_age_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
-    ) -> Result<Option<i32>, AwaError> {
-        let schema = self.schema();
-        let preferred_slot = sqlx::query_as::<_, (i32, i64, i32)>(audited_sql(format!(
-            r#"
-            SELECT ledger.slot, ledger.generation, state.slot_count
-            FROM {schema}.claim_ring_state AS state
-            CROSS JOIN LATERAL (
-                SELECT slot, generation
-                FROM {schema}.claim_ring_rotations
-                ORDER BY generation DESC
-                LIMIT 1
-            ) AS ledger
-            WHERE state.singleton = TRUE
-            "#
-        )))
+    ) -> Result<(Option<i32>, Vec<i32>), AwaError> {
+        let ring_cursor = sqlx::query_as::<_, (i32, i64, i32)>(audited_sql(
+            ring_cursor_with_slot_count_sql(self.schema(), RingFamily::Claim),
+        ))
         .fetch_optional(tx.as_mut())
         .await
-        .map_err(map_sqlx_error)?
-        .and_then(|(current_slot, generation, slot_count)| {
-            oldest_initialized_ring_slot(current_slot, generation, slot_count)
-                .map(|(slot, _generation)| slot)
-                .filter(|slot| *slot >= 0 && (*slot as usize) < self.claim_slot_count())
-        });
-
-        Ok(preferred_slot)
+        .map_err(map_sqlx_error)?;
+        let slot_count = self.claim_slot_count() as i32;
+        let Some((current_slot, generation, ring_slot_count)) = ring_cursor else {
+            return Ok((None, (0..slot_count).collect()));
+        };
+        let oldest = oldest_initialized_ring_slot(current_slot, generation, ring_slot_count)
+            .map(|(slot, _generation)| slot)
+            .filter(|slot| (0..slot_count).contains(slot));
+        let start = oldest.unwrap_or(current_slot).rem_euclid(slot_count);
+        let mut by_age: Vec<i32> = Vec::with_capacity(slot_count as usize);
+        let mut slot = start;
+        loop {
+            by_age.push(slot);
+            if slot == current_slot.rem_euclid(slot_count) || by_age.len() == slot_count as usize {
+                break;
+            }
+            slot = (slot + 1).rem_euclid(slot_count);
+        }
+        let uninitialized: Vec<i32> = (0..slot_count)
+            .filter(|slot| !by_age.contains(slot))
+            .collect();
+        by_age.extend(uninitialized);
+        Ok((oldest, by_age))
     }
 
     async fn rescue_expired_receipt_deadlines_for_slot_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         slot: i32,
+        scan_limit: i64,
         rescue_limit: i64,
-    ) -> Result<Vec<DeletedLeaseRow>, AwaError> {
+        excluded: &BTreeSet<(i64, i64)>,
+        selected: Option<&BTreeSet<(i64, i64)>>,
+    ) -> Result<ReceiptRescueScan, AwaError> {
         if rescue_limit <= 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), true, None));
         }
 
+        let (excluded_job_ids, excluded_run_leases): (Vec<_>, Vec<_>) =
+            excluded.iter().copied().unzip();
+        let (selected_job_ids, selected_run_leases): (Vec<i64>, Vec<i64>) = selected
+            .map(|pairs| pairs.iter().copied().unzip())
+            .unwrap_or_default();
         let schema = self.schema();
         let claim_child = claim_child_name(schema, slot as usize);
         let closure_child = closure_child_name(schema, slot as usize);
@@ -14271,15 +17280,14 @@ impl QueueStorage {
                         ORDER BY claims.deadline_at, claims.job_id, claims.run_lease
                     ) AS rn
                 FROM {claim_child} AS claims
-                CROSS JOIN cursor_row
                 WHERE claims.claim_slot = $1
                   AND claims.deadline_at IS NOT NULL
                   AND claims.deadline_at < clock_timestamp()
                   AND (claims.deadline_at, claims.job_id, claims.run_lease)
                       > (
-                          cursor_row.deadline_cursor_deadline_at,
-                          cursor_row.deadline_cursor_job_id,
-                          cursor_row.deadline_cursor_run_lease
+                          (SELECT deadline_cursor_deadline_at FROM cursor_row),
+                          (SELECT deadline_cursor_job_id FROM cursor_row),
+                          (SELECT deadline_cursor_run_lease FROM cursor_row)
                         )
                 ORDER BY claims.deadline_at, claims.job_id, claims.run_lease
                 LIMIT $2
@@ -14296,7 +17304,6 @@ impl QueueStorage {
                         ORDER BY claims.deadline_at, claims.job_id, claims.run_lease
                     ) AS rn
                 FROM {claim_child} AS claims
-                CROSS JOIN cursor_row
                 CROSS JOIN after_count
                 WHERE after_count.count < $2
                   AND claims.claim_slot = $1
@@ -14304,9 +17311,9 @@ impl QueueStorage {
                   AND claims.deadline_at < clock_timestamp()
                   AND (claims.deadline_at, claims.job_id, claims.run_lease)
                       <= (
-                          cursor_row.deadline_cursor_deadline_at,
-                          cursor_row.deadline_cursor_job_id,
-                          cursor_row.deadline_cursor_run_lease
+                          (SELECT deadline_cursor_deadline_at FROM cursor_row),
+                          (SELECT deadline_cursor_job_id FROM cursor_row),
+                          (SELECT deadline_cursor_run_lease FROM cursor_row)
                         )
                 ORDER BY claims.deadline_at, claims.job_id, claims.run_lease
                 LIMIT (SELECT GREATEST($2 - count, 0) FROM after_count)
@@ -14352,6 +17359,14 @@ impl QueueStorage {
                 WHERE NOT is_closed
                   AND NOT is_lease_managed
                   AND is_expired
+                  AND NOT EXISTS (
+                      SELECT 1 FROM unnest($4::bigint[], $5::bigint[]) AS excluded(job_id, run_lease)
+                      WHERE excluded.job_id = candidates.job_id AND excluded.run_lease = candidates.run_lease
+                  )
+                  AND ($6::boolean OR EXISTS (
+                      SELECT 1 FROM unnest($7::bigint[], $8::bigint[]) AS selected(job_id, run_lease)
+                      WHERE selected.job_id = candidates.job_id AND selected.run_lease = candidates.run_lease
+                  ))
                 ORDER BY rn
                 LIMIT $3
             )"#
@@ -14371,15 +17386,21 @@ impl QueueStorage {
                 )
                 "#
             )))
+            .persistent(false)
             .bind(slot)
-            .bind(RECEIPT_DEADLINE_RESCUE_CURSOR_SCAN_LIMIT)
+            .bind(scan_limit)
             .bind(rescue_limit)
+            .bind(&excluded_job_ids)
+            .bind(&excluded_run_leases)
+            .bind(selected.is_none())
+            .bind(&selected_job_ids)
+            .bind(&selected_run_leases)
             .fetch_all(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?
             .into_iter()
             .unzip();
-        let rescued: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
+        let (rescued, scan_full, cursor_at, cursor_job_id, cursor_run_lease): ReceiptRescueScanRow = sqlx::query_as(audited_sql(format!(
             r#"
             WITH {candidate_ctes},
             expired_locked AS (
@@ -14393,7 +17414,7 @@ impl QueueStorage {
                   AND claims.deadline_at < clock_timestamp()
                   AND (claims.job_id, claims.run_lease) IN (
                       SELECT locked.job_id, locked.run_lease
-                      FROM unnest($4::bigint[], $5::bigint[]) AS locked(job_id, run_lease)
+                      FROM unnest($9::bigint[], $10::bigint[]) AS locked(job_id, run_lease)
                   )
                   AND NOT EXISTS (
                       SELECT 1 FROM {schema}.leases AS lease
@@ -14457,11 +17478,9 @@ impl QueueStorage {
                     deadline_cursor_run_lease = advance_target.run_lease
                 FROM advance_target
                 WHERE slots.slot = $1
-                RETURNING slots.slot
+                RETURNING slots.deadline_cursor_deadline_at, slots.deadline_cursor_job_id, slots.deadline_cursor_run_lease
             ),
-            cursor_advance AS (
-                SELECT count(*) FROM advance_cursor
-            )
+            rescued_rows AS (
             SELECT
                 expired_locked.ready_slot,
                 expired_locked.ready_generation,
@@ -14480,18 +17499,38 @@ impl QueueStorage {
               ON inserted.claim_slot = expired_locked.claim_slot
              AND inserted.job_id = expired_locked.job_id
              AND inserted.run_lease = expired_locked.run_lease
-            CROSS JOIN cursor_advance
+            )
+            SELECT
+                COALESCE((SELECT jsonb_agg(to_jsonb(rescued_rows)) FROM rescued_rows), '[]'::jsonb),
+                (SELECT count(*) >= $2 FROM candidates),
+                (SELECT deadline_cursor_deadline_at FROM advance_cursor),
+                (SELECT deadline_cursor_job_id FROM advance_cursor),
+                (SELECT deadline_cursor_run_lease FROM advance_cursor)
             "#
         )))
+        .persistent(false)
         .bind(slot)
-        .bind(RECEIPT_DEADLINE_RESCUE_CURSOR_SCAN_LIMIT)
+        .bind(scan_limit)
         .bind(rescue_limit)
+        .bind(&excluded_job_ids)
+        .bind(&excluded_run_leases)
+        .bind(selected.is_none())
+        .bind(&selected_job_ids)
+        .bind(&selected_run_leases)
         .bind(&locked_job_ids)
         .bind(&locked_run_leases)
-        .fetch_all(tx.as_mut())
+        .fetch_one(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
-        Ok(rescued)
+        let scan_full = scan_full || rescued.0.len() as i64 >= rescue_limit;
+        Ok((
+            rescued.0,
+            scan_full,
+            cursor_at
+                .zip(cursor_job_id)
+                .zip(cursor_run_lease)
+                .map(|((at, id), lease)| (at, id, lease)),
+        ))
     }
 
     /// Compact-batch counterpart of
@@ -14518,12 +17557,20 @@ impl QueueStorage {
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         slot: i32,
+        scan_limit: i64,
         rescue_limit: i64,
-    ) -> Result<Vec<DeletedLeaseRow>, AwaError> {
+        excluded: &BTreeSet<(i64, i64)>,
+        selected: Option<&BTreeSet<(i64, i64)>>,
+    ) -> Result<ReceiptRescueScan, AwaError> {
         if rescue_limit <= 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), true, None));
         }
 
+        let (excluded_job_ids, excluded_run_leases): (Vec<_>, Vec<_>) =
+            excluded.iter().copied().unzip();
+        let (selected_job_ids, selected_run_leases): (Vec<i64>, Vec<i64>) = selected
+            .map(|pairs| pairs.iter().copied().unzip())
+            .unwrap_or_default();
         let schema = self.schema();
         let claim_batch_child = claim_batch_child_name(schema, slot as usize);
         let closure_child = closure_child_name(schema, slot as usize);
@@ -14538,55 +17585,95 @@ impl QueueStorage {
                 WHERE slot = $1
                 FOR UPDATE
             ),
+            -- The window is counted in members, not batches: it takes whole
+            -- batches after the cursor in (deadline_at, batch_id) order until
+            -- they hold $2 members, then wraps to the first batches at or
+            -- before the cursor for the rest. Every batch has at least one
+            -- member, so $2 batches are always enough to read.
             after_cursor AS MATERIALIZED (
                 SELECT
-                    claim_batches.claim_slot,
-                    claim_batches.batch_id,
+                    counted.claim_slot,
+                    counted.batch_id,
+                    counted.claimed_count,
                     row_number() OVER (
-                        ORDER BY claim_batches.deadline_at, claim_batches.batch_id
+                        ORDER BY counted.deadline_at, counted.batch_id
                     ) AS rn
-                FROM {claim_batch_child} AS claim_batches
-                CROSS JOIN cursor_row
-                WHERE claim_batches.claim_slot = $1
-                  AND claim_batches.deadline_at IS NOT NULL
-                  AND claim_batches.deadline_at < clock_timestamp()
-                  AND (claim_batches.deadline_at, claim_batches.batch_id)
-                      > (
-                          cursor_row.batch_deadline_cursor_deadline_at,
-                          cursor_row.batch_deadline_cursor_batch_id
-                        )
-                ORDER BY claim_batches.deadline_at, claim_batches.batch_id
-                LIMIT $2
+                FROM (
+                    SELECT
+                        nearest.*,
+                        COALESCE(sum(nearest.claimed_count) OVER (
+                            ORDER BY nearest.deadline_at, nearest.batch_id
+                            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                        ), 0) AS members_before
+                    FROM (
+                        SELECT
+                            claim_batches.claim_slot,
+                            claim_batches.batch_id,
+                            claim_batches.deadline_at,
+                            claim_batches.claimed_count
+                        FROM {claim_batch_child} AS claim_batches
+                        WHERE claim_batches.claim_slot = $1
+                          AND claim_batches.deadline_at IS NOT NULL
+                          AND claim_batches.deadline_at < clock_timestamp()
+                          AND (claim_batches.deadline_at, claim_batches.batch_id)
+                              > (
+                                  (SELECT batch_deadline_cursor_deadline_at FROM cursor_row),
+                                  (SELECT batch_deadline_cursor_batch_id FROM cursor_row)
+                                )
+                        ORDER BY claim_batches.deadline_at, claim_batches.batch_id
+                        LIMIT $2
+                    ) AS nearest
+                ) AS counted
+                WHERE counted.members_before < $2
             ),
-            after_count AS (
-                SELECT count(*)::bigint AS count FROM after_cursor
+            after_count AS MATERIALIZED (
+                SELECT
+                    count(*)::bigint AS count,
+                    COALESCE(sum(claimed_count), 0)::bigint AS members
+                FROM after_cursor
             ),
             before_cursor AS MATERIALIZED (
                 SELECT
-                    claim_batches.claim_slot,
-                    claim_batches.batch_id,
+                    counted.claim_slot,
+                    counted.batch_id,
+                    counted.claimed_count,
                     after_count.count + row_number() OVER (
-                        ORDER BY claim_batches.deadline_at, claim_batches.batch_id
+                        ORDER BY counted.deadline_at, counted.batch_id
                     ) AS rn
-                FROM {claim_batch_child} AS claim_batches
-                CROSS JOIN cursor_row
+                FROM (
+                    SELECT
+                        nearest.*,
+                        COALESCE(sum(nearest.claimed_count) OVER (
+                            ORDER BY nearest.deadline_at, nearest.batch_id
+                            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                        ), 0) AS members_before
+                    FROM (
+                        SELECT
+                            claim_batches.claim_slot,
+                            claim_batches.batch_id,
+                            claim_batches.deadline_at,
+                            claim_batches.claimed_count
+                        FROM {claim_batch_child} AS claim_batches
+                        WHERE (SELECT members FROM after_count) < $2
+                          AND claim_batches.claim_slot = $1
+                          AND claim_batches.deadline_at IS NOT NULL
+                          AND claim_batches.deadline_at < clock_timestamp()
+                          AND (claim_batches.deadline_at, claim_batches.batch_id)
+                              <= (
+                                  (SELECT batch_deadline_cursor_deadline_at FROM cursor_row),
+                                  (SELECT batch_deadline_cursor_batch_id FROM cursor_row)
+                                )
+                        ORDER BY claim_batches.deadline_at, claim_batches.batch_id
+                        LIMIT (SELECT GREATEST($2 - members, 0) FROM after_count)
+                    ) AS nearest
+                ) AS counted
                 CROSS JOIN after_count
-                WHERE after_count.count < $2
-                  AND claim_batches.claim_slot = $1
-                  AND claim_batches.deadline_at IS NOT NULL
-                  AND claim_batches.deadline_at < clock_timestamp()
-                  AND (claim_batches.deadline_at, claim_batches.batch_id)
-                      <= (
-                          cursor_row.batch_deadline_cursor_deadline_at,
-                          cursor_row.batch_deadline_cursor_batch_id
-                        )
-                ORDER BY claim_batches.deadline_at, claim_batches.batch_id
-                LIMIT (SELECT GREATEST($2 - count, 0) FROM after_count)
+                WHERE counted.members_before < $2 - after_count.members
             ),
             candidate_keys AS MATERIALIZED (
-                SELECT claim_slot, batch_id, rn FROM after_cursor
+                SELECT claim_slot, batch_id, claimed_count, rn FROM after_cursor
                 UNION ALL
-                SELECT claim_slot, batch_id, rn FROM before_cursor
+                SELECT claim_slot, batch_id, claimed_count, rn FROM before_cursor
             ),
             -- Every member of a candidate batch, annotated with the same
             -- durable closure evidence and materialized-lease anti-joins the
@@ -14663,6 +17750,14 @@ impl QueueStorage {
                 FROM members
                 WHERE NOT is_closed
                   AND NOT is_lease_managed
+                  AND NOT EXISTS (
+                      SELECT 1 FROM unnest($4::bigint[], $5::bigint[]) AS excluded(job_id, run_lease)
+                      WHERE excluded.job_id = members.job_id AND excluded.run_lease = members.run_lease
+                  )
+                  AND ($6::boolean OR EXISTS (
+                      SELECT 1 FROM unnest($7::bigint[], $8::bigint[]) AS selected(job_id, run_lease)
+                      WHERE selected.job_id = members.job_id AND selected.run_lease = members.run_lease
+                  ))
                 ORDER BY rn, receipt_id
                 LIMIT $3
             )"#
@@ -14682,15 +17777,21 @@ impl QueueStorage {
                 )
                 "#
             )))
+            .persistent(false)
             .bind(slot)
-            .bind(RECEIPT_DEADLINE_RESCUE_CURSOR_SCAN_LIMIT)
+            .bind(scan_limit)
             .bind(rescue_limit)
+            .bind(&excluded_job_ids)
+            .bind(&excluded_run_leases)
+            .bind(selected.is_none())
+            .bind(&selected_job_ids)
+            .bind(&selected_run_leases)
             .fetch_all(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?
             .into_iter()
             .unzip();
-        let rescued: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
+        let (rescued, scan_full, cursor_at, cursor_batch_id, cursor_run_lease): ReceiptRescueScanRow = sqlx::query_as(audited_sql(format!(
             r#"
             WITH {candidate_ctes},
             expired_locked AS (
@@ -14728,7 +17829,7 @@ impl QueueStorage {
                   )
                   AND (expired_members.job_id, expired_members.run_lease) IN (
                       SELECT locked.job_id, locked.run_lease
-                      FROM unnest($4::bigint[], $5::bigint[]) AS locked(job_id, run_lease)
+                      FROM unnest($9::bigint[], $10::bigint[]) AS locked(job_id, run_lease)
                   )
                   AND NOT EXISTS (
                       SELECT 1 FROM {schema}.leases AS lease
@@ -14810,11 +17911,9 @@ impl QueueStorage {
                     batch_deadline_cursor_batch_id = advance_target.batch_id
                 FROM advance_target
                 WHERE slots.slot = $1
-                RETURNING slots.slot
+                RETURNING slots.batch_deadline_cursor_deadline_at, slots.batch_deadline_cursor_batch_id
             ),
-            cursor_advance AS (
-                SELECT count(*) FROM advance_cursor
-            )
+            rescued_rows AS (
             SELECT
                 expired_locked.ready_slot,
                 expired_locked.ready_generation,
@@ -14833,18 +17932,119 @@ impl QueueStorage {
               ON closed_locked.claim_slot = expired_locked.claim_slot
              AND closed_locked.job_id = expired_locked.job_id
              AND closed_locked.run_lease = expired_locked.run_lease
-            CROSS JOIN cursor_advance
+            )
+            SELECT
+                COALESCE((SELECT jsonb_agg(to_jsonb(rescued_rows)) FROM rescued_rows), '[]'::jsonb),
+                (SELECT COALESCE(sum(claimed_count), 0) >= $2 FROM candidate_keys),
+                (SELECT batch_deadline_cursor_deadline_at FROM advance_cursor),
+                (SELECT batch_deadline_cursor_batch_id FROM advance_cursor),
+                (SELECT 0::bigint FROM advance_cursor)
             "#
         )))
+        .persistent(false)
         .bind(slot)
-        .bind(RECEIPT_DEADLINE_RESCUE_CURSOR_SCAN_LIMIT)
+        .bind(scan_limit)
         .bind(rescue_limit)
+        .bind(&excluded_job_ids)
+        .bind(&excluded_run_leases)
+        .bind(selected.is_none())
+        .bind(&selected_job_ids)
+        .bind(&selected_run_leases)
         .bind(&locked_job_ids)
         .bind(&locked_run_leases)
-        .fetch_all(tx.as_mut())
+        .fetch_one(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
-        Ok(rescued)
+        let scan_full = scan_full || rescued.0.len() as i64 >= rescue_limit;
+        Ok((
+            rescued.0,
+            scan_full,
+            cursor_at
+                .zip(cursor_batch_id)
+                .zip(cursor_run_lease)
+                .map(|((at, batch_id), lease)| (at, batch_id, lease)),
+        ))
+    }
+
+    async fn active_job_read_row_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        row: sqlx::postgres::PgRow,
+    ) -> Result<Option<JobRow>, AwaError> {
+        let body_job_id: Option<i64> = row.try_get("body_job_id").map_err(map_sqlx_error)?;
+        if body_job_id.is_some() {
+            return LeaseJobRow::from_row(&row)
+                .map_err(map_sqlx_error)?
+                .into_job_row()
+                .map(Some);
+        }
+        let reference = DeletedLeaseRow::from_row(&row).map_err(map_sqlx_error)?;
+        let (ready_map, claimed_lanes) = self
+            .load_ready_snapshot_candidates_tx(tx, std::slice::from_ref(&reference))
+            .await?;
+        let key = (
+            reference.ready_slot,
+            reference.ready_generation,
+            reference.queue.clone(),
+            reference.enqueue_shard,
+            reference.lane_seq,
+            reference.job_id,
+            reference.run_lease,
+        );
+        let Some(candidates) = ready_map.get(&key) else {
+            return Ok(None);
+        };
+        let (ready, _) = select_claimed_ready_body(candidates, &claimed_lanes, &reference)?;
+        let mut payload = ready.payload.clone();
+        if reference.priority < ready.priority {
+            let metadata = payload
+                .as_object_mut()
+                .ok_or_else(|| {
+                    AwaError::Validation("queue storage payload must be a JSON object".into())
+                })?
+                .entry("metadata")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+                .ok_or_else(|| {
+                    AwaError::Validation(
+                        "queue storage payload metadata must be a JSON object".into(),
+                    )
+                })?;
+            metadata
+                .entry("_awa_original_priority")
+                .or_insert_with(|| serde_json::Value::from(i64::from(ready.priority)));
+        }
+        LeaseJobRow {
+            job_id: reference.job_id,
+            kind: ready.kind.clone(),
+            queue: ready.queue.clone(),
+            args: ready.args.clone(),
+            state: reference.state,
+            priority: reference.priority,
+            attempt: reference.attempt,
+            run_lease: reference.run_lease,
+            max_attempts: reference.max_attempts,
+            run_at: ready.run_at,
+            heartbeat_at: row.try_get("heartbeat_at").map_err(map_sqlx_error)?,
+            deadline_at: row.try_get("deadline_at").map_err(map_sqlx_error)?,
+            attempted_at: reference.attempted_at,
+            finalized_at: None,
+            created_at: ready.created_at,
+            unique_key: ready.unique_key.clone(),
+            callback_id: row.try_get("callback_id").map_err(map_sqlx_error)?,
+            callback_timeout_at: row.try_get("callback_timeout_at").map_err(map_sqlx_error)?,
+            callback_filter: row.try_get("callback_filter").map_err(map_sqlx_error)?,
+            callback_on_complete: row
+                .try_get("callback_on_complete")
+                .map_err(map_sqlx_error)?,
+            callback_on_fail: row.try_get("callback_on_fail").map_err(map_sqlx_error)?,
+            callback_transform: row.try_get("callback_transform").map_err(map_sqlx_error)?,
+            payload,
+            progress: row.try_get("progress").map_err(map_sqlx_error)?,
+            callback_result: row.try_get("callback_result").map_err(map_sqlx_error)?,
+        }
+        .into_job_row()
+        .map(Some)
     }
 
     pub async fn load_job(&self, pool: &PgPool, job_id: i64) -> Result<Option<JobRow>, AwaError> {
@@ -14869,14 +18069,50 @@ impl QueueStorage {
         self.load_job_inner(pool, job_id, false).await
     }
 
+    /// The current row of each job in `job_ids`, in that order, without
+    /// outputs (ADR-048), with whether that row is dead-lettered. Ids with no
+    /// retained row are skipped.
+    /// With a `timeout`, each statement is cancelled once it runs past it.
+    #[doc(hidden)]
+    pub async fn load_jobs_without_output(
+        &self,
+        pool: &PgPool,
+        job_ids: &[i64],
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Vec<(JobRow, bool)>, AwaError> {
+        self.load_jobs_inner(pool, job_ids, false, timeout).await
+    }
+
     async fn load_job_inner(
         &self,
         pool: &PgPool,
         job_id: i64,
         include_output: bool,
     ) -> Result<Option<JobRow>, AwaError> {
+        Ok(self
+            .load_jobs_inner(pool, &[job_id], include_output, None)
+            .await?
+            .into_iter()
+            .next()
+            .map(|(job, _)| job))
+    }
+
+    /// Load the current row of each job in `job_ids`, in that order,
+    /// skipping ids with no retained row. Each query reads every place a
+    /// job's row can live once for the whole list, so a page of jobs costs
+    /// the same seven round trips as one job.
+    async fn load_jobs_inner(
+        &self,
+        pool: &PgPool,
+        job_ids: &[i64],
+        include_output: bool,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Vec<(JobRow, bool)>, AwaError> {
+        if job_ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let schema = self.schema();
-        let output_column = if include_output && self.supports_job_output(pool).await? {
+        let output_column = if include_output && self.supports_job_output_from_pool(pool).await? {
             ",\n                output"
         } else {
             ""
@@ -14886,6 +18122,50 @@ impl QueueStorage {
         let closed_evidence =
             receipt_closed_evidence_sql(schema, &closure_rel, &closure_batch_rel, "claims");
         let mut candidates = Vec::new();
+        // One read-only transaction, so these statements get the settings
+        // the filter reads use. They are fixed-shape probes by `job_id`, so a
+        // connection plans each once rather than once per call; a custom plan
+        // costs more than running it, because each probe expands to every
+        // partition.
+        //
+        // REPEATABLE READ gives every probe one snapshot. Under READ
+        // COMMITTED a job that moves to a table already read (a promotion,
+        // retry or DLQ retry committing between two probes) is in none of
+        // them, and reads as missing.
+        let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool)
+            .await
+            .map_err(map_sqlx_error)?;
+        let mut tx = sqlx::Connection::begin_with(
+            &mut *begin_guard.connection,
+            "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+        )
+        .await
+        .map_err(map_sqlx_error)?;
+        begin_guard.begin_pending = false;
+        // Neither SET nor LOCK TABLE takes the snapshot, so the timeout also
+        // bounds the lock wait below.
+        crate::job_query::plan_reads(&mut tx, true).await?;
+        if let Some(timeout) = timeout {
+            crate::job_query::set_statement_timeout(&mut tx, timeout).await?;
+        }
+        // TRUNCATE is not MVCC-safe: a partition that prune empties after the
+        // snapshot reads as empty, while the completion that let prune run is
+        // newer than the snapshot, so the job could read as available or
+        // missing. A query takes its snapshot before it locks the relations it
+        // reads, so lock every ring prune can truncate first; LOCK TABLE takes
+        // no snapshot. Queue prune takes the ready child with NOWAIT before its
+        // done and receipt-completion children, so holding `ready_entries`
+        // covers them and that prune reports `Blocked`. Lease and claim prune
+        // wait or time out to `Blocked`; the claim tables are listed in claim
+        // prune's order, so the two cannot deadlock.
+        sqlx::query(audited_sql(format!(
+            "LOCK TABLE {schema}.ready_entries, {schema}.leases, {schema}.lease_claims, \
+             {schema}.lease_claim_batches, {schema}.lease_claim_closures, \
+             {schema}.lease_claim_closure_batches IN ACCESS SHARE MODE"
+        )))
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
 
         let ready_rows: Vec<ReadyJobRow> = sqlx::query_as(audited_sql(format!(
             r#"
@@ -14904,17 +18184,28 @@ impl QueueStorage {
                 unique_key,
                 unique_states,
                 COALESCE(payload, '{{}}'::jsonb) AS payload
-            FROM {schema}.ready_entries
-            WHERE job_id = $1
+            FROM {schema}.ready_entries AS r
+            WHERE job_id = ANY($1)
+              -- A priority or queue move tombstones the old row and copies
+              -- its lease and times to the new one, so the two would tie.
+              AND NOT EXISTS (
+                  SELECT 1 FROM {schema}.ready_tombstones AS tomb
+                  WHERE tomb.ready_slot = r.ready_slot
+                    AND tomb.ready_generation = r.ready_generation
+                    AND tomb.queue = r.queue
+                    AND tomb.priority = r.priority
+                    AND tomb.enqueue_shard = r.enqueue_shard
+                    AND tomb.lane_seq = r.lane_seq
+              )
             ORDER BY run_lease DESC, attempted_at DESC NULLS LAST, run_at DESC
             "#,
         )))
-        .bind(job_id)
-        .fetch_all(pool)
+        .bind(job_ids)
+        .fetch_all(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
         for row in ready_rows {
-            candidates.push(row.into_job_row()?);
+            candidates.push((row.into_job_row()?, false));
         }
 
         let deferred_rows: Vec<DeferredJobRow> = sqlx::query_as(audited_sql(format!(
@@ -14937,25 +18228,27 @@ impl QueueStorage {
                 unique_states,
                 COALESCE(payload, '{{}}'::jsonb) AS payload
             FROM {schema}.deferred_jobs
-            WHERE job_id = $1
+            WHERE job_id = ANY($1)
             "#,
         )))
-        .bind(job_id)
-        .fetch_all(pool)
+        .bind(job_ids)
+        .fetch_all(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
         for row in deferred_rows {
-            candidates.push(row.into_job_row()?);
+            candidates.push((row.into_job_row()?, false));
         }
 
-        let lease_rows: Vec<LeaseJobRow> = sqlx::query_as(audited_sql(format!(
+        let lease_rows = sqlx::query(audited_sql(format!(
             r#"
             SELECT
+                ready.job_id AS body_job_id,
                 lease.ready_slot,
                 lease.ready_generation,
                 lease.job_id,
+                lease.enqueue_shard,
                 ready.kind,
-                ready.queue,
+                lease.queue,
                 ready.args,
                 lease.state,
                 lease.priority,
@@ -14981,38 +18274,56 @@ impl QueueStorage {
                 attempt.progress,
                 attempt.callback_result
             FROM {schema}.leases AS lease
-            JOIN {schema}.ready_entries AS ready
+            LEFT JOIN {schema}.ready_entries AS ready
               ON ready.ready_slot = lease.ready_slot
              AND ready.ready_generation = lease.ready_generation
              AND ready.queue = lease.queue
-             AND ready.priority = lease.priority
+             -- Claims and leases record the aged effective priority while the
+             -- ready row keeps its lane priority, so match the attempt instead.
+             AND ready.job_id = lease.job_id
+             AND ready.run_lease + 1 = lease.run_lease
              AND ready.enqueue_shard = lease.enqueue_shard
              AND ready.lane_seq = lease.lane_seq
+             -- Moving a ready row tombstones the old one and re-inserts the same
+             -- attempt, which can reuse the old lane_seq on the new lane.
+             AND NOT EXISTS (
+                 SELECT 1 FROM {schema}.ready_tombstones AS tomb
+                 WHERE tomb.ready_slot = ready.ready_slot
+                   AND tomb.ready_generation = ready.ready_generation
+                   AND tomb.queue = ready.queue
+                   AND tomb.priority = ready.priority
+                   AND tomb.enqueue_shard = ready.enqueue_shard
+                   AND tomb.lane_seq = ready.lane_seq
+             )
             LEFT JOIN {schema}.attempt_state AS attempt
               ON attempt.job_id = lease.job_id
              AND attempt.run_lease = lease.run_lease
-            WHERE lease.job_id = $1
+            WHERE lease.job_id = ANY($1)
             ORDER BY lease.run_lease DESC
             "#,
         )))
-        .bind(job_id)
-        .fetch_all(pool)
+        .bind(job_ids)
+        .fetch_all(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
         for row in lease_rows {
-            candidates.push(row.into_job_row()?);
+            if let Some(job) = self.active_job_read_row_tx(&mut tx, row).await? {
+                candidates.push((job, false));
+            }
         }
 
         // Report receipt-backed attempts as running by anti-joining
         // lease_claims against every durable closure evidence shape.
-        let lease_claim_rows: Vec<LeaseJobRow> = sqlx::query_as(audited_sql(format!(
+        let lease_claim_rows = sqlx::query(audited_sql(format!(
             r#"
             SELECT
+                ready.job_id AS body_job_id,
                 claims.ready_slot,
                 claims.ready_generation,
                 claims.job_id,
+                claims.enqueue_shard,
                 ready.kind,
-                ready.queue,
+                claims.queue,
                 ready.args,
                 'running'::awa.job_state AS state,
                 claims.priority,
@@ -15038,17 +18349,31 @@ impl QueueStorage {
                 attempt.progress,
                 attempt.callback_result
             FROM {schema}.lease_claims AS claims
-            JOIN {schema}.ready_entries AS ready
+            LEFT JOIN {schema}.ready_entries AS ready
               ON ready.ready_slot = claims.ready_slot
              AND ready.ready_generation = claims.ready_generation
              AND ready.queue = claims.queue
-             AND ready.priority = claims.priority
+             -- Claims and leases record the aged effective priority while the
+             -- ready row keeps its lane priority, so match the attempt instead.
+             AND ready.job_id = claims.job_id
+             AND ready.run_lease + 1 = claims.run_lease
              AND ready.enqueue_shard = claims.enqueue_shard
              AND ready.lane_seq = claims.lane_seq
+             -- Moving a ready row tombstones the old one and re-inserts the same
+             -- attempt, which can reuse the old lane_seq on the new lane.
+             AND NOT EXISTS (
+                 SELECT 1 FROM {schema}.ready_tombstones AS tomb
+                 WHERE tomb.ready_slot = ready.ready_slot
+                   AND tomb.ready_generation = ready.ready_generation
+                   AND tomb.queue = ready.queue
+                   AND tomb.priority = ready.priority
+                   AND tomb.enqueue_shard = ready.enqueue_shard
+                   AND tomb.lane_seq = ready.lane_seq
+             )
             LEFT JOIN {schema}.attempt_state AS attempt
               ON attempt.job_id = claims.job_id
              AND attempt.run_lease = claims.run_lease
-            WHERE claims.job_id = $1
+            WHERE claims.job_id = ANY($1)
               AND NOT {closed_evidence}
               -- Exclude claims that have already been materialized into
               -- leases — the lease-backed branch above already reports
@@ -15061,26 +18386,30 @@ impl QueueStorage {
             ORDER BY claims.run_lease DESC
             "#,
         )))
-        .bind(job_id)
-        .fetch_all(pool)
+        .bind(job_ids)
+        .fetch_all(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
         for row in lease_claim_rows {
-            candidates.push(row.into_job_row()?);
+            if let Some(job) = self.active_job_read_row_tx(&mut tx, row).await? {
+                candidates.push((job, false));
+            }
         }
 
         // Receipt claims are stored as compact batches. Expand
         // them only for this admin read, and report still-open items as
         // running until durable closure, terminal, or materialized-lease
         // evidence supersedes the claim.
-        let lease_claim_batch_rows: Vec<LeaseJobRow> = sqlx::query_as(audited_sql(format!(
+        let lease_claim_batch_rows = sqlx::query(audited_sql(format!(
             r#"
             SELECT
+                ready.job_id AS body_job_id,
                 claim_batches.ready_slot,
                 claim_batches.ready_generation,
                 items.job_id,
+                claim_batches.enqueue_shard,
                 ready.kind,
-                ready.queue,
+                claim_batches.queue,
                 ready.args,
                 'running'::awa.job_state AS state,
                 claim_batches.priority,
@@ -15114,17 +18443,37 @@ impl QueueStorage {
                 claim_batches.attempts,
                 claim_batches.max_attempts
             ) AS items(job_id, run_lease, receipt_id, lane_seq, attempt, max_attempts)
-            JOIN {schema}.ready_entries AS ready
-              ON ready.ready_slot = claim_batches.ready_slot
-             AND ready.ready_generation = claim_batches.ready_generation
-             AND ready.queue = claim_batches.queue
-             AND ready.enqueue_shard = claim_batches.enqueue_shard
-             AND ready.lane_seq = items.lane_seq
-             AND ready.job_id = items.job_id
+            -- A `job_id` probe in the batch's ring slot. Joined plainly, the
+            -- planner can match every batch against every ready row in its
+            -- lane before unnesting.
+            LEFT JOIN LATERAL (
+                SELECT *
+                FROM {schema}.ready_entries AS ready_probe
+                WHERE ready_probe.job_id = items.job_id
+                  AND ready_probe.ready_slot = claim_batches.ready_slot
+                  AND ready_probe.ready_generation = claim_batches.ready_generation
+                  AND ready_probe.queue = claim_batches.queue
+                  AND ready_probe.enqueue_shard = claim_batches.enqueue_shard
+                  AND ready_probe.lane_seq = items.lane_seq
+                  AND ready_probe.run_lease + 1 = items.run_lease
+                  -- Moving a ready row tombstones the old one and re-inserts
+                  -- the same attempt, which can reuse the old lane_seq.
+                  AND NOT EXISTS (
+                      SELECT 1 FROM {schema}.ready_tombstones AS tomb
+                      WHERE tomb.ready_slot = ready_probe.ready_slot
+                        AND tomb.ready_generation = ready_probe.ready_generation
+                        AND tomb.queue = ready_probe.queue
+                        AND tomb.priority = ready_probe.priority
+                        AND tomb.enqueue_shard = ready_probe.enqueue_shard
+                        AND tomb.lane_seq = ready_probe.lane_seq
+                  )
+                OFFSET 0
+            ) AS ready ON true
             LEFT JOIN {schema}.attempt_state AS attempt
               ON attempt.job_id = items.job_id
              AND attempt.run_lease = items.run_lease
-            WHERE items.job_id = $1
+            WHERE claim_batches.job_ids && $1
+              AND items.job_id = ANY($1)
               AND NOT EXISTS (
                   SELECT 1
                   FROM {schema}.lease_claim_closures AS closures
@@ -15162,12 +18511,14 @@ impl QueueStorage {
             ORDER BY items.run_lease DESC
             "#,
         )))
-        .bind(job_id)
-        .fetch_all(pool)
+        .bind(job_ids)
+        .fetch_all(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
         for row in lease_claim_batch_rows {
-            candidates.push(row.into_job_row()?);
+            if let Some(job) = self.active_job_read_row_tx(&mut tx, row).await? {
+                candidates.push((job, false));
+            }
         }
 
         let done_rows: Vec<DoneJobRow> = sqlx::query_as(audited_sql(format!(
@@ -15194,16 +18545,16 @@ impl QueueStorage {
                 unique_states,
                 payload{output_column}
             FROM {schema}.terminal_jobs AS done
-            WHERE done.job_id = $1
+            WHERE done.job_id = ANY($1)
             ORDER BY done.run_lease DESC, done.finalized_at DESC
             "#,
         )))
-        .bind(job_id)
-        .fetch_all(pool)
+        .bind(job_ids)
+        .fetch_all(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
         for row in done_rows {
-            candidates.push(row.into_job_row()?);
+            candidates.push((row.into_job_row()?, false));
         }
 
         let dlq_rows: Vec<DlqJobRow> = sqlx::query_as(audited_sql(format!(
@@ -15229,25 +18580,43 @@ impl QueueStorage {
                 dlq_at,
                 original_run_lease
             FROM {schema}.dlq_entries
-            WHERE job_id = $1
+            WHERE job_id = ANY($1)
             ORDER BY dlq_at DESC
             "#,
         )))
-        .bind(job_id)
-        .fetch_all(pool)
+        .bind(job_ids)
+        .fetch_all(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
         for row in dlq_rows {
-            candidates.push(row.into_job_row()?);
+            candidates.push((row.into_job_row()?, true));
         }
 
-        Ok(candidates.into_iter().max_by_key(|job| {
-            (
-                job.run_lease,
-                transition_timestamp(job),
-                state_rank(job.state),
-            )
-        }))
+        tx.commit().await.map_err(map_sqlx_error)?;
+        drop(begin_guard);
+
+        let mut current: HashMap<i64, (JobRow, bool)> = HashMap::with_capacity(job_ids.len());
+        for (job, dead_lettered) in candidates {
+            let key = |job: &JobRow| {
+                (
+                    job.run_lease,
+                    transition_timestamp(job),
+                    state_rank(job.state),
+                )
+            };
+            match current.get(&job.id) {
+                // Ties go to the later candidate, as `max_by_key` did when
+                // this loaded one job.
+                Some((existing, _)) if key(existing) > key(&job) => {}
+                _ => {
+                    current.insert(job.id, (job, dead_lettered));
+                }
+            }
+        }
+        Ok(job_ids
+            .iter()
+            .filter_map(|job_id| current.remove(job_id))
+            .collect())
     }
 
     pub async fn register_callback(
@@ -15258,7 +18627,7 @@ impl QueueStorage {
         timeout: Duration,
     ) -> Result<Uuid, AwaError> {
         let callback_id = Uuid::new_v4();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         self.ensure_mutable_running_attempt_tx(&mut tx, job_id, run_lease)
             .await?;
         let updated = sqlx::query(audited_sql(format!(
@@ -15381,7 +18750,7 @@ impl QueueStorage {
         }
 
         let callback_id = Uuid::new_v4();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         self.ensure_mutable_running_attempt_tx(&mut tx, job_id, run_lease)
             .await?;
         let updated = sqlx::query(audited_sql(format!(
@@ -15450,7 +18819,7 @@ impl QueueStorage {
         job_id: i64,
         run_lease: i64,
     ) -> Result<bool, AwaError> {
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let result = sqlx::query(audited_sql(format!(
             r#"
             UPDATE {}
@@ -15529,14 +18898,16 @@ impl QueueStorage {
         run_lease: i64,
     ) -> Result<Option<JobRow>, AwaError> {
         let schema = self.schema();
-        let row: Option<LeaseJobRow> = sqlx::query_as(audited_sql(format!(
+        let row = sqlx::query(audited_sql(format!(
             r#"
             SELECT
+                ready.job_id AS body_job_id,
                 lease.ready_slot,
                 lease.ready_generation,
                 lease.job_id,
+                lease.enqueue_shard,
                 ready.kind,
-                ready.queue,
+                lease.queue,
                 ready.args,
                 lease.state,
                 lease.priority,
@@ -15562,13 +18933,27 @@ impl QueueStorage {
                 attempt.progress,
                 attempt.callback_result
             FROM {schema}.leases AS lease
-            JOIN {schema}.ready_entries AS ready
+            LEFT JOIN {schema}.ready_entries AS ready
               ON ready.ready_slot = lease.ready_slot
              AND ready.ready_generation = lease.ready_generation
              AND ready.queue = lease.queue
-             AND ready.priority = lease.priority
+             -- Claims and leases record the aged effective priority while the
+             -- ready row keeps its lane priority, so match the attempt instead.
+             AND ready.job_id = lease.job_id
+             AND ready.run_lease + 1 = lease.run_lease
              AND ready.enqueue_shard = lease.enqueue_shard
              AND ready.lane_seq = lease.lane_seq
+             -- Moving a ready row tombstones the old one and re-inserts the same
+             -- attempt, which can reuse the old lane_seq on the new lane.
+             AND NOT EXISTS (
+                 SELECT 1 FROM {schema}.ready_tombstones AS tomb
+                 WHERE tomb.ready_slot = ready.ready_slot
+                   AND tomb.ready_generation = ready.ready_generation
+                   AND tomb.queue = ready.queue
+                   AND tomb.priority = ready.priority
+                   AND tomb.enqueue_shard = ready.enqueue_shard
+                   AND tomb.lane_seq = ready.lane_seq
+             )
             LEFT JOIN {schema}.attempt_state AS attempt
               ON attempt.job_id = lease.job_id
              AND attempt.run_lease = lease.run_lease
@@ -15581,7 +18966,10 @@ impl QueueStorage {
         .fetch_optional(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
-        row.map(LeaseJobRow::into_job_row).transpose()
+        match row {
+            Some(row) => self.active_job_read_row_tx(tx, row).await,
+            None => Ok(None),
+        }
     }
 
     pub async fn enter_callback_wait(
@@ -15591,12 +18979,92 @@ impl QueueStorage {
         run_lease: i64,
         callback_id: Uuid,
     ) -> Result<bool, AwaError> {
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        self.enter_callback_wait_with_progress(pool, job_id, run_lease, callback_id, None)
+            .await
+    }
+
+    /// [`Self::enter_callback_wait`], storing `progress` as the parked
+    /// attempt's progress in the same transaction.
+    pub async fn enter_callback_wait_with_progress(
+        &self,
+        pool: &PgPool,
+        job_id: i64,
+        run_lease: i64,
+        callback_id: Uuid,
+        progress: Option<&serde_json::Value>,
+    ) -> Result<bool, AwaError> {
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let entered = self
-            .enter_callback_wait_in_tx(&mut tx, job_id, run_lease, callback_id)
+            .enter_callback_wait_with_progress_in_tx(
+                &mut tx,
+                job_id,
+                run_lease,
+                callback_id,
+                progress,
+            )
             .await?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(entered)
+    }
+
+    /// Transaction-aware variant of
+    /// [`Self::enter_callback_wait_with_progress`].
+    pub async fn enter_callback_wait_with_progress_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        job_id: i64,
+        run_lease: i64,
+        callback_id: Uuid,
+        progress: Option<&serde_json::Value>,
+    ) -> Result<bool, AwaError> {
+        // Heartbeats write receipt progress under the attempt lock and skip
+        // parked attempts, so holding it here keeps an older heartbeat
+        // snapshot from replacing the progress stored with the park.
+        if self.lease_claim_receipts() {
+            self.lock_receipt_attempts_tx(tx, &[(job_id, run_lease)])
+                .await?;
+        }
+        let entered = self
+            .enter_callback_wait_in_tx(tx, job_id, run_lease, callback_id)
+            .await?;
+        if let (true, Some(progress)) = (entered, progress) {
+            self.write_lease_progress_tx(tx, job_id, run_lease, progress)
+                .await?;
+        }
+        Ok(entered)
+    }
+
+    /// Store `progress` for an attempt that has a lease row.
+    async fn write_lease_progress_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        job_id: i64,
+        run_lease: i64,
+        progress: &serde_json::Value,
+    ) -> Result<(), AwaError> {
+        sqlx::query(audited_sql(format!(
+            r#"
+            INSERT INTO {} (job_id, run_lease, progress, updated_at)
+            SELECT lease.job_id, lease.run_lease, $3, clock_timestamp()
+            FROM {} AS lease
+            WHERE lease.job_id = $1
+              AND lease.run_lease = $2
+              AND lease.state IN ('running', 'waiting_external')
+            ON CONFLICT (job_id, run_lease)
+            DO UPDATE SET
+                progress = EXCLUDED.progress,
+                updated_at = clock_timestamp()
+            "#,
+            self.attempt_state_table(),
+            self.leases_table()
+        )))
+        .bind(job_id)
+        .bind(run_lease)
+        .bind(progress)
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(())
     }
 
     /// Transaction-aware variant of [`Self::enter_callback_wait`] (ADR-029).
@@ -15700,7 +19168,7 @@ impl QueueStorage {
         callback_id: Uuid,
         run_lease: Option<i64>,
     ) -> Result<Option<JobRow>, AwaError> {
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let result = self
             .callback_job_in_tx(&mut tx, callback_id, run_lease, false)
             .await?;
@@ -15725,14 +19193,16 @@ impl QueueStorage {
         } else {
             ""
         };
-        let row: Option<LeaseJobRow> = sqlx::query_as(audited_sql(format!(
+        let row = sqlx::query(audited_sql(format!(
             r#"
             SELECT
+                ready.job_id AS body_job_id,
                 lease.ready_slot,
                 lease.ready_generation,
                 lease.job_id,
+                lease.enqueue_shard,
                 ready.kind,
-                ready.queue,
+                lease.queue,
                 ready.args,
                 lease.state,
                 lease.priority,
@@ -15758,13 +19228,27 @@ impl QueueStorage {
                 attempt.progress,
                 attempt.callback_result
             FROM {} AS lease
-            JOIN {schema}.ready_entries AS ready
+            LEFT JOIN {schema}.ready_entries AS ready
               ON ready.ready_slot = lease.ready_slot
              AND ready.ready_generation = lease.ready_generation
              AND ready.queue = lease.queue
-             AND ready.priority = lease.priority
+             -- Claims and leases record the aged effective priority while the
+             -- ready row keeps its lane priority, so match the attempt instead.
+             AND ready.job_id = lease.job_id
+             AND ready.run_lease + 1 = lease.run_lease
              AND ready.enqueue_shard = lease.enqueue_shard
              AND ready.lane_seq = lease.lane_seq
+             -- Moving a ready row tombstones the old one and re-inserts the same
+             -- attempt, which can reuse the old lane_seq on the new lane.
+             AND NOT EXISTS (
+                 SELECT 1 FROM {schema}.ready_tombstones AS tomb
+                 WHERE tomb.ready_slot = ready.ready_slot
+                   AND tomb.ready_generation = ready.ready_generation
+                   AND tomb.queue = ready.queue
+                   AND tomb.priority = ready.priority
+                   AND tomb.enqueue_shard = ready.enqueue_shard
+                   AND tomb.lane_seq = ready.lane_seq
+             )
             LEFT JOIN {schema}.attempt_state AS attempt
               ON attempt.job_id = lease.job_id
              AND attempt.run_lease = lease.run_lease
@@ -15784,7 +19268,10 @@ impl QueueStorage {
         .await
         .map_err(map_sqlx_error)?;
 
-        row.map(LeaseJobRow::into_job_row).transpose()
+        match row {
+            Some(row) => self.active_job_read_row_tx(tx, row).await,
+            None => Ok(None),
+        }
     }
 
     #[tracing::instrument(skip(self, pool, payload), name = "queue_storage.complete_external")]
@@ -15796,7 +19283,7 @@ impl QueueStorage {
         run_lease: Option<i64>,
         resume: bool,
     ) -> Result<JobRow, AwaError> {
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let result = self
             .complete_external_in_tx(&mut tx, callback_id, payload, run_lease, resume)
             .await?;
@@ -15888,6 +19375,35 @@ impl QueueStorage {
             .await
     }
 
+    /// Take the attempt locks for the leases parked on `callback_id` before
+    /// an external finalizer deletes them, so it locks the attempt before the
+    /// lease row like the other receipt paths.
+    async fn lock_callback_receipt_attempts_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        callback_id: Uuid,
+        run_lease: Option<i64>,
+    ) -> Result<(), AwaError> {
+        if !self.lease_claim_receipts() {
+            return Ok(());
+        }
+        let pairs: Vec<(i64, i64)> = sqlx::query_as(audited_sql(format!(
+            r#"
+            SELECT job_id, run_lease
+            FROM {}
+            WHERE callback_id = $1
+              AND ($2::bigint IS NULL OR run_lease = $2)
+            "#,
+            self.leases_table()
+        )))
+        .bind(callback_id)
+        .bind(run_lease)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        self.lock_receipt_attempts_tx(tx, &pairs).await
+    }
+
     /// Complete a job waiting on `callback_id` and store `output` as its
     /// output (ADR-048), if this schema has the output columns. The caller
     /// validates the output. Returns the completed row, whose `output` is
@@ -15904,6 +19420,8 @@ impl QueueStorage {
             Some(output) if self.supports_job_output(tx.as_mut()).await? => Some(output),
             _ => None,
         };
+        self.lock_callback_receipt_attempts_tx(tx, callback_id, run_lease)
+            .await?;
         let schema = self.schema();
         let deleted: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
             r#"
@@ -15990,7 +19508,7 @@ impl QueueStorage {
         error_entry: serde_json::Value,
         run_lease: Option<i64>,
     ) -> Result<JobRow, AwaError> {
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let result = self
             .fail_external_with_error_entry_in_tx(&mut tx, callback_id, error_entry, run_lease)
             .await?;
@@ -16007,6 +19525,8 @@ impl QueueStorage {
         error_entry: serde_json::Value,
         run_lease: Option<i64>,
     ) -> Result<JobRow, AwaError> {
+        self.lock_callback_receipt_attempts_tx(tx, callback_id, run_lease)
+            .await?;
         let schema = self.schema();
         let deleted: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
             r#"
@@ -16059,23 +19579,7 @@ impl QueueStorage {
             moved.payload.clone(),
             moved.progress.clone(),
         )?)?;
-        let mut error_entry = match error_entry {
-            serde_json::Value::Object(map) => serde_json::Value::Object(map),
-            other => serde_json::json!({ "error": other }),
-        };
-        let error_obj = error_entry
-            .as_object_mut()
-            .ok_or_else(|| AwaError::Validation("callback error entry must be an object".into()))?;
-        error_obj
-            .entry("attempt".to_string())
-            .or_insert_with(|| serde_json::Value::from(i64::from(moved.attempt)));
-        error_obj
-            .entry("at".to_string())
-            .or_insert_with(|| serde_json::Value::String(Utc::now().to_rfc3339()));
-        error_obj
-            .entry("terminal".to_string())
-            .or_insert(serde_json::Value::Bool(true));
-        payload.push_error(error_entry);
+        payload.push_error(caller_error_entry(error_entry, moved.attempt));
         let done_row =
             moved
                 .clone()
@@ -16091,7 +19595,7 @@ impl QueueStorage {
         callback_id: Uuid,
         run_lease: Option<i64>,
     ) -> Result<JobRow, AwaError> {
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let result = self
             .retry_external_in_tx(&mut tx, callback_id, run_lease)
             .await?;
@@ -16106,6 +19610,8 @@ impl QueueStorage {
         callback_id: Uuid,
         run_lease: Option<i64>,
     ) -> Result<JobRow, AwaError> {
+        self.lock_callback_receipt_attempts_tx(tx, callback_id, run_lease)
+            .await?;
         let schema = self.schema();
         let deleted: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
             r#"
@@ -16226,36 +19732,17 @@ impl QueueStorage {
         run_lease: i64,
         progress: serde_json::Value,
     ) -> Result<(), AwaError> {
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         if self.lease_claim_receipts() {
             self.upsert_attempt_state_progress_from_receipts_tx(
                 &mut tx,
                 &[(job_id, run_lease, progress.clone())],
+                false,
             )
             .await?;
         }
-        sqlx::query(audited_sql(format!(
-            r#"
-            INSERT INTO {} (job_id, run_lease, progress, updated_at)
-            SELECT lease.job_id, lease.run_lease, $3, clock_timestamp()
-            FROM {} AS lease
-            WHERE lease.job_id = $1
-              AND lease.run_lease = $2
-              AND lease.state IN ('running', 'waiting_external')
-            ON CONFLICT (job_id, run_lease)
-            DO UPDATE SET
-                progress = EXCLUDED.progress,
-                updated_at = clock_timestamp()
-            "#,
-            self.attempt_state_table(),
-            self.leases_table()
-        )))
-        .bind(job_id)
-        .bind(run_lease)
-        .bind(progress)
-        .execute(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?;
+        self.write_lease_progress_tx(&mut tx, job_id, run_lease, &progress)
+            .await?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(())
     }
@@ -16263,7 +19750,8 @@ impl QueueStorage {
     /// Heartbeat compact receipt claims by their batch identity. Each claim
     /// batch is addressed by primary key and the attempt by item index, with
     /// index-only closure probes and no batch row lock, so the cost is
-    /// O(in-flight attempts) rather than O(open claim batches).
+    /// O(in-flight attempts) rather than O(open claim batches). Attempts that
+    /// a closer holds right now are skipped rather than waited for.
     pub async fn heartbeat_claims_batch(
         &self,
         pool: &PgPool,
@@ -16273,12 +19761,24 @@ impl QueueStorage {
             return Ok(0);
         }
         let schema = self.schema();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let pairs: Vec<(i64, i64)> = claims
             .iter()
             .map(|claim| (claim.job_id, claim.run_lease))
             .collect();
-        self.lock_receipt_attempt_keys_tx(&mut tx, &pairs).await?;
+        let locked: HashSet<(i64, i64)> = self
+            .try_lock_receipt_attempt_keys_tx(&mut tx, &pairs)
+            .await?
+            .into_iter()
+            .collect();
+        let claims: Vec<&ClaimHeartbeatRef> = claims
+            .iter()
+            .filter(|claim| locked.contains(&(claim.job_id, claim.run_lease)))
+            .collect();
+        if claims.is_empty() {
+            tx.commit().await.map_err(map_sqlx_error)?;
+            return Ok(0);
+        }
         let job_ids: Vec<i64> = claims.iter().map(|claim| claim.job_id).collect();
         let run_leases: Vec<i64> = claims.iter().map(|claim| claim.run_lease).collect();
         let claim_slots: Vec<i32> = claims.iter().map(|claim| claim.claim_slot).collect();
@@ -16350,6 +19850,38 @@ impl QueueStorage {
         Ok(updated as usize)
     }
 
+    /// Lock legacy lease rows without waiting behind a finalizer. Keep this
+    /// separate from the updating statement: the latter must use a fresh
+    /// snapshot and must not mix partition pruning with row locking (PG18).
+    async fn lock_live_leases_for_heartbeat_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        jobs: &[(i64, i64)],
+    ) -> Result<Vec<(i64, i64)>, AwaError> {
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let job_ids: Vec<i64> = jobs.iter().map(|(job_id, _)| *job_id).collect();
+        let run_leases: Vec<i64> = jobs.iter().map(|(_, run_lease)| *run_lease).collect();
+        sqlx::query_as::<_, (i64, i64)>(audited_sql(format!(
+            r#"
+            SELECT lease.job_id, lease.run_lease
+            FROM {table} AS lease
+            JOIN unnest($1::bigint[], $2::bigint[]) AS input(job_id, run_lease)
+              ON lease.job_id = input.job_id AND lease.run_lease = input.run_lease
+            WHERE lease.state = 'running'
+            ORDER BY lease.job_id, lease.run_lease
+            FOR UPDATE OF lease SKIP LOCKED
+            "#,
+            table = self.leases_table(),
+        )))
+        .bind(&job_ids)
+        .bind(&run_leases)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)
+    }
+
     pub async fn heartbeat_batch(
         &self,
         pool: &PgPool,
@@ -16359,7 +19891,7 @@ impl QueueStorage {
             return Ok(0);
         }
 
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let mut updated = 0_usize;
         if self.lease_claim_receipts() {
             // #169 B1: in receipts mode, attempt_state is the
@@ -16370,14 +19902,18 @@ impl QueueStorage {
             // dead entries per write under sustained churn). Compat
             // reads in `LeaseJobRow` SELECTs and the `awa.jobs` view
             // COALESCE attempt_state.heartbeat_at first.
+            let locked = self.try_lock_receipt_attempt_keys_tx(&mut tx, jobs).await?;
             updated += self
-                .upsert_attempt_state_from_receipts_tx(&mut tx, jobs)
+                .upsert_attempt_state_from_receipts_tx(&mut tx, &locked)
                 .await?;
         } else {
             // Legacy non-receipts mode (custom schemas with
             // `lease_claim_receipts=FALSE`): the `leases.heartbeat_at`
             // write is still the heartbeat home, since there is no
             // upsert_attempt_state path firing.
+            let jobs = self
+                .lock_live_leases_for_heartbeat_tx(&mut tx, jobs)
+                .await?;
             let job_ids: Vec<i64> = jobs.iter().map(|(job_id, _)| *job_id).collect();
             let run_leases: Vec<i64> = jobs.iter().map(|(_, run_lease)| *run_lease).collect();
             let result = sqlx::query(audited_sql(format!(
@@ -16414,7 +19950,7 @@ impl QueueStorage {
             return Ok(0);
         }
 
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let updated = if self.lease_claim_receipts() {
             // #169 B1: receipts mode is the only supported shape for
             // the default `awa` schema. attempt_state already carries
@@ -16425,12 +19961,22 @@ impl QueueStorage {
             // anti-joined against durable closure evidence so it picks
             // up every open claim regardless of whether
             // `materialize_claims` has fanned it out to `leases` yet.
-            self.upsert_attempt_state_progress_from_receipts_tx(&mut tx, jobs)
+            self.upsert_attempt_state_progress_from_receipts_tx(&mut tx, jobs, true)
                 .await?
         } else {
-            // Legacy non-receipts mode keeps the old CTE shape that
-            // updates leases.heartbeat_at + leases.progress
-            // (via attempt_state upsert) in a single round-trip.
+            // Prelock independently so a finalizer cannot stall the entire
+            // heartbeat pass. Skipped progress snapshots remain unacknowledged
+            // in the worker and are retried on the next pass.
+            let keys: Vec<_> = jobs.iter().map(|(id, lease, _)| (*id, *lease)).collect();
+            let locked: HashSet<_> = self
+                .lock_live_leases_for_heartbeat_tx(&mut tx, &keys)
+                .await?
+                .into_iter()
+                .collect();
+            let jobs: Vec<_> = jobs
+                .iter()
+                .filter(|(id, lease, _)| locked.contains(&(*id, *lease)))
+                .collect();
             let schema = self.schema();
             let job_ids: Vec<i64> = jobs.iter().map(|(job_id, _, _)| *job_id).collect();
             let run_leases: Vec<i64> = jobs.iter().map(|(_, run_lease, _)| *run_lease).collect();
@@ -16496,7 +20042,7 @@ impl QueueStorage {
         progress: Option<serde_json::Value>,
         claim: Option<&ClaimedEntry>,
     ) -> Result<Option<JobRow>, AwaError> {
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let result = self
             .retry_after_in_tx_with_claim(&mut tx, job_id, run_lease, retry_after, progress, claim)
             .await?;
@@ -16554,7 +20100,7 @@ impl QueueStorage {
         claim: Option<&ClaimedEntry>,
         output: Option<serde_json::Value>,
     ) -> Result<Option<JobRow>, AwaError> {
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let result = self
             .retry_after_with_output_in_tx(
                 &mut tx,
@@ -16616,9 +20162,10 @@ impl QueueStorage {
             Some(now),
             payload,
         );
-        self.insert_deferred_rows_tx(tx, vec![deferred.clone()], Some(moved.state))
+        let row = self
+            .insert_deferred_or_cancel_duplicate_tx(tx, moved, deferred, RETRIED_DUPLICATE_ERROR)
             .await?;
-        Ok(Some(deferred.into_job_row()?))
+        Ok(Some(row))
     }
 
     pub async fn snooze(
@@ -16642,7 +20189,7 @@ impl QueueStorage {
         progress: Option<serde_json::Value>,
         claim: Option<&ClaimedEntry>,
     ) -> Result<Option<JobRow>, AwaError> {
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let Some(moved) = self
             .take_running_attempt_tx(&mut tx, job_id, run_lease, "scheduled", claim)
             .await?
@@ -16662,10 +20209,16 @@ impl QueueStorage {
             payload,
         );
         deferred.attempt = deferred.attempt.saturating_sub(1);
-        self.insert_deferred_rows_tx(&mut tx, vec![deferred.clone()], Some(moved.state))
+        let row = self
+            .insert_deferred_or_cancel_duplicate_tx(
+                &mut tx,
+                moved,
+                deferred,
+                SNOOZED_DUPLICATE_ERROR,
+            )
             .await?;
         tx.commit().await.map_err(map_sqlx_error)?;
-        Ok(Some(deferred.into_job_row()?))
+        Ok(Some(row))
     }
 
     /// Insert a canonical attempt's transition-time deferred successor,
@@ -16679,6 +20232,7 @@ impl QueueStorage {
         row: JobRow,
         unique_states: Option<String>,
         duplicate_error: &str,
+        ran_attempt: i16,
     ) -> Result<JobRow, AwaError> {
         let payload = Self::payload_from_parts(row.metadata, row.tags, row.errors, row.progress)?;
         let deferred = DeferredJobRow {
@@ -16718,10 +20272,8 @@ impl QueueStorage {
         }
 
         let mut cancelled_payload = RuntimePayload::from_json(deferred.payload.clone())?;
-        cancelled_payload.push_error(lifecycle_error(duplicate_error, deferred.attempt, true));
+        cancelled_payload.push_error(lifecycle_error(duplicate_error, ran_attempt, true));
         let (ready_slot, ready_generation) = self.current_queue_ring(tx).await?;
-        self.ensure_lane(tx, &deferred.queue, deferred.priority, 0)
-            .await?;
         let mut done = DoneJobRow {
             ready_slot,
             ready_generation,
@@ -16731,7 +20283,9 @@ impl QueueStorage {
             args: deferred.args,
             state: JobState::Cancelled,
             priority: deferred.priority,
-            attempt: deferred.attempt,
+            // The cancelled row records the attempt that ran, not a snooze
+            // successor's decremented one.
+            attempt: ran_attempt,
             run_lease: deferred.run_lease,
             max_attempts: deferred.max_attempts,
             // The successor never entered a ready lane. Mirror deferred-job
@@ -16748,7 +20302,7 @@ impl QueueStorage {
             output: None,
         };
 
-        {
+        let claimed = {
             let mut savepoint = tx.begin().await.map_err(map_sqlx_error)?;
             match self
                 .insert_done_rows_tx(&mut savepoint, std::slice::from_ref(&done), None)
@@ -16756,218 +20310,273 @@ impl QueueStorage {
             {
                 Ok(_) => {
                     savepoint.commit().await.map_err(map_sqlx_error)?;
-                    return done.into_job_row();
+                    true
                 }
                 Err(AwaError::UniqueConflict { .. }) => {
                     savepoint.rollback().await.map_err(map_sqlx_error)?;
+                    false
                 }
                 Err(err) => return Err(err),
             }
-        }
+        };
 
-        // If `cancelled` itself claims uniqueness, the newer holder still
-        // wins. The cancelled evidence carries no claim to release, so strip
-        // the uniqueness fields exactly like rescue duplicate cancellation.
-        done.unique_key = None;
-        done.unique_states = None;
-        self.insert_done_rows_tx(tx, std::slice::from_ref(&done), None)
-            .await?;
+        if !claimed {
+            // If `cancelled` itself claims uniqueness, the newer holder still
+            // wins. The row keeps its key, so a retry re-checks ownership.
+            clear_cancelled_claim(&mut done)?;
+            self.insert_done_rows_tx(tx, std::slice::from_ref(&done), None)
+                .await?;
+        }
+        self.ensure_lane(tx, &done.queue, done.priority, 0).await?;
         done.into_job_row()
     }
 
-    /// Rescue-path fallback for unique-claim conflicts: insert the rescued
-    /// attempt's deferred successor, degrading to a cancelled terminal row
-    /// when the job's unique claim is held by a newer duplicate — the claim
-    /// holder wins, and one poisoned row must not abort the whole batched
-    /// rescue transaction. The insert attempt runs inside a savepoint so the
-    /// conflict leaves the outer transaction usable.
-    async fn insert_rescued_deferred_or_cancel_tx(
+    /// Write `deferred` as the successor of the attempt `row`, or, when
+    /// another job holds its unique key, finish the attempt as a cancelled
+    /// duplicate with `duplicate_error` instead: the claim holder wins. The
+    /// claim change is applied in one pass before any row is written, as
+    /// every queue-storage path does.
+    async fn insert_deferred_or_cancel_duplicate_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         row: LeaseTransitionRow,
         deferred: DeferredJobRow,
         duplicate_error: &str,
     ) -> Result<JobRow, AwaError> {
-        let old_state = row.state;
-        {
-            let mut savepoint = tx.begin().await.map_err(map_sqlx_error)?;
-            match self
-                .insert_deferred_rows_tx(&mut savepoint, vec![deferred.clone()], Some(old_state))
-                .await
-            {
-                Ok(_) => {
-                    savepoint.commit().await.map_err(map_sqlx_error)?;
-                    return deferred.into_job_row();
-                }
-                Err(AwaError::UniqueConflict { .. }) => {
-                    savepoint.rollback().await.map_err(map_sqlx_error)?;
-                }
-                Err(err) => return Err(err),
-            }
+        let changes =
+            deferred_claim_changes(std::slice::from_ref(&deferred), Some(row.state)).collect();
+        let conflicts = self
+            .apply_unique_claim_changes_tx(tx, changes, true)
+            .await?;
+        if !conflicts.contains(&row.job_id) {
+            self.execute_deferred_inserts_tx(tx, std::slice::from_ref(&deferred))
+                .await?;
+            return deferred.into_job_row();
         }
-        self.cancel_rescued_duplicate_tx(tx, row, deferred.payload, duplicate_error)
-            .await
+        let old_state = row.state;
+        // The cancelled row takes the time the caller stamped the successor
+        // with, truncated to what PostgreSQL stores so the returned row
+        // matches the committed one.
+        let finalized_at = deferred
+            .finalized_at
+            .unwrap_or_else(Utc::now)
+            .trunc_subsecs(6);
+        let (done, cleared) =
+            duplicate_cancelled_row(row, deferred.payload, duplicate_error, finalized_at)?;
+        // As in rescue: a row whose mask was cleared is written
+        // self-contained, so it stores the mask it reports.
+        let old_state = (!cleared).then_some(old_state);
+        self.write_done_rows_tx(tx, std::slice::from_ref(&done), old_state)
+            .await?;
+        done.into_job_row()
     }
 
-    /// Settle one attempt that maintenance rescued (stale heartbeat, expired
+    /// Settle attempts that maintenance rescued (stale heartbeat, expired
     /// deadline or callback timeout): back to `retryable` with backoff while
     /// attempts remain, `failed` once the rescued attempt was the last. A job
     /// that kills or hangs its worker every time therefore stops after
-    /// `max_attempts`, like one whose handler returns an error.
+    /// `max_attempts`, like one whose handler returns an error. Each batch
+    /// pairs rescued attempts with the error recorded on them.
     ///
-    /// An exhausted attempt on a queue whose DLQ is enabled (`dlq_reason`
-    /// is `Some`) goes straight to `dlq_entries` in this transaction, as
-    /// `fail_to_dlq` does for a handler error, so there is no window in
-    /// which it sits `failed` outside the DLQ.
-    async fn settle_rescued_attempt_tx(
+    /// An exhausted attempt on a queue whose DLQ is enabled goes straight to
+    /// `dlq_entries` in this transaction, as `fail_to_dlq` does for a handler
+    /// error, so there is no window in which it sits `failed` outside the DLQ.
+    ///
+    /// Every batch's unique claims change in one key-ordered pass. An attempt
+    /// whose outcome claims a key a newer duplicate holds is cancelled
+    /// instead: the claim holder wins, and one poisoned row must not abort
+    /// the whole rescue transaction.
+    async fn settle_rescued_attempts_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        row: LeaseTransitionRow,
-        error: &str,
-        dlq_reason: Option<&str>,
-    ) -> Result<JobRow, AwaError> {
-        let mut payload = RuntimePayload::from_json(Self::payload_with_attempt_state(
-            row.payload.clone(),
-            row.progress.clone(),
-        )?)?;
-        let exhausted = row.attempt >= row.max_attempts;
-        payload.push_error(lifecycle_error(error, row.attempt, exhausted));
-        let duplicate_error = "rescued as duplicate: unique claim held by a newer job";
-        if exhausted {
-            let finalized_at = Utc::now();
-            if let Some(dlq_reason) = dlq_reason {
-                let dlq = row.clone().into_dlq_row(
+        batches: Vec<(Vec<LeaseTransitionRow>, &str)>,
+        dlq: RescueDlq<'_>,
+    ) -> Result<Vec<JobRow>, AwaError> {
+        let rows: Vec<(LeaseTransitionRow, &str)> = batches
+            .into_iter()
+            .flat_map(|(rows, error)| rows.into_iter().map(move |row| (row, error)))
+            .collect();
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let (retry_attempts, retry_max_attempts): (Vec<i16>, Vec<i16>) = rows
+            .iter()
+            .filter(|(row, _)| row.attempt < row.max_attempts)
+            .map(|(row, _)| (row.attempt, row.max_attempts))
+            .unzip();
+        let mut retry_run_ats = self
+            .backoffs_at_tx(tx, &retry_attempts, &retry_max_attempts)
+            .await?
+            .into_iter();
+
+        // PostgreSQL keeps microseconds, so the rows returned match the rows
+        // committed.
+        let finalized_at = Utc::now().trunc_subsecs(6);
+        let mut retries: Vec<(LeaseTransitionRow, DeferredJobRow)> = Vec::new();
+        let mut failures: Vec<(LeaseTransitionRow, DoneJobRow)> = Vec::new();
+        let mut dead_letters: Vec<(LeaseTransitionRow, DlqJobRow)> = Vec::new();
+        for (row, error) in rows {
+            let mut payload = RuntimePayload::from_json(Self::payload_with_attempt_state(
+                row.payload.clone(),
+                row.progress.clone(),
+            )?)?;
+            let exhausted = row.attempt >= row.max_attempts;
+            payload.push_error(lifecycle_error(error, row.attempt, exhausted));
+            if !exhausted {
+                let run_at = retry_run_ats.next().ok_or_else(|| {
+                    AwaError::Validation("rescue backoff missing for a retryable attempt".into())
+                })?;
+                let deferred = row.clone().into_deferred_row(
+                    JobState::Retryable,
+                    run_at,
+                    Some(finalized_at),
+                    payload.into_json(),
+                );
+                retries.push((row, deferred));
+            } else if (dlq.enabled)(&row.queue) {
+                let dead_letter = row.clone().into_dlq_row(
                     finalized_at,
                     payload.into_json(),
-                    dlq_reason.to_string(),
+                    dlq.reason.to_string(),
                     finalized_at,
                 );
-                return self
-                    .insert_rescued_dlq_or_cancel_tx(tx, row, dlq, duplicate_error)
-                    .await;
-            }
-            let done =
-                row.clone()
-                    .into_done_row(JobState::Failed, finalized_at, payload.into_json());
-            self.insert_rescued_done_or_cancel_tx(tx, row, done, duplicate_error)
-                .await
-        } else {
-            let deferred = row.clone().into_deferred_row(
-                JobState::Retryable,
-                self.backoff_at_tx(tx, row.attempt, row.max_attempts)
-                    .await?,
-                Some(Utc::now()),
-                payload.into_json(),
-            );
-            self.insert_rescued_deferred_or_cancel_tx(tx, row, deferred, duplicate_error)
-                .await
-        }
-    }
-
-    /// Same fallback for rescue arms that write a terminal row directly
-    /// (an exhausted rescued attempt): a `failed` insert that conflicts
-    /// with a newer duplicate's claim becomes a cancellation instead.
-    async fn insert_rescued_done_or_cancel_tx(
-        &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        row: LeaseTransitionRow,
-        done: DoneJobRow,
-        duplicate_error: &str,
-    ) -> Result<JobRow, AwaError> {
-        let old_state = row.state;
-        {
-            let mut savepoint = tx.begin().await.map_err(map_sqlx_error)?;
-            match self
-                .insert_done_rows_tx(&mut savepoint, std::slice::from_ref(&done), Some(old_state))
-                .await
-            {
-                Ok(_) => {
-                    savepoint.commit().await.map_err(map_sqlx_error)?;
-                    return done.into_job_row();
-                }
-                Err(AwaError::UniqueConflict { .. }) => {
-                    savepoint.rollback().await.map_err(map_sqlx_error)?;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        self.cancel_rescued_duplicate_tx(tx, row, done.payload, duplicate_error)
-            .await
-    }
-
-    /// The DLQ counterpart of [`Self::insert_rescued_done_or_cancel_tx`]: a
-    /// DLQ row holds its unique claim as `failed`, so it conflicts with a
-    /// newer duplicate exactly when the `failed` terminal row would.
-    async fn insert_rescued_dlq_or_cancel_tx(
-        &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        row: LeaseTransitionRow,
-        dlq: DlqJobRow,
-        duplicate_error: &str,
-    ) -> Result<JobRow, AwaError> {
-        let old_state = row.state;
-        {
-            let mut savepoint = tx.begin().await.map_err(map_sqlx_error)?;
-            match self
-                .insert_dlq_rows_tx(&mut savepoint, std::slice::from_ref(&dlq), Some(old_state))
-                .await
-            {
-                Ok(_) => {
-                    savepoint.commit().await.map_err(map_sqlx_error)?;
-                    return dlq.into_job_row();
-                }
-                Err(AwaError::UniqueConflict { .. }) => {
-                    savepoint.rollback().await.map_err(map_sqlx_error)?;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        self.cancel_rescued_duplicate_tx(tx, row, dlq.payload, duplicate_error)
-            .await
-    }
-
-    /// Write the cancelled terminal row for a rescue that lost its unique
-    /// claim to a newer duplicate. `cancelled` normally sits outside the
-    /// claiming mask so the insert is conflict-free; a mask that claims
-    /// `cancelled` as well conflicts again, and then the row is written with
-    /// its unique key stripped — the attempt held no claim (that is what
-    /// made it conflict), so there is nothing to release, and losing the key
-    /// on this terminal row beats aborting rescue for the whole cluster.
-    async fn cancel_rescued_duplicate_tx(
-        &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        row: LeaseTransitionRow,
-        base_payload: serde_json::Value,
-        duplicate_error: &str,
-    ) -> Result<JobRow, AwaError> {
-        let old_state = row.state;
-        let mut payload = RuntimePayload::from_json(base_payload)?;
-        payload.push_error(lifecycle_error(duplicate_error, row.attempt, true));
-        let done = row.into_done_row(JobState::Cancelled, Utc::now(), payload.into_json());
-
-        {
-            let mut savepoint = tx.begin().await.map_err(map_sqlx_error)?;
-            match self
-                .insert_done_rows_tx(&mut savepoint, std::slice::from_ref(&done), Some(old_state))
-                .await
-            {
-                Ok(_) => {
-                    savepoint.commit().await.map_err(map_sqlx_error)?;
-                    return done.into_job_row();
-                }
-                Err(AwaError::UniqueConflict { .. }) => {
-                    savepoint.rollback().await.map_err(map_sqlx_error)?;
-                }
-                Err(err) => return Err(err),
+                dead_letters.push((row, dead_letter));
+            } else {
+                let done =
+                    row.clone()
+                        .into_done_row(JobState::Failed, finalized_at, payload.into_json());
+                failures.push((row, done));
             }
         }
 
-        let mut stripped = done;
-        stripped.unique_key = None;
-        stripped.unique_states = None;
-        self.insert_done_rows_tx(tx, std::slice::from_ref(&stripped), Some(old_state))
+        let mut changes = Vec::new();
+        for (row, deferred) in &retries {
+            changes.extend(deferred_claim_changes(
+                std::slice::from_ref(deferred),
+                Some(row.state),
+            ));
+        }
+        for (row, done) in &failures {
+            changes.extend(done_claim_changes(
+                std::slice::from_ref(done),
+                Some(row.state),
+            ));
+        }
+        for (row, dead_letter) in &dead_letters {
+            changes.extend(dlq_claim_changes(
+                std::slice::from_ref(dead_letter),
+                Some(row.state),
+            ));
+        }
+        let conflicts = self
+            .apply_unique_claim_changes_tx(tx, changes, true)
             .await?;
-        stripped.into_job_row()
+
+        let mut settled = Vec::with_capacity(retries.len() + failures.len() + dead_letters.len());
+        let mut duplicates: Vec<(LeaseTransitionRow, (DoneJobRow, bool))> = Vec::new();
+        let mut duplicate = |row: LeaseTransitionRow, payload: serde_json::Value| {
+            let done = duplicate_cancelled_row(
+                row.clone(),
+                payload,
+                RESCUED_DUPLICATE_ERROR,
+                finalized_at,
+            )?;
+            duplicates.push((row, done));
+            Ok::<_, AwaError>(())
+        };
+        let mut kept_retries = Vec::with_capacity(retries.len());
+        for (row, deferred) in retries {
+            if conflicts.contains(&row.job_id) {
+                duplicate(row, deferred.payload)?;
+            } else {
+                kept_retries.push((row, deferred));
+            }
+        }
+        let mut kept_failures = Vec::with_capacity(failures.len());
+        for (row, done) in failures {
+            if conflicts.contains(&row.job_id) {
+                duplicate(row, done.payload)?;
+            } else {
+                kept_failures.push((row, done));
+            }
+        }
+        let mut kept_dead_letters = Vec::with_capacity(dead_letters.len());
+        for (row, dead_letter) in dead_letters {
+            if conflicts.contains(&row.job_id) {
+                duplicate(row, dead_letter.payload)?;
+            } else {
+                kept_dead_letters.push((row, dead_letter));
+            }
+        }
+
+        let deferred: Vec<DeferredJobRow> = kept_retries
+            .into_iter()
+            .map(|(_, deferred)| deferred)
+            .collect();
+        self.execute_deferred_inserts_tx(tx, &deferred).await?;
+        for deferred in deferred {
+            settled.push(deferred.into_job_row()?);
+        }
+        for (old_state, group) in group_by_previous_state(kept_failures) {
+            let done: Vec<DoneJobRow> = group.into_iter().map(|(_, done)| done).collect();
+            self.write_done_rows_tx(tx, &done, Some(old_state)).await?;
+            for done in done {
+                settled.push(done.into_job_row()?);
+            }
+        }
+        let dead_letters: Vec<DlqJobRow> = kept_dead_letters
+            .into_iter()
+            .map(|(_, dead_letter)| dead_letter)
+            .collect();
+        self.write_dlq_rows_tx(tx, &dead_letters).await?;
+        for dead_letter in dead_letters {
+            settled.push(dead_letter.into_job_row()?);
+        }
+        // A ready-backed done row takes its unique key and mask from the
+        // retained ready row, so a duplicate whose mask was cleared is
+        // written self-contained, as a rescheduled duplicate is, and stores
+        // the mask it reports.
+        for (old_state, group) in group_by_previous_state(duplicates) {
+            let (cleared, kept): (Vec<_>, Vec<_>) = group
+                .into_iter()
+                .map(|(_, done)| done)
+                .partition(|(_, cleared)| *cleared);
+            let kept: Vec<DoneJobRow> = kept.into_iter().map(|(done, _)| done).collect();
+            let cleared: Vec<DoneJobRow> = cleared.into_iter().map(|(done, _)| done).collect();
+            self.write_done_rows_tx(tx, &kept, Some(old_state)).await?;
+            self.write_done_rows_tx(tx, &cleared, None).await?;
+            for done in kept.into_iter().chain(cleared) {
+                settled.push(done.into_job_row()?);
+            }
+        }
+        Ok(settled)
+    }
+
+    /// `clock_timestamp() + awa.backoff_duration(..)` for each attempt, in
+    /// one round trip, in input order.
+    async fn backoffs_at_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        attempts: &[i16],
+        max_attempts: &[i16],
+    ) -> Result<Vec<DateTime<Utc>>, AwaError> {
+        if attempts.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query_scalar(
+            r#"
+            SELECT clock_timestamp() + awa.backoff_duration(attempts.attempt, attempts.max_attempts)
+            FROM unnest($1::smallint[], $2::smallint[])
+                WITH ORDINALITY AS attempts(attempt, max_attempts, ord)
+            ORDER BY attempts.ord
+            "#,
+        )
+        .bind(attempts)
+        .bind(max_attempts)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)
     }
 
     pub async fn cancel_running(
@@ -16978,7 +20587,7 @@ impl QueueStorage {
         reason: impl Into<AttemptError>,
         progress: Option<serde_json::Value>,
     ) -> Result<Option<JobRow>, AwaError> {
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let result = self
             .cancel_running_in_tx(&mut tx, job_id, run_lease, reason, progress)
             .await?;
@@ -17055,7 +20664,7 @@ impl QueueStorage {
         progress: Option<serde_json::Value>,
         claim: Option<&ClaimedEntry>,
     ) -> Result<Option<JobRow>, AwaError> {
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let result = self
             .fail_terminal_in_tx_with_claim(&mut tx, job_id, run_lease, error, progress, claim)
             .await?;
@@ -17129,7 +20738,7 @@ impl QueueStorage {
         progress: Option<serde_json::Value>,
         claim: Option<&ClaimedEntry>,
     ) -> Result<Option<JobRow>, AwaError> {
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let result = self
             .fail_to_dlq_in_tx_with_claim(
                 &mut tx, job_id, run_lease, dlq_reason, error, progress, claim,
@@ -17196,10 +20805,10 @@ impl QueueStorage {
         dlq_reason: &str,
     ) -> Result<Option<JobRow>, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let done_projection = done_row_projection("done", "ready");
         let ready_join = done_ready_join(schema, "done", "ready");
-        let moved: Option<DoneJobRow> = sqlx::query_as(audited_sql(format!(
+        let moved: Option<HydratedTerminalRow> = sqlx::query_as(audited_sql(format!(
             r#"
             WITH deleted AS (
                 DELETE FROM {schema}.done_entries
@@ -17214,7 +20823,7 @@ impl QueueStorage {
                 )
                 RETURNING *
             )
-            SELECT {done_projection}
+            SELECT {done_projection}, COALESCE(ready.priority, done.priority) AS body_priority
             FROM deleted AS done
             {ready_join}
             "#
@@ -17224,10 +20833,11 @@ impl QueueStorage {
         .await
         .map_err(map_sqlx_error)?;
 
-        let Some(moved) = moved else {
+        let Some(hydrated) = moved else {
             tx.commit().await.map_err(map_sqlx_error)?;
             return Ok(None);
         };
+        let mut moved = hydrated.terminal;
 
         self.ensure_terminal_removed_receipt_closures_tx(&mut tx, std::slice::from_ref(&moved))
             .await?;
@@ -17238,6 +20848,7 @@ impl QueueStorage {
             &Self::done_rows_to_counter_keys(std::slice::from_ref(&moved)),
         )
         .await?;
+        moved.priority = hydrated.body_priority;
         let dlq_row = moved
             .clone()
             .into_dlq_row(dlq_reason.to_string(), Utc::now());
@@ -17260,10 +20871,10 @@ impl QueueStorage {
         dlq_reason: &str,
     ) -> Result<u64, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let done_projection = done_row_projection("done", "ready");
         let ready_join = done_ready_join(schema, "done", "ready");
-        let moved: Vec<DoneJobRow> = sqlx::query_as(audited_sql(format!(
+        let moved: Vec<HydratedTerminalRow> = sqlx::query_as(audited_sql(format!(
             r#"
             WITH deleted AS (
                 DELETE FROM {schema}.done_entries
@@ -17272,7 +20883,7 @@ impl QueueStorage {
                   AND ($2::text IS NULL OR queue = $2)
                 RETURNING *
             )
-            SELECT {done_projection}
+            SELECT {done_projection}, COALESCE(ready.priority, done.priority) AS body_priority
             FROM deleted AS done
             {ready_join}
             "#
@@ -17288,21 +20899,363 @@ impl QueueStorage {
             return Ok(0);
         }
 
-        self.ensure_terminal_removed_receipt_closures_tx(&mut tx, &moved)
+        let rows = self
+            .insert_moved_failed_into_dlq_tx(&mut tx, moved, dlq_reason)
+            .await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(rows.len() as u64)
+    }
+
+    /// Move the failed, non-dead-lettered jobs among `ids` into the DLQ on
+    /// the caller's transaction. Jobs in any other state are left alone.
+    pub(crate) async fn move_failed_to_dlq_by_ids_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        ids: &[i64],
+        dlq_reason: &str,
+    ) -> Result<BulkActionOutcome, AwaError> {
+        let mut outcome = BulkActionOutcome::default();
+        if ids.is_empty() {
+            return Ok(outcome);
+        }
+        let schema = self.schema();
+        let done_projection = done_row_projection("done", "ready");
+        let ready_join = done_ready_join(schema, "done", "ready");
+        let moved: Vec<HydratedTerminalRow> = sqlx::query_as(audited_sql(format!(
+            r#"
+            WITH deleted AS (
+                DELETE FROM {schema}.done_entries
+                WHERE job_id = ANY($1::bigint[])
+                  AND state = 'failed'
+                RETURNING *
+            )
+            SELECT {done_projection}, COALESCE(ready.priority, done.priority) AS body_priority
+            FROM deleted AS done
+            {ready_join}
+            "#
+        )))
+        .bind(ids)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        if moved.is_empty() {
+            return Ok(outcome);
+        }
+        let rows = self
+            .insert_moved_failed_into_dlq_tx(tx, moved, dlq_reason)
+            .await?;
+        outcome.job_ids = rows.iter().map(|row| row.job_id).collect();
+        Ok(outcome)
+    }
+
+    /// Write failed rows just deleted from done_entries into the DLQ:
+    /// close their receipts, take them off the live terminal counters and
+    /// insert them as DLQ rows at their retained lane priority.
+    async fn insert_moved_failed_into_dlq_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        moved: Vec<HydratedTerminalRow>,
+        dlq_reason: &str,
+    ) -> Result<Vec<DlqJobRow>, AwaError> {
+        let (moved, body_priorities): (Vec<_>, Vec<_>) = moved
+            .into_iter()
+            .map(|row| (row.terminal, row.body_priority))
+            .unzip();
+        self.ensure_terminal_removed_receipt_closures_tx(tx, &moved)
             .await?;
         // Bulk DLQ move deletes from done_entries. Append negative deltas by
         // the per-group magnitudes of the moved rows.
-        self.decrement_live_terminal_counters_tx(&mut tx, &Self::done_rows_to_counter_keys(&moved))
+        self.decrement_live_terminal_counters_tx(tx, &Self::done_rows_to_counter_keys(&moved))
             .await?;
         let dlq_at = Utc::now();
         let rows: Vec<DlqJobRow> = moved
             .into_iter()
-            .map(|row| row.into_dlq_row(dlq_reason.to_string(), dlq_at))
+            .zip(body_priorities)
+            .map(|(mut row, priority)| {
+                row.priority = priority;
+                row.into_dlq_row(dlq_reason.to_string(), dlq_at)
+            })
             .collect();
-        self.insert_dlq_rows_tx(&mut tx, &rows, Some(JobState::Failed))
+        self.insert_dlq_rows_tx(tx, &rows, Some(JobState::Failed))
             .await?;
+        Ok(rows)
+    }
+
+    /// Release the unique claims of the DLQ rows `deleted` removed, then
+    /// tombstone the ready bodies their jobs left behind.
+    async fn finish_deleted_dlq_rows_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        deleted: &[DeletedDlqRow],
+    ) -> Result<(), AwaError> {
+        self.release_deleted_dlq_claims_tx(tx, deleted).await?;
+        let attempts: Vec<(i64, i64)> = deleted
+            .iter()
+            .map(|row| (row.job_id, row.run_lease))
+            .collect();
+        self.tombstone_earlier_ready_bodies_tx(tx, &attempts).await
+    }
+
+    /// Tombstone the ready bodies of a job's earlier attempts, given as
+    /// `(job_id, run_lease)` of each deleted DLQ or terminal row: every ready
+    /// body of that job with a smaller `run_lease`. Without a tombstone a
+    /// retained body reads as an available job once the row is gone. A body
+    /// with the same or a larger `run_lease`, such as a job retried out of
+    /// the DLQ, is kept.
+    async fn tombstone_earlier_ready_bodies_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        attempts: &[(i64, i64)],
+    ) -> Result<(), AwaError> {
+        if attempts.is_empty() {
+            return Ok(());
+        }
+        let (job_ids, run_leases): (Vec<i64>, Vec<i64>) = attempts.iter().copied().unzip();
+        let schema = self.schema();
+        sqlx::query(audited_sql(format!(
+            r#"
+            INSERT INTO {schema}.ready_tombstones (
+                ready_slot, ready_generation, queue, priority, enqueue_shard, lane_seq, job_id
+            )
+            SELECT ready.ready_slot, ready.ready_generation, ready.queue, ready.priority,
+                   ready.enqueue_shard, ready.lane_seq, ready.job_id
+            FROM unnest($1::bigint[], $2::bigint[]) AS dead(job_id, run_lease)
+            JOIN {schema}.ready_entries AS ready
+              ON ready.job_id = dead.job_id
+             AND ready.run_lease < dead.run_lease
+            ON CONFLICT DO NOTHING
+            "#
+        )))
+        .bind(&job_ids)
+        .bind(&run_leases)
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(())
+    }
+
+    /// Tombstone the ready bodies of terminal rows just deleted from
+    /// done_entries, the exact body of each and those of its job's earlier
+    /// attempts, so a retained body does not read as an available job.
+    async fn tombstone_done_ready_bodies_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        deleted: &[DoneJobRow],
+    ) -> Result<(), AwaError> {
+        if deleted.is_empty() {
+            return Ok(());
+        }
+        let slots: Vec<i32> = deleted.iter().map(|row| row.ready_slot).collect();
+        let generations: Vec<i64> = deleted.iter().map(|row| row.ready_generation).collect();
+        let queues: Vec<&str> = deleted.iter().map(|row| row.queue.as_str()).collect();
+        let shards: Vec<i16> = deleted.iter().map(|row| row.enqueue_shard).collect();
+        let sequences: Vec<i64> = deleted.iter().map(|row| row.lane_seq).collect();
+        let job_ids: Vec<i64> = deleted.iter().map(|row| row.job_id).collect();
+        let schema = self.schema();
+        sqlx::query(audited_sql(format!(
+            r#"
+            INSERT INTO {schema}.ready_tombstones (
+                ready_slot, ready_generation, queue, priority, enqueue_shard, lane_seq, job_id
+            )
+            SELECT ready.ready_slot, ready.ready_generation, ready.queue, ready.priority,
+                   ready.enqueue_shard, ready.lane_seq, ready.job_id
+            FROM unnest($1::int[], $2::bigint[], $3::text[], $4::smallint[], $5::bigint[], $6::bigint[])
+                AS body(ready_slot, ready_generation, queue, enqueue_shard, lane_seq, job_id)
+            JOIN {schema}.ready_entries AS ready
+              ON ready.ready_slot = body.ready_slot
+             AND ready.ready_generation = body.ready_generation
+             AND ready.queue = body.queue
+             AND ready.enqueue_shard = body.enqueue_shard
+             AND ready.lane_seq = body.lane_seq
+             AND ready.job_id = body.job_id
+            ON CONFLICT DO NOTHING
+            "#
+        )))
+        .bind(&slots)
+        .bind(&generations)
+        .bind(&queues)
+        .bind(&shards)
+        .bind(&sequences)
+        .bind(&job_ids)
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        let attempts: Vec<(i64, i64)> = deleted
+            .iter()
+            .map(|row| (row.job_id, row.run_lease))
+            .collect();
+        self.tombstone_earlier_ready_bodies_tx(tx, &attempts).await
+    }
+
+    /// Release the unique claims of the DLQ rows `deleted` removed. A DLQ
+    /// row is a failed job, and a unique key whose states include `failed`
+    /// stays claimed while the row exists; deleting the row without this
+    /// leaves a claim that refuses the key to new jobs. The claims are
+    /// locked in key order, the order every other claim change takes.
+    async fn release_deleted_dlq_claims_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        deleted: &[DeletedDlqRow],
+    ) -> Result<(), AwaError> {
+        let mut released: Vec<(&[u8], i64)> = deleted
+            .iter()
+            .filter(|row| unique_state_claims(row.unique_states.as_deref(), row.state))
+            .filter_map(|row| Some((row.unique_key.as_deref()?, row.job_id)))
+            .collect();
+        if released.is_empty() {
+            return Ok(());
+        }
+        released.sort_unstable();
+        let (keys, job_ids): (Vec<&[u8]>, Vec<i64>) = released.into_iter().unzip();
+        // The locking clause applies after ORDER BY, so the CTE locks the
+        // claims in key order; the DELETE only reaches rows it has locked.
+        sqlx::query(
+            r#"
+            WITH released AS MATERIALIZED (
+                SELECT claims.unique_key
+                FROM unnest($1::bytea[], $2::bigint[]) AS input(unique_key, job_id)
+                JOIN awa.job_unique_claims AS claims
+                  ON claims.unique_key = input.unique_key
+                 AND claims.job_id = input.job_id
+                ORDER BY claims.unique_key
+                FOR UPDATE OF claims
+            )
+            DELETE FROM awa.job_unique_claims AS claims
+            USING released
+            WHERE claims.unique_key = released.unique_key
+            "#,
+        )
+        .bind(&keys)
+        .bind(&job_ids)
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(())
+    }
+
+    /// Delete the DLQ rows `predicate` selects in one transaction, releasing
+    /// their unique claims, and return how many were deleted.
+    pub(crate) async fn purge_dlq_where(
+        &self,
+        pool: &PgPool,
+        predicate: &crate::job_query::Predicate,
+    ) -> Result<u64, AwaError> {
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let sql = format!(
+            "DELETE FROM {}.dlq_entries {} RETURNING {DELETED_DLQ_COLUMNS}",
+            self.schema(),
+            predicate.where_clause()
+        );
+        let deleted: Vec<DeletedDlqRow> = predicate
+            .bind_query_as(sqlx::query_as(audited_sql(sql)))
+            .fetch_all(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        self.finish_deleted_dlq_rows_tx(&mut tx, &deleted).await?;
         tx.commit().await.map_err(map_sqlx_error)?;
-        Ok(rows.len() as u64)
+        Ok(deleted.len() as u64)
+    }
+
+    /// Delete the DLQ rows of `ids` on the caller's transaction, releasing
+    /// their unique claims.
+    pub(crate) async fn purge_dlq_by_ids_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        ids: &[i64],
+    ) -> Result<BulkActionOutcome, AwaError> {
+        let mut outcome = BulkActionOutcome::default();
+        if ids.is_empty() {
+            return Ok(outcome);
+        }
+        let deleted: Vec<DeletedDlqRow> = sqlx::query_as(audited_sql(format!(
+            "DELETE FROM {}.dlq_entries WHERE job_id = ANY($1::bigint[]) \
+             RETURNING {DELETED_DLQ_COLUMNS}",
+            self.schema()
+        )))
+        .bind(ids)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        self.finish_deleted_dlq_rows_tx(tx, &deleted).await?;
+        outcome.job_ids = deleted.iter().map(|row| row.job_id).collect();
+        Ok(outcome)
+    }
+
+    /// Delete one DLQ row, releasing its unique claim.
+    pub async fn purge_dlq_job(&self, pool: &PgPool, job_id: i64) -> Result<bool, AwaError> {
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let deleted: Vec<DeletedDlqRow> = sqlx::query_as(audited_sql(format!(
+            "DELETE FROM {}.dlq_entries WHERE job_id = $1 RETURNING {DELETED_DLQ_COLUMNS}",
+            self.schema()
+        )))
+        .bind(job_id)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        self.finish_deleted_dlq_rows_tx(&mut tx, &deleted).await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(!deleted.is_empty())
+    }
+
+    /// Delete up to `expiry.limit` DLQ rows older than `expiry.retention`,
+    /// releasing their unique claims, and return how many were deleted. See
+    /// [`DlqExpiry`] for which rows a pass covers.
+    pub async fn delete_expired_dlq_rows(
+        &self,
+        pool: &PgPool,
+        expiry: &DlqExpiry<'_>,
+    ) -> Result<u64, AwaError> {
+        let schema = self.schema();
+        let retention_secs = i64::try_from(expiry.retention.as_secs()).unwrap_or(i64::MAX);
+        let order = if expiry.oldest_first {
+            "ORDER BY dlq_at ASC, job_id ASC"
+        } else {
+            ""
+        };
+        // A stripe `q#N` belongs to `q`'s family only while this store
+        // stripes its queues; otherwise `q#N` is a queue of its own.
+        let stripes = expiry.stripe_families && self.queue_stripe_count() > 1;
+        let stripe_of_queue = stripe_of_sql("queue", "$3", "$6");
+        let stripe_of_overridden = stripe_of_sql("dlq_entries.queue", "overridden.queue", "$6");
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let deleted: Vec<DeletedDlqRow> = sqlx::query_as(audited_sql(format!(
+            r#"
+            DELETE FROM {schema}.dlq_entries
+            WHERE job_id IN (
+                SELECT job_id FROM {schema}.dlq_entries
+                WHERE dlq_at < now() - make_interval(secs => $1::bigint)
+                  AND (
+                      $3::text IS NULL
+                      OR queue = $3
+                      -- A stripe with an override of its own keeps it.
+                      OR ($5::boolean AND {stripe_of_queue} AND queue <> ALL($4::text[]))
+                  )
+                  AND (
+                      $3::text IS NOT NULL
+                      OR NOT EXISTS (
+                          SELECT 1 FROM unnest($4::text[]) AS overridden(queue)
+                          WHERE dlq_entries.queue = overridden.queue
+                             OR ($5::boolean AND {stripe_of_overridden})
+                      )
+                  )
+                {order}
+                LIMIT $2
+            )
+            RETURNING {DELETED_DLQ_COLUMNS}
+            "#
+        )))
+        .bind(retention_secs)
+        .bind(expiry.limit)
+        .bind(expiry.queue)
+        .bind(expiry.overridden_queues)
+        .bind(stripes)
+        .bind(usize::MAX.to_string())
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        self.finish_deleted_dlq_rows_tx(&mut tx, &deleted).await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(deleted.len() as u64)
     }
 
     pub async fn retry_from_dlq(
@@ -17312,7 +21265,7 @@ impl QueueStorage {
         opts: &RetryFromDlqOpts,
     ) -> Result<Option<JobRow>, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let moved: Option<DlqJobRow> = sqlx::query_as(audited_sql(format!(
             r#"
             DELETE FROM {schema}.dlq_entries
@@ -17366,9 +21319,8 @@ impl QueueStorage {
         let ready = moved.into_retry_ready_row(queue.clone(), priority, Utc::now(), payload);
         self.insert_existing_ready_rows_tx(&mut tx, vec![ready.clone()], Some(JobState::Failed))
             .await?;
-        self.notify_queues_tx(&mut tx, std::iter::once(queue))
-            .await?;
         tx.commit().await.map_err(map_sqlx_error)?;
+        self.wake_queues_after_commit(pool, [queue]);
         Ok(Some(
             ReadyJobRow {
                 job_id: ready.job_id,
@@ -17394,29 +21346,96 @@ impl QueueStorage {
         fields(kind = ?filter.kind, queue = ?filter.queue, tag = ?filter.tag),
         name = "queue_storage.bulk_retry_from_dlq"
     )]
+    #[deprecated(
+        since = "0.7.0",
+        note = "use `dlq::bulk_retry_from_dlq_matching` with a `JobFilter`"
+    )]
     pub async fn bulk_retry_from_dlq(
         &self,
         pool: &PgPool,
         filter: &ListDlqFilter,
     ) -> Result<u64, AwaError> {
+        let (job_filter, page) = filter.split();
+        let Some(mut predicate) = crate::job_query::dlq_predicate(&job_filter) else {
+            return Ok(0);
+        };
+        crate::dlq::before_position(&mut predicate, page.before_dlq_at, page.before_id);
+        self.bulk_retry_from_dlq_where(pool, &predicate).await
+    }
+
+    /// Move the DLQ rows `predicate` selects back to ready, in one
+    /// transaction. A unique-claim conflict aborts it and leaves every row
+    /// in the DLQ.
+    pub(crate) async fn bulk_retry_from_dlq_where(
+        &self,
+        pool: &PgPool,
+        predicate: &crate::job_query::Predicate,
+    ) -> Result<u64, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let sql = format!(
+            r#"
+            DELETE FROM {schema}.dlq_entries
+            {where_clause}
+            RETURNING
+                job_id,
+                kind,
+                queue,
+                args,
+                state,
+                priority,
+                attempt,
+                run_lease,
+                max_attempts,
+                run_at,
+                attempted_at,
+                finalized_at,
+                created_at,
+                unique_key,
+                unique_states,
+                COALESCE(payload, '{{}}'::jsonb) AS payload,
+                dlq_reason,
+                dlq_at,
+                original_run_lease
+            "#,
+            where_clause = predicate.where_clause(),
+        );
+        let moved: Vec<DlqJobRow> = predicate
+            .bind_query_as(sqlx::query_as(audited_sql(sql)))
+            .fetch_all(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+
+        if moved.is_empty() {
+            tx.commit().await.map_err(map_sqlx_error)?;
+            return Ok(0);
+        }
+
+        let revived = moved.len() as u64;
+        let queues = self.revive_deleted_dlq_rows_tx(&mut tx, moved).await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        self.wake_queues_after_commit(pool, queues);
+        Ok(revived)
+    }
+
+    /// Move the DLQ rows of `ids` back to ready on the caller's transaction.
+    /// A unique key held by another job fails the call with
+    /// [`AwaError::UniqueConflict`], after which the transaction must be
+    /// rolled back.
+    pub(crate) async fn retry_from_dlq_by_ids_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        ids: &[i64],
+    ) -> Result<BulkActionOutcome, AwaError> {
+        let mut outcome = BulkActionOutcome::default();
+        if ids.is_empty() {
+            return Ok(outcome);
+        }
+        let schema = self.schema();
         let moved: Vec<DlqJobRow> = sqlx::query_as(audited_sql(format!(
             r#"
             DELETE FROM {schema}.dlq_entries
-            WHERE ($1::text IS NULL OR kind = $1)
-              AND ($2::text IS NULL OR queue = $2)
-              AND ($3::text IS NULL OR payload -> 'tags' ? $3)
-              AND (
-                  ($4::bigint IS NULL AND $5::timestamptz IS NULL)
-                  OR ($4::bigint IS NOT NULL AND $5::timestamptz IS NULL AND job_id < $4)
-                  OR ($4::bigint IS NULL AND $5::timestamptz IS NOT NULL AND dlq_at < $5)
-                  OR (
-                      $4::bigint IS NOT NULL
-                      AND $5::timestamptz IS NOT NULL
-                      AND (dlq_at, job_id) < ($5, $4)
-                  )
-              )
+            WHERE job_id = ANY($1::bigint[])
             RETURNING
                 job_id,
                 kind,
@@ -17439,20 +21458,25 @@ impl QueueStorage {
                 original_run_lease
             "#
         )))
-        .bind(&filter.kind)
-        .bind(&filter.queue)
-        .bind(&filter.tag)
-        .bind(filter.before_id)
-        .bind(filter.before_dlq_at)
+        .bind(ids)
         .fetch_all(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
-
         if moved.is_empty() {
-            tx.commit().await.map_err(map_sqlx_error)?;
-            return Ok(0);
+            return Ok(outcome);
         }
+        outcome.job_ids = moved.iter().map(|row| row.job_id).collect();
+        outcome.wake_queues = self.revive_deleted_dlq_rows_tx(tx, moved).await?;
+        Ok(outcome)
+    }
 
+    /// Enqueue DLQ rows just deleted from dlq_entries as fresh ready rows
+    /// in their own queue and priority, and return the queues to wake.
+    async fn revive_deleted_dlq_rows_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        moved: Vec<DlqJobRow>,
+    ) -> Result<BTreeSet<String>, AwaError> {
         let run_at = Utc::now();
         let mut queues = BTreeSet::new();
         let mut ready_rows = Vec::with_capacity(moved.len());
@@ -17469,18 +21493,14 @@ impl QueueStorage {
                 payload.into_json(),
             ));
         }
-
-        let revived = ready_rows.len() as u64;
-        self.insert_existing_ready_rows_tx(&mut tx, ready_rows, Some(JobState::Failed))
+        self.insert_existing_ready_rows_tx(tx, ready_rows, Some(JobState::Failed))
             .await?;
-        self.notify_queues_tx(&mut tx, queues).await?;
-        tx.commit().await.map_err(map_sqlx_error)?;
-        Ok(revived)
+        Ok(queues)
     }
 
     pub async fn discard_failed_by_kind(&self, pool: &PgPool, kind: &str) -> Result<u64, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
 
         let done_projection = done_row_projection("done", "ready");
         let ready_join = done_ready_join(schema, "done", "ready");
@@ -17545,41 +21565,94 @@ impl QueueStorage {
         )
         .await?;
 
-        let mut unique_releases: Vec<_> = deleted_done
+        let changes = deleted_done
             .iter()
-            .map(|row| {
-                (
-                    row.job_id,
-                    &row.unique_key,
-                    row.unique_states.as_deref(),
-                    row.state,
-                )
-            })
-            .chain(deleted_dlq.iter().map(|row| {
-                (
-                    row.job_id,
-                    &row.unique_key,
-                    row.unique_states.as_deref(),
-                    row.state,
-                )
-            }))
-            .collect();
-        unique_releases
-            .sort_unstable_by(|left, right| left.1.cmp(right.1).then(left.0.cmp(&right.0)));
-        for (job_id, unique_key, unique_states, state) in unique_releases {
-            self.sync_unique_claim(
-                &mut tx,
-                job_id,
-                unique_key,
-                unique_states,
-                Some(state),
-                None,
+            .map(|row| (row.job_id, &row.unique_key, &row.unique_states, row.state))
+            .chain(
+                deleted_dlq
+                    .iter()
+                    .map(|row| (row.job_id, &row.unique_key, &row.unique_states, row.state)),
             )
+            .filter_map(|(job_id, key, states, state)| {
+                unique_claim_change(job_id, key.as_deref(), states.as_deref(), Some(state), None)
+            })
+            .collect();
+        self.apply_unique_claim_changes_tx(&mut tx, changes, false)
             .await?;
-        }
+        self.tombstone_done_ready_bodies_tx(&mut tx, &deleted_done)
+            .await?;
+        let dlq_attempts: Vec<(i64, i64)> = deleted_dlq
+            .iter()
+            .map(|row| (row.job_id, row.run_lease))
+            .collect();
+        self.tombstone_earlier_ready_bodies_tx(&mut tx, &dlq_attempts)
+            .await?;
 
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok((deleted_done.len() + deleted_dlq.len()) as u64)
+    }
+
+    /// Delete the failed terminal rows of `ids` on the caller's transaction,
+    /// releasing their unique claims. DLQ rows and jobs in any other state
+    /// are left alone.
+    pub(crate) async fn discard_failed_by_ids_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        ids: &[i64],
+    ) -> Result<BulkActionOutcome, AwaError> {
+        let mut outcome = BulkActionOutcome::default();
+        if ids.is_empty() {
+            return Ok(outcome);
+        }
+        let schema = self.schema();
+        let done_projection = done_row_projection("done", "ready");
+        let ready_join = done_ready_join(schema, "done", "ready");
+        let deleted_done: Vec<DoneJobRow> = sqlx::query_as(audited_sql(format!(
+            r#"
+            WITH deleted AS (
+                DELETE FROM {schema}.done_entries
+                WHERE job_id = ANY($1::bigint[])
+                  AND state = 'failed'
+                RETURNING *
+            )
+            SELECT {done_projection}
+            FROM deleted AS done
+            {ready_join}
+            "#
+        )))
+        .bind(ids)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        if deleted_done.is_empty() {
+            return Ok(outcome);
+        }
+
+        self.ensure_terminal_removed_receipt_closures_tx(tx, &deleted_done)
+            .await?;
+        self.decrement_live_terminal_counters_tx(
+            tx,
+            &Self::done_rows_to_counter_keys(&deleted_done),
+        )
+        .await?;
+        let changes = deleted_done
+            .iter()
+            .filter_map(|row| {
+                unique_claim_change(
+                    row.job_id,
+                    row.unique_key.as_deref(),
+                    row.unique_states.as_deref(),
+                    Some(row.state),
+                    None,
+                )
+            })
+            .collect();
+        self.apply_unique_claim_changes_tx(tx, changes, false)
+            .await?;
+        self.tombstone_done_ready_bodies_tx(tx, &deleted_done)
+            .await?;
+        outcome.job_ids = deleted_done.iter().map(|row| row.job_id).collect();
+        Ok(outcome)
     }
 
     pub async fn fail_retryable(
@@ -17603,7 +21676,7 @@ impl QueueStorage {
         progress: Option<serde_json::Value>,
         claim: Option<&ClaimedEntry>,
     ) -> Result<Option<JobRow>, AwaError> {
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let result = self
             .fail_retryable_in_tx_with_claim(&mut tx, job_id, run_lease, error, progress, claim)
             .await?;
@@ -17652,7 +21725,7 @@ impl QueueStorage {
         progress: Option<serde_json::Value>,
         claim: Option<&ClaimedEntry>,
     ) -> Result<Option<JobRow>, AwaError> {
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let result = self
             .fail_retryable_at_tx(
                 &mut tx,
@@ -17721,9 +21794,10 @@ impl QueueStorage {
             Some(Utc::now()),
             payload.into_json(),
         );
-        self.insert_deferred_rows_tx(tx, vec![deferred.clone()], Some(moved.state))
+        let row = self
+            .insert_deferred_or_cancel_duplicate_tx(tx, moved, deferred, RETRIED_DUPLICATE_ERROR)
             .await?;
-        Ok(Some(deferred.into_job_row()?))
+        Ok(Some(row))
     }
 
     /// Rescue attempts whose heartbeat went stale. Exhausted attempts fail
@@ -17741,21 +21815,47 @@ impl QueueStorage {
     /// [`Self::rescue_stale_heartbeats`], moving an exhausted attempt into
     /// `dlq_entries` (reason `heartbeat_stale`) in the rescue transaction
     /// when `dlq_enabled` returns true for its queue.
-    #[tracing::instrument(
-        skip(self, pool, dlq_enabled),
-        name = "queue_storage.rescue_stale_heartbeats"
-    )]
     pub async fn rescue_stale_heartbeats_with_dlq(
         &self,
         pool: &PgPool,
         staleness: Duration,
         dlq_enabled: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<Vec<JobRow>, AwaError> {
+        Ok(self
+            .rescue_stale_heartbeats_batch(
+                pool,
+                staleness,
+                dlq_enabled,
+                &RescueBatchOptions::default(),
+            )
+            .await?
+            .rescued)
+    }
+
+    /// One stale-heartbeat rescue batch in its own transaction: up to
+    /// 500 lease rows and 500 receipt claims.
+    #[tracing::instrument(
+        skip(self, pool, dlq_enabled, options),
+        name = "queue_storage.rescue_stale_heartbeats"
+    )]
+    pub async fn rescue_stale_heartbeats_batch(
+        &self,
+        pool: &PgPool,
+        staleness: Duration,
+        dlq_enabled: &(dyn Fn(&str) -> bool + Sync),
+        options: &RescueBatchOptions,
+    ) -> Result<RescueBatch, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool
+            .begin_with(RESCUE_TRANSACTION_BEGIN)
+            .await
+            .map_err(map_sqlx_error)?;
         let cutoff = Utc::now()
             - TimeDelta::from_std(staleness)
                 .map_err(|err| AwaError::Validation(format!("invalid staleness: {err}")))?;
+        let cutoff = options
+            .heartbeated_before
+            .map_or(cutoff, |before| cutoff.min(before));
         // #169 B1: the staleness predicate prefers
         // `attempt_state.heartbeat_at` (receipts-mode source of truth,
         // where heartbeat_batch writes go) and falls back to
@@ -17781,90 +21881,175 @@ impl QueueStorage {
         // `(state, callback_timeout_at)` indexes, followed by a heap
         // recheck of the COALESCE. Bounded by running-lease count and
         // called at 30s cadence — cheap.
-        let deleted: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
-            r#"
-            DELETE FROM {schema}.leases AS target
-            WHERE (target.job_id, target.run_lease) IN (
-                SELECT lease.job_id, lease.run_lease
-                FROM {schema}.leases AS lease
-                LEFT JOIN {schema}.attempt_state AS attempt
-                  ON attempt.job_id = lease.job_id
-                 AND attempt.run_lease = lease.run_lease
-                WHERE lease.state = 'running'
-                  AND COALESCE(attempt.heartbeat_at, lease.heartbeat_at) < $1
-                ORDER BY COALESCE(attempt.heartbeat_at, lease.heartbeat_at) ASC
-                LIMIT 500
-                FOR UPDATE OF lease SKIP LOCKED
-            )
-            RETURNING
-                ready_slot,
-                ready_generation,
-                job_id,
-                queue,
-                state,
-                priority,
-                attempt,
-                run_lease,
-                max_attempts,
-                lane_seq,
-                enqueue_shard,
-                heartbeat_at,
-                deadline_at,
-                attempted_at,
-                callback_id,
-                callback_timeout_at
-            "#
-        )))
-        .bind(cutoff)
-        .fetch_all(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?;
+        let mut excluded = BTreeSet::new();
+        let mut selected: Option<BTreeSet<(i64, i64)>> = None;
+        let mut first_selection_full = false;
+        let mut first_receipt_scan: Option<(bool, Vec<i32>)> = None;
+        loop {
+            let (excluded_job_ids, excluded_run_leases): (Vec<_>, Vec<_>) =
+                excluded.iter().copied().unzip();
+            let (selected_job_ids, selected_run_leases): (Vec<i64>, Vec<i64>) = selected
+                .as_ref()
+                .map(|pairs| pairs.iter().copied().unzip())
+                .unwrap_or_default();
+            let mut attempt = tx.begin().await.map_err(map_sqlx_error)?;
+            let deleted: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
+                r#"
+                DELETE FROM {schema}.leases AS target
+                WHERE (target.job_id, target.run_lease) IN (
+                    SELECT lease.job_id, lease.run_lease
+                    FROM {schema}.leases AS lease
+                    LEFT JOIN {schema}.attempt_state AS attempt
+                      ON attempt.job_id = lease.job_id
+                     AND attempt.run_lease = lease.run_lease
+                    WHERE lease.state = 'running'
+                      AND COALESCE(attempt.heartbeat_at, lease.heartbeat_at) < $1
+                      AND NOT EXISTS (
+                          SELECT 1 FROM unnest($2::bigint[], $3::bigint[]) AS excluded(job_id, run_lease)
+                          WHERE excluded.job_id = lease.job_id AND excluded.run_lease = lease.run_lease
+                      )
+                      AND ($4::boolean OR EXISTS (
+                          SELECT 1 FROM unnest($5::bigint[], $6::bigint[]) AS selected(job_id, run_lease)
+                          WHERE selected.job_id = lease.job_id AND selected.run_lease = lease.run_lease
+                      ))
+                    ORDER BY COALESCE(attempt.heartbeat_at, lease.heartbeat_at) ASC
+                    LIMIT $7
+                    FOR UPDATE OF lease SKIP LOCKED
+                )
+                RETURNING
+                    ready_slot,
+                    ready_generation,
+                    job_id,
+                    queue,
+                    state,
+                    priority,
+                    attempt,
+                    run_lease,
+                    max_attempts,
+                    lane_seq,
+                    enqueue_shard,
+                    heartbeat_at,
+                    deadline_at,
+                    attempted_at,
+                    callback_id,
+                    callback_timeout_at
+                "#
+            )))
+            .bind(cutoff)
+            .bind(&excluded_job_ids)
+            .bind(&excluded_run_leases)
+            .bind(selected.is_none())
+            .bind(&selected_job_ids)
+            .bind(&selected_run_leases)
+            .bind(RECEIPT_RESCUE_BATCH_LIMIT)
+            .fetch_all(attempt.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+            if selected.is_none() {
+                first_selection_full = deleted.len() as i64 >= RECEIPT_RESCUE_BATCH_LIMIT;
+            }
+            let mut saturated =
+                first_selection_full || deleted.len() as i64 >= RECEIPT_RESCUE_BATCH_LIMIT;
 
-        let rescued_receipts = if self.lease_claim_receipts() {
-            self.rescue_stale_receipt_claims_tx(&mut tx, cutoff).await?
-        } else {
-            Vec::new()
-        };
+            let receipt_excluded: BTreeSet<_> = excluded
+                .iter()
+                .copied()
+                .chain(deleted.iter().map(|row| (row.job_id, row.run_lease)))
+                .collect();
+            let mut receipts = ReceiptRescueBatch::default();
+            if self.lease_claim_receipts() {
+                self.rescue_stale_receipt_claims_tx(
+                    &mut attempt,
+                    cutoff,
+                    options,
+                    &receipt_excluded,
+                    selected.as_ref(),
+                    &mut receipts,
+                )
+                .await?;
+            }
+            saturated |= receipts.saturated;
+            let ReceiptRescueBatch {
+                rescued: rescued_receipts,
+                mut idle_slots,
+                scan_progress,
+                ..
+            } = receipts;
+            // A retry scans only the attempts the first selection found, so
+            // the window's fullness and the slots it found empty come from
+            // the first selection.
+            match &first_receipt_scan {
+                None => first_receipt_scan = Some((saturated, idle_slots.clone())),
+                Some((first_saturated, first_idle_slots)) => {
+                    saturated |= *first_saturated;
+                    idle_slots.clone_from(first_idle_slots);
+                }
+            }
 
-        if deleted.is_empty() && rescued_receipts.is_empty() {
+            selected.get_or_insert_with(|| {
+                deleted
+                    .iter()
+                    .chain(rescued_receipts.iter())
+                    .map(|row| (row.job_id, row.run_lease))
+                    .collect()
+            });
+
+            if deleted.is_empty() && rescued_receipts.is_empty() {
+                attempt.commit().await.map_err(map_sqlx_error)?;
+                tx.commit().await.map_err(map_sqlx_error)?;
+                return Ok(RescueBatch {
+                    idle_slots,
+                    scan_progress,
+                    saturated,
+                    ..RescueBatch::default()
+                });
+            }
+
+            let moved_leases = match self
+                .try_hydrate_deleted_leases_tx(&mut attempt, deleted, true)
+                .await?
+            {
+                Ok(moved) => moved,
+                Err(busy) => {
+                    attempt.rollback().await.map_err(map_sqlx_error)?;
+                    busy.exclude(&mut excluded, &mut selected)?;
+                    continue;
+                }
+            };
+            let moved_receipts = match self
+                .try_hydrate_deleted_leases_tx(&mut attempt, rescued_receipts, true)
+                .await?
+            {
+                Ok(moved) => moved,
+                Err(busy) => {
+                    attempt.rollback().await.map_err(map_sqlx_error)?;
+                    busy.exclude(&mut excluded, &mut selected)?;
+                    continue;
+                }
+            };
+
+            let rescued = self
+                .settle_rescued_attempts_tx(
+                    &mut attempt,
+                    vec![
+                        (moved_leases, "heartbeat stale: worker presumed dead"),
+                        (moved_receipts, "receipt claim stale: worker presumed dead"),
+                    ],
+                    RescueDlq {
+                        reason: "heartbeat_stale",
+                        enabled: dlq_enabled,
+                    },
+                )
+                .await?;
+            attempt.commit().await.map_err(map_sqlx_error)?;
             tx.commit().await.map_err(map_sqlx_error)?;
-            return Ok(Vec::new());
+            return Ok(RescueBatch {
+                rescued,
+                saturated,
+                idle_slots,
+                scan_progress,
+            });
         }
-
-        let moved_leases = self
-            .hydrate_deleted_leases_tx(&mut tx, deleted, true)
-            .await?;
-        let moved_receipts = self
-            .hydrate_deleted_leases_tx(&mut tx, rescued_receipts, true)
-            .await?;
-
-        let mut rescued = Vec::with_capacity(moved_leases.len() + moved_receipts.len());
-        for row in moved_leases {
-            let dlq_reason = dlq_enabled(&row.queue).then_some("heartbeat_stale");
-            rescued.push(
-                self.settle_rescued_attempt_tx(
-                    &mut tx,
-                    row,
-                    "heartbeat stale: worker presumed dead",
-                    dlq_reason,
-                )
-                .await?,
-            );
-        }
-        for row in moved_receipts {
-            let dlq_reason = dlq_enabled(&row.queue).then_some("heartbeat_stale");
-            rescued.push(
-                self.settle_rescued_attempt_tx(
-                    &mut tx,
-                    row,
-                    "receipt claim stale: worker presumed dead",
-                    dlq_reason,
-                )
-                .await?,
-            );
-        }
-        tx.commit().await.map_err(map_sqlx_error)?;
-        Ok(rescued)
     }
 
     /// Rescue attempts past their hard deadline. Exhausted attempts fail
@@ -17878,88 +22063,202 @@ impl QueueStorage {
     /// [`Self::rescue_expired_deadlines`], moving an exhausted attempt into
     /// `dlq_entries` (reason `deadline_exceeded`) in the rescue transaction
     /// when `dlq_enabled` returns true for its queue.
-    #[tracing::instrument(
-        skip(self, pool, dlq_enabled),
-        name = "queue_storage.rescue_expired_deadlines"
-    )]
     pub async fn rescue_expired_deadlines_with_dlq(
         &self,
         pool: &PgPool,
         dlq_enabled: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<Vec<JobRow>, AwaError> {
+        Ok(self
+            .rescue_expired_deadlines_batch(pool, dlq_enabled, &RescueBatchOptions::default())
+            .await?
+            .rescued)
+    }
+
+    /// One deadline rescue batch in its own transaction: up to
+    /// 500 lease rows and 500 receipt claims.
+    #[tracing::instrument(
+        skip(self, pool, dlq_enabled, options),
+        name = "queue_storage.rescue_expired_deadlines"
+    )]
+    pub async fn rescue_expired_deadlines_batch(
+        &self,
+        pool: &PgPool,
+        dlq_enabled: &(dyn Fn(&str) -> bool + Sync),
+        options: &RescueBatchOptions,
+    ) -> Result<RescueBatch, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
-        let deleted: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
-            r#"
-            DELETE FROM {schema}.leases
-            WHERE job_id IN (
-                SELECT job_id
-                FROM {schema}.leases
-                WHERE state = 'running'
-                  AND deadline_at IS NOT NULL
-                  AND deadline_at < clock_timestamp()
-                ORDER BY deadline_at ASC
-                LIMIT 500
-                FOR UPDATE SKIP LOCKED
-            )
-            RETURNING
-                ready_slot,
-                ready_generation,
-                job_id,
-                queue,
-                state,
-                priority,
-                attempt,
-                run_lease,
-                max_attempts,
-                lane_seq,
-                enqueue_shard,
-                heartbeat_at,
-                deadline_at,
-                attempted_at,
-                callback_id,
-                callback_timeout_at
-            "#
-        )))
-        .fetch_all(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?;
+        let mut tx = pool
+            .begin_with(RESCUE_TRANSACTION_BEGIN)
+            .await
+            .map_err(map_sqlx_error)?;
+        let mut excluded = BTreeSet::new();
+        let mut selected: Option<BTreeSet<(i64, i64)>> = None;
+        let mut first_selection_full = false;
+        let mut first_receipt_scan: Option<(bool, Vec<i32>)> = None;
+        loop {
+            let (excluded_job_ids, excluded_run_leases): (Vec<_>, Vec<_>) =
+                excluded.iter().copied().unzip();
+            let (selected_job_ids, selected_run_leases): (Vec<i64>, Vec<i64>) = selected
+                .as_ref()
+                .map(|pairs| pairs.iter().copied().unzip())
+                .unwrap_or_default();
+            let mut attempt = tx.begin().await.map_err(map_sqlx_error)?;
+            let deleted: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
+                r#"
+                DELETE FROM {schema}.leases
+                WHERE (job_id, run_lease) IN (
+                    SELECT job_id, run_lease
+                    FROM {schema}.leases
+                    WHERE state = 'running'
+                      AND deadline_at IS NOT NULL
+                      AND deadline_at < clock_timestamp()
+                      AND NOT EXISTS (
+                          SELECT 1 FROM unnest($1::bigint[], $2::bigint[]) AS excluded(job_id, run_lease)
+                          WHERE excluded.job_id = leases.job_id AND excluded.run_lease = leases.run_lease
+                      )
+                      AND ($3::boolean OR EXISTS (
+                          SELECT 1 FROM unnest($4::bigint[], $5::bigint[]) AS selected(job_id, run_lease)
+                          WHERE selected.job_id = leases.job_id AND selected.run_lease = leases.run_lease
+                      ))
+                    ORDER BY deadline_at ASC
+                    LIMIT $6
+                    FOR UPDATE SKIP LOCKED
+                )
+                RETURNING
+                    ready_slot,
+                    ready_generation,
+                    job_id,
+                    queue,
+                    state,
+                    priority,
+                    attempt,
+                    run_lease,
+                    max_attempts,
+                    lane_seq,
+                    enqueue_shard,
+                    heartbeat_at,
+                    deadline_at,
+                    attempted_at,
+                    callback_id,
+                    callback_timeout_at
+                "#
+            )))
+            .bind(&excluded_job_ids)
+            .bind(&excluded_run_leases)
+            .bind(selected.is_none())
+            .bind(&selected_job_ids)
+            .bind(&selected_run_leases)
+            .bind(RECEIPT_RESCUE_BATCH_LIMIT)
+            .fetch_all(attempt.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+            if selected.is_none() {
+                first_selection_full = deleted.len() as i64 >= RECEIPT_RESCUE_BATCH_LIMIT;
+            }
+            let mut saturated =
+                first_selection_full || deleted.len() as i64 >= RECEIPT_RESCUE_BATCH_LIMIT;
 
-        // Receipts-mode short-path claims hold their deadline on
-        // `lease_claim_batches.deadline_at` (compact batches, #246) or on
-        // legacy row-local `lease_claims.deadline_at` rather than on a
-        // `leases` row, so the receipt-plane needs its own scan; merge
-        // all populations into one `moved` set so the maintenance caller
-        // observes a single rescue batch per tick.
-        let receipt_deleted = if self.lease_claim_receipts() {
-            self.rescue_expired_receipt_deadlines_tx(&mut tx).await?
-        } else {
-            Vec::new()
-        };
+            // Receipts-mode short-path claims hold their deadline on
+            // `lease_claim_batches.deadline_at` (compact batches, #246) or on
+            // legacy row-local `lease_claims.deadline_at` rather than on a
+            // `leases` row, so the receipt-plane needs its own scan; merge
+            // all populations into one `moved` set so the maintenance caller
+            // observes a single rescue batch per tick.
+            let receipt_excluded: BTreeSet<_> = excluded
+                .iter()
+                .copied()
+                .chain(deleted.iter().map(|row| (row.job_id, row.run_lease)))
+                .collect();
+            let mut receipts = ReceiptRescueBatch::default();
+            if self.lease_claim_receipts() {
+                self.rescue_expired_receipt_deadlines_tx(
+                    &mut attempt,
+                    options,
+                    &receipt_excluded,
+                    selected.as_ref(),
+                    &mut receipts,
+                )
+                .await?;
+            }
+            saturated |= receipts.saturated;
+            let ReceiptRescueBatch {
+                rescued: receipt_deleted,
+                mut idle_slots,
+                scan_progress,
+                ..
+            } = receipts;
+            // A retry scans only the attempts the first selection found, so
+            // the window's fullness and the slots it found empty come from
+            // the first selection.
+            match &first_receipt_scan {
+                None => first_receipt_scan = Some((saturated, idle_slots.clone())),
+                Some((first_saturated, first_idle_slots)) => {
+                    saturated |= *first_saturated;
+                    idle_slots.clone_from(first_idle_slots);
+                }
+            }
 
-        if deleted.is_empty() && receipt_deleted.is_empty() {
+            selected.get_or_insert_with(|| {
+                deleted
+                    .iter()
+                    .chain(receipt_deleted.iter())
+                    .map(|row| (row.job_id, row.run_lease))
+                    .collect()
+            });
+
+            if deleted.is_empty() && receipt_deleted.is_empty() {
+                attempt.commit().await.map_err(map_sqlx_error)?;
+                tx.commit().await.map_err(map_sqlx_error)?;
+                return Ok(RescueBatch {
+                    idle_slots,
+                    scan_progress,
+                    saturated,
+                    ..RescueBatch::default()
+                });
+            }
+
+            let mut moved = match self
+                .try_hydrate_deleted_leases_tx(&mut attempt, deleted, true)
+                .await?
+            {
+                Ok(moved) => moved,
+                Err(busy) => {
+                    attempt.rollback().await.map_err(map_sqlx_error)?;
+                    busy.exclude(&mut excluded, &mut selected)?;
+                    continue;
+                }
+            };
+            match self
+                .try_hydrate_deleted_leases_tx(&mut attempt, receipt_deleted, true)
+                .await?
+            {
+                Ok(receipts_moved) => moved.extend(receipts_moved),
+                Err(busy) => {
+                    attempt.rollback().await.map_err(map_sqlx_error)?;
+                    busy.exclude(&mut excluded, &mut selected)?;
+                    continue;
+                }
+            }
+
+            let rescued = self
+                .settle_rescued_attempts_tx(
+                    &mut attempt,
+                    vec![(moved, "hard deadline exceeded")],
+                    RescueDlq {
+                        reason: "deadline_exceeded",
+                        enabled: dlq_enabled,
+                    },
+                )
+                .await?;
+            attempt.commit().await.map_err(map_sqlx_error)?;
             tx.commit().await.map_err(map_sqlx_error)?;
-            return Ok(Vec::new());
+            return Ok(RescueBatch {
+                rescued,
+                saturated,
+                idle_slots,
+                scan_progress,
+            });
         }
-
-        let mut moved = self
-            .hydrate_deleted_leases_tx(&mut tx, deleted, true)
-            .await?;
-        moved.extend(
-            self.hydrate_deleted_leases_tx(&mut tx, receipt_deleted, true)
-                .await?,
-        );
-
-        let mut rescued = Vec::with_capacity(moved.len());
-        for row in moved {
-            let dlq_reason = dlq_enabled(&row.queue).then_some("deadline_exceeded");
-            rescued.push(
-                self.settle_rescued_attempt_tx(&mut tx, row, "hard deadline exceeded", dlq_reason)
-                    .await?,
-            );
-        }
-        tx.commit().await.map_err(map_sqlx_error)?;
-        Ok(rescued)
     }
 
     /// Rescue attempts whose callback timed out. Exhausted attempts fail
@@ -17973,100 +22272,423 @@ impl QueueStorage {
     /// [`Self::rescue_expired_callbacks`], moving an exhausted attempt into
     /// `dlq_entries` (reason `callback_timeout`) in the rescue transaction
     /// when `dlq_enabled` returns true for its queue.
-    #[tracing::instrument(
-        skip(self, pool, dlq_enabled),
-        name = "queue_storage.rescue_expired_callbacks"
-    )]
     pub async fn rescue_expired_callbacks_with_dlq(
         &self,
         pool: &PgPool,
         dlq_enabled: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<Vec<JobRow>, AwaError> {
-        let schema = self.schema();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
-        let deleted: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
-            r#"
-            DELETE FROM {schema}.leases
-            WHERE job_id IN (
-                SELECT job_id
-                FROM {schema}.leases
-                WHERE state = 'waiting_external'
-                  AND callback_timeout_at IS NOT NULL
-                  AND callback_timeout_at < clock_timestamp()
-                ORDER BY callback_timeout_at ASC
-                LIMIT 500
-                FOR UPDATE SKIP LOCKED
-            )
-            RETURNING
-                ready_slot,
-                ready_generation,
-                job_id,
-                queue,
-                state,
-                priority,
-                attempt,
-                run_lease,
-                max_attempts,
-                lane_seq,
-                enqueue_shard,
-                heartbeat_at,
-                deadline_at,
-                attempted_at,
-                callback_id,
-                callback_timeout_at
-            "#
-        )))
-        .fetch_all(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?;
-
-        if deleted.is_empty() {
-            tx.commit().await.map_err(map_sqlx_error)?;
-            return Ok(Vec::new());
-        }
-
-        let moved = self
-            .hydrate_deleted_leases_tx(&mut tx, deleted, true)
-            .await?;
-
-        let mut rescued = Vec::with_capacity(moved.len());
-        for row in moved {
-            let dlq_reason = dlq_enabled(&row.queue).then_some("callback_timeout");
-            rescued.push(
-                self.settle_rescued_attempt_tx(&mut tx, row, "callback timed out", dlq_reason)
-                    .await?,
-            );
-        }
-        tx.commit().await.map_err(map_sqlx_error)?;
-        Ok(rescued)
+        Ok(self
+            .rescue_expired_callbacks_batch(pool, dlq_enabled, &RescueBatchOptions::default())
+            .await?
+            .rescued)
     }
 
+    /// One callback-timeout rescue batch in its own transaction: up to
+    /// 500 attempts. The options do not apply: callback waits live in
+    /// `leases`, not in the claim ring.
+    #[tracing::instrument(
+        skip(self, pool, dlq_enabled, _options),
+        name = "queue_storage.rescue_expired_callbacks"
+    )]
+    pub async fn rescue_expired_callbacks_batch(
+        &self,
+        pool: &PgPool,
+        dlq_enabled: &(dyn Fn(&str) -> bool + Sync),
+        _options: &RescueBatchOptions,
+    ) -> Result<RescueBatch, AwaError> {
+        let schema = self.schema();
+        let mut tx = pool
+            .begin_with(RESCUE_TRANSACTION_BEGIN)
+            .await
+            .map_err(map_sqlx_error)?;
+        let mut excluded = BTreeSet::new();
+        let mut selected: Option<BTreeSet<(i64, i64)>> = None;
+        let mut first_selection_full = false;
+        loop {
+            let (excluded_job_ids, excluded_run_leases): (Vec<_>, Vec<_>) =
+                excluded.iter().copied().unzip();
+            let (selected_job_ids, selected_run_leases): (Vec<i64>, Vec<i64>) = selected
+                .as_ref()
+                .map(|pairs| pairs.iter().copied().unzip())
+                .unwrap_or_default();
+            let mut attempt = tx.begin().await.map_err(map_sqlx_error)?;
+            let deleted: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
+                r#"
+                DELETE FROM {schema}.leases
+                WHERE (job_id, run_lease) IN (
+                    SELECT job_id, run_lease
+                    FROM {schema}.leases
+                    WHERE state = 'waiting_external'
+                      AND callback_timeout_at IS NOT NULL
+                      AND callback_timeout_at < clock_timestamp()
+                      AND NOT EXISTS (
+                          SELECT 1 FROM unnest($1::bigint[], $2::bigint[]) AS excluded(job_id, run_lease)
+                          WHERE excluded.job_id = leases.job_id AND excluded.run_lease = leases.run_lease
+                      )
+                      AND ($3::boolean OR EXISTS (
+                          SELECT 1 FROM unnest($4::bigint[], $5::bigint[]) AS selected(job_id, run_lease)
+                          WHERE selected.job_id = leases.job_id AND selected.run_lease = leases.run_lease
+                      ))
+                    ORDER BY callback_timeout_at ASC
+                    LIMIT $6
+                    FOR UPDATE SKIP LOCKED
+                )
+                RETURNING
+                    ready_slot,
+                    ready_generation,
+                    job_id,
+                    queue,
+                    state,
+                    priority,
+                    attempt,
+                    run_lease,
+                    max_attempts,
+                    lane_seq,
+                    enqueue_shard,
+                    heartbeat_at,
+                    deadline_at,
+                    attempted_at,
+                    callback_id,
+                    callback_timeout_at
+                "#
+            )))
+            .bind(&excluded_job_ids)
+            .bind(&excluded_run_leases)
+            .bind(selected.is_none())
+            .bind(&selected_job_ids)
+            .bind(&selected_run_leases)
+            .bind(RECEIPT_RESCUE_BATCH_LIMIT)
+            .fetch_all(attempt.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+            if selected.is_none() {
+                first_selection_full = deleted.len() as i64 >= RECEIPT_RESCUE_BATCH_LIMIT;
+            }
+            let saturated =
+                first_selection_full || deleted.len() as i64 >= RECEIPT_RESCUE_BATCH_LIMIT;
+
+            selected.get_or_insert_with(|| {
+                deleted
+                    .iter()
+                    .map(|row| (row.job_id, row.run_lease))
+                    .collect()
+            });
+
+            if deleted.is_empty() {
+                attempt.commit().await.map_err(map_sqlx_error)?;
+                tx.commit().await.map_err(map_sqlx_error)?;
+                return Ok(RescueBatch::default());
+            }
+
+            let moved = match self
+                .try_hydrate_deleted_leases_tx(&mut attempt, deleted, true)
+                .await?
+            {
+                Ok(moved) => moved,
+                Err(busy) => {
+                    attempt.rollback().await.map_err(map_sqlx_error)?;
+                    busy.exclude(&mut excluded, &mut selected)?;
+                    continue;
+                }
+            };
+
+            let rescued = self
+                .settle_rescued_attempts_tx(
+                    &mut attempt,
+                    vec![(moved, "callback timed out")],
+                    RescueDlq {
+                        reason: "callback_timeout",
+                        enabled: dlq_enabled,
+                    },
+                )
+                .await?;
+            attempt.commit().await.map_err(map_sqlx_error)?;
+            tx.commit().await.map_err(map_sqlx_error)?;
+            return Ok(RescueBatch {
+                rescued,
+                saturated,
+                idle_slots: Vec::new(),
+                scan_progress: Vec::new(),
+            });
+        }
+    }
+
+    /// Promote up to `batch_size` due `state` rows into the ready ring.
+    /// Equivalent to [`Self::promote_due_lanes`] with no lock timeout and no
+    /// skipped lanes, returning the number of rows promoted.
     pub async fn promote_due(
         &self,
         pool: &PgPool,
         state: JobState,
         batch_size: i64,
     ) -> Result<usize, AwaError> {
+        Ok(self
+            .promote_due_lanes(pool, state, batch_size, None, &[])
+            .await?
+            .promoted)
+    }
+
+    /// Select up to `batch_size` due `state` rows, oldest `run_at` first,
+    /// outside the lanes in `skip`, and promote each lane's share in its own
+    /// transaction.
+    ///
+    /// The selection skips rows another transaction has locked, such as a
+    /// lane promotion still waiting for its lane, so they cannot fill every
+    /// batch of a tick. It runs as its own statement, so its row locks end
+    /// with it; `deferred_jobs` is not partitioned, so no run-time pruning
+    /// meets those locks.
+    ///
+    /// Re-enqueueing a row takes its lane's enqueue reservation lock, which
+    /// producers hold until they commit, so a lane under heavy enqueue load
+    /// can keep its promotion waiting. A transaction per lane confines that
+    /// wait to the lane's own rows. With `lane_lock_timeout`, each lane's
+    /// transaction runs under that `lock_timeout`; a lane that hits it rolls
+    /// back, keeps its rows deferred and is reported in
+    /// [`PromoteOutcome::contended`], and the remaining lanes go ahead.
+    ///
+    /// A due row whose unique key another live job holds is cancelled as a
+    /// duplicate in its lane's transaction instead of being promoted.
+    pub async fn promote_due_lanes(
+        &self,
+        pool: &PgPool,
+        state: JobState,
+        batch_size: i64,
+        lane_lock_timeout: Option<Duration>,
+        skip: &[PromotionLane],
+    ) -> Result<PromoteOutcome, AwaError> {
+        self.promote_due_lanes_with_cancelled(
+            pool,
+            state,
+            batch_size,
+            lane_lock_timeout,
+            skip,
+            &mut Vec::new(),
+        )
+        .await
+    }
+
+    /// [`Self::promote_due_lanes`], also appending to `cancelled` the rows it
+    /// cancelled as duplicates. Each lane commits on its own, so the rows of
+    /// lanes that committed are appended even when a later lane returns an
+    /// error.
+    #[doc(hidden)]
+    pub async fn promote_due_lanes_with_cancelled(
+        &self,
+        pool: &PgPool,
+        state: JobState,
+        batch_size: i64,
+        lane_lock_timeout: Option<Duration>,
+        skip: &[PromotionLane],
+        cancelled: &mut Vec<JobRow>,
+    ) -> Result<PromoteOutcome, AwaError> {
         if !matches!(state, JobState::Scheduled | JobState::Retryable) || batch_size <= 0 {
-            return Ok(0);
+            return Ok(Default::default());
         }
 
         let schema = self.schema();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
-        let moved: Vec<DeferredJobRow> = sqlx::query_as(audited_sql(format!(
+        let due: Vec<(i64, String, i16)> = sqlx::query_as(audited_sql(format!(
+            r#"
+            SELECT job_id, queue, priority
+            FROM {schema}.deferred_jobs AS deferred
+            WHERE state = $1
+              AND run_at <= clock_timestamp()
+              AND NOT EXISTS (
+                  SELECT 1 FROM awa.queue_meta
+                  WHERE queue = deferred.queue AND paused = TRUE
+              )
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM unnest($3::text[], $4::smallint[]) AS skip (queue, priority)
+                  WHERE skip.queue = deferred.queue AND skip.priority = deferred.priority
+              )
+            ORDER BY run_at ASC, priority ASC, job_id ASC
+            LIMIT $2
+            FOR UPDATE OF deferred SKIP LOCKED
+            "#
+        )))
+        .bind(state)
+        .bind(batch_size)
+        .bind(
+            skip.iter()
+                .map(|lane| lane.queue.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .bind(skip.iter().map(|lane| lane.priority).collect::<Vec<_>>())
+        .fetch_all(pool)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        let mut outcome = PromoteOutcome {
+            selected: due.len(),
+            ..PromoteOutcome::default()
+        };
+        let mut lanes: BTreeMap<PromotionLane, Vec<i64>> = BTreeMap::new();
+        for (job_id, queue, priority) in due {
+            lanes
+                .entry(PromotionLane { queue, priority })
+                .or_default()
+                .push(job_id);
+        }
+        let mut promoted_queues = BTreeSet::new();
+        for (lane, job_ids) in lanes {
+            let promoted = self
+                .promote_lane(
+                    pool,
+                    state,
+                    &lane,
+                    DueLaneRows::Selected(&job_ids),
+                    lane_lock_timeout,
+                )
+                .await;
+            match promoted {
+                Ok(Some(promoted)) => {
+                    outcome.promoted += promoted.promoted;
+                    cancelled.extend(promoted.cancelled);
+                    if promoted.promoted > 0 {
+                        promoted_queues.insert(lane.queue);
+                    }
+                }
+                Ok(None) => outcome.contended.push(lane),
+                Err(err) => {
+                    self.notify_promoted_queues(pool, promoted_queues);
+                    return Err(err);
+                }
+            }
+        }
+        self.notify_promoted_queues(pool, promoted_queues);
+        Ok(outcome)
+    }
+
+    /// Promote up to `batch_size` due `state` rows of one lane, oldest
+    /// `run_at` first, in one transaction. With `lane_lock_timeout`, a
+    /// transaction that hits it rolls back and the lane is returned in
+    /// [`PromoteOutcome::contended`] with nothing selected.
+    pub async fn promote_due_lane(
+        &self,
+        pool: &PgPool,
+        state: JobState,
+        lane: &PromotionLane,
+        batch_size: i64,
+        lane_lock_timeout: Option<Duration>,
+    ) -> Result<PromoteOutcome, AwaError> {
+        self.promote_due_lane_with_cancelled(
+            pool,
+            state,
+            lane,
+            batch_size,
+            lane_lock_timeout,
+            &mut Vec::new(),
+        )
+        .await
+    }
+
+    /// [`Self::promote_due_lane`], also appending to `cancelled` the rows it
+    /// cancelled as duplicates.
+    #[doc(hidden)]
+    pub async fn promote_due_lane_with_cancelled(
+        &self,
+        pool: &PgPool,
+        state: JobState,
+        lane: &PromotionLane,
+        batch_size: i64,
+        lane_lock_timeout: Option<Duration>,
+        cancelled: &mut Vec<JobRow>,
+    ) -> Result<PromoteOutcome, AwaError> {
+        if !matches!(state, JobState::Scheduled | JobState::Retryable) || batch_size <= 0 {
+            return Ok(Default::default());
+        }
+        let promoted = self
+            .promote_lane(
+                pool,
+                state,
+                lane,
+                DueLaneRows::Oldest(batch_size),
+                lane_lock_timeout,
+            )
+            .await?;
+        if promoted
+            .as_ref()
+            .is_some_and(|promoted| promoted.promoted > 0)
+        {
+            self.notify_promoted_queues(pool, [lane.queue.clone()]);
+        }
+        Ok(match promoted {
+            Some(promoted) => {
+                let selected = promoted.promoted + promoted.cancelled.len();
+                cancelled.extend(promoted.cancelled);
+                PromoteOutcome {
+                    promoted: promoted.promoted,
+                    selected,
+                    contended: Vec::new(),
+                }
+            }
+            None => PromoteOutcome {
+                contended: vec![lane.clone()],
+                ..PromoteOutcome::default()
+            },
+        })
+    }
+
+    /// One lane's promotion transaction. `None` when its locks hit
+    /// `lock_timeout` and it rolled back.
+    async fn promote_lane(
+        &self,
+        pool: &PgPool,
+        state: JobState,
+        lane: &PromotionLane,
+        rows: DueLaneRows<'_>,
+        lock_timeout: Option<Duration>,
+    ) -> Result<Option<LanePromotion>, AwaError> {
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        match self
+            .promote_lane_tx(&mut tx, state, lane, rows, lock_timeout)
+            .await
+        {
+            Ok(promoted) => {
+                tx.commit().await.map_err(map_sqlx_error)?;
+                Ok(Some(promoted))
+            }
+            Err(AwaError::Database(err)) if is_lock_contention_error(&err) => {
+                tx.rollback().await.map_err(map_sqlx_error)?;
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn promote_lane_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        state: JobState,
+        lane: &PromotionLane,
+        rows: DueLaneRows<'_>,
+        lock_timeout: Option<Duration>,
+    ) -> Result<LanePromotion, AwaError> {
+        if let Some(timeout) = lock_timeout {
+            set_lock_timeout_tx(tx, timeout).await?;
+        }
+
+        let schema = self.schema();
+        let (row_filter, limit) = match rows {
+            DueLaneRows::Selected(_) => ("AND job_id = ANY($4)", ""),
+            DueLaneRows::Oldest(_) => ("", "ORDER BY run_at ASC, job_id ASC LIMIT $4"),
+        };
+        let query = sqlx::query_as::<_, DeferredJobRow>(audited_sql(format!(
             r#"
             DELETE FROM {schema}.deferred_jobs
             WHERE job_id IN (
                 SELECT job_id
-                FROM {schema}.deferred_jobs
+                FROM {schema}.deferred_jobs AS deferred
                 WHERE state = $1
+                  AND queue = $2
+                  AND priority = $3
+                  {row_filter}
                   AND run_at <= clock_timestamp()
                   AND NOT EXISTS (
                       SELECT 1 FROM awa.queue_meta
-                      WHERE queue = {schema}.deferred_jobs.queue AND paused = TRUE
+                      WHERE queue = deferred.queue AND paused = TRUE
                   )
-                ORDER BY run_at ASC, priority ASC, job_id ASC
-                LIMIT $2
+                {limit}
                 FOR UPDATE SKIP LOCKED
             )
             RETURNING
@@ -18089,55 +22711,161 @@ impl QueueStorage {
             "#
         )))
         .bind(state)
-        .bind(batch_size)
-        .fetch_all(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?;
-
+        .bind(&lane.queue)
+        .bind(lane.priority);
+        let query = match rows {
+            DueLaneRows::Selected(job_ids) => query.bind(job_ids),
+            DueLaneRows::Oldest(batch_size) => query.bind(batch_size),
+        };
+        let mut moved: Vec<DeferredJobRow> =
+            query.fetch_all(tx.as_mut()).await.map_err(map_sqlx_error)?;
         if moved.is_empty() {
-            tx.commit().await.map_err(map_sqlx_error)?;
-            return Ok(0);
+            return Ok(LanePromotion::default());
         }
+        // DELETE ... RETURNING has no order; lane sequence follows due order.
+        moved.sort_unstable_by_key(|row| (row.run_at, row.job_id));
 
-        let ready_rows: Vec<ExistingReadyRow> = moved
-            .iter()
-            .cloned()
-            .map(|row| ExistingReadyRow {
-                job_id: row.job_id,
-                kind: row.kind,
-                queue: row.queue,
-                args: row.args,
-                priority: row.priority,
-                attempt: row.attempt,
-                run_lease: row.run_lease,
-                max_attempts: row.max_attempts,
-                run_at: Utc::now(),
-                attempted_at: row.attempted_at,
-                created_at: row.created_at,
-                unique_key: row.unique_key,
-                unique_states: row.unique_states,
-                payload: row.payload,
+        let mut due_run_ats = Vec::with_capacity(moved.len());
+        let rows: Vec<(ExistingReadyRow, Option<JobState>)> = moved
+            .into_iter()
+            .map(|row| {
+                due_run_ats.push(row.run_at);
+                let ready = ExistingReadyRow {
+                    job_id: row.job_id,
+                    kind: row.kind,
+                    queue: row.queue,
+                    args: row.args,
+                    priority: row.priority,
+                    attempt: row.attempt,
+                    run_lease: row.run_lease,
+                    max_attempts: row.max_attempts,
+                    run_at: Utc::now(),
+                    attempted_at: row.attempted_at,
+                    created_at: row.created_at,
+                    unique_key: row.unique_key,
+                    unique_states: row.unique_states,
+                    payload: row.payload,
+                };
+                (ready, Some(state))
             })
             .collect();
-        let queues = ready_rows
-            .iter()
-            .map(|row| row.queue.clone())
-            .collect::<Vec<_>>();
-        self.insert_existing_ready_rows_tx(&mut tx, ready_rows, Some(state))
+        let conflicts = self.sync_reenqueue_unique_claims(tx, &rows, true).await?;
+        if conflicts.is_empty() {
+            let ready_rows = rows.into_iter().map(|(row, _)| row).collect();
+            let promoted = self.insert_claimed_ready_rows_tx(tx, ready_rows).await?;
+            return Ok(LanePromotion {
+                promoted,
+                cancelled: Vec::new(),
+            });
+        }
+
+        let mut ready_rows = Vec::with_capacity(rows.len());
+        let mut duplicates = Vec::with_capacity(conflicts.len());
+        for ((row, _), due_run_at) in rows.into_iter().zip(due_run_ats) {
+            if conflicts.contains(&row.job_id) {
+                duplicates.push((row, due_run_at));
+            } else {
+                ready_rows.push(row);
+            }
+        }
+        let cancelled = self
+            .cancel_promoted_duplicates_tx(tx, state, lane, duplicates)
             .await?;
-        self.notify_queues_tx(&mut tx, queues).await?;
-        tx.commit().await.map_err(map_sqlx_error)?;
-        Ok(moved.len())
+        let promoted = self.insert_claimed_ready_rows_tx(tx, ready_rows).await?;
+        Ok(LanePromotion {
+            promoted,
+            cancelled,
+        })
     }
 
+    /// Cancel due rows whose promotion lost their unique key to another job.
+    /// The cancelled row keeps its unique key with `cancelled` cleared from
+    /// its mask and the original mask recorded in its error entry, so it
+    /// never holds the key and a later retry restores the mask and re-checks
+    /// ownership.
+    async fn cancel_promoted_duplicates_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        state: JobState,
+        lane: &PromotionLane,
+        duplicates: Vec<(ExistingReadyRow, DateTime<Utc>)>,
+    ) -> Result<Vec<JobRow>, AwaError> {
+        let (ready_slot, ready_generation) = self.current_queue_ring(tx).await?;
+        let finalized_at = Utc::now().trunc_subsecs(6);
+        let done: Vec<DoneJobRow> = duplicates
+            .into_iter()
+            .map(|(row, due_run_at)| {
+                let mut payload = RuntimePayload::from_json(row.payload)?;
+                payload.push_error(lifecycle_error(PROMOTED_DUPLICATE_ERROR, row.attempt, true));
+                let mut done = DoneJobRow {
+                    ready_slot,
+                    ready_generation,
+                    job_id: row.job_id,
+                    kind: row.kind,
+                    queue: row.queue,
+                    args: row.args,
+                    state: JobState::Cancelled,
+                    priority: row.priority,
+                    attempt: row.attempt,
+                    run_lease: row.run_lease,
+                    max_attempts: row.max_attempts,
+                    lane_seq: -row.job_id,
+                    enqueue_shard: 0,
+                    run_at: due_run_at,
+                    attempted_at: row.attempted_at,
+                    finalized_at,
+                    created_at: row.created_at,
+                    unique_key: row.unique_key,
+                    unique_states: row.unique_states,
+                    payload: payload.into_json(),
+                    output: None,
+                };
+                // The row keeps its key, so a retry restores the mask and
+                // re-checks ownership; without `cancelled` in its mask the
+                // cancelled row never holds the key.
+                if unique_state_claims(done.unique_states.as_deref(), JobState::Cancelled) {
+                    clear_cancelled_claim(&mut done)?;
+                }
+                Ok(done)
+            })
+            .collect::<Result<_, AwaError>>()?;
+        self.ensure_lane(tx, &lane.queue, lane.priority, 0).await?;
+        // No claim changes: the due row held no claim, since its promotion's
+        // claim conflicted, and its cancelled state claims nothing. Writing
+        // the rows directly keeps every claim change ahead of the lane locks.
+        self.write_done_rows_tx(tx, &done, Some(state)).await?;
+        done.into_iter().map(DoneJobRow::into_job_row).collect()
+    }
+
+    /// Wake claimers of queues whose promotion has committed.
+    ///
+    /// Promotion notifies after its lane transactions instead of inside them.
+    /// A notifying transaction takes PostgreSQL's notify-queue lock at
+    /// `COMMIT`, which every notifying transaction in the cluster waits its
+    /// turn for, and a lane transaction would hold its lane's locks, and run
+    /// under its lock timeout, while it waited.
+    fn notify_promoted_queues(&self, pool: &PgPool, queues: impl IntoIterator<Item = String>) {
+        self.wake_queues_after_commit(pool, queues);
+    }
+
+    // Statements whose text names one ring child (probes, prune locks and
+    // truncates) are sent unprepared.
     async fn relation_has_rows_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        relation: &str,
+    ) -> Result<bool, AwaError> {
+        Self::relation_has_rows(tx.as_mut(), relation).await
+    }
+
+    async fn relation_has_rows(
+        conn: &mut sqlx::PgConnection,
         relation: &str,
     ) -> Result<bool, AwaError> {
         sqlx::query_scalar(audited_sql(format!(
             "SELECT EXISTS (SELECT 1 FROM {relation} LIMIT 1)"
         )))
-        .fetch_one(tx.as_mut())
+        .persistent(false)
+        .fetch_one(conn)
         .await
         .map_err(map_sqlx_error)
     }
@@ -18148,16 +22876,55 @@ impl QueueStorage {
     /// single `EXISTS ... LIMIT 1` probe; when the ring really is idle all
     /// probes hit empty heaps. Same SQL shape (and lock strength —
     /// AccessShare only) as the per-table busy checks above.
-    async fn relations_all_empty_tx(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    async fn relations_all_empty(
+        conn: &mut sqlx::PgConnection,
         relations: &[String],
     ) -> Result<bool, AwaError> {
         for relation in relations {
-            if Self::relation_has_rows_tx(tx, relation).await? {
+            if Self::relation_has_rows(conn, relation).await? {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    /// Partitioned parents of every queue-ring family, for the idle gate.
+    fn queue_ring_parents(&self) -> [String; 8] {
+        let schema = self.schema();
+        [
+            "ready_entries",
+            "ready_claim_attempt_batches",
+            "done_entries",
+            "ready_tombstones",
+            "ready_segments",
+            "receipt_completion_batches",
+            "receipt_completion_tombstones",
+            "queue_terminal_count_deltas",
+        ]
+        .map(|table| format!("{schema}.{table}"))
+    }
+
+    /// Partitioned parents of every claim-ring family, for the idle gate.
+    fn claim_ring_parents(&self) -> [String; 4] {
+        let schema = self.schema();
+        [
+            "lease_claims",
+            "lease_claim_batches",
+            "lease_claim_closures",
+            "lease_claim_closure_batches",
+        ]
+        .map(|table| format!("{schema}.{table}"))
+    }
+
+    /// Lease-ring idle gate: true when no lease partition holds reclaimable
+    /// storage.
+    async fn lease_ring_idle(&self, conn: &mut sqlx::PgConnection) -> Result<bool, AwaError> {
+        let has_reclaimable_storage: bool = sqlx::query_scalar(RECLAIMABLE_CHILD_STORAGE_SQL)
+            .bind(self.leases_table())
+            .fetch_one(conn)
+            .await
+            .map_err(map_sqlx_error)?;
+        Ok(!has_reclaimable_storage)
     }
 
     async fn slot_still_filling_tx(
@@ -18198,6 +22965,7 @@ impl QueueStorage {
             )))
             .bind(children)
             .bind(cursor.1)
+            .persistent(false)
             .fetch_one(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
@@ -18264,8 +23032,39 @@ impl QueueStorage {
         pool: &PgPool,
         cadence: RingRotationCadence,
     ) -> Result<RotateOutcome, AwaError> {
+        self.rotate_queue_ring(pool, cadence, RingIdleProbe::InRotation)
+            .await
+    }
+
+    /// [`Self::rotate_with_cadence`] with the idle gate's probe run on
+    /// `check_conn`, before the rotation transaction begins on `pool`.
+    ///
+    /// The probe scans every partition of the ring, which loads each
+    /// partition's relcache entry and index metadata into the session that
+    /// runs it; a caller that probes on one long-lived connection keeps that
+    /// metadata out of the pool's sessions. The probe's statements run
+    /// outside a transaction, so `check_conn` never holds one when this
+    /// returns. The gate decides as in [`Self::rotate_with_cadence`].
+    #[tracing::instrument(skip(self, check_conn, pool), name = "queue_storage.rotate")]
+    pub async fn rotate_with_cadence_on(
+        &self,
+        check_conn: &mut sqlx::PgConnection,
+        pool: &PgPool,
+        cadence: RingRotationCadence,
+    ) -> Result<RotateOutcome, AwaError> {
+        let idle = Self::relations_all_empty(check_conn, &self.queue_ring_parents()).await?;
+        self.rotate_queue_ring(pool, cadence, RingIdleProbe::Observed(idle))
+            .await
+    }
+
+    async fn rotate_queue_ring(
+        &self,
+        pool: &PgPool,
+        cadence: RingRotationCadence,
+        idle_probe: RingIdleProbe,
+    ) -> Result<RotateOutcome, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
 
         // #371 staged upgrade: pick the cursor authority once, then thread
         // it through the lock/cursor/append seams so this whole rotation
@@ -18291,7 +23090,7 @@ impl QueueStorage {
         let (current_slot, generation) = self
             .ring_cursor_tx(&mut tx, RingFamily::Queue, authority)
             .await?;
-        let slot_count = self.ring_slot_count_tx(&mut tx, RingFamily::Queue).await?;
+        let (slot_count, has_routes) = self.queue_ring_layout_tx(&mut tx).await?;
         let state = (current_slot, generation, slot_count);
 
         let current_children = [
@@ -18314,7 +23113,7 @@ impl QueueStorage {
             )
             .await?
         {
-            tx.commit().await.map_err(map_sqlx_error)?;
+            self.commit_queue_tick(tx, has_routes).await?;
             return Ok(RotateOutcome::SkippedFilling {
                 slot: state.0,
                 generation: state.1,
@@ -18368,7 +23167,7 @@ impl QueueStorage {
             || receipt_tombstone_busy
             || terminal_delta_busy
         {
-            tx.commit().await.map_err(map_sqlx_error)?;
+            self.commit_queue_tick(tx, has_routes).await?;
             return Ok(RotateOutcome::SkippedBusy {
                 slot: next_slot,
                 busy: BusyCounts {
@@ -18412,18 +23211,14 @@ impl QueueStorage {
         // the next tick observes the row and rotates. The skip never
         // loses data and never leaves a non-empty slot unsealed while
         // traffic flows.
-        let ring_parents = [
-            format!("{schema}.ready_entries"),
-            format!("{schema}.ready_claim_attempt_batches"),
-            format!("{schema}.done_entries"),
-            format!("{schema}.ready_tombstones"),
-            format!("{schema}.ready_segments"),
-            format!("{schema}.receipt_completion_batches"),
-            format!("{schema}.receipt_completion_tombstones"),
-            format!("{schema}.queue_terminal_count_deltas"),
-        ];
-        if Self::relations_all_empty_tx(&mut tx, &ring_parents).await? {
-            tx.commit().await.map_err(map_sqlx_error)?;
+        let ring_idle = match idle_probe {
+            RingIdleProbe::InRotation => {
+                Self::relations_all_empty(tx.as_mut(), &self.queue_ring_parents()).await?
+            }
+            RingIdleProbe::Observed(idle) => idle,
+        };
+        if ring_idle {
+            self.commit_queue_tick(tx, has_routes).await?;
             return Ok(RotateOutcome::SkippedIdle {
                 slot: state.0,
                 generation: state.1,
@@ -18445,14 +23240,48 @@ impl QueueStorage {
             )
             .await?
         {
-            tx.commit().await.map_err(map_sqlx_error)?;
+            self.commit_queue_tick(tx, has_routes).await?;
             return Ok(RotateOutcome::SkippedBusy {
                 slot: next_slot,
                 busy: BusyCounts::default(),
             });
         }
 
-        tx.commit().await.map_err(map_sqlx_error)?;
+        self.commit_queue_tick(tx, has_routes).await?;
+        // Raise the generation floor to the generation just committed, so a
+        // producer whose snapshot predates this rotation (or many) writes
+        // into it rather than into a slot the ring may since have reused
+        // (#847). Producers raise the floor themselves, so a failure here
+        // only leaves that case open until the next producer or rotation.
+        match self.enqueue_ring_cursor_callable(pool).await {
+            Ok(true) => {
+                if let Err(err) = sqlx::query(audited_sql(format!(
+                    "SELECT FROM {schema}.enqueue_ring_cursor()"
+                )))
+                .execute(pool)
+                .await
+                {
+                    tracing::warn!(
+                        schema,
+                        generation = next_generation,
+                        error = %err,
+                        "Failed to raise the queue-ring generation floor after rotation"
+                    );
+                }
+            }
+            Ok(false) => {}
+            Err(err) => tracing::warn!(
+                schema,
+                generation = next_generation,
+                error = %err,
+                "Failed to check for the queue-ring generation floor after rotation"
+            ),
+        }
+        if has_routes {
+            if let Err(error) = self.refresh_claim_routes(pool).await {
+                tracing::warn!(schema, generation, %error, "Deferring claim route refresh until the next rotation or prune");
+            }
+        }
         Ok(RotateOutcome::Rotated {
             slot: next_slot,
             generation: next_generation,
@@ -18473,8 +23302,32 @@ impl QueueStorage {
         pool: &PgPool,
         cadence: RingRotationCadence,
     ) -> Result<RotateOutcome, AwaError> {
+        self.rotate_lease_ring(pool, cadence, RingIdleProbe::InRotation)
+            .await
+    }
+
+    /// [`Self::rotate_leases_with_cadence`] with the idle gate's probe run on
+    /// `check_conn`. See [`Self::rotate_with_cadence_on`].
+    #[tracing::instrument(skip(self, check_conn, pool), name = "queue_storage.rotate_leases")]
+    pub async fn rotate_leases_with_cadence_on(
+        &self,
+        check_conn: &mut sqlx::PgConnection,
+        pool: &PgPool,
+        cadence: RingRotationCadence,
+    ) -> Result<RotateOutcome, AwaError> {
+        let idle = self.lease_ring_idle(check_conn).await?;
+        self.rotate_lease_ring(pool, cadence, RingIdleProbe::Observed(idle))
+            .await
+    }
+
+    async fn rotate_lease_ring(
+        &self,
+        pool: &PgPool,
+        cadence: RingRotationCadence,
+        idle_probe: RingIdleProbe,
+    ) -> Result<RotateOutcome, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
 
         // The per-ring serialization lock guards against prune_oldest_leases
         // and parallel rotators (#371). In ledger mode it is the per-ring
@@ -18552,12 +23405,11 @@ impl QueueStorage {
         // Completion and VACUUM can empty heaps while retaining indexes/TOAST.
         // Seal these children so prune can reclaim physical storage, while
         // genuinely idle rings with only empty-index overhead remain frozen.
-        let has_reclaimable_storage: bool = sqlx::query_scalar(RECLAIMABLE_CHILD_STORAGE_SQL)
-            .bind(format!("{schema}.leases"))
-            .fetch_one(tx.as_mut())
-            .await
-            .map_err(map_sqlx_error)?;
-        if !has_reclaimable_storage {
+        let ring_idle = match idle_probe {
+            RingIdleProbe::InRotation => self.lease_ring_idle(tx.as_mut()).await?,
+            RingIdleProbe::Observed(idle) => idle,
+        };
+        if ring_idle {
             tx.commit().await.map_err(map_sqlx_error)?;
             return Ok(RotateOutcome::SkippedIdle {
                 slot: state.0,
@@ -18625,7 +23477,7 @@ impl QueueStorage {
         let schema = self.schema();
         let install_lock_name = format!("awa.queue_storage.install:{schema}");
         let rebuild_lock_name = format!("awa.queue_storage.rebuild_terminal_counters:{schema}");
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
 
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(&install_lock_name)
@@ -18862,26 +23714,15 @@ impl QueueStorage {
         pool: &PgPool,
     ) -> Result<Vec<(i32, i64)>, AwaError> {
         let schema = self.schema();
-        // Sealed slots and their last-open generations are derived from
-        // the rotation-ledger cursor (#371); no per-slot generation rows
-        // exist anymore.
-        let (current_slot, generation, slot_count): (i32, i64, i32) =
-            sqlx::query_as(audited_sql(format!(
-                r#"
-                SELECT ledger.slot, ledger.generation, state.slot_count
-                FROM {schema}.queue_ring_state AS state
-                CROSS JOIN LATERAL (
-                    SELECT slot, generation
-                    FROM {schema}.queue_ring_rotations
-                    ORDER BY generation DESC
-                    LIMIT 1
-                ) AS ledger
-                WHERE state.singleton = TRUE
-                "#
-            )))
-            .fetch_one(pool)
-            .await
-            .map_err(map_sqlx_error)?;
+        // Sealed slots and their last-open generations are derived from the
+        // cursor the schema's authority names (`slot = generation mod
+        // slot_count`, which 0.6 rotators also keep).
+        let (current_slot, generation, slot_count): (i32, i64, i32) = sqlx::query_as(audited_sql(
+            ring_cursor_with_slot_count_sql(schema, RingFamily::Queue),
+        ))
+        .fetch_one(pool)
+        .await
+        .map_err(map_sqlx_error)?;
         let sealed_slots = initialized_sealed_ring_slots(current_slot, generation, slot_count);
 
         let mut pending_slots = Vec::new();
@@ -18895,12 +23736,11 @@ impl QueueStorage {
                 SELECT EXISTS (
                     SELECT 1
                     FROM {delta_child}
-                    WHERE ready_generation = $1
                     LIMIT 1
                 )
                 "#
             )))
-            .bind(generation)
+            .persistent(false)
             .fetch_one(pool)
             .await
             .map_err(map_sqlx_error)?;
@@ -18920,7 +23760,7 @@ impl QueueStorage {
     ) -> Result<TerminalDeltaSlotRollup, AwaError> {
         let schema = self.schema();
         let delta_child = terminal_delta_child_name(schema, slot as usize);
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
 
         // Ring rotation serialization first (stabilises the cursor against
         // rotate and prune — advisory lock in ledger mode, singleton FOR
@@ -18980,8 +23820,7 @@ impl QueueStorage {
             return Ok(TerminalDeltaSlotRollup::SkippedMvccPinned);
         }
 
-        let pending_ready =
-            queue_prune_has_pending_ready_tx(&mut tx, schema, slot, generation).await?;
+        let pending_ready = queue_prune_has_pending_ready_tx(&mut tx, schema, slot).await?;
 
         if pending_ready {
             tx.commit().await.map_err(map_sqlx_error)?;
@@ -18989,24 +23828,25 @@ impl QueueStorage {
         }
 
         let locked: Result<TerminalDeltaSlotRollup, AwaError> = async {
-            set_prune_lock_timeout_tx(&mut tx, self.prune_lock_timeout).await?;
+            set_lock_timeout_tx(&mut tx, self.prune_lock_timeout).await?;
 
             sqlx::query(audited_sql(format!(
                 "LOCK TABLE {delta_child} IN ACCESS EXCLUSIVE MODE"
             )))
+            .persistent(false)
             .execute(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
 
             let active_leases =
-                queue_prune_has_active_leases_tx(&mut tx, schema, slot, generation).await?;
+                queue_prune_has_active_leases_tx(&mut tx, schema, slot).await?;
 
             if active_leases {
                 return Ok(TerminalDeltaSlotRollup::SkippedActive);
             }
 
             let unclosed_claim_refs =
-                queue_prune_has_unclosed_claim_refs_tx(&mut tx, schema, slot, generation).await?;
+                queue_prune_has_unclosed_claim_refs_tx(&mut tx, schema, slot).await?;
 
             if unclosed_claim_refs {
                 return Ok(TerminalDeltaSlotRollup::SkippedActive);
@@ -19016,10 +23856,8 @@ impl QueueStorage {
                 r#"
                 SELECT count(*)::bigint
                 FROM {delta_child}
-                WHERE ready_generation = $1
                 "#
             )))
-            .bind(generation)
             .fetch_one(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
@@ -19045,7 +23883,6 @@ impl QueueStorage {
                         enqueue_shard,
                         SUM(terminal_delta)::bigint AS delta
                     FROM {delta_child}
-                    WHERE ready_generation = $1
                     GROUP BY ready_slot, queue, priority, enqueue_shard
                     HAVING SUM(terminal_delta) <> 0
                 ),
@@ -19108,7 +23945,6 @@ impl QueueStorage {
                 SELECT count(*)::bigint FROM grouped
                 "#
                 )))
-                .bind(generation)
                 .fetch_one(tx.as_mut())
                 .await
                 .map_err(map_sqlx_error)?,
@@ -19123,7 +23959,6 @@ impl QueueStorage {
                         counter_bucket,
                         SUM(terminal_delta)::bigint AS delta
                     FROM {delta_child}
-                    WHERE ready_generation = $1
                     GROUP BY ready_slot, queue, priority, enqueue_shard, counter_bucket
                     HAVING SUM(terminal_delta) <> 0
                 ),
@@ -19179,13 +24014,13 @@ impl QueueStorage {
                 SELECT count(*)::bigint FROM grouped
                 "#
                 )))
-                .bind(generation)
                 .fetch_one(tx.as_mut())
                 .await
                 .map_err(map_sqlx_error)?,
             };
 
             sqlx::query(audited_sql(format!("TRUNCATE TABLE {delta_child}")))
+                .persistent(false)
                 .execute(tx.as_mut())
                 .await
                 .map_err(map_sqlx_error)?;
@@ -19222,7 +24057,7 @@ impl QueueStorage {
         pool: &PgPool,
     ) -> Result<TerminalRollupFoldOutcome, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
 
         if Self::terminal_delta_rollup_mvcc_horizon_pinned_tx(&mut tx).await? {
             tx.commit().await.map_err(map_sqlx_error)?;
@@ -19280,7 +24115,7 @@ impl QueueStorage {
         pool: &PgPool,
     ) -> Result<RingLedgerFoldOutcome, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
 
         if Self::terminal_delta_rollup_mvcc_horizon_pinned_tx(&mut tx).await? {
             tx.commit().await.map_err(map_sqlx_error)?;
@@ -19337,7 +24172,7 @@ impl QueueStorage {
         failed_retention: Duration,
     ) -> Result<PruneOutcome, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
 
         // Ring rotation serialization keeps the cursor stable for the whole
         // prune so rotate cannot hand the slot being truncated out to fresh
@@ -19364,7 +24199,7 @@ impl QueueStorage {
         let (current_slot, current_generation) = self
             .ring_cursor_tx(&mut tx, RingFamily::Queue, authority)
             .await?;
-        let slot_count = self.ring_slot_count_tx(&mut tx, RingFamily::Queue).await?;
+        let (slot_count, has_routes) = self.queue_ring_layout_tx(&mut tx).await?;
         let state = (current_slot,);
 
         let Some((slot, generation)) =
@@ -19376,6 +24211,21 @@ impl QueueStorage {
 
         tracing::Span::current().record("slot", slot);
         tracing::Span::current().record("generation", generation);
+
+        if has_routes {
+            let covered: bool = sqlx::query_scalar(audited_sql(format!(
+                "SELECT covered FROM {schema}.route_slots WHERE slot = $1"
+            )))
+            .bind(slot)
+            .fetch_one(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+            if !covered {
+                tx.commit().await.map_err(map_sqlx_error)?;
+                self.refresh_claim_routes(pool).await?;
+                return Ok(PruneOutcome::Blocked { slot });
+            }
+        }
 
         // Slot row lock: second resource in the queue-ring lock order
         // (ring advisory lock → slot row → child ACCESS EXCLUSIVE).
@@ -19406,13 +24256,9 @@ impl QueueStorage {
         let receipt_tomb_child = receipt_completion_tombstone_child_name(schema, slot as usize);
         let delta_child = terminal_delta_child_name(schema, slot as usize);
 
-        // Queue prune has three common skip gates. Check them before
-        // taking ACCESS EXCLUSIVE on the ready/terminal child tables so
-        // a known-busy slot does not block hot claim reads behind a
-        // doomed truncate attempt. These are only MVCC snapshots; the
-        // same gates are checked again after the exclusive locks.
-        let active_leases =
-            queue_prune_has_active_leases_tx(&mut tx, schema, slot, generation).await?;
+        // Keep busy slots out of the writer freeze. These snapshots are
+        // checked again after in-flight writers have committed.
+        let active_leases = queue_prune_has_active_leases_tx(&mut tx, schema, slot).await?;
 
         if active_leases {
             tx.commit().await.map_err(map_sqlx_error)?;
@@ -19423,7 +24269,7 @@ impl QueueStorage {
             });
         }
 
-        let pending = queue_prune_has_pending_ready_tx(&mut tx, schema, slot, generation).await?;
+        let pending = queue_prune_has_pending_ready_tx(&mut tx, schema, slot).await?;
 
         if pending {
             tx.commit().await.map_err(map_sqlx_error)?;
@@ -19435,7 +24281,7 @@ impl QueueStorage {
         }
 
         let unclosed_claim_refs =
-            queue_prune_has_unclosed_claim_refs_tx(&mut tx, schema, slot, generation).await?;
+            queue_prune_has_unclosed_claim_refs_tx(&mut tx, schema, slot).await?;
 
         if unclosed_claim_refs {
             tx.commit().await.map_err(map_sqlx_error)?;
@@ -19447,33 +24293,33 @@ impl QueueStorage {
         }
 
         let locked: Result<PruneOutcome, AwaError> = async {
-            set_prune_lock_timeout_tx(&mut tx, self.prune_lock_timeout).await?;
+            set_lock_timeout_tx(&mut tx, self.prune_lock_timeout).await?;
 
             let lock_started = Instant::now();
-            // Claims read segments before ready rows, while producers write in
-            // the opposite order. Queue behind segment readers, then abandon
-            // the transaction rather than wait with an exclusive child held.
-            async {
-                sqlx::query(audited_sql(format!(
-                    "LOCK TABLE {segment_child} IN ACCESS EXCLUSIVE MODE"
-                )))
-                .execute(tx.as_mut())
-                .await?;
-                sqlx::query(audited_sql(format!(
-                    "LOCK TABLE {ready_child}, {claim_attempt_child}, {done_child}, {tomb_child}, {receipt_batch_child}, {receipt_tomb_child}, {delta_child} IN ACCESS EXCLUSIVE MODE NOWAIT"
-                )))
-                .execute(tx.as_mut())
-                .await
-            }
+            // Claimers read segments first, producers write entries first.
+            // Never wait for another partition while holding the segment.
+            // SHARE ROW EXCLUSIVE keeps readers moving through the scans.
+            let remaining = format!(
+                "{ready_child}, {claim_attempt_child}, {done_child}, {tomb_child}, {receipt_batch_child}, {receipt_tomb_child}, {delta_child}"
+            );
+            sqlx::query(audited_sql(format!(
+                "LOCK TABLE {segment_child} IN SHARE ROW EXCLUSIVE MODE"
+            )))
+            .persistent(false)
+            .execute(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
-            let lock_duration = lock_started.elapsed();
+            sqlx::query(audited_sql(format!(
+                "LOCK TABLE {remaining} IN SHARE ROW EXCLUSIVE MODE NOWAIT"
+            )))
+            .persistent(false)
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+            let freeze_duration = lock_started.elapsed();
 
-            // The pre-lock gates are only an MVCC snapshot. If an in-flight
-            // producer or claimer committed while the exclusive partition
-            // lock waited, these post-lock gates see it before TRUNCATE.
             let active_leases =
-                queue_prune_has_active_leases_tx(&mut tx, schema, slot, generation).await?;
+                queue_prune_has_active_leases_tx(&mut tx, schema, slot).await?;
             if active_leases {
                 return Ok(PruneOutcome::SkippedActive {
                     slot,
@@ -19482,7 +24328,7 @@ impl QueueStorage {
                 });
             }
 
-            let pending = queue_prune_has_pending_ready_tx(&mut tx, schema, slot, generation).await?;
+            let pending = queue_prune_has_pending_ready_tx(&mut tx, schema, slot).await?;
             if pending {
                 return Ok(PruneOutcome::SkippedActive {
                     slot,
@@ -19492,7 +24338,7 @@ impl QueueStorage {
             }
 
             let unclosed_claim_refs =
-                queue_prune_has_unclosed_claim_refs_tx(&mut tx, schema, slot, generation).await?;
+                queue_prune_has_unclosed_claim_refs_tx(&mut tx, schema, slot).await?;
             if unclosed_claim_refs {
                 return Ok(PruneOutcome::SkippedActive {
                     slot,
@@ -19519,8 +24365,12 @@ impl QueueStorage {
                 // never-resetting sequences, so a PK collision means
                 // corrupted terminal state and must abort the prune loudly
                 // rather than silently drop a terminal fact.
-                let carried = sqlx::query(audited_sql(format!(
+                let carry_ready_join =
+                    done_ready_join_from("done", "ready", &ready_child, &tomb_child);
+                let carry_payload = done_payload_projection("done", "ready");
+                let groups: Vec<(String, i16, i16, i16, i64)> = sqlx::query_as(audited_sql(format!(
                     r#"
+                    WITH carried AS (
                     INSERT INTO {schema}.done_entries (
                         ready_slot, ready_generation, job_id, kind, queue,
                         args, state, priority, attempt, run_lease,
@@ -19536,7 +24386,7 @@ impl QueueStorage {
                         done.queue,
                         COALESCE(done.args, ready.args, '{{}}'::jsonb),
                         done.state,
-                        done.priority,
+                        COALESCE(ready.priority, done.priority),
                         done.attempt,
                         done.run_lease,
                         COALESCE(done.max_attempts, ready.max_attempts, 25::smallint),
@@ -19548,70 +24398,45 @@ impl QueueStorage {
                         COALESCE(done.created_at, ready.created_at, done.finalized_at),
                         COALESCE(done.unique_key, ready.unique_key),
                         COALESCE(done.unique_states, ready.unique_states),
-                        COALESCE(done.payload, ready.payload, '{{}}'::jsonb)
+                        {carry_payload}
                     FROM {done_child} AS done
-                    LEFT JOIN {ready_child} AS ready
-                      ON ready.ready_slot = done.ready_slot
-                     AND ready.ready_generation = done.ready_generation
-                     AND ready.queue = done.queue
-                     AND ready.priority = done.priority
-                     AND ready.enqueue_shard = done.enqueue_shard
-                     AND ready.lane_seq = done.lane_seq
+                    {carry_ready_join}
                     WHERE done.state = 'failed'
                       AND done.finalized_at >= now() - make_interval(secs => $1::bigint)
+                    RETURNING queue, priority, enqueue_shard, job_id
+                    )
+                    SELECT
+                        queue,
+                        priority,
+                        enqueue_shard,
+                        mod(
+                            mod(job_id, {TERMINAL_COUNTER_BUCKETS}::bigint)
+                                + {TERMINAL_COUNTER_BUCKETS}::bigint,
+                            {TERMINAL_COUNTER_BUCKETS}::bigint
+                        )::smallint AS counter_bucket,
+                        count(*)::bigint
+                    FROM carried
+                    GROUP BY queue, priority, enqueue_shard, counter_bucket
+                    ORDER BY queue, priority, enqueue_shard, counter_bucket
                     "#
                 )))
                 .bind(failed_retention_secs)
                 .bind(state.0)
                 .bind(current_generation)
-                .execute(tx.as_mut())
+                .fetch_all(tx.as_mut())
                 .await
-                .map_err(map_sqlx_error)?
-                .rows_affected();
+                .map_err(map_sqlx_error)?;
 
-                if carried > 0 {
-                    // This slot's live counter rows and delta segment are
-                    // wiped below, so the carried rows' exact-count
-                    // evidence moves with them: re-append positive deltas
-                    // under the current slot, grouped exactly like the
-                    // completion path's delta append.
-                    sqlx::query(audited_sql(format!(
-                        r#"
-                        INSERT INTO {schema}.queue_terminal_count_deltas (
-                            ready_slot,
-                            ready_generation,
-                            queue,
-                            priority,
-                            enqueue_shard,
-                            counter_bucket,
-                            terminal_delta
-                        )
-                        SELECT
-                            $2,
-                            $3,
-                            queue,
-                            priority,
-                            enqueue_shard,
-                            mod(
-                                mod(job_id, {TERMINAL_COUNTER_BUCKETS}::bigint)
-                                    + {TERMINAL_COUNTER_BUCKETS}::bigint,
-                                {TERMINAL_COUNTER_BUCKETS}::bigint
-                            )::smallint AS counter_bucket,
-                            count(*)::bigint
-                        FROM {done_child}
-                        WHERE state = 'failed'
-                          AND finalized_at >= now() - make_interval(secs => $1::bigint)
-                        GROUP BY queue, priority, enqueue_shard, counter_bucket
-                        ORDER BY queue, priority, enqueue_shard, counter_bucket
-                        "#
-                    )))
-                    .bind(failed_retention_secs)
-                    .bind(state.0)
-                    .bind(current_generation)
-                    .execute(tx.as_mut())
-                    .await
-                    .map_err(map_sqlx_error)?;
-                }
+                // The replacement delta uses each inserted row's recovered
+                // priority. The old slot's counter evidence is truncated below.
+                let carried: u64 = groups.iter().map(|(_, _, _, _, count)| *count as u64).sum();
+                let deltas = groups
+                    .into_iter()
+                    .map(|(queue, priority, shard, bucket, count)| {
+                        ((state.0, current_generation, queue, priority, shard, bucket), count)
+                    })
+                    .collect();
+                self.append_terminal_count_deltas_tx(&mut tx, deltas).await?;
                 carried
             } else {
                 0
@@ -19711,6 +24536,45 @@ impl QueueStorage {
                 .await
                 .map_err(map_sqlx_error)?;
 
+            // Before the exclusive upgrade, so that waiting for a claim and
+            // deleting many of them never blocks this slot's readers.
+            let (released_claims, held_claims) =
+                crate::unique_claims::release_pruned_claims_tx(
+                    &mut tx,
+                    crate::unique_claims::PrunedSlot {
+                        ready: &ready_child,
+                        done: &done_child,
+                        receipt_batches: &receipt_batch_child,
+                        receipt_tombstones: &receipt_tomb_child,
+                    },
+                    failed_retention_secs,
+                )
+                .await?;
+
+            let upgrade_started = Instant::now();
+            acquire_prune_exclusive_tx(
+                &mut tx,
+                PruneUpgrade::Queue { segment: &segment_child, remaining: &remaining },
+                self.prune_lock_timeout,
+            ).await?;
+            let lock_duration = freeze_duration + upgrade_started.elapsed();
+
+            // Receipt claims write the frozen attempt partition and closures
+            // only accumulate. A direct lease can still commit while the
+            // upgrade waits for the reader that selected its ready row.
+            let active_leases = queue_prune_has_active_leases_tx(&mut tx, schema, slot).await?;
+            if active_leases || queue_prune_has_pending_ready_tx(&mut tx, schema, slot).await? {
+                return Ok(PruneOutcome::SkippedActive {
+                    slot,
+                    reason: if active_leases {
+                        SkipReason::QueueActiveLeases
+                    } else {
+                        SkipReason::QueuePendingReady
+                    },
+                    count: busy_indicator(true),
+                });
+            }
+
             let truncate_started = Instant::now();
             self
                 .truncate_used_children_tx(
@@ -19759,6 +24623,13 @@ impl QueueStorage {
             .execute(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
+            tracing::debug!(
+                slot,
+                generation,
+                released_claims,
+                held_claims,
+                "Settled the unique claims of pruned jobs"
+            );
             Ok(PruneOutcome::Pruned {
                 slot,
                 generation,
@@ -19773,6 +24644,11 @@ impl QueueStorage {
         }
         .await;
 
+        // A late lease can veto truncate after the failed rows were carried.
+        if matches!(locked, Ok(PruneOutcome::SkippedActive { .. })) {
+            tx.rollback().await.map_err(map_sqlx_error)?;
+            return locked;
+        }
         let commit_started = Instant::now();
         let mut outcome = settle_prune_tx(tx, locked, PruneOutcome::Blocked { slot }).await?;
         if let PruneOutcome::Pruned {
@@ -19794,6 +24670,286 @@ impl QueueStorage {
         Ok(outcome)
     }
 
+    /// The lanes keeping queue prune from reclaiming the oldest sealed queue
+    /// ring slot because they hold ready rows at or past their claim cursor:
+    /// the rows behind [`SkipReason::QueuePendingReady`]. `None` when there is
+    /// no sealed slot or no such lane.
+    ///
+    /// Read-only and takes no ring lock. It probes each lane's head
+    /// in the slot's ready partition, the same lanes the pending-ready gate
+    /// probes, so it costs about as much as that gate.
+    #[tracing::instrument(skip(self, pool), name = "queue_storage.queue_ring_pin")]
+    pub async fn queue_ring_pin(&self, pool: &PgPool) -> Result<Option<QueueRingPin>, AwaError> {
+        let schema = self.schema();
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        // One snapshot for the oldest sealed slot and the rows in it: the
+        // row probe counts every generation in the slot, so a rotation that
+        // reopened the slot between two statements would otherwise report
+        // the new current generation's rows as pinning the old one.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        set_lock_timeout_tx(&mut tx, self.prune_lock_timeout).await?;
+
+        let authority = self.ring_authority_tx(&mut tx).await?;
+        let (current_slot, current_generation) = self
+            .ring_cursor_tx(&mut tx, RingFamily::Queue, authority)
+            .await?;
+        let slot_count = self.ring_slot_count_tx(&mut tx, RingFamily::Queue).await?;
+        let Some((slot, generation)) =
+            oldest_initialized_ring_slot(current_slot, current_generation, slot_count)
+        else {
+            tx.commit().await.map_err(map_sqlx_error)?;
+            return Ok(None);
+        };
+
+        let ready_child = ready_child_name(schema, slot as usize);
+        let segment_child = ready_segment_child_name(schema, slot as usize);
+        let rows: Vec<PendingReadyLaneRow> = sqlx::query_as(audited_sql(format!(
+            r#"
+            WITH claim_cursors AS MATERIALIZED (
+                SELECT
+                    queue,
+                    priority,
+                    enqueue_shard,
+                    {schema}.sequence_next_value(seq_name) AS claim_seq
+                FROM {schema}.queue_claim_heads
+            )
+            SELECT
+                claims.queue,
+                claims.priority,
+                claims.enqueue_shard,
+                head.lane_seq,
+                head.run_at,
+                GREATEST(EXTRACT(EPOCH FROM (clock_timestamp() - head.run_at)), 0)::float8,
+                GREATEST(EXTRACT(EPOCH FROM (clock_timestamp() - written.created_at)), 0)::float8
+            FROM claim_cursors AS claims
+            CROSS JOIN LATERAL (
+                SELECT ready.lane_seq, ready.run_at
+                FROM {ready_child} AS ready
+                WHERE ready.ready_slot = $1
+                  AND ready.queue = claims.queue
+                  AND ready.priority = claims.priority
+                  AND ready.enqueue_shard = claims.enqueue_shard
+                  AND ready.lane_seq >= claims.claim_seq
+                ORDER BY ready.lane_seq ASC
+                LIMIT 1
+            ) AS head
+            CROSS JOIN LATERAL (
+                SELECT segment.created_at
+                FROM {segment_child} AS segment
+                WHERE segment.queue = claims.queue
+                  AND segment.priority = claims.priority
+                  AND segment.enqueue_shard = claims.enqueue_shard
+                ORDER BY segment.next_lane_seq DESC
+                LIMIT 1
+            ) AS written
+            ORDER BY head.run_at ASC, claims.queue, claims.priority, claims.enqueue_shard
+            "#
+        )))
+        .bind(slot)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let lanes = rows
+            .into_iter()
+            .map(
+                |(
+                    queue,
+                    priority,
+                    enqueue_shard,
+                    head_lane_seq,
+                    head_run_at,
+                    head_age_secs,
+                    last_write_age_secs,
+                )| {
+                    PendingReadyLane {
+                        queue,
+                        priority,
+                        enqueue_shard,
+                        head_lane_seq,
+                        head_run_at,
+                        head_age: Duration::try_from_secs_f64(head_age_secs).unwrap_or_default(),
+                        last_write_age: Duration::try_from_secs_f64(last_write_age_secs)
+                            .unwrap_or_default(),
+                    }
+                },
+            )
+            .collect();
+        Ok(Some(QueueRingPin {
+            slot,
+            generation,
+            lanes,
+        }))
+    }
+
+    /// Whether each of `lane_queues`, the queues of ready lanes such as those
+    /// in a [`QueueRingPin`], is paused and whether a live runtime serves it.
+    /// A runtime serves a queue it lists while its snapshot is fresh and it
+    /// reports queue storage as its storage capability, so one still on
+    /// canonical storage, or only draining it, does not. A stripe is read as
+    /// its logical queue. One query.
+    #[tracing::instrument(
+        skip(self, pool, lane_queues),
+        name = "queue_storage.queue_serving_states"
+    )]
+    pub async fn queue_serving_states(
+        &self,
+        pool: &PgPool,
+        lane_queues: &[String],
+    ) -> Result<HashMap<String, QueueServingState>, AwaError> {
+        if lane_queues.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let logical: Vec<String> = lane_queues
+            .iter()
+            .map(|queue| self.logical_queue_name(queue).to_string())
+            .collect();
+        let rows: Vec<(String, bool, bool)> = sqlx::query_as(
+            r#"
+            SELECT
+                wanted.queue,
+                EXISTS (
+                    SELECT 1
+                    FROM awa.queue_meta AS meta
+                    WHERE meta.queue = wanted.queue
+                      AND meta.paused = TRUE
+                ),
+                EXISTS (
+                    SELECT 1
+                    FROM awa.runtime_instances AS runtime
+                    WHERE NOT runtime.shutting_down
+                      AND runtime.storage_capability = 'queue_storage'
+                      AND runtime.last_seen_at + make_interval(
+                          secs => GREATEST(((GREATEST(runtime.snapshot_interval_ms, 1000) / 1000) * 3)::int, 30)
+                      ) >= now()
+                      AND runtime.queues @> jsonb_build_array(jsonb_build_object('queue', wanted.queue))
+                )
+            FROM unnest($1::text[]) AS wanted(queue)
+            "#,
+        )
+        .bind(&logical)
+        .fetch_all(pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        let by_logical: HashMap<String, QueueServingState> = rows
+            .into_iter()
+            .map(|(queue, paused, served)| (queue, QueueServingState { paused, served }))
+            .collect();
+        Ok(lane_queues
+            .iter()
+            .filter_map(|queue| {
+                by_logical
+                    .get(self.logical_queue_name(queue))
+                    .map(|state| (queue.clone(), *state))
+            })
+            .collect())
+    }
+
+    /// How long the oldest ready segment still pending in any lane of each
+    /// queue has been ready, by the database clock, keyed by queue without
+    /// stripe suffixes. A queue with nothing pending is absent.
+    ///
+    /// This is the age of the row the claim of the queue measures its aging
+    /// against, lane by lane: the first ready segment past the claim cursor.
+    /// An aging interval must keep it under 32,767 intervals, or the claim of
+    /// the queue fails. Probes each lane's segments by index, one lane after
+    /// another.
+    #[tracing::instrument(
+        skip(self, pool, lane_queues),
+        name = "queue_storage.oldest_pending_ready_ages"
+    )]
+    pub async fn oldest_pending_ready_ages(
+        &self,
+        pool: &PgPool,
+        lane_queues: &[String],
+    ) -> Result<HashMap<String, Duration>, AwaError> {
+        let mut logical: Vec<String> = lane_queues
+            .iter()
+            .map(|queue| self.logical_queue_name(queue).to_string())
+            .collect();
+        logical.sort_unstable();
+        logical.dedup();
+        if logical.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let (logical_names, physical_names): (Vec<String>, Vec<String>) = logical
+            .iter()
+            .flat_map(|queue| {
+                self.physical_queues_for_logical(queue)
+                    .into_iter()
+                    .map(|physical| (queue.clone(), physical))
+            })
+            .unzip();
+
+        let schema = self.schema();
+        // Bounded like `queue_ring_pin`: a probe must not queue behind the
+        // exclusive lock a prune is waiting for on a segment partition.
+        let mut tx = pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .await
+            .map_err(map_sqlx_error)?;
+        set_lock_timeout_tx(&mut tx, self.prune_lock_timeout).await?;
+        let rows: Vec<(String, f64)> = sqlx::query_as(audited_sql(format!(
+            r#"
+            WITH wanted AS (
+                SELECT logical_queue, physical_queue
+                FROM unnest($1::text[], $2::text[]) AS wanted(logical_queue, physical_queue)
+            ),
+            claim_cursors AS MATERIALIZED (
+                SELECT
+                    wanted.logical_queue,
+                    heads.queue,
+                    heads.priority,
+                    heads.enqueue_shard,
+                    {schema}.sequence_next_value(heads.seq_name) AS claim_seq
+                FROM wanted
+                JOIN {schema}.queue_claim_heads AS heads
+                  ON heads.queue = wanted.physical_queue
+            )
+            SELECT
+                claims.logical_queue,
+                MAX(GREATEST(
+                    EXTRACT(EPOCH FROM (clock_timestamp() - first_segment.first_run_at)),
+                    0
+                ))::float8
+            FROM claim_cursors AS claims
+            CROSS JOIN LATERAL (
+                SELECT segment.first_run_at
+                FROM {schema}.ready_segments AS segment
+                WHERE segment.queue = claims.queue
+                  AND segment.priority = claims.priority
+                  AND segment.enqueue_shard = claims.enqueue_shard
+                  AND segment.next_lane_seq > claims.claim_seq
+                ORDER BY segment.next_lane_seq ASC
+                LIMIT 1
+            ) AS first_segment
+            GROUP BY claims.logical_queue
+            "#
+        )))
+        .bind(&logical_names)
+        .bind(&physical_names)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|(queue, age_secs)| {
+                (
+                    queue,
+                    Duration::try_from_secs_f64(age_secs).unwrap_or_default(),
+                )
+            })
+            .collect())
+    }
+
     #[tracing::instrument(
         skip(self, pool),
         name = "queue_storage.prune_oldest_leases",
@@ -19801,7 +24957,7 @@ impl QueueStorage {
     )]
     pub async fn prune_oldest_leases(&self, pool: &PgPool) -> Result<PruneOutcome, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
 
         // `PruneLeasesPlan` in
         // `correctness/storage/AwaStorageLockOrder.tla` requires the
@@ -19868,12 +25024,13 @@ impl QueueStorage {
         let lease_child = lease_child_name(schema, slot as usize);
 
         let locked: Result<PruneOutcome, AwaError> = async {
-            set_prune_lock_timeout_tx(&mut tx, self.prune_lock_timeout).await?;
+            set_lock_timeout_tx(&mut tx, self.prune_lock_timeout).await?;
 
             let lock_started = Instant::now();
             sqlx::query(audited_sql(format!(
                 "LOCK TABLE {lease_child} IN ACCESS EXCLUSIVE MODE"
             )))
+            .persistent(false)
             .execute(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
@@ -19965,8 +25122,32 @@ impl QueueStorage {
         pool: &PgPool,
         cadence: RingRotationCadence,
     ) -> Result<RotateOutcome, AwaError> {
+        self.rotate_claim_ring(pool, cadence, RingIdleProbe::InRotation)
+            .await
+    }
+
+    /// [`Self::rotate_claims_with_cadence`] with the idle gate's probe run on
+    /// `check_conn`. See [`Self::rotate_with_cadence_on`].
+    #[tracing::instrument(skip(self, check_conn, pool), name = "queue_storage.rotate_claims")]
+    pub async fn rotate_claims_with_cadence_on(
+        &self,
+        check_conn: &mut sqlx::PgConnection,
+        pool: &PgPool,
+        cadence: RingRotationCadence,
+    ) -> Result<RotateOutcome, AwaError> {
+        let idle = Self::relations_all_empty(check_conn, &self.claim_ring_parents()).await?;
+        self.rotate_claim_ring(pool, cadence, RingIdleProbe::Observed(idle))
+            .await
+    }
+
+    async fn rotate_claim_ring(
+        &self,
+        pool: &PgPool,
+        cadence: RingRotationCadence,
+        idle_probe: RingIdleProbe,
+    ) -> Result<RotateOutcome, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
 
         // Per-ring serialization lock: guards prune_oldest_claims and
         // parallel rotators (#371). Ledger mode -> advisory lock; compat
@@ -20063,13 +25244,13 @@ impl QueueStorage {
         // is load-bearing (prune never advances slot generations; freezing
         // rotation with sealed receipt evidence behind would strand it
         // until traffic resumed).
-        let ring_parents = [
-            format!("{schema}.lease_claims"),
-            format!("{schema}.lease_claim_batches"),
-            format!("{schema}.lease_claim_closures"),
-            format!("{schema}.lease_claim_closure_batches"),
-        ];
-        if Self::relations_all_empty_tx(&mut tx, &ring_parents).await? {
+        let ring_idle = match idle_probe {
+            RingIdleProbe::InRotation => {
+                Self::relations_all_empty(tx.as_mut(), &self.claim_ring_parents()).await?
+            }
+            RingIdleProbe::Observed(idle) => idle,
+        };
+        if ring_idle {
             tx.commit().await.map_err(map_sqlx_error)?;
             return Ok(RotateOutcome::SkippedIdle {
                 slot: state.0,
@@ -20118,16 +25299,12 @@ impl QueueStorage {
     /// `lease_claim_closure_batches_<slot>` children. Takes the full ADR-023
     /// lock sequence:
     ///
-    /// 1. The claim-ring rotation advisory lock (serialises with rotate;
-    ///    #371 — replaces the pre-ledger `FOR UPDATE` on the
-    ///    `claim_ring_state` singleton).
-    /// 2. `FOR UPDATE` on the target `claim_ring_slots` row.
-    /// 3. Proves every claim in the sealed partition has closure evidence.
-    /// 4. `LOCK TABLE ACCESS EXCLUSIVE` on all claim-ring children with a
-    ///    short transaction-local `lock_timeout` (serialises with in-flight
-    ///    claim/complete/rescue writers; gives up under sustained
-    ///    contention).
-    /// 5. Rechecks the slot is not the current one and that every
+    /// 1. Serialize with rotation via the advisory lock (ledger) or
+    ///    the `claim_ring_state` singleton (compat).
+    /// 2. Prove every claim in the sealed partition has closure evidence.
+    /// 3. Take bounded `ACCESS EXCLUSIVE` locks on the claim partitions.
+    /// 4. Lock the target `claim_ring_slots` row in rescue's lock order.
+    /// 5. Recheck the slot is not the current one and that every
     ///    claim still has closure evidence.
     /// 6. `TRUNCATE` all claim-ring children in a single statement.
     ///
@@ -20143,7 +25320,7 @@ impl QueueStorage {
     )]
     pub async fn prune_oldest_claims(&self, pool: &PgPool) -> Result<PruneOutcome, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
 
         // Claim-ring rotation serialization: first resource in
         // `PruneClaimsPlan` (`correctness/storage/AwaStorageLockOrder.tla`);
@@ -20182,25 +25359,8 @@ impl QueueStorage {
         tracing::Span::current().record("slot", slot);
         tracing::Span::current().record("generation", generation);
 
-        // Lock the slot row so concurrent rotate/prune observe the same
-        // state machine transition.
-        let slot_locked: Option<i32> = sqlx::query_scalar(audited_sql(format!(
-            r#"
-            SELECT slot FROM {schema}.claim_ring_slots
-            WHERE slot = $1
-            FOR UPDATE
-            "#
-        )))
-        .bind(slot)
-        .fetch_optional(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?;
-
-        if slot_locked.is_none() {
-            tx.commit().await.map_err(map_sqlx_error)?;
-            return Ok(PruneOutcome::Noop);
-        }
-
+        // The ring serializer stabilises the target. Rescue locks the
+        // partitions before its cursor row, so prune must do the same.
         let claim_child = claim_child_name(schema, slot as usize);
         let claim_batch_child = claim_batch_child_name(schema, slot as usize);
         let closure_child = closure_child_name(schema, slot as usize);
@@ -20233,15 +25393,32 @@ impl QueueStorage {
         }
 
         let locked: Result<PruneOutcome, AwaError> = async {
-            set_prune_lock_timeout_tx(&mut tx, self.prune_lock_timeout).await?;
+            set_lock_timeout_tx(&mut tx, self.prune_lock_timeout).await?;
 
             let lock_started = Instant::now();
-            sqlx::query(audited_sql(format!(
-                "LOCK TABLE {claim_child}, {claim_batch_child}, {closure_child}, {closure_batch_child} IN ACCESS EXCLUSIVE MODE"
+            // Heartbeat and retry can read then update a claim. Freezing
+            // writers here would deadlock with that lock upgrade.
+            let partitions = format!(
+                "{claim_child}, {claim_batch_child}, {closure_child}, {closure_batch_child}"
+            );
+            acquire_prune_exclusive_tx(
+                &mut tx,
+                PruneUpgrade::Claim {
+                    partitions: &partitions,
+                },
+                self.prune_lock_timeout,
+            )
+            .await?;
+            let slot_locked: Option<i32> = sqlx::query_scalar(audited_sql(format!(
+                "SELECT slot FROM {schema}.claim_ring_slots WHERE slot = $1 FOR UPDATE"
             )))
-            .execute(tx.as_mut())
+            .bind(slot)
+            .fetch_optional(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
+            if slot_locked.is_none() {
+                return Ok(PruneOutcome::Noop);
+            }
             let lock_duration = lock_started.elapsed();
 
             // After taking ACCESS EXCLUSIVE, recheck that the slot is still
@@ -20278,19 +25455,19 @@ impl QueueStorage {
             }
 
             let truncate_started = Instant::now();
-            self
-                .truncate_used_children_tx(
-                    &mut tx,
-                    &[
-                        &claim_child,
-                        &claim_batch_child,
-                        &closure_child,
-                        &closure_batch_child,
-                    ],
-                )
-                .await
-                .map_err(map_sqlx_error)?;
+            self.truncate_used_children_tx(
+                &mut tx,
+                &[
+                    &claim_child,
+                    &claim_batch_child,
+                    &closure_child,
+                    &closure_batch_child,
+                ],
+            )
+            .await
+            .map_err(map_sqlx_error)?;
             let truncate_duration = truncate_started.elapsed();
+            self.ensure_claim_batch_job_index_tx(&mut tx, slot).await?;
             sqlx::query(audited_sql(format!(
                 r#"
                 UPDATE {schema}.claim_ring_slots
@@ -20331,6 +25508,84 @@ impl QueueStorage {
         Ok(outcome)
     }
 
+    /// Give `lease_claim_batches_<slot>` its GIN index on `job_ids` through
+    /// `{schema}.ensure_claim_batch_job_index`. Claim prune calls this right
+    /// after truncating the slot, while it holds the partition's
+    /// `ACCESS EXCLUSIVE` lock, so the build covers an empty table and waits
+    /// on nobody. A schema without the function or a role that may not
+    /// execute it skips the step. An error inside the function is rolled back
+    /// to a savepoint and logged; it never undoes the prune.
+    async fn ensure_claim_batch_job_index_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        slot: i32,
+    ) -> Result<(), AwaError> {
+        let schema = self.schema();
+        let callable: bool = sqlx::query_scalar(
+            "SELECT COALESCE(has_function_privilege(to_regprocedure($1), 'EXECUTE'), false)",
+        )
+        .bind(format!("{schema}.ensure_claim_batch_job_index(integer)"))
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        if !callable {
+            tracing::debug!(
+                schema,
+                slot,
+                "Claim batch job index function is absent or not executable; skipping"
+            );
+            return Ok(());
+        }
+
+        sqlx::query("SAVEPOINT awa_claim_batch_job_index")
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        let indexed: Result<bool, sqlx::Error> = sqlx::query_scalar(audited_sql(format!(
+            "SELECT {schema}.ensure_claim_batch_job_index($1)"
+        )))
+        .bind(slot)
+        .fetch_one(tx.as_mut())
+        .await;
+        match indexed {
+            Ok(indexed) => {
+                sqlx::query("RELEASE SAVEPOINT awa_claim_batch_job_index")
+                    .execute(tx.as_mut())
+                    .await
+                    .map_err(map_sqlx_error)?;
+                if !indexed {
+                    tracing::debug!(schema, slot, "Claim batch partition was not indexed");
+                }
+            }
+            Err(sqlx::Error::Database(db_err)) => {
+                sqlx::query("ROLLBACK TO SAVEPOINT awa_claim_batch_job_index")
+                    .execute(tx.as_mut())
+                    .await
+                    .map_err(map_sqlx_error)?;
+                let code = db_err.code().map(|code| code.into_owned());
+                if matches!(code.as_deref(), Some("42883" | "42501")) {
+                    tracing::debug!(
+                        schema,
+                        slot,
+                        code = code.as_deref().unwrap_or_default(),
+                        error = %db_err.message(),
+                        "Claim batch job index function unavailable; skipping"
+                    );
+                } else {
+                    tracing::warn!(
+                        schema,
+                        slot,
+                        code = code.as_deref().unwrap_or_default(),
+                        error = %db_err.message(),
+                        "Could not index claim batch partition by job id"
+                    );
+                }
+            }
+            Err(err) => return Err(map_sqlx_error(err)),
+        }
+        Ok(())
+    }
+
     fn job_id_sequence(&self) -> String {
         format!("{}.job_id_seq", self.schema())
     }
@@ -20362,6 +25617,128 @@ mod writer_bind_tests {
             offenders.is_empty(),
             "queue_storage.rs builds a per-row VALUES insert at lines {offenders:?}; \
              use INSERT ... SELECT FROM unnest(...) with one array bind per column"
+        );
+    }
+}
+
+#[cfg(test)]
+mod revived_unique_states_tests {
+    use super::*;
+
+    fn payload(error: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "errors": [error] })
+    }
+
+    #[test]
+    fn a_handler_cancel_reason_mentioning_duplicates_does_not_block_retry() {
+        let reason = payload(serde_json::json!({
+            "error": "remote job rejected as duplicate: unique claim held by another job",
+            "attempt": 1,
+            "terminal": true,
+        }));
+        assert_eq!(
+            revived_unique_states(JobState::Cancelled, None, None, &reason).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_keyless_legacy_duplicate_cancellation_is_refused() {
+        for message in LEGACY_KEYLESS_DUPLICATE_ERRORS {
+            let legacy = payload(serde_json::json!({
+                "error": message,
+                "attempt": 1,
+                "terminal": true,
+            }));
+            assert!(matches!(
+                revived_unique_states(JobState::Cancelled, None, None, &legacy),
+                Err(AwaError::UniqueConflict { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_mask_field_on_a_caller_error_entry_is_ignored() {
+        let forged = payload(serde_json::json!({
+            "error": "upstream failed",
+            DUPLICATE_CANCEL_MASK_KEY: "11111111",
+        }));
+        assert_eq!(
+            revived_unique_states(JobState::Cancelled, None, None, &forged).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_caller_error_entry_cannot_record_a_duplicate_mask() {
+        let entry = caller_error_entry(
+            serde_json::json!({
+                "error": SNOOZED_DUPLICATE_ERROR,
+                DUPLICATE_CANCEL_MASK_KEY: "11111111",
+            }),
+            2,
+        );
+        assert!(entry.get(DUPLICATE_CANCEL_MASK_KEY).is_none());
+        assert_eq!(entry["error"], SNOOZED_DUPLICATE_ERROR);
+        assert_eq!(entry["attempt"], 2);
+        assert_eq!(entry["terminal"], true);
+        assert_eq!(
+            revived_unique_states(JobState::Cancelled, None, None, &payload(entry)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_reschedule_error_cannot_record_a_duplicate_mask() {
+        let entry = without_duplicate_mask(&serde_json::json!({
+            "error": RETRIED_DUPLICATE_ERROR,
+            DUPLICATE_CANCEL_MASK_KEY: "11111111",
+        }));
+        assert!(entry.get(DUPLICATE_CANCEL_MASK_KEY).is_none());
+        assert_eq!(entry["error"], RETRIED_DUPLICATE_ERROR);
+        assert_eq!(
+            without_duplicate_mask(&serde_json::json!("plain")),
+            serde_json::json!("plain")
+        );
+    }
+
+    #[test]
+    fn canonical_revive_sql_names_every_canonical_duplicate_message() {
+        let admin = include_str!("admin.rs");
+        for message in [
+            SNOOZED_DUPLICATE_ERROR,
+            RETRIED_DUPLICATE_ERROR,
+            PROMOTED_DUPLICATE_ERROR,
+            RESCUED_STALE_DUPLICATE_ERROR,
+            RESCUED_EXPIRED_DUPLICATE_ERROR,
+            RESCUED_TIMED_OUT_DUPLICATE_ERROR,
+        ] {
+            assert_eq!(
+                admin.matches(&format!("'{message}'")).count(),
+                2,
+                "{message} in both canonical revive statements"
+            );
+        }
+        assert!(admin.contains(&format!("entry->>'{DUPLICATE_CANCEL_MASK_KEY}'")));
+    }
+
+    #[test]
+    fn a_recorded_mask_is_restored() {
+        let recorded = payload(serde_json::json!({
+            "error": SNOOZED_DUPLICATE_ERROR,
+            "attempt": 1,
+            "terminal": true,
+            DUPLICATE_CANCEL_MASK_KEY: "11000010",
+        }));
+        assert_eq!(
+            revived_unique_states(
+                JobState::Cancelled,
+                Some(b"key"),
+                Some("11000000".to_string()),
+                &recorded
+            )
+            .unwrap(),
+            Some("11000010".to_string())
         );
     }
 }

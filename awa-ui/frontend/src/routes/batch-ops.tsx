@@ -1,20 +1,17 @@
-import { useMemo, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  cancelBatchOperation,
-  fetchBatchOperations,
-  previewBatchOperation,
-  submitBatchOperation,
-  type BatchOperation,
-  type BatchOperationKind,
-  type BatchOperationPayload,
-} from "@/lib/api";
-import { useReadOnly } from "@/hooks/use-read-only";
-import { toast } from "@/components/ui/toast";
-import { Heading } from "@/components/ui/heading";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Badge } from "@/components/ui/badge";
+import { useManagedQuery } from "@/hooks/use-managed-query";
+import { Time } from "@/components/Time";
+import { Link, useNavigate, useSearch } from "@tanstack/react-router";
+import { useState } from "react";
+import type { BatchOperation } from "@/lib/api";
+import { ListState } from "@/components/ListState";
+import { batchOpsQuery, BATCH_OPS_LIST_LIMIT, olderBatchOpsQuery } from "@/lib/shared-queries";
+import { BatchStateBadge } from "@/components/StateBadge";
+import { BatchOpLink } from "@/components/links";
+import { changedNothing, isCancellable, operationLabel, progressText } from "@/lib/batch";
+import { AdminButton } from "@/components/AdminAction";
+import { CancelOperationDialog } from "@/components/CancelOperationDialog";
+import { Page, PageHeader } from "@/components/Page";
+import { Button, buttonStyles } from "@/components/ui/button";
 import {
   Table,
   TableHeader,
@@ -23,215 +20,168 @@ import {
   TableCell,
   TableColumn,
 } from "@/components/ui/table";
-import { timeAgo } from "@/lib/time";
+import { formatNumber } from "@/lib/number";
+import { RowCards } from "@/components/RowCards";
 
-function stateTone(state: string): "success" | "warning" | "danger" | "secondary" {
-  if (state === "completed") return "success";
-  if (state === "failed") return "danger";
-  if (state === "cancelled" || state === "cancelling") return "warning";
-  return "secondary";
-}
-
-function progressText(operation: BatchOperation): string {
-  const total = operation.total_matched ?? 0;
-  const accounted = operation.processed + operation.skipped + operation.errored;
-  if (total === 0) return `${accounted}`;
-  return `${accounted}/${total}`;
-}
-
-function parsePriority(value: string): number | null {
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  const priority = Number(trimmed);
-  if (!Number.isInteger(priority) || priority < 1 || priority > 4) return null;
-  return priority;
-}
-
-function isPayloadFormValid(form: {
-  opKind: BatchOperationKind;
-  priority: string;
-  destinationQueue: string;
-}): boolean {
-  const priority = parsePriority(form.priority);
-  if (form.opKind === "set_priority") return priority !== null;
-  if (!form.destinationQueue.trim()) return false;
-  return !form.priority.trim() || priority !== null;
-}
-
-function buildPayload(form: {
-  opKind: BatchOperationKind;
-  queue: string;
-  kind: string;
-  ids: string;
-  priority: string;
-  destinationQueue: string;
-}): BatchOperationPayload {
-  const ids = form.ids
-    .split(",")
-    .map((id) => id.trim())
-    .filter(Boolean)
-    .map(Number)
-    .filter(Number.isFinite);
-  const filter = {
-    ...(form.queue.trim() ? { queue: form.queue.trim() } : {}),
-    ...(form.kind.trim() ? { kind: form.kind.trim() } : {}),
-    ...(ids.length > 0 ? { ids } : {}),
-  };
-  if (form.opKind === "set_priority") {
-    const priority = parsePriority(form.priority);
-    return {
-      op_kind: "set_priority",
-      filter,
-      spec: { priority: priority ?? 1 },
-      submitted_by: "ui",
-    };
-  }
-  const priority = parsePriority(form.priority);
-  return {
-    op_kind: "move_queue",
-    filter,
-    spec: {
-      queue: form.destinationQueue.trim(),
-      ...(priority !== null ? { priority } : {}),
-    },
-    submitted_by: "ui",
-  };
+/** The `(submitted_at, id)` cursor in the URL, when both halves are there. */
+function usePageCursor() {
+  const search = useSearch({ strict: false }) as Record<string, unknown>;
+  const at = typeof search.before_submitted_at === "string" ? search.before_submitted_at : undefined;
+  const id = typeof search.before_id === "string" ? search.before_id : undefined;
+  return at && id ? { before_submitted_at: at, before_id: id } : null;
 }
 
 export function BatchOpsPage() {
-  const queryClient = useQueryClient();
-  const readOnly = useReadOnly();
-  const [form, setForm] = useState({
-    opKind: "set_priority" as BatchOperationKind,
-    queue: "",
-    kind: "",
-    ids: "",
-    priority: "1",
-    destinationQueue: "",
-  });
-  const isPayloadValid = useMemo(() => isPayloadFormValid(form), [form]);
-  const payload = useMemo(() => buildPayload(form), [form]);
+  const navigate = useNavigate();
+  const cursor = usePageCursor();
+  // The newest page shares the sidebar badge's read; older pages are read by cursor.
+  const operationsQuery = useManagedQuery(cursor ? olderBatchOpsQuery(cursor) : batchOpsQuery);
 
-  const operationsQuery = useQuery({
-    queryKey: ["batch-ops"],
-    queryFn: () => fetchBatchOperations({ limit: 50 }),
-    refetchInterval: 2_000,
-  });
-
-  const previewMutation = useMutation({
-    mutationFn: () => {
-      if (!isPayloadValid) throw new Error("Invalid batch operation payload");
-      return previewBatchOperation(payload);
-    },
-    onSuccess: (preview) => {
-      toast.success(`Preview matched ${preview.total_matched} job(s)`);
-    },
-    onError: (error) => toast.error(error.message),
-  });
-
-  const submitMutation = useMutation({
-    mutationFn: () => {
-      if (!isPayloadValid) throw new Error("Invalid batch operation payload");
-      return submitBatchOperation(payload);
-    },
-    onSuccess: (operation) => {
-      void queryClient.invalidateQueries({ queryKey: ["batch-ops"] });
-      toast.success(`Submitted batch operation ${operation.id.slice(0, 8)}`);
-    },
-    onError: (error) => toast.error(error.message),
-  });
-
-  const cancelMutation = useMutation({
-    mutationFn: (id: string) => cancelBatchOperation(id),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["batch-ops"] });
-      toast.success("Cancellation requested");
-    },
-    onError: (error) => toast.error(error.message),
-  });
+  const [cancelling, setCancelling] = useState<BatchOperation | null>(null);
 
   const operations = operationsQuery.data ?? [];
+  const last = operations.length >= BATCH_OPS_LIST_LIMIT ? operations[operations.length - 1] : undefined;
+  const goToPage = (next: { before_submitted_at: string; before_id: string } | null) =>
+    void navigate({ to: "/batch-ops", search: next ?? {} });
 
   return (
-    <div className="space-y-6">
-      <div>
-        <Heading level={1}>Batch Operations</Heading>
-        <p className="mt-2 text-sm text-muted-fg">
-          Preview, submit, and monitor durable bulk mutations for queued jobs.
-        </p>
-      </div>
+    <Page>
+      <PageHeader
+        title="Bulk operations"
+        description="Durable changes to many jobs at once, applied a chunk at a time by the maintenance leader."
+        actions={
+          <Link to="/batch-ops/new" className={buttonStyles({ intent: "primary", size: "sm" })}>
+            New operation
+          </Link>
+        }
+      />
 
-      <section className="rounded-xl border bg-bg p-4 shadow-sm">
-        <Heading level={2} className="text-base">New Operation</Heading>
-        <div className="mt-4 grid gap-3 md:grid-cols-3">
-          <label className="space-y-1 text-sm">
-            <span className="font-medium">Operation</span>
-            <select
-              className="w-full rounded-lg border border-input bg-bg px-3 py-2 text-sm"
-              value={form.opKind}
-              onChange={(event) => setForm((current) => ({ ...current, opKind: event.target.value as BatchOperationKind }))}
-            >
-              <option value="set_priority">Set priority</option>
-              <option value="move_queue">Move queue</option>
-            </select>
-          </label>
-          <label className="space-y-1 text-sm">
-            <span className="font-medium">Queue filter</span>
-            <Input value={form.queue} onChange={(event) => setForm((current) => ({ ...current, queue: event.target.value }))} placeholder="default" />
-          </label>
-          <label className="space-y-1 text-sm">
-            <span className="font-medium">Kind filter</span>
-            <Input value={form.kind} onChange={(event) => setForm((current) => ({ ...current, kind: event.target.value }))} placeholder="send_email" />
-          </label>
-          <label className="space-y-1 text-sm md:col-span-2">
-            <span className="font-medium">IDs filter</span>
-            <Input value={form.ids} onChange={(event) => setForm((current) => ({ ...current, ids: event.target.value }))} placeholder="123, 456" />
-          </label>
-          <label className="space-y-1 text-sm">
-            <span className="font-medium">Priority</span>
-            <Input value={form.priority} onChange={(event) => setForm((current) => ({ ...current, priority: event.target.value }))} placeholder="1" />
-          </label>
-          {form.opKind === "move_queue" && (
-            <label className="space-y-1 text-sm md:col-span-3">
-              <span className="font-medium">Destination queue</span>
-              <Input value={form.destinationQueue} onChange={(event) => setForm((current) => ({ ...current, destinationQueue: event.target.value }))} placeholder="escalations" />
-            </label>
-          )}
-        </div>
-        <div className="mt-4 flex gap-2">
-          <Button onPress={() => previewMutation.mutate()} isDisabled={readOnly || previewMutation.isPending || !isPayloadValid}>Preview</Button>
-          <Button intent="primary" onPress={() => submitMutation.mutate()} isDisabled={readOnly || submitMutation.isPending || !isPayloadValid}>Submit</Button>
-        </div>
-      </section>
+      {operations.length === 0 && (
+        <ListState
+          isLoading={operationsQuery.isLoading}
+          error={operationsQuery.isError ? operationsQuery.error : null}
+          onRetry={() => void operationsQuery.refetch()}
+          noun="batch operations"
+          empty={cursor ? "No older operations." : "No batch operations yet."}
+        />
+      )}
 
-      <Table aria-label="Batch operations">
+      <RowCards
+        label="Bulk operations"
+        items={operations.map((operation) => ({
+          key: operation.id,
+          title: operationLabel(operation.op_kind),
+          titleSuffix: operation.id.slice(0, 8),
+          link: { to: "/batch-ops/$id", params: { id: operation.id } },
+          status: (
+            <BatchStateBadge state={operation.state} tone={changedNothing(operation) ? "retryable" : undefined} />
+          ),
+          why: operation.last_error ? (
+            <span className="text-danger-subtle-fg">{operation.last_error}</span>
+          ) : changedNothing(operation) ? (
+            "No jobs changed"
+          ) : undefined,
+          meta: (
+            <>
+              <span>{progressText(operation)}</span>
+              <Time value={operation.submitted_at} />
+            </>
+          ),
+          actions: isCancellable(operation.state) ? (
+            <AdminButton size="xs" intent="outline" onPress={() => setCancelling(operation)}>
+              Cancel…
+            </AdminButton>
+          ) : undefined,
+        }))}
+      />
+
+      {operations.length > 0 && (
+      <Table aria-label="Batch operations" className="hidden sm:block">
         <TableHeader>
           <TableColumn>ID</TableColumn>
           <TableColumn>Kind</TableColumn>
           <TableColumn>State</TableColumn>
           <TableColumn>Progress</TableColumn>
+          <TableColumn>Processed</TableColumn>
+          <TableColumn>Skipped</TableColumn>
           <TableColumn>Errors</TableColumn>
           <TableColumn>Submitted</TableColumn>
           <TableColumn>Action</TableColumn>
         </TableHeader>
         <TableBody>
           {operations.map((operation) => (
-            <TableRow key={operation.id}>
-              <TableCell className="font-mono text-xs">{operation.id.slice(0, 8)}</TableCell>
-              <TableCell>{operation.op_kind.replace("_", " ")}</TableCell>
-              <TableCell><Badge intent={stateTone(operation.state)}>{operation.state}</Badge></TableCell>
-              <TableCell>{progressText(operation)}</TableCell>
-              <TableCell>{operation.errored}</TableCell>
-              <TableCell>{timeAgo(operation.submitted_at)}</TableCell>
+            <TableRow
+              key={operation.id}
+              id={operation.id}
+              className="cursor-pointer"
+              onAction={() => void navigate({ to: "/batch-ops/$id", params: { id: operation.id } })}
+            >
+              <TableCell className="text-xs">
+                <BatchOpLink id={operation.id} />
+              </TableCell>
+              <TableCell>{operationLabel(operation.op_kind)}</TableCell>
               <TableCell>
-                {operation.state === "pending" || operation.state === "scanning" || operation.state === "running" ? (
-                  <Button size="sm" intent="outline" onPress={() => cancelMutation.mutate(operation.id)} isDisabled={readOnly || cancelMutation.isPending}>Cancel</Button>
+                <BatchStateBadge state={operation.state} tone={changedNothing(operation) ? "retryable" : undefined} />
+                {changedNothing(operation) && (
+                  <div className="mt-1 text-xs text-muted-fg" data-testid="batch-op-changed-nothing">
+                    No jobs changed
+                  </div>
+                )}
+                {operation.last_error && (
+                  <div className="mt-1 max-w-xs whitespace-normal break-words text-xs text-danger-subtle-fg" data-testid="batch-op-last-error">
+                    {operation.last_error}
+                  </div>
+                )}
+              </TableCell>
+              <TableCell className="tabular-nums">{progressText(operation)}</TableCell>
+              <TableCell className="tabular-nums">{formatNumber(operation.processed)}</TableCell>
+              <TableCell className="tabular-nums">{formatNumber(operation.skipped)}</TableCell>
+              <TableCell className="tabular-nums">{formatNumber(operation.errored)}</TableCell>
+              <TableCell><Time value={operation.submitted_at} /></TableCell>
+              <TableCell>
+                {isCancellable(operation.state) ? (
+                  <AdminButton size="sm" intent="outline" onPress={() => setCancelling(operation)} aria-label={`Cancel operation ${operation.id.slice(0, 8)}`}>
+                    Cancel…
+                  </AdminButton>
                 ) : null}
               </TableCell>
             </TableRow>
           ))}
         </TableBody>
       </Table>
-    </div>
+      )}
+      {(last || cursor) && (
+        <div className="flex flex-wrap items-center justify-between gap-2" data-testid="batch-ops-paging">
+          <p className="text-sm text-muted-fg">
+            {cursor ? (
+              <>Operations submitted before <Time value={cursor.before_submitted_at} />.</>
+            ) : (
+              `Showing the ${BATCH_OPS_LIST_LIMIT} most recent operations.`
+            )}
+          </p>
+          <div className="flex gap-2">
+            {cursor && (
+              <Button intent="outline" size="xs" onPress={() => goToPage(null)}>
+                Newest operations
+              </Button>
+            )}
+            {last && (
+              <Button
+                intent="outline"
+                size="xs"
+                onPress={() => goToPage({ before_submitted_at: last.submitted_at, before_id: last.id })}
+              >
+                Older operations
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+      <CancelOperationDialog
+        operation={cancelling}
+        isOpen={cancelling !== null}
+        onOpenChange={(open) => !open && setCancelling(null)}
+      />
+    </Page>
   );
 }

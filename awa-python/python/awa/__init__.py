@@ -27,6 +27,7 @@ from awa._awa import (
     Cancel,
     # Functions
     derive_kind,
+    cron_next_fire_times,
     migrate,
     migrations,
     migrations_range,
@@ -64,6 +65,8 @@ from awa.client import (
     BatchOperationPreview,
     BatchOperationState,
     Client,
+    JobCount,
+    JobFilter,
 )
 from awa import callback_contract
 
@@ -77,6 +80,8 @@ __all__ = [
     "BatchOperationKind",
     "BatchOperationPreview",
     "BatchOperationState",
+    "JobCount",
+    "JobFilter",
     # Job types
     "Job",
     "JobState",
@@ -101,6 +106,7 @@ __all__ = [
     "Cancel",
     # Functions
     "derive_kind",
+    "cron_next_fire_times",
     "migrate",
     "migrations",
     "migrations_range",

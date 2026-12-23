@@ -39,7 +39,16 @@ DEFAULT_QUEUE_STORAGE_LEASE_SLOT_COUNT = 8
 DEFAULT_QUEUE_STORAGE_CLAIM_SLOT_COUNT = 8
 DEFAULT_QUEUE_STORAGE_QUEUE_STRIPE_COUNT = 1
 
-BatchOperationKind = Literal["set_priority", "move_queue"]
+BatchOperationKind = Literal[
+    "set_priority",
+    "move_queue",
+    "retry",
+    "cancel",
+    "discard",
+    "move_to_dlq",
+    "retry_from_dlq",
+    "purge_dlq",
+]
 BatchOperationState = Literal[
     "pending",
     "scanning",
@@ -51,14 +60,55 @@ BatchOperationState = Literal[
 ]
 
 
-class BatchOperationFilter(TypedDict, total=False):
+class JobFilter(TypedDict, total=False):
+    """Which jobs (ADR-049): every key set narrows the population.
+
+    ``tag`` takes one tag or a list, all of which a job must carry;
+    ``state`` takes one state or a list, any of which matches.
+    ``cron_name`` is the cron schedule that enqueued the job, and
+    ``dlq_reason`` the reason it was dead-lettered, which implies
+    ``dead_lettered``. An unknown key is an error.
+    """
+
     kind: str
     queue: str
     ids: list[int]
-    tag: str
-    state: str
+    tag: str | list[str]
+    state: str | list[str]
+    dead_lettered: bool
     created_at_gte: dt.datetime | str
     created_at_lt: dt.datetime | str
+    cron_name: str
+    dlq_reason: str
+
+
+#: Batch operations take the shared job filter.
+BatchOperationFilter = JobFilter
+
+
+class JobCount(TypedDict):
+    """``exact`` is false when more than ``count`` jobs match."""
+
+    count: int
+    exact: bool
+
+
+def _merge_filter(filter: JobFilter | None, fields: dict[str, Any]) -> JobFilter | None:
+    """Layer keyword filter fields over a filter dict.
+
+    Every field narrows, so a keyword that disagrees with the dict is an
+    error rather than a replacement.
+    """
+    if not fields:
+        return filter
+    merged: dict[str, Any] = dict(filter or {})
+    for key, value in fields.items():
+        if value is None:
+            continue
+        if merged.get(key) is not None and merged[key] != value:
+            raise ValueError(f"{key}={value!r} conflicts with the filter's {key} {merged[key]!r}")
+        merged[key] = value
+    return merged  # type: ignore[return-value]
 
 
 class BatchOperationPreview(TypedDict, total=False):
@@ -149,8 +199,21 @@ class AsyncClient:
         """Preview an adopt, retire, retire_owner, restore, or restore_owner action; apply explicitly."""
         return json.loads(await self._raw.cron_owner_action(json.dumps(action), actor=actor, apply=apply))
 
-    def __init__(self, database_url: str, max_connections: int = 10) -> None:
-        self._raw = RawClient(database_url, max_connections)
+    def __init__(
+        self,
+        database_url: str,
+        max_connections: int = 10,
+        *,
+        max_lifetime_seconds: float | None = 1800.0,
+    ) -> None:
+        """Connect a pool of up to ``max_connections`` to ``database_url``.
+
+        ``max_lifetime_seconds`` closes a pooled connection once it has been
+        open that long. ``None`` disables the lifetime.
+        """
+        self._raw = RawClient(
+            database_url, max_connections, max_lifetime_seconds=max_lifetime_seconds
+        )
 
     async def __aenter__(self) -> "AsyncClient":
         return self
@@ -407,6 +470,61 @@ class AsyncClient:
         """Delete a cron schedule by name. Returns ``True`` if it existed."""
         return await self._raw.delete_cron_job(name)
 
+    async def upsert_cron_job(
+        self,
+        name: str,
+        cron_expr: str,
+        args: Any,
+        *,
+        kind: str | None = None,
+        timezone: str = "UTC",
+        queue: str = "default",
+        priority: int = 2,
+        max_attempts: int = 25,
+        tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        missed_fire_policy: str = "coalesce",
+    ) -> None:
+        """Create or update a cron schedule while the application runs.
+
+        Unlike :py:meth:`periodic`, the row is written to ``awa.cron_jobs``
+        immediately and the maintenance leader evaluates it without a
+        restart. ``args`` is a dataclass, pydantic model or dict; the job
+        kind comes from its class name as in :py:meth:`insert`, or from
+        ``kind``. Idempotent by ``name``. The row has no owner, so owner
+        reconciliation never retires it, and it cannot replace a schedule
+        owned by an authoritative owner (raises ``ValidationError``).
+        """
+        return await self._raw.upsert_cron_job(
+            name,
+            cron_expr,
+            args,
+            kind=kind,
+            timezone=timezone,
+            queue=queue,
+            priority=priority,
+            max_attempts=max_attempts,
+            tags=tags if tags is not None else [],
+            metadata=metadata,
+            missed_fire_policy=missed_fire_policy,
+        )
+
+    async def pause_cron_job(self, name: str, *, paused_by: str | None = None) -> bool:
+        """Pause a cron schedule. Returns ``True`` if it existed."""
+        return await self._raw.pause_cron_job(name, paused_by=paused_by)
+
+    async def resume_cron_job(self, name: str) -> bool:
+        """Resume a paused cron schedule. Returns ``True`` if it existed."""
+        return await self._raw.resume_cron_job(name)
+
+    async def trigger_cron_job(self, name: str) -> Job:
+        """Enqueue one job from a schedule now, without moving its next fire.
+
+        Works on paused schedules. Raises ``ValidationError`` if the
+        schedule does not exist.
+        """
+        return await self._raw.trigger_cron_job(name)
+
     async def queue_stats(self) -> list[QueueStat]:
         """Per-queue statistics."""
         return await self._raw.queue_stats()
@@ -417,12 +535,41 @@ class AsyncClient:
         state: str | None = None,
         kind: str | None = None,
         queue: str | None = None,
+        tag: str | None = None,
+        before_id: int | None = None,
         limit: int = 100,
     ) -> list[Job]:
-        """List jobs with optional filters."""
+        """List jobs newest first. ``find_jobs`` takes the full filter."""
         return await self._raw.list_jobs(
-            state=state, kind=kind, queue=queue, limit=limit
+            state=state,
+            kind=kind,
+            queue=queue,
+            tag=tag,
+            before_id=before_id,
+            limit=limit,
         )
+
+    async def find_jobs(
+        self,
+        filter: JobFilter | None = None,
+        *,
+        before_id: int | None = None,
+        limit: int = 100,
+        **fields: Any,
+    ) -> list[Job]:
+        """Jobs matching a filter, newest first (ADR-049).
+
+        Filter fields may be passed as a dict, as keywords, or both, as
+        long as they agree. Pass the last job's id as ``before_id`` for the next
+        page.
+        """
+        return await self._raw.find_jobs(
+            _merge_filter(filter, fields), before_id=before_id, limit=limit
+        )
+
+    async def count_jobs(self, filter: JobFilter | None = None, **fields: Any) -> JobCount:
+        """How many jobs a filter selects, exact up to 10,000."""
+        return await self._raw.count_jobs(_merge_filter(filter, fields))
 
     # --- Durable batch operations -----------------------------------------
     #
@@ -434,19 +581,19 @@ class AsyncClient:
         self,
         op_kind: BatchOperationKind,
         *,
-        spec: dict[str, Any],
+        spec: dict[str, Any] | None = None,
         filter: BatchOperationFilter | None = None,
     ) -> BatchOperationPreview:
         """Preview a durable batch operation without submitting it."""
         return await self._raw.preview_batch_operation(
-            op_kind, spec, filter=filter
+            op_kind, spec or {}, filter=filter
         )
 
     async def submit_batch_operation(
         self,
         op_kind: BatchOperationKind,
         *,
-        spec: dict[str, Any],
+        spec: dict[str, Any] | None = None,
         filter: BatchOperationFilter | None = None,
         submitted_by: str | None = None,
         allow_all: bool = False,
@@ -454,7 +601,7 @@ class AsyncClient:
         """Submit a durable batch operation for maintenance-led execution."""
         return await self._raw.submit_batch_operation(
             op_kind,
-            spec,
+            spec or {},
             filter=filter,
             submitted_by=submitted_by,
             allow_all=allow_all,
@@ -562,6 +709,7 @@ class AsyncClient:
         kind: str | None = None,
         queue: str | None = None,
         tag: str | None = None,
+        filter: JobFilter | None = None,
         before_id: int | None = None,
         before_dlq_at: dt.datetime | None = None,
         limit: int = 100,
@@ -571,6 +719,7 @@ class AsyncClient:
             kind=kind,
             queue=queue,
             tag=tag,
+            filter=filter,
             before_id=before_id,
             before_dlq_at=before_dlq_at,
             limit=limit,
@@ -607,11 +756,13 @@ class AsyncClient:
         kind: str | None = None,
         queue: str | None = None,
         tag: str | None = None,
+        filter: JobFilter | None = None,
         allow_all: bool = False,
-    ) -> int:
-        """Bulk-retry DLQ rows matching the filter. Returns revived count."""
+    ) -> BatchOperation:
+        """Submit a `retry_from_dlq` batch operation for the DLQ rows matching
+        the filter and return it; the maintenance leader applies it."""
         return await self._raw.bulk_retry_from_dlq(
-            kind=kind, queue=queue, tag=tag, allow_all=allow_all
+            kind=kind, queue=queue, tag=tag, filter=filter, allow_all=allow_all
         )
 
     async def move_failed_to_dlq(
@@ -643,15 +794,34 @@ class AsyncClient:
         kind: str | None = None,
         queue: str | None = None,
         tag: str | None = None,
+        filter: JobFilter | None = None,
+        allow_all: bool = False,
+    ) -> BatchOperation:
+        """Submit a `purge_dlq` batch operation for the DLQ rows matching the
+        filter and return it; the maintenance leader applies it."""
+        return await self._raw.purge_dlq(
+            kind=kind, queue=queue, tag=tag, filter=filter, allow_all=allow_all
+        )
+
+    async def purge_dlq_before(
+        self,
+        *,
+        kind: str | None = None,
+        queue: str | None = None,
+        tag: str | None = None,
+        filter: JobFilter | None = None,
         before_id: int | None = None,
         before_dlq_at: dt.datetime | None = None,
         allow_all: bool = False,
     ) -> int:
-        """Bulk-delete DLQ rows matching the filter."""
-        return await self._raw.purge_dlq(
+        """Delete, in one transaction, the DLQ rows matching the filter that
+        sort before the `(before_dlq_at, before_id)` cursor. Needs at least
+        one of `before_id` / `before_dlq_at`. Returns the deleted count."""
+        return await self._raw.purge_dlq_before(
             kind=kind,
             queue=queue,
             tag=tag,
+            filter=filter,
             before_id=before_id,
             before_dlq_at=before_dlq_at,
             allow_all=allow_all,
@@ -915,14 +1085,16 @@ class AsyncClient:
         descriptor_retention_days: float | None = None,
         cleanup_batch_size: int | None = None,
         leader_election_interval_ms: int | None = None,
+        maintenance_leader: bool = True,
         heartbeat_interval_ms: int | None = None,
         promote_interval_ms: int | None = None,
         heartbeat_rescue_interval_ms: int | None = None,
         heartbeat_staleness_ms: int | None = None,
         deadline_rescue_interval_ms: int | None = None,
         callback_rescue_interval_ms: int | None = None,
+        rescue_pass_budget_ms: int | None = None,
+        rescue_pass_max_rows: int | None = None,
         terminal_count_rollup_interval_ms: int | None = None,
-        statistics_refresh_interval_ms: int | None = None,
         queue_storage_schema: str | None = None,
         queue_storage_queue_slot_count: int = DEFAULT_QUEUE_STORAGE_QUEUE_SLOT_COUNT,
         queue_storage_lease_slot_count: int = DEFAULT_QUEUE_STORAGE_LEASE_SLOT_COUNT,
@@ -931,6 +1103,7 @@ class AsyncClient:
         queue_storage_queue_rotate_interval_ms: int = 1000,
         queue_storage_lease_rotate_interval_ms: int = 250,
         queue_storage_claim_rotate_interval_ms: int | None = None,
+        queue_storage_prune_lock_timeout_ms: int | None = None,
         queue_storage_rotate_min_slot_age_ms: int | None = None,
         queue_storage_rotate_target_slot_bytes: int | None = None,
         queue_storage_rotate_min_slot_rows: int | None = None,
@@ -968,15 +1141,43 @@ class AsyncClient:
         counters. Exact reads include pending deltas, so the default favors
         fewer hot counter updates over immediate folding.
 
-        ``statistics_refresh_interval_ms`` controls how often the maintenance
-        leader runs ``ANALYZE`` on the queue-storage head tables and
-        partitioned ring parents, which autovacuum never analyses (default 5
-        minutes; ``0`` disables the refresh).
+        ``rescue_pass_budget_ms`` (default 1000) and ``rescue_pass_max_rows``
+        (default 5000) bound how long one queue-storage rescue pass keeps
+        taking 500-attempt batches and how many attempts it rescues; see the
+        configuration guide's "Draining a backlog of abandoned claims".
+
+        ``queue_storage_prune_lock_timeout_ms`` sets the base lock wait for
+        ring prune (default 10 ms, must be positive). Queue prune doubles the
+        exclusive wait up to 310 ms and claim prune up to 320 ms. A longer
+        base takes precedence. If the base is below 310 ms, queue prune can
+        retry twice at the ceiling with reader gaps of 310 and 450 ms.
+        Queue prune waits on ``ready_segments`` and takes other partitions
+        with ``NOWAIT``. On a segment timeout or busy child during upgrade,
+        it releases the exclusive locks before retrying from the segment.
+        Claim prune can wait for four
+        partitions in one statement. Startup warns if one wait reaches
+        ``deadlock_timeout`` or the statement's lock waits can reach
+        ``statement_timeout``. Neither limit bounds the entire prune.
+
+        ``maintenance_leader=False`` keeps this runtime from ever contending
+        for maintenance leadership. It still claims and runs jobs, heartbeats,
+        publishes runtime snapshots and keeps its own periodic job
+        declarations synced, but never promotes, rescues or cleans up for the
+        fleet, and maintenance settings passed here only apply on a runtime
+        that leads. At least one live runtime must keep the default ``True``;
+        an opted-out runtime logs a warning while it sees none.
 
         Queue dicts also accept ``claimers`` and ``claim_batch_size`` for hot
         queue-storage queues. ``claimers`` adds dispatcher/claimer loops that
         share the queue's worker permits; benchmark ``2`` or ``4`` before
         raising it further.
+
+        Queue dicts also accept ``ring_pin_aging_escalation`` (default
+        ``True``). While a lane of the queue is starved and keeps queue prune
+        from reclaiming the oldest sealed ring slot, the queue claims with a
+        shorter priority-aging interval so that the lane's rows in that slot
+        are served; ``False`` always claims with
+        ``priority_aging_interval_ms``.
         """
         return await self._raw.start(
             queues,
@@ -987,14 +1188,16 @@ class AsyncClient:
             descriptor_retention_days=descriptor_retention_days,
             cleanup_batch_size=cleanup_batch_size,
             leader_election_interval_ms=leader_election_interval_ms,
+            maintenance_leader=maintenance_leader,
             heartbeat_interval_ms=heartbeat_interval_ms,
             promote_interval_ms=promote_interval_ms,
             heartbeat_rescue_interval_ms=heartbeat_rescue_interval_ms,
             heartbeat_staleness_ms=heartbeat_staleness_ms,
             deadline_rescue_interval_ms=deadline_rescue_interval_ms,
             callback_rescue_interval_ms=callback_rescue_interval_ms,
+            rescue_pass_budget_ms=rescue_pass_budget_ms,
+            rescue_pass_max_rows=rescue_pass_max_rows,
             terminal_count_rollup_interval_ms=terminal_count_rollup_interval_ms,
-            statistics_refresh_interval_ms=statistics_refresh_interval_ms,
             queue_storage_schema=queue_storage_schema,
             queue_storage_queue_slot_count=queue_storage_queue_slot_count,
             queue_storage_lease_slot_count=queue_storage_lease_slot_count,
@@ -1003,6 +1206,7 @@ class AsyncClient:
             queue_storage_queue_rotate_interval_ms=queue_storage_queue_rotate_interval_ms,
             queue_storage_lease_rotate_interval_ms=queue_storage_lease_rotate_interval_ms,
             queue_storage_claim_rotate_interval_ms=queue_storage_claim_rotate_interval_ms,
+            queue_storage_prune_lock_timeout_ms=queue_storage_prune_lock_timeout_ms,
             queue_storage_rotate_min_slot_age_ms=queue_storage_rotate_min_slot_age_ms,
             queue_storage_rotate_target_slot_bytes=queue_storage_rotate_target_slot_bytes,
             queue_storage_rotate_min_slot_rows=queue_storage_rotate_min_slot_rows,
@@ -1041,8 +1245,21 @@ class Client:
         """Preview an adopt, retire, retire_owner, restore, or restore_owner action; apply explicitly."""
         return json.loads(self._raw.cron_owner_action_sync(json.dumps(action), actor=actor, apply=apply))
 
-    def __init__(self, database_url: str, max_connections: int = 10) -> None:
-        self._raw = RawClient(database_url, max_connections)
+    def __init__(
+        self,
+        database_url: str,
+        max_connections: int = 10,
+        *,
+        max_lifetime_seconds: float | None = 1800.0,
+    ) -> None:
+        """Connect a pool of up to ``max_connections`` to ``database_url``.
+
+        ``max_lifetime_seconds`` closes a pooled connection once it has been
+        open that long. ``None`` disables the lifetime.
+        """
+        self._raw = RawClient(
+            database_url, max_connections, max_lifetime_seconds=max_lifetime_seconds
+        )
 
     def __enter__(self) -> "Client":
         return self
@@ -1268,6 +1485,61 @@ class Client:
         """Delete a cron schedule by name. Returns ``True`` if it existed."""
         return self._raw.delete_cron_job_sync(name)
 
+    def upsert_cron_job(
+        self,
+        name: str,
+        cron_expr: str,
+        args: Any,
+        *,
+        kind: str | None = None,
+        timezone: str = "UTC",
+        queue: str = "default",
+        priority: int = 2,
+        max_attempts: int = 25,
+        tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        missed_fire_policy: str = "coalesce",
+    ) -> None:
+        """Create or update a cron schedule while the application runs.
+
+        Unlike :py:meth:`periodic`, the row is written to ``awa.cron_jobs``
+        immediately and the maintenance leader evaluates it without a
+        restart. ``args`` is a dataclass, pydantic model or dict; the job
+        kind comes from its class name as in :py:meth:`insert`, or from
+        ``kind``. Idempotent by ``name``. The row has no owner, so owner
+        reconciliation never retires it, and it cannot replace a schedule
+        owned by an authoritative owner (raises ``ValidationError``).
+        """
+        return self._raw.upsert_cron_job_sync(
+            name,
+            cron_expr,
+            args,
+            kind=kind,
+            timezone=timezone,
+            queue=queue,
+            priority=priority,
+            max_attempts=max_attempts,
+            tags=tags if tags is not None else [],
+            metadata=metadata,
+            missed_fire_policy=missed_fire_policy,
+        )
+
+    def pause_cron_job(self, name: str, *, paused_by: str | None = None) -> bool:
+        """Pause a cron schedule. Returns ``True`` if it existed."""
+        return self._raw.pause_cron_job_sync(name, paused_by=paused_by)
+
+    def resume_cron_job(self, name: str) -> bool:
+        """Resume a paused cron schedule. Returns ``True`` if it existed."""
+        return self._raw.resume_cron_job_sync(name)
+
+    def trigger_cron_job(self, name: str) -> Job:
+        """Enqueue one job from a schedule now, without moving its next fire.
+
+        Works on paused schedules. Raises ``ValidationError`` if the
+        schedule does not exist.
+        """
+        return self._raw.trigger_cron_job_sync(name)
+
     def queue_stats(self) -> list[QueueStat]:
         """Per-queue statistics."""
         return self._raw.queue_stats_sync()
@@ -1278,12 +1550,36 @@ class Client:
         state: str | None = None,
         kind: str | None = None,
         queue: str | None = None,
+        tag: str | None = None,
+        before_id: int | None = None,
         limit: int = 100,
     ) -> list[Job]:
-        """List jobs with optional filters."""
+        """List jobs newest first. ``find_jobs`` takes the full filter."""
         return self._raw.list_jobs_sync(
-            state=state, kind=kind, queue=queue, limit=limit
+            state=state,
+            kind=kind,
+            queue=queue,
+            tag=tag,
+            before_id=before_id,
+            limit=limit,
         )
+
+    def find_jobs(
+        self,
+        filter: JobFilter | None = None,
+        *,
+        before_id: int | None = None,
+        limit: int = 100,
+        **fields: Any,
+    ) -> list[Job]:
+        """Jobs matching a filter, newest first (ADR-049)."""
+        return self._raw.find_jobs_sync(
+            _merge_filter(filter, fields), before_id=before_id, limit=limit
+        )
+
+    def count_jobs(self, filter: JobFilter | None = None, **fields: Any) -> JobCount:
+        """How many jobs a filter selects, exact up to 10,000."""
+        return self._raw.count_jobs_sync(_merge_filter(filter, fields))
 
     # --- Durable batch operations (sync) ----------------------------------
 
@@ -1291,17 +1587,17 @@ class Client:
         self,
         op_kind: BatchOperationKind,
         *,
-        spec: dict[str, Any],
+        spec: dict[str, Any] | None = None,
         filter: BatchOperationFilter | None = None,
     ) -> BatchOperationPreview:
         """Preview a durable batch operation without submitting it."""
-        return self._raw.preview_batch_operation_sync(op_kind, spec, filter=filter)
+        return self._raw.preview_batch_operation_sync(op_kind, spec or {}, filter=filter)
 
     def submit_batch_operation(
         self,
         op_kind: BatchOperationKind,
         *,
-        spec: dict[str, Any],
+        spec: dict[str, Any] | None = None,
         filter: BatchOperationFilter | None = None,
         submitted_by: str | None = None,
         allow_all: bool = False,
@@ -1309,7 +1605,7 @@ class Client:
         """Submit a durable batch operation for maintenance-led execution."""
         return self._raw.submit_batch_operation_sync(
             op_kind,
-            spec,
+            spec or {},
             filter=filter,
             submitted_by=submitted_by,
             allow_all=allow_all,
@@ -1463,6 +1759,7 @@ class Client:
         kind: str | None = None,
         queue: str | None = None,
         tag: str | None = None,
+        filter: JobFilter | None = None,
         before_id: int | None = None,
         before_dlq_at: dt.datetime | None = None,
         limit: int = 100,
@@ -1472,6 +1769,7 @@ class Client:
             kind=kind,
             queue=queue,
             tag=tag,
+            filter=filter,
             before_id=before_id,
             before_dlq_at=before_dlq_at,
             limit=limit,
@@ -1508,11 +1806,13 @@ class Client:
         kind: str | None = None,
         queue: str | None = None,
         tag: str | None = None,
+        filter: JobFilter | None = None,
         allow_all: bool = False,
-    ) -> int:
-        """Bulk-retry DLQ rows matching the filter."""
+    ) -> BatchOperation:
+        """Submit a `retry_from_dlq` batch operation for the DLQ rows matching
+        the filter and return it; the maintenance leader applies it."""
         return self._raw.bulk_retry_from_dlq_sync(
-            kind=kind, queue=queue, tag=tag, allow_all=allow_all
+            kind=kind, queue=queue, tag=tag, filter=filter, allow_all=allow_all
         )
 
     def move_failed_to_dlq(self, job_id: int, reason: str) -> DlqEntry | None:
@@ -1542,15 +1842,34 @@ class Client:
         kind: str | None = None,
         queue: str | None = None,
         tag: str | None = None,
+        filter: JobFilter | None = None,
+        allow_all: bool = False,
+    ) -> BatchOperation:
+        """Submit a `purge_dlq` batch operation for the DLQ rows matching the
+        filter and return it; the maintenance leader applies it."""
+        return self._raw.purge_dlq_sync(
+            kind=kind, queue=queue, tag=tag, filter=filter, allow_all=allow_all
+        )
+
+    def purge_dlq_before(
+        self,
+        *,
+        kind: str | None = None,
+        queue: str | None = None,
+        tag: str | None = None,
+        filter: JobFilter | None = None,
         before_id: int | None = None,
         before_dlq_at: dt.datetime | None = None,
         allow_all: bool = False,
     ) -> int:
-        """Bulk-delete DLQ rows matching the filter."""
-        return self._raw.purge_dlq_sync(
+        """Delete, in one transaction, the DLQ rows matching the filter that
+        sort before the `(before_dlq_at, before_id)` cursor. Needs at least
+        one of `before_id` / `before_dlq_at`. Returns the deleted count."""
+        return self._raw.purge_dlq_before_sync(
             kind=kind,
             queue=queue,
             tag=tag,
+            filter=filter,
             before_id=before_id,
             before_dlq_at=before_dlq_at,
             allow_all=allow_all,

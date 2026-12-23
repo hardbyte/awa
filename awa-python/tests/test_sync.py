@@ -189,16 +189,16 @@ def test_queue_management_sync(client):
     assert count == 3
 
 
-# -- Test 18: list_jobs_sync with filters --
+# -- Test 18: list_jobs_sync needs queue storage --
 
 
-def test_list_jobs_sync(client):
+def test_list_jobs_sync_needs_queue_storage(client):
+    # Listing jobs by filter is refused on the canonical engine (ADR-049).
     client.insert(
         SyncEmail(to="list@example.com", subject="List"), queue="sync_list"
     )
-    jobs = client.list_jobs(queue="sync_list", state="available")
-    assert len(jobs) == 1
-    assert jobs[0].queue == "sync_list"
+    with pytest.raises(awa.ValidationError, match="queue_storage"):
+        client.list_jobs(queue="sync_list", state="available")
 
 
 # -- Test 19: queue_stats_sync --
@@ -362,6 +362,35 @@ def test_enqueue_many_copy_sync_queue_storage(client):
     assert row["source"] == "python-sync"
     assert row["tag"] == "bulk"
     assert counts["available_count"] == 3
+
+
+def test_close_sends_pending_wakeups():
+    import psycopg
+
+    schema = "awa_py_sync_close_flush"
+    queue = "sync_close_flush"
+    c = awa.Client(DATABASE_URL)
+    c.migrate()
+    reset_storage_transition_state(c)
+    c.install_queue_storage(schema=schema, reset=True)
+    try:
+        with psycopg.connect(DATABASE_URL, autocommit=True) as listener:
+            listener.execute(f'LISTEN "awa:{queue}"')
+            # A script that enqueues and closes at once: the enqueue's
+            # wake-up is sent after its commit, and close() sends it before
+            # closing the pool.
+            c.enqueue_many_copy([SyncEmail(to="flush@example.com", subject="Flush")], queue=queue)
+            c.close()
+            channels = [n.channel for n in listener.notifies(timeout=2.0, stop_after=1)]
+        assert channels == [f"awa:{queue}"]
+    finally:
+        cleanup = awa.Client(DATABASE_URL)
+        tx = cleanup.transaction()
+        tx.execute("DELETE FROM awa.runtime_storage_backends WHERE backend = 'queue_storage'")
+        tx.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        tx.commit()
+        reset_storage_transition_state(cleanup)
+        cleanup.close()
 
 
 def test_ordering_key_routes_all_sync_python_insert_paths(client):

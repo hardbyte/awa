@@ -16,8 +16,9 @@ pub mod maintenance;
 pub mod metrics;
 mod notify_hub;
 mod output;
+mod ring_pin;
 mod runtime;
-mod statistics;
+mod runtime_control;
 mod storage;
 
 // Re-exports

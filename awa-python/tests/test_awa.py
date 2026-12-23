@@ -195,6 +195,16 @@ async def test_insert_dict(client):
 
 
 @pytest.mark.asyncio
+async def test_insert_integer_precision(client):
+    args = {"id": 2**64 - 1, "enabled": True, "weight": 0.25}
+    job = await client.insert(args, kind="report")
+    assert job.args == args
+    assert job.args["enabled"] is True
+    with pytest.raises(awa.ValidationError, match="JSON integer"):
+        await client.insert({"id": 2**64}, kind="report")
+
+
+@pytest.mark.asyncio
 async def test_kind_auto_derivation(client):
     """Verify auto kind derivation matches PRD spec."""
     job1 = await client.insert(SMTPEmail(server="mail.example.com", port=587))
@@ -603,13 +613,11 @@ async def test_admin_queue_stats(client):
 
 
 @pytest.mark.asyncio
-async def test_admin_list_jobs(client):
-    """List jobs with filters via the Python client."""
+async def test_admin_list_jobs_needs_queue_storage(client):
+    """Listing jobs by filter is refused on the canonical engine (ADR-049)."""
     await client.insert(SendEmail(to="list@example.com", subject="List"), queue="list_py")
-    jobs = await client.list_jobs(queue="list_py", state="available")
-    assert len(jobs) == 1
-    assert jobs[0].queue == "list_py"
-    assert jobs[0].state == awa.JobState.Available
+    with pytest.raises(awa.ValidationError, match="queue_storage"):
+        await client.list_jobs(queue="list_py", state="available")
 
 
 # -- Worker registration tests --

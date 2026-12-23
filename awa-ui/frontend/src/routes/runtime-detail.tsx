@@ -1,10 +1,13 @@
-import { useQuery } from "@tanstack/react-query";
+import { useManagedQuery } from "@/hooks/use-managed-query";
+import { Time } from "@/components/Time";
 import { Link, useParams } from "@tanstack/react-router";
 import { fetchRuntime } from "@/lib/api";
 import type { RuntimeInstance, RuntimeOverview } from "@/lib/api";
-import { usePollInterval } from "@/hooks/use-poll-interval";
 import { Copyable } from "@/components/CopyButton";
-import { Heading } from "@/components/ui/heading";
+import { ResourceLoadError, ResourceNotFound } from "@/components/ResourceNotFound";
+import { ShowMore, useSteppedList } from "@/components/ShowMore";
+import { Page, PageHeader } from "@/components/Page";
+import { SECTION_LABELS } from "@/lib/sections";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import {
@@ -20,9 +23,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { timeAgo } from "@/lib/time";
 import {
-  formatDateTime,
   formatSnapshotInterval,
   instanceLabel,
   LoopBadge,
@@ -54,58 +55,61 @@ function attentionItems(instance: RuntimeInstance): string[] {
 
 export function RuntimeInstancePage() {
   const { instanceId } = useParams({ strict: false });
-  const poll = usePollInterval();
-  const runtimeQuery = useQuery<RuntimeOverview>({
+  const runtimeQuery = useManagedQuery<RuntimeOverview>({
     queryKey: ["runtime"],
     queryFn: fetchRuntime,
-    refetchInterval: poll.interval, staleTime: poll.staleTime,
   });
-
-  if (runtimeQuery.isLoading) {
-    return <p className="text-sm text-muted-fg">Loading runtime instance…</p>;
-  }
-  if (runtimeQuery.error) {
-    return <p className="text-sm text-danger">Error: {String(runtimeQuery.error)}</p>;
-  }
 
   const instance = runtimeQuery.data?.instances.find(
     (candidate) => candidate.instance_id === instanceId
   );
+  const queueList = useSteppedList(instance?.queues ?? [], instanceId);
+
+  if (runtimeQuery.isLoading) {
+    return <p className="text-sm text-muted-fg">Loading runtime instance…</p>;
+  }
+  if (runtimeQuery.error && runtimeQuery.data === undefined) {
+    return (
+      <ResourceLoadError
+        noun="runtime instances"
+        error={runtimeQuery.error}
+        onRetry={() => void runtimeQuery.refetch()}
+        backTo="/runtime"
+        backLabel="Back to fleet"
+      />
+    );
+  }
 
   if (!instance) {
     return (
-      <div className="space-y-4">
-        <Link
-          to="/runtime"
-          className="text-sm text-muted-fg no-underline hover:text-fg"
-        >
-          &larr; Back to runtime
-        </Link>
-        <p className="text-sm text-muted-fg">
-          Runtime instance not found. The snapshot may have expired or this URL is stale.
-        </p>
-      </div>
+      <ResourceNotFound
+        title="Fleet instance not found"
+        reason="The snapshot may have expired or this URL is stale."
+        backTo="/runtime"
+        backLabel="Back to fleet"
+      />
     );
   }
 
   const notes = attentionItems(instance);
 
   return (
-    <div className="space-y-6">
-      <Link
-        to="/runtime"
-        className="text-sm text-muted-fg no-underline hover:text-fg"
-      >
-        &larr; Back to runtime
-      </Link>
-
-      <div className="flex flex-wrap items-center gap-3">
-        <Heading level={2}>{instanceLabel(instance)}</Heading>
-        <RuntimeHealthBadge instance={instance} />
-        {instance.leader && <Badge intent="primary">Leader</Badge>}
-        <PostgresBadge connected={instance.postgres_connected} />
-        <ShutdownBadge shuttingDown={instance.shutting_down} />
-      </div>
+    <Page width="readable">
+      <PageHeader
+        breadcrumbs={[{ label: SECTION_LABELS["/runtime"], href: "/runtime" }]}
+        title={instanceLabel(instance)}
+        status={
+          <>
+            <RuntimeHealthBadge instance={instance} />
+            {instance.leader && <Badge intent="primary">Leader</Badge>}
+            {instance.maintenance_leader === false && (
+              <Badge intent="secondary">Never leads</Badge>
+            )}
+            <PostgresBadge connected={instance.postgres_connected} />
+            <ShutdownBadge shuttingDown={instance.shutting_down} />
+          </>
+        }
+      />
 
       <Card>
         <CardHeader
@@ -137,13 +141,13 @@ export function RuntimeInstancePage() {
 
             <DescriptionTerm>Snapshot</DescriptionTerm>
             <DescriptionDetails>
-              {timeAgo(instance.last_seen_at)} (every{" "}
+              <Time value={instance.last_seen_at} /> (every{" "}
               {formatSnapshotInterval(instance.snapshot_interval_ms)})
             </DescriptionDetails>
 
             <DescriptionTerm>Started</DescriptionTerm>
             <DescriptionDetails>
-              {formatDateTime(instance.started_at)}
+              <Time value={instance.started_at} format="absolute" />
             </DescriptionDetails>
 
             <DescriptionTerm>Hostname</DescriptionTerm>
@@ -189,25 +193,22 @@ export function RuntimeInstancePage() {
         />
         <CardContent>
           <div className="grid gap-3 md:grid-cols-3">
-            <div className="rounded-lg border p-4">
+            <div className="rounded-lg border bg-bg p-4">
               <div className="text-xs uppercase tracking-wide text-muted-fg">Poll</div>
               <div className="mt-2">
-                <LoopBadge label="poll" healthy={instance.poll_loop_alive} />
+                <LoopBadge healthy={instance.poll_loop_alive} />
               </div>
             </div>
-            <div className="rounded-lg border p-4">
+            <div className="rounded-lg border bg-bg p-4">
               <div className="text-xs uppercase tracking-wide text-muted-fg">Heartbeat</div>
               <div className="mt-2">
-                <LoopBadge label="heartbeat" healthy={instance.heartbeat_alive} />
+                <LoopBadge healthy={instance.heartbeat_alive} />
               </div>
             </div>
-            <div className="rounded-lg border p-4">
+            <div className="rounded-lg border bg-bg p-4">
               <div className="text-xs uppercase tracking-wide text-muted-fg">Maintenance</div>
               <div className="mt-2">
-                <LoopBadge
-                  label="maintenance"
-                  healthy={instance.maintenance_alive}
-                />
+                <LoopBadge healthy={instance.maintenance_alive} />
               </div>
             </div>
           </div>
@@ -226,13 +227,13 @@ export function RuntimeInstancePage() {
             </div>
           ) : (
             <div className="space-y-3 sm:hidden">
-              {instance.queues.map((queue) => (
-                <div key={queue.queue} className="rounded-lg border p-4">
+              {queueList.shown.map((queue) => (
+                <div key={queue.queue} className="rounded-lg border bg-bg p-4">
                     <div className="flex items-center justify-between gap-3">
                       <Link
-                        to="/jobs"
-                        search={{ q: `queue:${queue.queue}` }}
-                        className="font-medium text-primary no-underline hover:underline"
+                        to="/queues/$name"
+                        params={{ name: queue.queue }}
+                        className="font-medium text-link no-underline hover:underline"
                       >
                         {queue.queue}
                       </Link>
@@ -264,7 +265,7 @@ export function RuntimeInstancePage() {
             </div>
           )}
 
-          <Table bleed aria-label="Runtime queue assignments" className="hidden sm:table">
+          <Table bleed aria-label="Runtime queue assignments" className="hidden sm:block">
             <TableHeader>
               <TableColumn isRowHeader>Queue</TableColumn>
               <TableColumn>Mode</TableColumn>
@@ -280,13 +281,13 @@ export function RuntimeInstancePage() {
                 </div>
               )}
             >
-              {instance.queues.map((queue) => (
+              {queueList.shown.map((queue) => (
                     <TableRow key={queue.queue} id={queue.queue}>
                       <TableCell className="font-medium">
                         <Link
-                          to="/jobs"
-                          search={{ q: `queue:${queue.queue}` }}
-                          className="text-primary no-underline hover:underline"
+                          to="/queues/$name"
+                          params={{ name: queue.queue }}
+                          className="text-link no-underline hover:underline"
                         >
                           {queue.queue}
                         </Link>
@@ -322,8 +323,9 @@ export function RuntimeInstancePage() {
                   ))}
             </TableBody>
           </Table>
+          <ShowMore list={queueList} noun="queues" />
         </CardContent>
       </Card>
-    </div>
+    </Page>
   );
 }

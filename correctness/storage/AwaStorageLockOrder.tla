@@ -129,6 +129,15 @@ Compatible(held, wanted) == held = ModeShared /\ wanted = ModeShared
 \* deadlock; two transactions on the same lane and shard reduce to
 \* the existing `LaneResource(q, p)` model.
 LaneResource(q, p) == [k |-> "queue_lane", q |-> q, p |-> p]
+\* Creating a new lane takes two more locks before the enqueue lock. The
+\* `queue_lanes` row: an uncommitted insert of a `(queue, priority)` key
+\* makes a second inserter of that key wait for its transaction. The
+\* provisioning advisory lock `{schema}:{queue}:{priority}:{shard}`, under
+\* which the lane's sequences and head rows are created. Once a lane
+\* exists neither blocks, so modelling both as held to commit
+\* over-approximates every enqueue after the first.
+LaneRowResource(q, p) == [k |-> "queue_lane_row", q |-> q, p |-> p]
+LaneProvisionResource(q, p) == [k |-> "queue_lane_provision", q |-> q, p |-> p]
 \* #371 staged upgrade: in compat authority the rotate/prune/rollup paths
 \* serialize on `{ring}_ring_state WHERE singleton FOR UPDATE` (a single-row
 \* lock target -> ModeExclusive, restoring the pre-#415 discipline) instead
@@ -164,8 +173,18 @@ ClaimChildResource(s) == [k |-> "claim_child", s |-> s]
 ClaimBatchChildResource(s) == [k |-> "claim_batch_child", s |-> s]
 ClosureChildResource(s) == [k |-> "closure_child", s |-> s]
 ClosureBatchChildResource(s) == [k |-> "closure_batch_child", s |-> s]
+\* The `awa.job_unique_claims` row of one unique key. An uncommitted insert
+\* of the key, the row lock `ON CONFLICT DO UPDATE` takes on an existing
+\* claim, and an uncommitted release (`DELETE`) each make every other
+\* claimant or releaser of the key wait for the transaction.
+UniqueClaimResource(u) == [k |-> "unique_claim", u |-> u]
+
+\* Two keys, ordered 1 < 2 as their bytes sort.
+UniqueKeys == {1, 2}
 
 LaneResources == { LaneResource(q, p) : q \in Queues, p \in Priorities }
+LaneRowResources == { LaneRowResource(q, p) : q \in Queues, p \in Priorities }
+LaneProvisionResources == { LaneProvisionResource(q, p) : q \in Queues, p \in Priorities }
 LeaseRingSlotResources == { LeaseRingSlotResource(s) : s \in LeaseSlots }
 LeaseChildResources == { LeaseChildResource(s) : s \in LeaseSlots }
 QueueRingSlotResources == { QueueRingSlotResource(s) : s \in ReadySlots }
@@ -182,9 +201,12 @@ ClaimChildResources == { ClaimChildResource(s) : s \in ClaimSlots }
 ClaimBatchChildResources == { ClaimBatchChildResource(s) : s \in ClaimSlots }
 ClosureChildResources == { ClosureChildResource(s) : s \in ClaimSlots }
 ClosureBatchChildResources == { ClosureBatchChildResource(s) : s \in ClaimSlots }
+UniqueClaimResources == { UniqueClaimResource(u) : u \in UniqueKeys }
 
 Resources ==
     LaneResources \cup
+    LaneRowResources \cup
+    LaneProvisionResources \cup
     {QueueRingStateResource} \cup
     {LeaseRingStateResource} \cup
     {ClaimRingStateResource} \cup
@@ -213,7 +235,8 @@ Resources ==
     ClaimChildResources \cup
     ClaimBatchChildResources \cup
     ClosureChildResources \cup
-    ClosureBatchChildResources
+    ClosureBatchChildResources \cup
+    UniqueClaimResources
 
 \* A plan step names a resource, mode, and whether contention waits.
 Step(res, mode) == [res |-> res, mode |-> mode, wait |-> TRUE]
@@ -254,6 +277,106 @@ PrepareTwoStripePlan(p) == EnqueueTwoStripePlan(p)
 PrepareNumericStripePlan(p) ==
     << Step(LaneResource(StripeB, p), ModeExclusive),
        Step(LaneResource(StripeA, p), ModeExclusive) >>
+
+\* First enqueue to a `(queue, priority)` lane, by any producer:
+\*   SQL inserts (`awa.insert_job_compat`, `insert_jobs_compat_batch`):
+\*     INSERT INTO queue_lanes ... ON CONFLICT DO NOTHING
+\*     INSERT INTO queue_enqueue_heads, whose BEFORE INSERT trigger takes
+\*       the provisioning lock to create the lane's sequences
+\*     reserve_enqueue_seq takes the lane's enqueue lock
+\*   QueueStorage::ensure_lane_inserts (batch enqueue, promotion of
+\*   scheduled or retried jobs, prepare_queue):
+\*     INSERT INTO queue_lanes ... ON CONFLICT DO NOTHING
+\*     pg_advisory_xact_lock on the provisioning key, then provision_lane
+\*       or the head-row inserts
+\*     reserve_enqueue_seq takes the lane's enqueue lock
+ProvisionLanePlan(q, p) ==
+    << Step(LaneRowResource(q, p), ModeExclusive),
+       Step(LaneProvisionResource(q, p), ModeExclusive),
+       Step(LaneResource(q, p), ModeExclusive) >>
+
+\* QueueStorage::ensure_lane_inserts once took the provisioning lock
+\* before writing the `queue_lanes` row, the reverse of the SQL inserts.
+\* Kept only as a negative regression harness.
+OldQueueStorageProvisionLanePlan(q, p) ==
+    << Step(LaneProvisionResource(q, p), ModeExclusive),
+       Step(LaneRowResource(q, p), ModeExclusive),
+       Step(LaneResource(q, p), ModeExclusive) >>
+
+\* Enqueue of a job with a unique key, fresh or re-enqueued, takes the key's
+\* claim before the lane's enqueue lock:
+\*   fresh: `awa.insert_job_compat` (claim, then reserve_enqueue_seq);
+\*     `insert_jobs_compat_batch`, `QueueStorage::insert_ready_rows_tx` and
+\*     `insert_ready_rows_copy_tx` (every claim in key order, then lanes)
+\*   re-enqueue: `QueueStorage::insert_existing_ready_rows_inner_tx`
+\*     (promotion, callback resume, admin retry, DLQ retry single, legacy
+\*     bulk and batched, priority aging) syncs every claim in key order
+\*     before `ensure_lane` / `advance_enqueue_head`
+\*   deferred cancel and migrated-reschedule cancellation release or claim
+\*     the key before `ensure_lane` provisions shard 0
+UniqueEnqueuePlan(u, q, p) ==
+    << Step(UniqueClaimResource(u), ModeExclusive),
+       Step(LaneResource(q, p), ModeExclusive) >>
+
+\* A batch whose rows carry both keys and land on both stripes: claims in
+\* key order, then lanes in canonical order.
+UniqueBatchEnqueuePlan(p) ==
+    << Step(UniqueClaimResource(1), ModeExclusive),
+       Step(UniqueClaimResource(2), ModeExclusive),
+       Step(LaneResource(StripeA, p), ModeExclusive),
+       Step(LaneResource(StripeB, p), ModeExclusive) >>
+
+\* Key-order rule: within one transaction every change to
+\* `awa.job_unique_claims`, claim or release, happens in bytewise key order,
+\* and all of them happen before any lane lock. A claim and a release of a
+\* key both hold the key's row exclusively until commit, so the model does
+\* not tell them apart.
+\*
+\* A transaction that releases or claims several jobs' keys in one pass
+\* (`QueueStorage::apply_unique_claim_changes_tx`), then may ensure a lane:
+\*   bulk cancel (`cancel_jobs_by_ids`, `cancel_job`, `cancel_job_in_tx`:
+\*     one pass over every cancelled job's change, then `ensure_lane` for
+\*     cancelled deferred jobs)
+\*   drain chunks (`cancel_deferred_chunk_tx` then `ensure_lane`;
+\*     `cancel_available_chunk_tx`)
+\*   batch completion (`complete_claimed_batch`,
+\*     `complete_runtime_batch_slow_in_tx` across its receipt and
+\*     materialized groups, `complete_job_batch_by_id_in_tx`)
+\*   claim (`claim_runtime_batch_with_aging_physical`), rescue
+\*     (`settle_rescued_attempts_tx` across every batch, retry, failure and
+\*     DLQ outcome), `discard_failed_by_kind` across done and DLQ rows,
+\*     `bulk_move_failed_to_dlq`, and every single-row `insert_*_rows_tx`
+UniqueClaimPassPlan(q, p) ==
+    << Step(UniqueClaimResource(1), ModeExclusive),
+       Step(UniqueClaimResource(2), ModeExclusive),
+       Step(LaneResource(q, p), ModeExclusive) >>
+
+\* A transition that also enqueues ADR-029 follow-ups in its transaction
+\* (`complete_queue_storage_with_followups` and the other executor
+\* `*_with_followups` paths) makes two claim passes: the parent's
+\* transition changes its claim, then each follow-up insert
+\* (`awa.insert_job_compat`) claims the follow-up's key and takes its lane.
+\* The key-order rule holds within each pass but not across them, so a
+\* parent releasing key `a` with a follow-up claiming key `b < a` breaks it.
+\* Not part of `Next`: this is a known gap, checked only by the
+\* counterexample harness below.
+CompleteWithFollowUpPlan(a, b, q, p) ==
+    << Step(UniqueClaimResource(a), ModeExclusive),
+       Step(UniqueClaimResource(b), ModeExclusive),
+       Step(LaneResource(q, p), ModeExclusive) >>
+
+\* Through 0.6.18 those paths changed claims in row order, one pass per
+\* group of rows. Kept only as a negative regression harness.
+OldRowOrderClaimPassPlan ==
+    << Step(UniqueClaimResource(2), ModeExclusive),
+       Step(UniqueClaimResource(1), ModeExclusive) >>
+
+\* Re-enqueue through 0.6.18 reserved the lane before syncing the row's
+\* claim, the reverse of a fresh enqueue. Kept only as a negative
+\* regression harness.
+OldReEnqueueUniquePlan(u, q, p) ==
+    << Step(LaneResource(q, p), ModeExclusive),
+       Step(UniqueClaimResource(u), ModeExclusive) >>
 
 \* The claim CTE
 \* (`claim_runtime_batch_with_aging_for_instance` in queue_storage.rs)
@@ -353,7 +476,6 @@ CloseReceiptPlan(claimSlot) ==
 \* rescue_stale_receipt_claims_tx
 \*   plain SELECT of the claim_ring_rotations cursor to prefer the
 \*     oldest initialized slot
-\*   SELECT ... FROM claim_ring_slots[slot] FOR UPDATE
 \*   SELECT ... FROM lease_claims / lease_claim_batches claims LEFT JOIN
 \*     attempt_state ...
 \*     WHERE NOT EXISTS (closures) AND NOT EXISTS (leases)
@@ -363,30 +485,19 @@ CloseReceiptPlan(claimSlot) ==
 \*   UPDATE claim_ring_slots[slot] rescue cursor
 \* The leases anti-join takes AccessShare on the leases
 \* parent so rescue can race against prune_oldest_leases.
+\* Rescue locks the row-local partition before its compact batch bound.
+\* PostgreSQL takes relation locks before executing the cursor's FOR UPDATE.
 RescueReceiptsPlan(claimSlot) ==
-    << Step(ClaimRingSlotResource(claimSlot), ModeExclusive),
-       Step(ClaimChildResource(claimSlot), ModeShared),
+    << Step(ClaimChildResource(claimSlot), ModeShared),
        Step(ClaimBatchChildResource(claimSlot), ModeShared),
        Step(LeasesParentResource, ModeShared),
        Step(ClosureChildResource(claimSlot), ModeShared),
-       Step(ClosureBatchChildResource(claimSlot), ModeShared) >>
+       Step(ClosureBatchChildResource(claimSlot), ModeShared),
+       Step(ClaimRingSlotResource(claimSlot), ModeExclusive) >>
 
-\* rescue_expired_receipt_deadlines_tx
-\*   SELECT ... FROM claim_ring_slots[slot] FOR UPDATE
-\*   bounded scan of lease_claims_<slot> ordered by deadline_at
-\*   anti-join lease_claim_closures_<slot> and leases parent
-\*   pg_try_advisory_xact_lock per (job_id, run_lease)
-\*   FOR UPDATE OF expired claim rows SKIP LOCKED
-\*   INSERT INTO lease_claim_closures ... deadline_expired
-\*   UPDATE claim_ring_slots[slot] deadline cursor
-\* Same resource order as stale receipt rescue; only the index order and
-\* advancement predicate differ.
-RescueReceiptDeadlinesPlan(claimSlot) ==
-    << Step(ClaimRingSlotResource(claimSlot), ModeExclusive),
-       Step(ClaimChildResource(claimSlot), ModeShared),
-       Step(LeasesParentResource, ModeShared),
-       Step(ClosureChildResource(claimSlot), ModeShared),
-       Step(ClosureBatchChildResource(claimSlot), ModeShared) >>
+\* Deadline rescue takes ACCESS SHARE on row-local claims before its
+\* compact scan. Both scans run in the same transaction.
+RescueReceiptDeadlinesPlan(claimSlot) == RescueReceiptsPlan(claimSlot)
 
 \* The whole maintenance rescue transaction around those receipt sweeps
 \* (rescue_stale_heartbeats / rescue_expired_deadlines):
@@ -494,6 +605,34 @@ BatchReadyLaneMovePlan(srcQ, srcP, dstQ, dstP, readySlot) ==
        Step(LaneResource(dstQ, dstP), ModeExclusive),
        Step(ReadyChildResource(readySlot), ModeShared) >>
 
+\* Maintenance claim-cursor advance over a pinning lane's spent prefix
+\* (#779; `AwaMaintenanceCursorAdvance.tla`)
+\*   SELECT ... FROM queue_claim_heads FOR UPDATE SKIP LOCKED (lane row)
+\*   LOCK TABLE leases, ready_segments, done_entries, ready_entries,
+\*     ready_claim_attempt_batches, ready_tombstones IN ACCESS SHARE MODE
+\*     NOWAIT, in that order, which is prune's child exclusive-lock order
+\*     (with lease-claim receipts it leaves out leases and done_entries,
+\*     which its scan does not read)
+\*   one statement over those tables that finds the lane's first unspent
+\*     row and raises the lane cursor with set_sequence_next
+\* The plan names one slot's children. The real LOCK TABLE covers every
+\* child of every slot; the statement also reads deferred_jobs,
+\* dlq_entries, queue_enqueue_heads and queue_claim_heads under a short
+\* transaction-local lock_timeout, and set_sequence_next takes a blocking
+\* session advisory lock on the lane cursor that is held only around its
+\* setval. Those omissions are safe because the advance never waits on a
+\* lock prune or rotation holds: the head is SKIP LOCKED, the queue-slot
+\* families are NOWAIT, and the remaining waits are bounded. Modelling
+\* the steps as blocking acquires over-approximates it.
+MaintenanceCursorAdvancePlan(q, p, readySlot) ==
+    << Step(LaneResource(q, p), ModeExclusive),
+       Step(LeasesParentResource, ModeShared),
+       Step(ReadySegmentChildResource(readySlot), ModeShared),
+       Step(DoneChildResource(readySlot), ModeShared),
+       Step(ReadyChildResource(readySlot), ModeShared),
+       Step(ReadyClaimAttemptBatchChildResource(readySlot), ModeShared),
+       Step(ReadyTombstoneChildResource(readySlot), ModeShared) >>
+
 \* rotate_leases (ledger authority; see BeginRingTx for the compat head)
 \*   pg_try_advisory_xact_lock on the lease-ring rotation lock
 \*   SELECT EXISTS FROM lease_child[next_slot] (AccessShare on child)
@@ -533,10 +672,15 @@ RotateReadyPlan(nextSlot) ==
 \*     active leases (leases parent), unclosed receipt claims
 \*     (claim/closure proof resources), and pending retained ready rows
 \*     at or beyond the lane cursor
-\*   bounded ACCESS EXCLUSIVE wait on the routing segment child
-\*   NOWAIT ACCESS EXCLUSIVE on every other child; rollback on contention
-\*   repeat the active/pending/unclosed proofs after the exclusive child
-\*     locks before TRUNCATE
+\*   freeze child writes, recheck proofs, carry failed rows and roll up
+\*   totals. ModeShared captures the freeze's conflict with schema-wide
+\*   exclusive locks. AwaQueuePruneTwoPhase models its effect on writers.
+\*   delete or hold the pruned jobs' unique claims, locked in key order. A
+\*   transition that revives a retained job locks its claim before it deletes
+\*   the terminal row prune has frozen, so prune waits for a claim only up
+\*   to its lock_timeout and then rolls back; TryStep models giving up
+\*   bounded ACCESS EXCLUSIVE upgrade on segments, NOWAIT on the tail
+\*   recheck active leases and pending rows before TRUNCATE
 PruneReadyPlan(slot) ==
     << Step(QueueRingRotationLockResource, ModeExclusive),
        Step(QueueRingSlotResource(slot), ModeExclusive),
@@ -545,6 +689,17 @@ PruneReadyPlan(slot) ==
        Step(ClosureProofResource, ModeShared),
        Step(ClosureBatchProofResource, ModeShared),
        Step(ReadyChildResource(slot), ModeShared),
+       Step(ReadySegmentChildResource(slot), ModeShared),
+       TryStep(ReadyClaimAttemptBatchChildResource(slot), ModeShared),
+       TryStep(DoneChildResource(slot), ModeShared),
+       TryStep(ReadyTombstoneChildResource(slot), ModeShared),
+       TryStep(ReceiptBatchChildResource(slot), ModeShared),
+       TryStep(ReceiptTombstoneChildResource(slot), ModeShared),
+       TryStep(TerminalDeltaChildResource(slot), ModeShared),
+       Step(DoneParentResource, ModeShared),
+       Step(TerminalDeltaParentResource, ModeShared),
+       TryStep(UniqueClaimResource(1), ModeExclusive),
+       TryStep(UniqueClaimResource(2), ModeExclusive),
        Step(ReadySegmentChildResource(slot), ModeExclusive),
        TryStep(ReadyChildResource(slot), ModeExclusive),
        TryStep(ReadyClaimAttemptBatchChildResource(slot), ModeExclusive),
@@ -554,12 +709,7 @@ PruneReadyPlan(slot) ==
        TryStep(ReceiptTombstoneChildResource(slot), ModeExclusive),
        TryStep(TerminalDeltaChildResource(slot), ModeExclusive),
        Step(LeasesParentResource, ModeShared),
-       Step(ClaimProofResource, ModeShared),
-       Step(ClosureProofResource, ModeShared),
-       Step(ClosureBatchProofResource, ModeShared),
        Step(ReadyChildResource(slot), ModeShared),
-       Step(DoneParentResource, ModeShared),
-       Step(TerminalDeltaParentResource, ModeShared),
        Step(TerminalLiveCountsResource, ModeShared) >>
 
 \* Historical body-first blocking tail, retained as a negative witness.
@@ -626,7 +776,6 @@ RotateClaimsPlan(nextSlot) ==
 
 \* prune_oldest_claims (ADR-023)
 \*   pg_try_advisory_xact_lock on the claim-ring rotation lock
-\*   SELECT ... FROM claim_ring_slots[slot] FOR UPDATE
 \*   prove every claim in the sealed slot has durable closure evidence
 \*     with plain SELECT / AccessShare on the claim children. The Rust
 \*     implementation uses an exact count proof; if counts do not prove
@@ -638,11 +787,11 @@ RotateClaimsPlan(nextSlot) ==
 \*   LOCK TABLE closure_batch_child[slot] ACCESS EXCLUSIVE with bounded lock_timeout
 \*   open-claim slots skip before the exclusive lock path; the plan below
 \*     models the successful truncate path after the proof has passed
+\*   SELECT ... FROM claim_ring_slots[slot] FOR UPDATE after locking children
 \*   TRUNCATE claim_child[slot] + claim_batch_child[slot] +
 \*     closure_child[slot] + closure_batch_child[slot]
 PruneClaimsPlan(slot) ==
     << Step(ClaimRingRotationLockResource, ModeExclusive),
-       Step(ClaimRingSlotResource(slot), ModeExclusive),
        Step(ClaimChildResource(slot), ModeShared),
        Step(ClaimBatchChildResource(slot), ModeShared),
        Step(ClosureChildResource(slot), ModeShared),
@@ -650,7 +799,8 @@ PruneClaimsPlan(slot) ==
        Step(ClaimChildResource(slot), ModeExclusive),
        Step(ClaimBatchChildResource(slot), ModeExclusive),
        Step(ClosureChildResource(slot), ModeExclusive),
-       Step(ClosureBatchChildResource(slot), ModeExclusive) >>
+       Step(ClosureBatchChildResource(slot), ModeExclusive),
+       Step(ClaimRingSlotResource(slot), ModeExclusive) >>
 
 \* ---- #371 staged upgrade: compat-authority plans + the flip ----
 \*
@@ -702,12 +852,8 @@ CompatPruneLeasesPlan(slot) ==
        Step(LeaseChildResource(slot), ModeExclusive) >>
 
 CompatPruneClaimsPlan(slot) ==
-    << Step(ClaimRingStateResource, ModeExclusive),
-       Step(ClaimRingSlotResource(slot), ModeExclusive),
-       Step(ClaimChildResource(slot), ModeExclusive),
-       Step(ClaimBatchChildResource(slot), ModeExclusive),
-       Step(ClosureChildResource(slot), ModeExclusive),
-       Step(ClosureBatchChildResource(slot), ModeExclusive) >>
+    << Step(ClaimRingStateResource, ModeExclusive) >>
+    \o SubSeq(PruneClaimsPlan(slot), 2, Len(PruneClaimsPlan(slot)))
 
 CompatRollupTerminalDeltasPlan(slot) ==
     << Step(QueueRingStateResource, ModeExclusive),
@@ -827,6 +973,46 @@ StartPrepareNumericStripe(t, p) ==
     /\ txNextStep' = [txNextStep EXCEPT ![t] = 1]
     /\ UNCHANGED <<heldLocks, authority, txMode>>
 
+StartProvisionLane(t, q, p) ==
+    /\ t \in TxIds
+    /\ txState[t] = "idle"
+    /\ q \in Queues
+    /\ p \in Priorities
+    /\ txState' = [txState EXCEPT ![t] = "running"]
+    /\ txPlan' = [txPlan EXCEPT ![t] = ProvisionLanePlan(q, p)]
+    /\ txNextStep' = [txNextStep EXCEPT ![t] = 1]
+    /\ UNCHANGED <<heldLocks, authority, txMode>>
+
+StartUniqueEnqueue(t, u, q, p) ==
+    /\ t \in TxIds
+    /\ txState[t] = "idle"
+    /\ u \in UniqueKeys
+    /\ q \in Queues
+    /\ p \in Priorities
+    /\ txState' = [txState EXCEPT ![t] = "running"]
+    /\ txPlan' = [txPlan EXCEPT ![t] = UniqueEnqueuePlan(u, q, p)]
+    /\ txNextStep' = [txNextStep EXCEPT ![t] = 1]
+    /\ UNCHANGED <<heldLocks, authority, txMode>>
+
+StartUniqueBatchEnqueue(t, p) ==
+    /\ t \in TxIds
+    /\ txState[t] = "idle"
+    /\ p \in Priorities
+    /\ txState' = [txState EXCEPT ![t] = "running"]
+    /\ txPlan' = [txPlan EXCEPT ![t] = UniqueBatchEnqueuePlan(p)]
+    /\ txNextStep' = [txNextStep EXCEPT ![t] = 1]
+    /\ UNCHANGED <<heldLocks, authority, txMode>>
+
+StartUniqueClaimPass(t, q, p) ==
+    /\ t \in TxIds
+    /\ txState[t] = "idle"
+    /\ q \in Queues
+    /\ p \in Priorities
+    /\ txState' = [txState EXCEPT ![t] = "running"]
+    /\ txPlan' = [txPlan EXCEPT ![t] = UniqueClaimPassPlan(q, p)]
+    /\ txNextStep' = [txNextStep EXCEPT ![t] = 1]
+    /\ UNCHANGED <<heldLocks, authority, txMode>>
+
 StartComplete(t, claimSlot, readySlot) ==
     /\ t \in TxIds
     /\ txState[t] = "idle"
@@ -881,6 +1067,17 @@ BeginRingTx(t, singletonRes, plan) ==
           /\ heldLocks' = [heldLocks EXCEPT
                 ![singletonRes] = heldLocks[singletonRes] \cup {<<t, ModeExclusive>>}]
     /\ UNCHANGED authority
+
+StartMaintenanceCursorAdvance(t, q, p, readySlot) ==
+    /\ t \in TxIds
+    /\ txState[t] = "idle"
+    /\ q \in Queues
+    /\ p \in Priorities
+    /\ readySlot \in ReadySlots
+    /\ txState' = [txState EXCEPT ![t] = "running"]
+    /\ txPlan' = [txPlan EXCEPT ![t] = MaintenanceCursorAdvancePlan(q, p, readySlot)]
+    /\ txNextStep' = [txNextStep EXCEPT ![t] = 1]
+    /\ UNCHANGED <<heldLocks, authority, txMode>>
 
 StartRotateLeases(t, nextSlot) ==
     /\ t \in TxIds /\ nextSlot \in LeaseSlots
@@ -1042,8 +1239,26 @@ AcquireNext(t) ==
        /\ txNextStep' = [txNextStep EXCEPT ![t] = txNextStep[t] + 1]
     /\ UNCHANGED <<txState, txPlan, authority, txMode>>
 
-\* NOWAIT failure rolls the entire prune transaction back, including
-\* its segment lock and all previously acquired tail locks.
+\* Roll back just the exclusive upgrade to the savepoint. Retain the
+\* writer freeze and all locks preceding the segment upgrade.
+RetryQueueUpgrade(t) ==
+    /\ txState[t] = "running"
+    /\ txNextStep[t] \in 1..Len(txPlan[t])
+    /\ LET step == txPlan[t][txNextStep[t]]
+       IN /\ ~step.wait
+          /\ step.mode = ModeExclusive
+          /\ Blocked(t, step.res, step.mode)
+    /\ \E start \in 1..(txNextStep[t] - 1) :
+        /\ txPlan[t][start].res \in ReadySegmentChildResources
+        /\ txPlan[t][start].mode = ModeExclusive
+        /\ LET upgraded == {txPlan[t][i].res : i \in start..(txNextStep[t] - 1)}
+           IN heldLocks' = [r \in Resources |->
+                IF r \in upgraded THEN heldLocks[r] \ {<<t, ModeExclusive>>}
+                ELSE heldLocks[r]]
+        /\ txNextStep' = [txNextStep EXCEPT ![t] = start]
+    /\ UNCHANGED <<txState, txPlan, authority, txMode>>
+
+\* A freeze conflict or exhausted retry budget releases every lock.
 AbortUnavailable(t) ==
     /\ txState[t] = "running"
     /\ txNextStep[t] > 0
@@ -1086,6 +1301,12 @@ Stutter == /\ UNCHANGED vars
 Next ==
     \/ \E t \in TxIds, p \in Priorities : StartEnqueueTwoStripe(t, p)
     \/ \E t \in TxIds, p \in Priorities : StartPrepareTwoStripe(t, p)
+    \/ \E t \in TxIds, q \in Queues, p \in Priorities : StartProvisionLane(t, q, p)
+    \/ \E t \in TxIds, u \in UniqueKeys, q \in Queues, p \in Priorities :
+          StartUniqueEnqueue(t, u, q, p)
+    \/ \E t \in TxIds, p \in Priorities : StartUniqueBatchEnqueue(t, p)
+    \/ \E t \in TxIds, q \in Queues, p \in Priorities :
+          StartUniqueClaimPass(t, q, p)
     \/ \E t \in TxIds, q \in Queues, p \in Priorities,
          rs \in ReadySlots, cs \in ClaimSlots :
           StartClaimReceipts(t, q, p, rs, cs)
@@ -1123,6 +1344,8 @@ Next ==
           StartBatchReadyLaneMove(t, srcQ, srcP, dstQ, dstP, rs)
     \/ \E t \in TxIds : StartFlipAuthority(t)
     \/ \E t \in TxIds : AbortUnavailable(t)
+    \/ \E t \in TxIds, q \in Queues, p \in Priorities, rs \in ReadySlots :
+          StartMaintenanceCursorAdvance(t, q, p, rs)
     \/ \E t \in TxIds : AcquireNext(t)
     \/ \E t \in TxIds : Commit(t)
     \/ \E t \in TxIds : Recycle(t)
@@ -1227,6 +1450,130 @@ NextOldStripedClaimDeadlockDemo ==
 SpecOldStripedClaimDeadlockDemo ==
     ConfigOK /\ Init /\ [][NextOldStripedClaimDeadlockDemo]_vars
 
+\* ---- Historical lane-provisioning deadlock harness ----
+\*
+\* A QueueStorage process with the earlier order and a SQL producer that
+\* are both first to use a lane: QueueStorage holds the provisioning lock
+\* and waits for the SQL producer's uncommitted `queue_lanes` row, while
+\* the SQL producer holds that row and waits for the provisioning lock.
+\* TLC is expected to flag NoDeadlock on this spec.
+
+StartOldQueueStorageProvisionLane(t, q, p) ==
+    /\ t \in TxIds
+    /\ txState[t] = "idle"
+    /\ q \in Queues
+    /\ p \in Priorities
+    /\ txState' = [txState EXCEPT ![t] = "running"]
+    /\ txPlan' = [txPlan EXCEPT ![t] = OldQueueStorageProvisionLanePlan(q, p)]
+    /\ txNextStep' = [txNextStep EXCEPT ![t] = 1]
+    /\ UNCHANGED <<heldLocks, authority, txMode>>
+
+NextOldLaneProvisioningDeadlockDemo ==
+    \/ \E t \in TxIds, q \in Queues, p \in Priorities : StartProvisionLane(t, q, p)
+    \/ \E t \in TxIds, q \in Queues, p \in Priorities :
+          StartOldQueueStorageProvisionLane(t, q, p)
+    \/ \E t \in TxIds : AbortUnavailable(t)
+    \/ \E t \in TxIds : AcquireNext(t)
+    \/ \E t \in TxIds : Commit(t)
+    \/ \E t \in TxIds : Recycle(t)
+    \/ Stutter
+
+SpecOldLaneProvisioningDeadlockDemo ==
+    ConfigOK /\ Init /\ [][NextOldLaneProvisioningDeadlockDemo]_vars
+
+\* ---- Historical re-enqueue unique-claim deadlock harness ----
+\*
+\* A 0.6.18 re-enqueue holds the lane and waits for a fresh enqueue's
+\* uncommitted claim of the same key, while the fresh enqueue holds the
+\* claim and waits for the lane. TLC is expected to flag NoDeadlock on this
+\* spec. It is also the mixed-version shape while 0.6.18 and later runtimes
+\* share a database.
+
+StartOldReEnqueueUnique(t, u, q, p) ==
+    /\ t \in TxIds
+    /\ txState[t] = "idle"
+    /\ u \in UniqueKeys
+    /\ q \in Queues
+    /\ p \in Priorities
+    /\ txState' = [txState EXCEPT ![t] = "running"]
+    /\ txPlan' = [txPlan EXCEPT ![t] = OldReEnqueueUniquePlan(u, q, p)]
+    /\ txNextStep' = [txNextStep EXCEPT ![t] = 1]
+    /\ UNCHANGED <<heldLocks, authority, txMode>>
+
+NextOldReEnqueueUniqueDeadlockDemo ==
+    \/ \E t \in TxIds, u \in UniqueKeys, q \in Queues, p \in Priorities :
+          StartUniqueEnqueue(t, u, q, p)
+    \/ \E t \in TxIds, u \in UniqueKeys, q \in Queues, p \in Priorities :
+          StartOldReEnqueueUnique(t, u, q, p)
+    \/ \E t \in TxIds : AbortUnavailable(t)
+    \/ \E t \in TxIds : AcquireNext(t)
+    \/ \E t \in TxIds : Commit(t)
+    \/ \E t \in TxIds : Recycle(t)
+    \/ Stutter
+
+SpecOldReEnqueueUniqueDeadlockDemo ==
+    ConfigOK /\ Init /\ [][NextOldReEnqueueUniqueDeadlockDemo]_vars
+
+\* ---- Historical row-order claim-pass deadlock harness ----
+\*
+\* A 0.6.18 bulk cancel releases key 2 and waits on key 1, whose row a
+\* fresh enqueue of both keys holds; the enqueue then waits on the
+\* uncommitted release of key 2. TLC is expected to flag NoDeadlock.
+
+StartOldRowOrderClaimPass(t) ==
+    /\ t \in TxIds
+    /\ txState[t] = "idle"
+    /\ txState' = [txState EXCEPT ![t] = "running"]
+    /\ txPlan' = [txPlan EXCEPT ![t] = OldRowOrderClaimPassPlan]
+    /\ txNextStep' = [txNextStep EXCEPT ![t] = 1]
+    /\ UNCHANGED <<heldLocks, authority, txMode>>
+
+NextOldRowOrderClaimPassDeadlockDemo ==
+    \/ \E t \in TxIds, p \in Priorities : StartUniqueBatchEnqueue(t, p)
+    \/ \E t \in TxIds : StartOldRowOrderClaimPass(t)
+    \/ \E t \in TxIds : AbortUnavailable(t)
+    \/ \E t \in TxIds : AcquireNext(t)
+    \/ \E t \in TxIds : Commit(t)
+    \/ \E t \in TxIds : Recycle(t)
+    \/ Stutter
+
+SpecOldRowOrderClaimPassDeadlockDemo ==
+    ConfigOK /\ Init /\ [][NextOldRowOrderClaimPassDeadlockDemo]_vars
+
+\* ---- Completion follow-up deadlock harness (known gap) ----
+\*
+\* Two parents, holding keys 1 and 2, each complete with a mask that releases
+\* on completion and register a uniquely keyed follow-up for the other's key.
+\* Each releases its own key, then waits to claim the key the other has just
+\* released and not committed. TLC is expected to flag NoDeadlock: the
+\* key-order rule covers one claim pass, and a transition with follow-ups
+\* takes two.
+
+StartCompleteWithFollowUp(t, a, b, q, p) ==
+    /\ t \in TxIds
+    /\ txState[t] = "idle"
+    /\ a \in UniqueKeys
+    /\ b \in UniqueKeys
+    /\ a # b
+    /\ q \in Queues
+    /\ p \in Priorities
+    /\ txState' = [txState EXCEPT ![t] = "running"]
+    /\ txPlan' = [txPlan EXCEPT ![t] = CompleteWithFollowUpPlan(a, b, q, p)]
+    /\ txNextStep' = [txNextStep EXCEPT ![t] = 1]
+    /\ UNCHANGED <<heldLocks, authority, txMode>>
+
+NextCompletionFollowUpDeadlockDemo ==
+    \/ \E t \in TxIds, a, b \in UniqueKeys, q \in Queues, p \in Priorities :
+          StartCompleteWithFollowUp(t, a, b, q, p)
+    \/ \E t \in TxIds : AbortUnavailable(t)
+    \/ \E t \in TxIds : AcquireNext(t)
+    \/ \E t \in TxIds : Commit(t)
+    \/ \E t \in TxIds : Recycle(t)
+    \/ Stutter
+
+SpecCompletionFollowUpDeadlockDemo ==
+    ConfigOK /\ Init /\ [][NextCompletionFollowUpDeadlockDemo]_vars
+
 \* ---- Invariants ----
 
 TypeOK ==
@@ -1329,6 +1676,7 @@ NextQueuePrune(blocking) ==
     \/ \E t \in TxIds, rs \in ReadySlots :
          IF blocking THEN StartPruneReadyBlocking(t, rs) ELSE StartPruneReady(t, rs)
     \/ \E t \in TxIds : AcquireNext(t)
+    \/ \E t \in TxIds : RetryQueueUpgrade(t)
     \/ \E t \in TxIds : AbortUnavailable(t)
     \/ \E t \in TxIds : Commit(t)
     \/ \E t \in TxIds : Recycle(t)
@@ -1336,6 +1684,41 @@ NextQueuePrune(blocking) ==
 
 SpecQueuePrune == ConfigOK /\ Init /\ [][NextQueuePrune(FALSE)]_vars
 SpecQueuePruneBlocking == ConfigOK /\ Init /\ [][NextQueuePrune(TRUE)]_vars
+
+\* The old cursor-first prune can deadlock with rescue's relation locks.
+StartCursorFirstPrune(t, slot) ==
+    LET plan == IF authority = "ledger" THEN PruneClaimsPlan(slot)
+                ELSE CompatPruneClaimsPlan(slot)
+    IN BeginRingTx(t, ClaimRingStateResource,
+         <<plan[1], plan[Len(plan)]>> \o SubSeq(plan, 2, Len(plan)-1))
+
+\* Without the row-local prelock the batch bound in the rescue query
+\* acquires the compact relation before the row-local one.
+StartBatchFirstRescue(t, slot) ==
+    LET plan == RescueReceiptsPlan(slot)
+    IN /\ txState[t] = "idle"
+       /\ txState' = [txState EXCEPT ![t] = "running"]
+       /\ txPlan' = [txPlan EXCEPT ![t] =
+             <<plan[2], plan[1]>> \o SubSeq(plan, 3, Len(plan))]
+       /\ txNextStep' = [txNextStep EXCEPT ![t] = 1]
+       /\ UNCHANGED <<heldLocks, authority, txMode>>
+
+NextClaimPrune(cursorFirst, batchFirst) ==
+    \/ \E t \in TxIds : StartFlipAuthority(t)
+    \/ \E t \in TxIds, ls \in LeaseSlots, cs \in ClaimSlots, rs \in ReadySlots :
+         IF batchFirst THEN StartBatchFirstRescue(t, cs)
+         ELSE StartRescueReceipts(t, ls, cs, cs, rs, FALSE)
+    \/ \E t \in TxIds, cs \in ClaimSlots :
+         IF cursorFirst THEN StartCursorFirstPrune(t, cs) ELSE StartPruneClaims(t, cs)
+    \/ \E t \in TxIds : AcquireNext(t)
+    \/ \E t \in TxIds : AbortUnavailable(t)
+    \/ \E t \in TxIds : Commit(t)
+    \/ \E t \in TxIds : Recycle(t)
+    \/ Stutter
+
+SpecClaimPrune == ConfigOK /\ Init /\ [][NextClaimPrune(FALSE, FALSE)]_vars
+SpecClaimPruneCursorFirst == ConfigOK /\ Init /\ [][NextClaimPrune(TRUE, FALSE)]_vars
+SpecClaimPruneBatchFirst == ConfigOK /\ Init /\ [][NextClaimPrune(FALSE, TRUE)]_vars
 
 \* ---- Whole-schema operations: counter rebuild and reset ----
 \*
@@ -1345,7 +1728,7 @@ SpecQueuePruneBlocking == ConfigOK /\ Init /\ [][NextQueuePrune(TRUE)]_vars
 \* rotation lock is the only thing a rotate, prune or rollup holds before
 \* its child locks, so a whole-schema operation must queue on it rather
 \* than interleave table locks with an in-flight tick: a ledger prune holds
-\* a done child exclusively and then inserts its carry-forward through the
+\* a writer freeze on a done child and inserts its carry-forward through the
 \* done parent, while LOCK TABLE / TRUNCATE on the parent takes the parent
 \* first and then each child. The `ordered = FALSE` plans drop the rotation
 \* locks and are the negative witness for that cycle.

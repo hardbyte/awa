@@ -1,14 +1,16 @@
 use crate::audited_sql;
 use crate::dlq::DlqMetadata;
 use crate::error::AwaError;
+use crate::isolation::BeginReadCommitted;
 use crate::job::{JobRow, JobState};
-use crate::queue_storage::QueueStorage;
+use crate::queue_storage::{QueueStorage, CAPTURED_LANE_HEADS_SQL};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
 use sqlx::Acquire;
 use sqlx::PgExecutor;
 use sqlx::PgPool;
+use sqlx::Postgres;
 use std::cmp::max;
 use std::collections::HashMap;
 use std::fmt;
@@ -329,6 +331,20 @@ async fn callback_job_queue_storage_in_tx(
 /// forms of their own; this is the definition they must agree with.
 #[doc(hidden)]
 pub fn queue_storage_current_jobs_cte(schema: &str) -> String {
+    current_jobs_cte(
+        schema,
+        &format!("{schema}.queue_claim_heads AS claims"),
+        &format!("{schema}.sequence_next_value(claims.seq_name)"),
+        &queue_storage_current_open_claims_sql(schema),
+    )
+}
+
+/// `current_jobs` with `open_claims` spliced in after the lease rows: either
+/// the receipt-claim branches that read the claim ring, or a source of
+/// running rows read some other way. Available rows are those at or past
+/// `claim_seq` in their lane, for each lane of `claim_heads`, a relation
+/// aliased `claims` with `queue`, `priority` and `enqueue_shard`.
+fn current_jobs_cte(schema: &str, claim_heads: &str, claim_seq: &str, open_claims: &str) -> String {
     format!(
         r#"
         WITH current_available AS (
@@ -341,11 +357,11 @@ pub fn queue_storage_current_jobs_cte(schema: &str) -> String {
                 ready.run_at,
                 NULL::timestamptz AS finalized_at
             FROM {schema}.ready_entries AS ready
-            JOIN {schema}.queue_claim_heads AS claims
+            JOIN {claim_heads}
               ON claims.queue = ready.queue
              AND claims.priority = ready.priority
              AND claims.enqueue_shard = ready.enqueue_shard
-            WHERE ready.lane_seq >= {schema}.sequence_next_value(claims.seq_name)
+            WHERE ready.lane_seq >= {claim_seq}
               AND NOT EXISTS (
                   SELECT 1 FROM {schema}.ready_tombstones AS tomb
                   WHERE tomb.ready_slot = ready.ready_slot
@@ -376,9 +392,47 @@ pub fn queue_storage_current_jobs_cte(schema: &str) -> String {
               ON ready.ready_slot = leases.ready_slot
              AND ready.ready_generation = leases.ready_generation
              AND ready.queue = leases.queue
-             AND ready.priority = leases.priority
+             -- Leases keep the aged effective priority; match the ready attempt.
+             AND ready.job_id = leases.job_id
+             AND ready.run_lease + 1 = leases.run_lease
              AND ready.enqueue_shard = leases.enqueue_shard
              AND ready.lane_seq = leases.lane_seq
+             -- Moving a ready row tombstones the old one and re-inserts the same
+             -- attempt, which can reuse the old lane_seq on the new lane.
+             AND NOT EXISTS (
+                 SELECT 1 FROM {schema}.ready_tombstones AS tomb
+                 WHERE tomb.ready_slot = ready.ready_slot
+                   AND tomb.ready_generation = ready.ready_generation
+                   AND tomb.queue = ready.queue
+                   AND tomb.priority = ready.priority
+                   AND tomb.enqueue_shard = ready.enqueue_shard
+                   AND tomb.lane_seq = ready.lane_seq
+             )
+{open_claims}            UNION ALL
+            SELECT job_id, kind, queue, state, created_at, run_at, finalized_at
+            FROM {schema}.terminal_jobs
+            UNION ALL
+            SELECT
+                job_id,
+                kind,
+                queue,
+                'failed'::awa.job_state AS state,
+                created_at,
+                run_at,
+                finalized_at
+            FROM {schema}.dlq_entries
+        )
+        "#
+    )
+}
+
+/// The receipt-claim legs of [`queue_storage_current_jobs_cte`], each starting
+/// with `UNION ALL`. One statement over the claim-ring parents: see
+/// [`queue_storage_open_claims`] for reads polled often enough to need them
+/// slot by slot.
+fn queue_storage_current_open_claims_sql(schema: &str) -> String {
+    format!(
+        r#"
             UNION ALL
             -- Receipt claims that have not materialised into `leases` are
             -- running too (#246 / #416). They live on legacy row-local
@@ -404,9 +458,22 @@ pub fn queue_storage_current_jobs_cte(schema: &str) -> String {
               ON ready.ready_slot = claims.ready_slot
              AND ready.ready_generation = claims.ready_generation
              AND ready.queue = claims.queue
-             AND ready.priority = claims.priority
+             -- Claims keep the aged effective priority; match the ready attempt.
+             AND ready.job_id = claims.job_id
+             AND ready.run_lease + 1 = claims.run_lease
              AND ready.enqueue_shard = claims.enqueue_shard
              AND ready.lane_seq = claims.lane_seq
+             -- Moving a ready row tombstones the old one and re-inserts the same
+             -- attempt, which can reuse the old lane_seq on the new lane.
+             AND NOT EXISTS (
+                 SELECT 1 FROM {schema}.ready_tombstones AS tomb
+                 WHERE tomb.ready_slot = ready.ready_slot
+                   AND tomb.ready_generation = ready.ready_generation
+                   AND tomb.queue = ready.queue
+                   AND tomb.priority = ready.priority
+                   AND tomb.enqueue_shard = ready.enqueue_shard
+                   AND tomb.lane_seq = ready.lane_seq
+             )
             WHERE claims.closed_at IS NULL
               AND NOT EXISTS (
                   SELECT 1 FROM {schema}.lease_claim_closures AS cx
@@ -466,6 +533,16 @@ pub fn queue_storage_current_jobs_cte(schema: &str) -> String {
              AND ready.enqueue_shard = batches.enqueue_shard
              AND ready.lane_seq = items.lane_seq
              AND ready.job_id = items.job_id
+             AND ready.run_lease + 1 = items.run_lease
+             AND NOT EXISTS (
+                 SELECT 1 FROM {schema}.ready_tombstones AS tomb
+                 WHERE tomb.ready_slot = ready.ready_slot
+                   AND tomb.ready_generation = ready.ready_generation
+                   AND tomb.queue = ready.queue
+                   AND tomb.priority = ready.priority
+                   AND tomb.enqueue_shard = ready.enqueue_shard
+                   AND tomb.lane_seq = ready.lane_seq
+             )
             WHERE NOT EXISTS (
                   SELECT 1 FROM {schema}.lease_claim_closures AS cx
                   WHERE cx.claim_slot = batches.claim_slot
@@ -497,22 +574,21 @@ pub fn queue_storage_current_jobs_cte(schema: &str) -> String {
                   WHERE dlq.job_id = items.job_id
                     AND dlq.run_lease = items.run_lease
               )
-            UNION ALL
-            SELECT job_id, kind, queue, state, created_at, run_at, finalized_at
-            FROM {schema}.terminal_jobs
-            UNION ALL
-            SELECT
-                job_id,
-                kind,
-                queue,
-                'failed'::awa.job_state AS state,
-                created_at,
-                run_at,
-                finalized_at
-            FROM {schema}.dlq_entries
-        )
         "#
     )
+}
+
+/// Binds [`LaneHeads`] as `$1` to `$5` of a query with no other binds yet.
+macro_rules! bind_lane_heads {
+    ($query:expr, $heads:expr) => {{
+        let heads: LaneHeads = $heads;
+        $query
+            .bind(heads.queues)
+            .bind(heads.priorities)
+            .bind(heads.enqueue_shards)
+            .bind(heads.claim_seqs)
+            .bind(heads.next_seqs)
+    }};
 }
 
 /// Jobs created at or after `since` (a bind such as `$1`), each in its
@@ -523,9 +599,11 @@ pub fn queue_storage_current_jobs_cte(schema: &str) -> String {
 /// cursor through its segments, and terminal rows only from done rows and completion batches
 /// finalised since `since`, as a job finishes after it is created. `since`
 /// must be a bind rather than an expression such as `clock_timestamp()`,
-/// which Postgres can't push into a bound on `finalized_at`.
+/// which Postgres can't push into a bound on `finalized_at`. `$1` to `$5` are
+/// the lane heads (see [`CAPTURED_LANE_HEADS_SQL`]) and `$7` the `job_id` of
+/// each open receipt claim, a `bigint[]` from [`queue_storage_open_claims`]:
+/// the statement itself reads no claim-ring partition.
 fn queue_storage_recent_jobs_cte(schema: &str, since: &str) -> String {
-    let open_running = crate::queue_storage::open_receipt_running_claims_sql(schema);
     let available = crate::queue_storage::available_lane_rows_sql(
         schema,
         "head_signal",
@@ -534,19 +612,7 @@ fn queue_storage_recent_jobs_cte(schema: &str, since: &str) -> String {
     );
     format!(
         r#"
-        WITH head_signal AS (
-            SELECT
-                claims.queue,
-                claims.priority,
-                claims.enqueue_shard,
-                {schema}.sequence_next_value(claims.seq_name) AS claim_seq,
-                {schema}.sequence_next_value(enqueues.seq_name) AS next_seq
-            FROM {schema}.queue_claim_heads AS claims
-            JOIN {schema}.queue_enqueue_heads AS enqueues
-              ON enqueues.queue = claims.queue
-             AND enqueues.priority = claims.priority
-             AND enqueues.enqueue_shard = claims.enqueue_shard
-        ),
+        WITH head_signal AS ({CAPTURED_LANE_HEADS_SQL}),
         recent_jobs AS (
             SELECT ready.created_at, 'available'::awa.job_state AS state
             FROM head_signal
@@ -564,15 +630,28 @@ fn queue_storage_recent_jobs_cte(schema: &str, since: &str) -> String {
               ON ready.ready_slot = leases.ready_slot
              AND ready.ready_generation = leases.ready_generation
              AND ready.queue = leases.queue
-             AND ready.priority = leases.priority
+             -- Leases keep the aged effective priority; match the ready attempt.
+             AND ready.job_id = leases.job_id
+             AND ready.run_lease + 1 = leases.run_lease
              AND ready.enqueue_shard = leases.enqueue_shard
              AND ready.lane_seq = leases.lane_seq
+             -- Moving a ready row tombstones the old one and re-inserts the same
+             -- attempt, which can reuse the old lane_seq on the new lane.
+             AND NOT EXISTS (
+                 SELECT 1 FROM {schema}.ready_tombstones AS tomb
+                 WHERE tomb.ready_slot = ready.ready_slot
+                   AND tomb.ready_generation = ready.ready_generation
+                   AND tomb.queue = ready.queue
+                   AND tomb.priority = ready.priority
+                   AND tomb.enqueue_shard = ready.enqueue_shard
+                   AND tomb.lane_seq = ready.lane_seq
+             )
             WHERE ready.created_at >= {since}
             UNION ALL
             -- A queue or priority move copies the row with its times, so
             -- any one of a job's ready rows gives its creation time.
             SELECT created.created_at, 'running'::awa.job_state
-            FROM ({open_running}) AS open_claims
+            FROM unnest($7::bigint[]) AS open_claims(job_id)
             CROSS JOIN LATERAL (
                 SELECT ready.created_at
                 FROM {schema}.ready_entries AS ready
@@ -635,81 +714,88 @@ fn queue_storage_recent_jobs_cte(schema: &str, since: &str) -> String {
     )
 }
 
-/// The per-kind, per-queue counts behind [`job_kind_overviews`], as a
-/// `kind_counts` CTE of `kind`, `job_count`, `queue_count` and
-/// `completed_last_hour`.
-///
-/// It counts what `current_jobs` holds without expanding it. Each place a job
-/// can live is aggregated to `(kind, queue)` on its own, as a `MATERIALIZED`
-/// CTE, and only those few rows are combined. Read through `current_jobs`,
-/// the receipt-batch join to `ready_entries` and the `UNION ALL` are both
-/// estimated at one row whatever the statistics say, so Postgres chooses
-/// nested loops that probe once per retained row, and a join on
-/// `queue_claim_heads` is only as good as that table's estimate.
-///
-/// Available rows are found per lane as a claim finds them (see
-/// [`crate::queue_storage::available_by_queue_sql`]). A completion batch
-/// member's kind lives on its ready row, so that leg unnests each batch and
-/// probes the ready primary key.
-fn queue_storage_kind_counts_cte(schema: &str) -> String {
+// Per-source kind/queue counts keep the same joins and predicates as the
+// combined projection, while allowing each source's relation locks to end
+// before another source opens a different set of retained partitions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KindCountSource {
+    Available,
+    Leased,
+    Deferred,
+    Done,
+    Receipts,
+    Dlq,
+}
+
+// Generate only this source's relations: unused CTEs would still acquire
+// relation locks during parse/plan before execution could discard them.
+fn queue_storage_kind_count_source_sql(schema: &str, source: KindCountSource) -> String {
     let available =
         crate::queue_storage::available_lane_rows_sql(schema, "heads", "ready.kind", "TRUE");
-    let open_running = crate::queue_storage::open_receipt_running_claims_sql(schema);
-    format!(
-        r#"
-        heads AS MATERIALIZED (
+    match source {
+        KindCountSource::Available => format!(
+            r#"
+        WITH heads AS MATERIALIZED (
+            SELECT queue, priority, enqueue_shard, claim_seq, next_seq
+            FROM unnest(
+                $1::text[], $2::smallint[], $3::smallint[], $4::bigint[], $5::bigint[]
+            ) AS captured(queue, priority, enqueue_shard, claim_seq, next_seq)
+        )
             SELECT
-                claims.queue,
-                claims.priority,
-                claims.enqueue_shard,
-                {schema}.sequence_next_value(claims.seq_name) AS claim_seq,
-                {schema}.sequence_next_value(enqueues.seq_name) AS next_seq
-            FROM {schema}.queue_claim_heads AS claims
-            JOIN {schema}.queue_enqueue_heads AS enqueues
-              ON enqueues.queue = claims.queue
-             AND enqueues.priority = claims.priority
-             AND enqueues.enqueue_shard = claims.enqueue_shard
-        ),
-        available_by_kind AS MATERIALIZED (
-            SELECT lane.kind, heads.queue, count(*)::bigint AS n, 0::bigint AS n_recent
+                lane.kind, heads.queue, count(*)::bigint AS n, 0::bigint AS n_recent,
+                count(*)::bigint AS available, 0::bigint AS retryable, 0::bigint AS running,
+                0::bigint AS failed, 0::bigint AS dead_lettered
             FROM heads
             CROSS JOIN LATERAL (
                 {available}
             ) AS lane
             GROUP BY lane.kind, heads.queue
+            "#
         ),
-        leased_by_kind AS MATERIALIZED (
-            SELECT ready.kind, leases.queue, count(*)::bigint AS n, 0::bigint AS n_recent
+        KindCountSource::Leased => format!(
+            r#"
+            SELECT
+                ready.kind, leases.queue, count(*)::bigint AS n, 0::bigint AS n_recent,
+                0::bigint AS available, 0::bigint AS retryable,
+                count(*) FILTER (WHERE leases.state = 'running')::bigint AS running,
+                0::bigint AS failed, 0::bigint AS dead_lettered
             FROM {schema}.leases AS leases
             JOIN {schema}.ready_entries AS ready
               ON ready.ready_slot = leases.ready_slot
              AND ready.ready_generation = leases.ready_generation
              AND ready.queue = leases.queue
-             AND ready.priority = leases.priority
+             -- Leases keep the aged effective priority; match the ready attempt.
+             AND ready.job_id = leases.job_id
+             AND ready.run_lease + 1 = leases.run_lease
              AND ready.enqueue_shard = leases.enqueue_shard
              AND ready.lane_seq = leases.lane_seq
+             -- Moving a ready row tombstones the old one and re-inserts the same
+             -- attempt, which can reuse the old lane_seq on the new lane.
+             AND NOT EXISTS (
+                 SELECT 1 FROM {schema}.ready_tombstones AS tomb
+                 WHERE tomb.ready_slot = ready.ready_slot
+                   AND tomb.ready_generation = ready.ready_generation
+                   AND tomb.queue = ready.queue
+                   AND tomb.priority = ready.priority
+                   AND tomb.enqueue_shard = ready.enqueue_shard
+                   AND tomb.lane_seq = ready.lane_seq
+             )
             GROUP BY ready.kind, leases.queue
+            "#
         ),
-        deferred_by_kind AS MATERIALIZED (
-            SELECT kind, queue, count(*)::bigint AS n, 0::bigint AS n_recent
+        KindCountSource::Deferred => format!(
+            r#"
+            SELECT
+                kind, queue, count(*)::bigint AS n, 0::bigint AS n_recent,
+                0::bigint AS available,
+                count(*) FILTER (WHERE state = 'retryable')::bigint AS retryable,
+                0::bigint AS running, 0::bigint AS failed, 0::bigint AS dead_lettered
             FROM {schema}.deferred_jobs
             GROUP BY kind, queue
+            "#
         ),
-        -- Receipt claims that are still open are running; a queue or priority
-        -- move copies a ready row with its kind, so any one of the job's
-        -- ready rows gives it.
-        running_by_kind AS MATERIALIZED (
-            SELECT created.kind, open_claims.queue, count(*)::bigint AS n, 0::bigint AS n_recent
-            FROM ({open_running}) AS open_claims
-            CROSS JOIN LATERAL (
-                SELECT ready.kind
-                FROM {schema}.ready_entries AS ready
-                WHERE ready.job_id = open_claims.job_id
-                LIMIT 1
-            ) AS created
-            GROUP BY created.kind, open_claims.queue
-        ),
-        done_by_kind AS MATERIALIZED (
+        KindCountSource::Done => format!(
+            r#"
             SELECT
                 kind,
                 queue,
@@ -717,32 +803,45 @@ fn queue_storage_kind_counts_cte(schema: &str) -> String {
                 count(*) FILTER (
                     WHERE state = 'completed'
                       AND finalized_at > clock_timestamp() - interval '1 hour'
-                )::bigint AS n_recent
+                )::bigint AS n_recent,
+                0::bigint AS available, 0::bigint AS retryable, 0::bigint AS running,
+                count(*) FILTER (WHERE state = 'failed')::bigint AS failed,
+                0::bigint AS dead_lettered
             FROM {schema}.done_entries
             GROUP BY kind, queue
+            "#
         ),
-        receipts_by_kind AS MATERIALIZED (
+        KindCountSource::Receipts => format!(
+            r#"
             SELECT
                 ready.kind,
                 batch.queue,
                 count(*)::bigint AS n,
                 count(*) FILTER (
                     WHERE batch.finalized_at > clock_timestamp() - interval '1 hour'
-                )::bigint AS n_recent
+                )::bigint AS n_recent,
+                0::bigint AS available, 0::bigint AS retryable, 0::bigint AS running,
+                0::bigint AS failed, 0::bigint AS dead_lettered
             FROM {schema}.receipt_completion_batches AS batch
             CROSS JOIN LATERAL unnest(
                 batch.job_ids,
                 batch.run_leases,
                 batch.lane_seqs
             ) AS item(job_id, run_lease, lane_seq)
-            JOIN {schema}.ready_entries AS ready
-              ON ready.ready_slot = batch.ready_slot
-             AND ready.ready_generation = batch.ready_generation
-             AND ready.queue = batch.queue
-             AND ready.priority = batch.priority
-             AND ready.enqueue_shard = batch.enqueue_shard
-             AND ready.lane_seq = item.lane_seq
-             AND ready.job_id = item.job_id
+            CROSS JOIN LATERAL (
+                SELECT ready.kind
+                FROM {schema}.ready_entries AS ready
+                WHERE ready.ready_slot = batch.ready_slot
+                  AND ready.ready_generation = batch.ready_generation
+                  AND ready.queue = batch.queue
+                  AND ready.priority = batch.priority
+                  AND ready.enqueue_shard = batch.enqueue_shard
+                  AND ready.lane_seq = item.lane_seq
+                  AND ready.job_id = item.job_id
+                -- Keep the full member key in the parameterized lookup,
+                -- rather than scanning its retained lane for every member.
+                OFFSET 0
+            ) AS ready
             WHERE NOT EXISTS (
                 SELECT 1 FROM {schema}.receipt_completion_tombstones AS tomb
                 WHERE tomb.ready_slot = batch.ready_slot
@@ -751,23 +850,53 @@ fn queue_storage_kind_counts_cte(schema: &str) -> String {
                   AND tomb.run_lease = item.run_lease
             )
             GROUP BY ready.kind, batch.queue
+            "#
         ),
-        dlq_by_kind AS MATERIALIZED (
-            SELECT kind, queue, count(*)::bigint AS n, 0::bigint AS n_recent
+        KindCountSource::Dlq => format!(
+            r#"
+            SELECT
+                kind, queue, count(*)::bigint AS n, 0::bigint AS n_recent,
+                0::bigint AS available, 0::bigint AS retryable, 0::bigint AS running,
+                0::bigint AS failed, count(*)::bigint AS dead_lettered
             FROM {schema}.dlq_entries
             GROUP BY kind, queue
+            "#
         ),
+    }
+}
+
+/// One read source's counts for a (kind, queue) pair: `n` jobs of any state,
+/// `n_recent` completions in the last hour, and the jobs in each state the
+/// kinds page breaks out. `failed` excludes dead letters, which are
+/// `dead_lettered`.
+#[derive(Debug, sqlx::FromRow)]
+struct KindQueueCounts {
+    kind: String,
+    queue: String,
+    n: i64,
+    n_recent: i64,
+    available: i64,
+    retryable: i64,
+    running: i64,
+    failed: i64,
+    dead_lettered: i64,
+}
+
+// Merge small (kind, queue) aggregates from separately locked read sources.
+fn queue_storage_kind_counts_cte() -> &'static str {
+    r#"
         kind_queue AS (
-            SELECT kind, queue, sum(n)::bigint AS n, sum(n_recent)::bigint AS n_recent
-            FROM (
-                SELECT * FROM available_by_kind
-                UNION ALL SELECT * FROM leased_by_kind
-                UNION ALL SELECT * FROM deferred_by_kind
-                UNION ALL SELECT * FROM running_by_kind
-                UNION ALL SELECT * FROM done_by_kind
-                UNION ALL SELECT * FROM receipts_by_kind
-                UNION ALL SELECT * FROM dlq_by_kind
-            ) AS legs
+            SELECT
+                kind, queue, sum(n)::bigint AS n, sum(n_recent)::bigint AS n_recent,
+                sum(available)::bigint AS available, sum(retryable)::bigint AS retryable,
+                sum(running)::bigint AS running, sum(failed)::bigint AS failed,
+                sum(dead_lettered)::bigint AS dead_lettered
+            FROM unnest(
+                $1::text[], $2::text[], $3::bigint[], $4::bigint[], $5::bigint[],
+                $6::bigint[], $7::bigint[], $8::bigint[], $9::bigint[]
+            ) AS sources(
+                kind, queue, n, n_recent, available, retryable, running, failed, dead_lettered
+            )
             GROUP BY kind, queue
         ),
         kind_counts AS (
@@ -775,12 +904,17 @@ fn queue_storage_kind_counts_cte(schema: &str) -> String {
                 kind,
                 sum(n)::bigint AS job_count,
                 count(*)::bigint AS queue_count,
-                sum(n_recent)::bigint AS completed_last_hour
+                array_agg(queue ORDER BY queue) AS queues,
+                sum(n_recent)::bigint AS completed_last_hour,
+                sum(available)::bigint AS available,
+                sum(retryable)::bigint AS retryable,
+                sum(running)::bigint AS running,
+                sum(failed)::bigint AS failed,
+                sum(dead_lettered)::bigint AS dead_lettered
             FROM kind_queue
             GROUP BY kind
         )
-        "#
-    )
+    "#
 }
 
 async fn notify_cancellation_tx<'a>(
@@ -794,353 +928,6 @@ async fn notify_cancellation_tx<'a>(
         .execute(tx.as_mut())
         .await?;
     Ok(())
-}
-
-/// Candidate job ids for [`list_jobs`]: the newest `limit` ids below `cursor`
-/// matching `filter`'s state, kind and queue, newest first, with the binds the
-/// statement takes in order.
-///
-/// It selects what `current_jobs` would with the same filter, but each place a
-/// job can live is read and limited on its own, with only the legs that can
-/// hold the requested state, and the filter written into the statement rather
-/// than as `$n IS NULL OR` terms that a generic plan can't drop. Read through
-/// `current_jobs`, Postgres joins every retained completion to a scan of the
-/// ready rows, because that join and the `UNION ALL` are each estimated at one
-/// row. Available rows are found per lane as a claim finds them, and a
-/// completion batch's members are ordered by id before the ready primary key
-/// is probed for each, so a page of newest ids probes only as many as it
-/// returns.
-fn queue_storage_job_id_candidates_sql(
-    schema: &str,
-    filter: &ListJobsFilter,
-    cursor: Option<i64>,
-    limit: i64,
-) -> (String, Vec<CandidateBind>) {
-    let mut binds = Vec::new();
-    let mut bind = |value: CandidateBind| {
-        binds.push(value);
-        format!("${}", binds.len())
-    };
-    let state = filter.state.map(|state| bind(CandidateBind::State(state)));
-    let kind = filter
-        .kind
-        .as_ref()
-        .map(|kind| bind(CandidateBind::Text(kind.clone())));
-    let queue = filter
-        .queue
-        .as_ref()
-        .map(|queue| bind(CandidateBind::Text(queue.clone())));
-    let before = cursor.map(|cursor| bind(CandidateBind::Int(cursor)));
-    let limit = bind(CandidateBind::Int(limit));
-
-    // `AND column = $n` for each filter that is set; `kind` and `queue` name
-    // the columns, which differ by leg.
-    let predicates = |state_column: Option<&str>,
-                      kind_column: Option<&str>,
-                      queue_column: &str,
-                      id_column: &str| {
-        let mut sql = String::new();
-        if let (Some(param), Some(column)) = (&state, state_column) {
-            sql.push_str(&format!(" AND {column} = {param}::awa.job_state"));
-        }
-        if let (Some(param), Some(column)) = (&kind, kind_column) {
-            sql.push_str(&format!(" AND {column} = {param}"));
-        }
-        if let Some(param) = &queue {
-            sql.push_str(&format!(" AND {queue_column} = {param}"));
-        }
-        if let Some(param) = &before {
-            sql.push_str(&format!(" AND {id_column} < {param}::bigint"));
-        }
-        sql
-    };
-    let holds = |states: &[JobState]| {
-        filter
-            .state
-            .is_none_or(|requested| states.contains(&requested))
-    };
-
-    let mut legs: Vec<String> = Vec::new();
-    let mut with = String::new();
-    if holds(&[JobState::Available]) {
-        let lane_rows = crate::queue_storage::available_lane_rows_sql(
-            schema,
-            "heads",
-            "ready.job_id",
-            &format!(
-                "TRUE{}",
-                predicates(None, Some("ready.kind"), "ready.queue", "ready.job_id")
-            ),
-        );
-        let head_queue = queue
-            .as_ref()
-            .map(|param| format!("WHERE claims.queue = {param}"))
-            .unwrap_or_default();
-        with = format!(
-            r#"
-            WITH heads AS MATERIALIZED (
-                SELECT
-                    claims.queue,
-                    claims.priority,
-                    claims.enqueue_shard,
-                    {schema}.sequence_next_value(claims.seq_name) AS claim_seq,
-                    {schema}.sequence_next_value(enqueues.seq_name) AS next_seq
-                FROM {schema}.queue_claim_heads AS claims
-                JOIN {schema}.queue_enqueue_heads AS enqueues
-                  ON enqueues.queue = claims.queue
-                 AND enqueues.priority = claims.priority
-                 AND enqueues.enqueue_shard = claims.enqueue_shard
-                {head_queue}
-            )
-            "#
-        );
-        legs.push(format!(
-            r#"(
-                SELECT lane.job_id
-                FROM heads
-                CROSS JOIN LATERAL ({lane_rows}) AS lane
-                ORDER BY lane.job_id DESC
-                LIMIT {limit}
-            )"#
-        ));
-    }
-    if holds(&[JobState::Scheduled, JobState::Retryable]) {
-        let predicates = predicates(Some("state"), Some("kind"), "queue", "job_id");
-        legs.push(format!(
-            r#"(
-                SELECT job_id
-                FROM {schema}.deferred_jobs
-                WHERE TRUE{predicates}
-                ORDER BY job_id DESC
-                LIMIT {limit}
-            )"#
-        ));
-    }
-    if holds(&[JobState::Running, JobState::WaitingExternal]) {
-        let predicates = predicates(
-            Some("leases.state"),
-            Some("ready.kind"),
-            "leases.queue",
-            "leases.job_id",
-        );
-        legs.push(format!(
-            r#"(
-                SELECT leases.job_id
-                FROM {schema}.leases AS leases
-                JOIN {schema}.ready_entries AS ready
-                  ON ready.ready_slot = leases.ready_slot
-                 AND ready.ready_generation = leases.ready_generation
-                 AND ready.queue = leases.queue
-                 AND ready.priority = leases.priority
-                 AND ready.enqueue_shard = leases.enqueue_shard
-                 AND ready.lane_seq = leases.lane_seq
-                WHERE TRUE{predicates}
-                ORDER BY leases.job_id DESC
-                LIMIT {limit}
-            )"#
-        ));
-    }
-    if holds(&[JobState::Running]) {
-        let open_running = crate::queue_storage::open_receipt_running_claims_sql(schema);
-        let predicates = predicates(
-            None,
-            Some("created.kind"),
-            "open_claims.queue",
-            "open_claims.job_id",
-        );
-        legs.push(format!(
-            r#"(
-                SELECT open_claims.job_id
-                FROM ({open_running}) AS open_claims
-                CROSS JOIN LATERAL (
-                    SELECT ready.kind
-                    FROM {schema}.ready_entries AS ready
-                    WHERE ready.job_id = open_claims.job_id
-                    LIMIT 1
-                ) AS created
-                WHERE TRUE{predicates}
-                ORDER BY open_claims.job_id DESC
-                LIMIT {limit}
-            )"#
-        ));
-    }
-    if holds(&[JobState::Completed, JobState::Failed, JobState::Cancelled]) {
-        let predicates = predicates(Some("state"), Some("kind"), "queue", "job_id");
-        legs.push(format!(
-            r#"(
-                SELECT job_id
-                FROM {schema}.done_entries
-                WHERE TRUE{predicates}
-                ORDER BY job_id DESC
-                LIMIT {limit}
-            )"#
-        ));
-    }
-    if holds(&[JobState::Completed]) {
-        let members = predicates(None, None, "batch.queue", "item.job_id");
-        let kind = kind
-            .as_ref()
-            .map(|param| format!(" AND ready.kind = {param}"))
-            .unwrap_or_default();
-        legs.push(format!(
-            r#"(
-                SELECT member.job_id
-                FROM (
-                    SELECT
-                        batch.ready_slot,
-                        batch.ready_generation,
-                        batch.queue,
-                        batch.priority,
-                        batch.enqueue_shard,
-                        item.job_id,
-                        item.run_lease,
-                        item.lane_seq
-                    FROM {schema}.receipt_completion_batches AS batch
-                    CROSS JOIN LATERAL unnest(
-                        batch.job_ids,
-                        batch.run_leases,
-                        batch.lane_seqs
-                    ) AS item(job_id, run_lease, lane_seq)
-                    WHERE TRUE{members}
-                    ORDER BY item.job_id DESC
-                    OFFSET 0
-                ) AS member
-                CROSS JOIN LATERAL (
-                    SELECT 1
-                    FROM {schema}.ready_entries AS ready
-                    WHERE ready.ready_slot = member.ready_slot
-                      AND ready.ready_generation = member.ready_generation
-                      AND ready.queue = member.queue
-                      AND ready.priority = member.priority
-                      AND ready.enqueue_shard = member.enqueue_shard
-                      AND ready.lane_seq = member.lane_seq
-                      AND ready.job_id = member.job_id{kind}
-                      AND NOT EXISTS (
-                          SELECT 1 FROM {schema}.receipt_completion_tombstones AS tomb
-                          WHERE tomb.ready_slot = member.ready_slot
-                            AND tomb.ready_generation = member.ready_generation
-                            AND tomb.job_id = member.job_id
-                            AND tomb.run_lease = member.run_lease
-                      )
-                    LIMIT 1
-                ) AS live
-                ORDER BY member.job_id DESC
-                LIMIT {limit}
-            )"#
-        ));
-    }
-    if holds(&[JobState::Failed]) {
-        let predicates = predicates(None, Some("kind"), "queue", "job_id");
-        legs.push(format!(
-            r#"(
-                SELECT job_id
-                FROM {schema}.dlq_entries
-                WHERE TRUE{predicates}
-                ORDER BY job_id DESC
-                LIMIT {limit}
-            )"#
-        ));
-    }
-
-    let sql = format!(
-        r#"
-        {with}
-        SELECT job_id
-        FROM ({legs}) AS candidates
-        ORDER BY job_id DESC
-        LIMIT {limit}
-        "#,
-        legs = legs.join(" UNION ALL "),
-    );
-    (sql, binds)
-}
-
-/// A value bound to the statement [`queue_storage_job_id_candidates_sql`]
-/// returns.
-#[derive(Debug)]
-enum CandidateBind {
-    State(JobState),
-    Text(String),
-    Int(i64),
-}
-
-async fn list_queue_storage_jobs(
-    store: &QueueStorage,
-    pool: &PgPool,
-    filter: &ListJobsFilter,
-) -> Result<Vec<JobRow>, AwaError> {
-    let limit = filter.limit.unwrap_or(100).clamp(1, 1000);
-    let candidate_limit = if filter.tag.is_some() {
-        limit.saturating_mul(10).min(5000)
-    } else {
-        limit.saturating_mul(3).min(2000)
-    };
-
-    let mut jobs = Vec::new();
-    let mut cursor = filter.before_id;
-
-    loop {
-        let (sql, binds) =
-            queue_storage_job_id_candidates_sql(store.schema(), filter, cursor, candidate_limit);
-        let mut query = sqlx::query_scalar::<_, i64>(audited_sql(sql));
-        for value in binds {
-            query = match value {
-                CandidateBind::State(state) => query.bind(state),
-                CandidateBind::Text(text) => query.bind(text),
-                CandidateBind::Int(int) => query.bind(int),
-            };
-        }
-        // As in `queue_overviews`: compiling costs more than running.
-        let mut tx = pool.begin().await?;
-        sqlx::query("SET LOCAL jit = off")
-            .execute(tx.as_mut())
-            .await?;
-        let ids: Vec<i64> = query.fetch_all(tx.as_mut()).await?;
-        tx.commit().await?;
-        if ids.is_empty() {
-            break;
-        }
-
-        for job_id in &ids {
-            let Some(job) = store.load_job_without_output(pool, *job_id).await? else {
-                continue;
-            };
-
-            if let Some(state) = filter.state {
-                if job.state != state {
-                    continue;
-                }
-            }
-            if let Some(kind) = &filter.kind {
-                if &job.kind != kind {
-                    continue;
-                }
-            }
-            if let Some(queue) = &filter.queue {
-                if &job.queue != queue {
-                    continue;
-                }
-            }
-            if let Some(tag) = &filter.tag {
-                if !job.tags.iter().any(|job_tag| job_tag == tag) {
-                    continue;
-                }
-            }
-
-            jobs.push(job);
-            if jobs.len() as i64 >= limit {
-                break;
-            }
-        }
-
-        if jobs.len() as i64 >= limit || ids.len() < candidate_limit as usize {
-            break;
-        }
-        cursor = ids.last().copied();
-    }
-
-    jobs.sort_by_key(|job| std::cmp::Reverse(job.id));
-    Ok(jobs)
 }
 
 /// Retry a single failed, cancelled, or waiting_external job.
@@ -1160,7 +947,26 @@ pub async fn retry(pool: &PgPool, job_id: i64) -> Result<Option<JobRow>, AwaErro
             finalized_at = NULL, heartbeat_at = NULL, deadline_at = NULL,
             callback_id = NULL, callback_timeout_at = NULL,
             callback_filter = NULL, callback_on_complete = NULL,
-            callback_on_fail = NULL, callback_transform = NULL
+            callback_on_fail = NULL, callback_transform = NULL,
+            unique_states = CASE
+                WHEN state = 'cancelled' THEN COALESCE(
+                    (SELECT (entry->>'duplicate_unique_states')::bit(8)
+                     FROM unnest(errors) WITH ORDINALITY AS e(entry, n)
+                     WHERE entry->>'error' IN (
+                           'snoozed as duplicate: unique claim held by a newer job',
+                           'retried as duplicate: unique claim held by a newer job',
+                           'promoted as duplicate: unique claim held by another job',
+                           'rescued as duplicate: heartbeat stale and unique claim held by a newer job',
+                           'rescued as duplicate: deadline expired and unique claim held by a newer job',
+                           'rescued as duplicate: callback timed out and unique claim held by a newer job'
+                       )
+                       AND entry->>'duplicate_unique_states' IS NOT NULL
+                     ORDER BY n DESC
+                     LIMIT 1),
+                    unique_states
+                )
+                ELSE unique_states
+            END
         WHERE id = $1 AND state IN ('failed', 'cancelled', 'waiting_external')
         RETURNING *
         "#,
@@ -1186,7 +992,7 @@ pub async fn cancel(pool: &PgPool, job_id: i64) -> Result<Option<JobRow>, AwaErr
     // of `running` / `waiting_external`, NOTIFY listening workers so
     // the handler currently executing it can learn about the
     // cancellation and stop cleanly.
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_read_committed().await?;
 
     let prior_state: Option<JobState> =
         sqlx::query_scalar::<_, JobState>("SELECT state FROM awa.jobs WHERE id = $1 FOR UPDATE")
@@ -1408,9 +1214,22 @@ fn unique_key_candidate_sql(schema: &str, scoped: bool) -> String {
                 WHERE ready.ready_slot = leases.ready_slot
                   AND ready.ready_generation = leases.ready_generation
                   AND ready.queue = leases.queue
-                  AND ready.priority = leases.priority
+                  -- Leases keep the aged effective priority; match the ready attempt.
+                  AND ready.job_id = leases.job_id
+                  AND ready.run_lease + 1 = leases.run_lease
                   AND ready.enqueue_shard = leases.enqueue_shard
                   AND ready.lane_seq = leases.lane_seq
+                  -- Moving a ready row tombstones the old one and re-inserts the same
+                  -- attempt, which can reuse the old lane_seq on the new lane.
+                  AND NOT EXISTS (
+                      SELECT 1 FROM {schema}.ready_tombstones AS tomb
+                      WHERE tomb.ready_slot = ready.ready_slot
+                        AND tomb.ready_generation = ready.ready_generation
+                        AND tomb.queue = ready.queue
+                        AND tomb.priority = ready.priority
+                        AND tomb.enqueue_shard = ready.enqueue_shard
+                        AND tomb.lane_seq = ready.lane_seq
+                  )
                   AND ready.unique_key = $1
                 OFFSET 0
             ) AS ready ON TRUE
@@ -2435,6 +2254,11 @@ pub struct QueueOverview {
     pub completed_last_hour: i64,
     pub lag_seconds: Option<f64>,
     pub paused: bool,
+    /// When the queue was paused; `None` while it is not paused.
+    pub paused_at: Option<DateTime<Utc>>,
+    /// Who paused the queue, as given to the pause; `None` while it is not
+    /// paused or when the pause named no one.
+    pub paused_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -2453,7 +2277,21 @@ pub struct JobKindOverview {
     pub descriptor_mismatch: bool,
     pub job_count: i64,
     pub queue_count: i64,
+    /// The queues counted in `queue_count`, sorted by name.
+    pub queues: Vec<String>,
     pub completed_last_hour: i64,
+    /// Jobs of this kind ready to claim now.
+    pub available: i64,
+    /// Jobs of this kind waiting for their next attempt after a failure.
+    pub retryable: i64,
+    /// Jobs of this kind running, not counting those waiting for a callback.
+    pub running: i64,
+    /// Failed jobs of this kind, not counting dead letters (which
+    /// `QueueOverview::failed` does count).
+    pub failed: i64,
+    /// Dead-lettered jobs of this kind; always 0 without queue storage,
+    /// which the DLQ needs.
+    pub dead_lettered: i64,
 }
 
 /// Snapshot of a per-queue rate limit configuration.
@@ -2489,6 +2327,11 @@ pub struct QueueRuntimeConfigSnapshot {
     #[serde(default)]
     pub dlq_enabled: Option<bool>,
     pub rate_limit: Option<RateLimitSnapshot>,
+    /// How often the runtime heartbeats the attempts it runs, in
+    /// milliseconds. A runtime-wide setting, repeated on each of its queues;
+    /// `None` from a runtime that doesn't report it.
+    #[serde(default)]
+    pub heartbeat_interval_ms: Option<u64>,
 }
 
 /// Runtime state for one queue on one worker instance.
@@ -2612,10 +2455,19 @@ pub struct RuntimeSnapshotInput {
     pub maintenance_alive: bool,
     pub shutting_down: bool,
     pub leader: bool,
+    /// Whether this runtime contends for maintenance leadership. Recorded in
+    /// `awa.runtime_maintenance_eligibility` only when false, and only once
+    /// migration v067 is applied.
+    #[serde(default = "maintenance_leader_default")]
+    pub maintenance_leader: bool,
     pub global_max_workers: Option<u32>,
     pub queues: Vec<QueueRuntimeSnapshot>,
     pub queue_descriptor_hashes: HashMap<String, String>,
     pub job_kind_descriptor_hashes: HashMap<String, String>,
+}
+
+fn maintenance_leader_default() -> bool {
+    true
 }
 
 /// A worker runtime instance as exposed through the admin API.
@@ -2639,11 +2491,29 @@ pub struct RuntimeInstance {
     pub maintenance_alive: bool,
     pub shutting_down: bool,
     pub leader: bool,
+    /// Whether this runtime may become maintenance leader. False only for a
+    /// runtime started with `maintenance_leader(false)` on a database with
+    /// migration v067; runtimes from before the option always contend, so they report true.
+    #[serde(default = "maintenance_leader_default")]
+    pub maintenance_leader: bool,
     pub global_max_workers: Option<u32>,
     pub queues: Vec<QueueRuntimeSnapshot>,
+    /// When the instance first failed to write its long-running attempts
+    /// since its last successful write ([ADR-055]); `None` while its list is
+    /// current, and for runtimes that do not publish one.
+    ///
+    /// [ADR-055]: https://github.com/hardbyte/awa/blob/main/docs/adr/055-attempt-instance.md
+    #[serde(default)]
+    pub attempts_unpublished_since: Option<DateTime<Utc>>,
 }
 
 impl RuntimeInstance {
+    /// Whether this runtime could take maintenance leadership now: it is
+    /// live, not shutting down, and has not opted out.
+    pub fn can_take_leadership(&self) -> bool {
+        !self.stale && !self.shutting_down && self.maintenance_leader
+    }
+
     fn stale_cutoff(interval_ms: i64) -> Duration {
         let interval_ms = max(interval_ms, 1_000);
         Duration::milliseconds(max(interval_ms.saturating_mul(3), 30_000))
@@ -2680,8 +2550,10 @@ impl RuntimeInstance {
             maintenance_alive: row.maintenance_alive,
             shutting_down: row.shutting_down,
             leader: row.leader,
+            maintenance_leader: row.maintenance_leader,
             global_max_workers: row.global_max_workers.map(|v| v as u32),
             queues: row.queues.0,
+            attempts_unpublished_since: row.attempts_unpublished_since,
         })
     }
 }
@@ -2694,6 +2566,10 @@ pub struct RuntimeOverview {
     pub stale_instances: usize,
     pub healthy_instances: usize,
     pub leader_instances: usize,
+    /// Live runtimes, not shutting down, that may become maintenance leader.
+    /// Zero while runtimes are live means none of them will take leadership.
+    #[serde(default)]
+    pub leader_eligible_instances: usize,
     pub instances: Vec<RuntimeInstance>,
 }
 
@@ -2764,18 +2640,45 @@ struct RuntimeInstanceRow {
     maintenance_alive: bool,
     shutting_down: bool,
     leader: bool,
+    maintenance_leader: bool,
     global_max_workers: Option<i32>,
     queues: Json<Vec<QueueRuntimeSnapshot>>,
+    attempts_unpublished_since: Option<DateTime<Utc>>,
 }
 
 /// Upsert a runtime observability snapshot for one worker instance.
-pub async fn upsert_runtime_snapshot<'e, E>(
-    executor: E,
+///
+/// A snapshot with `maintenance_leader: false` also records the opt-out in
+/// `awa.runtime_maintenance_eligibility` when that table exists and the role
+/// may insert into it; see [`maintenance_eligibility_reportable`]. Recording
+/// the opt-out is best-effort: a failure is logged and never stops the
+/// snapshot, which the fleet relies on to tell live runtimes from dead ones.
+pub async fn upsert_runtime_snapshot<'a, A>(
+    conn: A,
     snapshot: &RuntimeSnapshotInput,
 ) -> Result<(), AwaError>
 where
-    E: PgExecutor<'e>,
+    A: Acquire<'a, Database = Postgres>,
 {
+    let mut conn = conn.acquire().await?;
+    upsert_runtime_snapshot_on(&mut conn, snapshot).await
+}
+
+/// [`upsert_runtime_snapshot`] on a connection, or a transaction open on it.
+pub async fn upsert_runtime_snapshot_on(
+    conn: &mut sqlx::PgConnection,
+    snapshot: &RuntimeSnapshotInput,
+) -> Result<(), AwaError> {
+    // Recorded before the snapshot row, so a reader never sees a new
+    // opted-out runtime without its opt-out.
+    if !snapshot.maintenance_leader {
+        if let Err(err) = record_maintenance_opt_out(conn, snapshot.instance_id).await {
+            tracing::warn!(
+                error = %err,
+                "Could not record this runtime's maintenance leadership opt-out"
+            );
+        }
+    }
     sqlx::query(
         r#"
         INSERT INTO awa.runtime_instances (
@@ -2853,10 +2756,112 @@ where
     .bind(Json(&snapshot.queue_descriptor_hashes))
     .bind(Json(&snapshot.job_kind_descriptor_hashes))
     .bind(crate::cron_reconciliation::CRON_PROTOCOL_VERSION)
-    .execute(executor)
+    .execute(&mut *conn)
     .await?;
 
     Ok(())
+}
+
+/// Record that `instance_id` never contends for maintenance leadership, if
+/// the table exists and this role may insert into it. Runs in a savepoint when
+/// `conn` is already in a transaction, so a failure leaves that transaction
+/// usable.
+async fn record_maintenance_opt_out(
+    conn: &mut sqlx::PgConnection,
+    instance_id: Uuid,
+) -> Result<(), AwaError> {
+    let mut tx = crate::isolation::begin_read_committed_on(conn).await?;
+    if !eligibility_table_usable(&mut tx, &["INSERT"]).await? {
+        return Ok(());
+    }
+    // No conflict target: naming `instance_id` would also need SELECT on it.
+    // The primary key is the table's only unique constraint.
+    sqlx::query(
+        "INSERT INTO awa.runtime_maintenance_eligibility (instance_id, maintenance_leader) \
+         VALUES ($1, false) ON CONFLICT DO NOTHING",
+    )
+    .bind(instance_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Whether `awa.runtime_maintenance_eligibility` exists and this role holds
+/// every one of `privileges` on it. The table comes from migration v067, so a
+/// binary may run against a database without it, or with a role that was
+/// never granted it; both read as "every runtime is eligible".
+pub(crate) async fn eligibility_table_usable(
+    conn: &mut sqlx::PgConnection,
+    privileges: &'static [&'static str],
+) -> Result<bool, AwaError> {
+    // has_table_privilege with a comma-separated list is true when *any* of
+    // them is held, so each privilege is checked on its own.
+    let usable: bool = sqlx::query_scalar(
+        "SELECT to_regclass('awa.runtime_maintenance_eligibility') IS NOT NULL \
+           AND (SELECT bool_and(has_table_privilege('awa.runtime_maintenance_eligibility', privilege)) \
+                FROM unnest($1::text[]) AS privilege)",
+    )
+    .bind(privileges)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(usable)
+}
+
+/// SQL for whether the `awa.runtime_instances` row aliased `runtime` may lead,
+/// for the tables this role can read.
+pub(crate) async fn maintenance_leader_sql(
+    conn: &mut sqlx::PgConnection,
+) -> Result<&'static str, AwaError> {
+    Ok(if eligibility_table_usable(conn, &["SELECT"]).await? {
+        "NOT EXISTS (SELECT 1 FROM awa.runtime_maintenance_eligibility AS eligibility \
+                     WHERE eligibility.instance_id = runtime.instance_id \
+                       AND NOT eligibility.maintenance_leader)"
+    } else {
+        "true"
+    })
+}
+
+/// Whether a runtime that opts out of maintenance leadership can have that
+/// opt-out recorded and seen: migration v067 is applied and this role may insert into its table and read it.
+/// Without `SELECT` the role's own reads, including its check for other
+/// runtimes that may lead, treat every runtime as eligible. When false the
+/// runtime still never leads, but it reads, and may be reported, as eligible.
+pub async fn maintenance_eligibility_reportable<'a, A>(conn: A) -> Result<bool, AwaError>
+where
+    A: Acquire<'a, Database = Postgres>,
+{
+    let mut conn = conn.acquire().await?;
+    eligibility_table_usable(&mut conn, &["INSERT", "SELECT"]).await
+}
+
+/// Delete eligibility rows whose runtime snapshot row has gone. Rows younger
+/// than `min_age` are kept, so a runtime's opt-out recorded just before its
+/// first snapshot is not swept. Returns the number of rows deleted, or zero
+/// when the table is absent or this role may not delete from it.
+pub async fn cleanup_runtime_maintenance_eligibility<'a, A>(
+    conn: A,
+    min_age: Duration,
+) -> Result<u64, AwaError>
+where
+    A: Acquire<'a, Database = Postgres>,
+{
+    let mut conn = conn.acquire().await?;
+    // The WHERE clause reads the table's columns, which needs SELECT too.
+    if !eligibility_table_usable(&mut conn, &["DELETE", "SELECT"]).await? {
+        return Ok(0);
+    }
+    let seconds = max(min_age.num_seconds(), 1);
+    let result = sqlx::query(
+        "DELETE FROM awa.runtime_maintenance_eligibility AS eligibility \
+         WHERE eligibility.recorded_at < now() - make_interval(secs => $1) \
+           AND NOT EXISTS (SELECT 1 FROM awa.runtime_instances AS runtime \
+                           WHERE runtime.instance_id = eligibility.instance_id)",
+    )
+    .bind(seconds)
+    .execute(&mut *conn)
+    .await?;
+    Ok(result.rows_affected())
 }
 
 /// Opportunistically delete long-stale runtime snapshot rows.
@@ -2876,6 +2881,161 @@ where
     .await?;
 
     Ok(result.rows_affected())
+}
+
+/// Delete the long-running attempt lists ([ADR-055]) of instances whose
+/// runtime snapshot is gone and whose list is older than `max_age`, the age
+/// [`cleanup_runtime_snapshots`] deletes snapshots at, so a dead instance's
+/// list lasts as long as its snapshot and a live instance's unchanged list is
+/// kept. Returns 0 on a schema before v065.
+///
+/// [ADR-055]: https://github.com/hardbyte/awa/blob/main/docs/adr/055-attempt-instance.md
+pub async fn cleanup_runtime_attempts(pool: &PgPool, max_age: Duration) -> Result<u64, AwaError> {
+    if !runtime_attempts_installed(pool).await? {
+        return Ok(0);
+    }
+    let seconds = max(max_age.num_seconds(), 1);
+    let result = sqlx::query(
+        r#"
+        DELETE FROM awa.runtime_attempts AS attempts
+        WHERE attempts.published_at < now() - make_interval(secs => $1)
+          AND NOT EXISTS (
+              SELECT 1 FROM awa.runtime_instances AS runtime
+              WHERE runtime.instance_id = attempts.instance_id
+          )
+        "#,
+    )
+    .bind(seconds)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Whether `awa.runtime_attempts` (migration v065) exists.
+async fn runtime_attempts_installed(pool: &PgPool) -> Result<bool, AwaError> {
+    let installed: bool =
+        sqlx::query_scalar("SELECT to_regclass('awa.runtime_attempts') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+    Ok(installed)
+}
+
+/// The instance that lists an attempt as one of its long-running attempts,
+/// and when it published that list ([ADR-055]).
+///
+/// [ADR-055]: https://github.com/hardbyte/awa/blob/main/docs/adr/055-attempt-instance.md
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptInstance {
+    pub instance_id: Uuid,
+    pub reported_at: DateTime<Utc>,
+}
+
+/// The instances that list each `(job_id, run_lease)` attempt, for the
+/// storage the database runs on now as `awa.active_queue_storage_schema()`
+/// resolves it ([ADR-055]).
+///
+/// Pass each job's current `run_lease`, read with its state, and only for
+/// jobs that are `running` or `waiting_external`: a list names an attempt
+/// until its runtime drops it, which can be after the attempt finished or was
+/// rescued, and the `run_lease` keeps an old list from naming a newer attempt
+/// of the same job. Attempts no instance lists are absent from the map, as is
+/// everything on a schema before v065. The age of a list does not limit it:
+/// while storage has the attempt open under that `run_lease`, the instance
+/// that listed it holds it, or held it last if it has died.
+///
+/// [ADR-055]: https://github.com/hardbyte/awa/blob/main/docs/adr/055-attempt-instance.md
+pub async fn attempt_instances(
+    pool: &PgPool,
+    attempts: &[(i64, i64)],
+) -> Result<HashMap<(i64, i64), AttemptInstance>, AwaError> {
+    if attempts.is_empty() || !runtime_attempts_installed(pool).await? {
+        return Ok(HashMap::new());
+    }
+    let schema: Option<String> = sqlx::query_scalar("SELECT awa.active_queue_storage_schema()")
+        .fetch_one(pool)
+        .await?;
+    let (job_ids, run_leases): (Vec<i64>, Vec<i64>) = attempts.iter().copied().unzip();
+    let rows: Vec<(i64, i64, Uuid, DateTime<Utc>)> = sqlx::query_as(
+        r#"
+        SELECT listed.job_id, listed.run_lease, attempts.instance_id, attempts.published_at
+        FROM awa.runtime_attempts AS attempts
+        CROSS JOIN LATERAL unnest(attempts.job_ids, attempts.run_leases)
+            AS listed(job_id, run_lease)
+        WHERE attempts.storage_schema IS NOT DISTINCT FROM $1
+          AND attempts.job_ids && $2
+          AND (listed.job_id, listed.run_lease) IN (
+              SELECT wanted.job_id, wanted.run_lease
+              FROM unnest($2::bigint[], $3::bigint[]) AS wanted(job_id, run_lease)
+          )
+        ORDER BY attempts.published_at DESC
+        "#,
+    )
+    .bind(schema)
+    .bind(&job_ids)
+    .bind(&run_leases)
+    .fetch_all(pool)
+    .await?;
+    let mut found = HashMap::with_capacity(rows.len());
+    for (job_id, run_lease, instance_id, reported_at) in rows {
+        // Only one live runtime can hold an attempt; if two lists name it,
+        // the newer one wins.
+        found.entry((job_id, run_lease)).or_insert(AttemptInstance {
+            instance_id,
+            reported_at,
+        });
+    }
+    Ok(found)
+}
+
+/// One instance's published list of long-running attempts ([ADR-055]).
+///
+/// [ADR-055]: https://github.com/hardbyte/awa/blob/main/docs/adr/055-attempt-instance.md
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeAttempts {
+    pub instance_id: Uuid,
+    /// The queue-storage schema the instance claims from; `None` on
+    /// canonical storage.
+    pub storage_schema: Option<String>,
+    pub published_at: DateTime<Utc>,
+    /// How many long-running attempts the instance held when it published,
+    /// listed or not.
+    pub held_total: i32,
+    /// The listed `(job_id, run_lease)` attempts, oldest first, at most
+    /// 1,000.
+    pub attempts: Vec<(i64, i64)>,
+}
+
+/// The long-running attempts `instance_id` last published ([ADR-055]);
+/// `None` when it has no list, including on a schema before v065.
+///
+/// [ADR-055]: https://github.com/hardbyte/awa/blob/main/docs/adr/055-attempt-instance.md
+pub async fn runtime_attempts(
+    pool: &PgPool,
+    instance_id: Uuid,
+) -> Result<Option<RuntimeAttempts>, AwaError> {
+    if !runtime_attempts_installed(pool).await? {
+        return Ok(None);
+    }
+    type Row = (Option<String>, DateTime<Utc>, i32, Vec<i64>, Vec<i64>);
+    let row: Option<Row> = sqlx::query_as(
+        r#"
+        SELECT storage_schema, published_at, held_total, job_ids, run_leases
+        FROM awa.runtime_attempts
+        WHERE instance_id = $1
+        "#,
+    )
+    .bind(instance_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(
+        |(storage_schema, published_at, held_total, job_ids, run_leases)| RuntimeAttempts {
+            instance_id,
+            storage_schema,
+            published_at,
+            held_total,
+            attempts: job_ids.into_iter().zip(run_leases).collect(),
+        },
+    ))
 }
 
 /// Delete descriptor rows whose `last_seen_at` is older than `max_age`.
@@ -2914,11 +3074,13 @@ where
 }
 
 /// List all runtime instances ordered with leader/live instances first.
-pub async fn list_runtime_instances<'e, E>(executor: E) -> Result<Vec<RuntimeInstance>, AwaError>
+pub async fn list_runtime_instances<'a, A>(conn: A) -> Result<Vec<RuntimeInstance>, AwaError>
 where
-    E: PgExecutor<'e>,
+    A: Acquire<'a, Database = Postgres>,
 {
-    let rows = sqlx::query_as::<_, RuntimeInstanceRow>(
+    let mut conn = conn.acquire().await?;
+    let maintenance_leader = maintenance_leader_sql(&mut conn).await?;
+    let rows = sqlx::query_as::<_, RuntimeInstanceRow>(audited_sql(format!(
         r#"
         SELECT
             instance_id,
@@ -2937,13 +3099,18 @@ where
             maintenance_alive,
             shutting_down,
             leader,
+            {maintenance_leader} AS maintenance_leader,
             global_max_workers,
-            queues
-        FROM awa.runtime_instances
+            queues,
+            -- Read through the row so a schema before v065, which has no
+            -- such column, reads it as null.
+            (to_jsonb(runtime) ->> 'attempts_unpublished_since')::timestamptz
+                AS attempts_unpublished_since
+        FROM awa.runtime_instances AS runtime
         ORDER BY leader DESC, last_seen_at DESC, started_at DESC
-        "#,
-    )
-    .fetch_all(executor)
+        "#
+    )))
+    .fetch_all(&mut *conn)
     .await?;
 
     let now = Utc::now();
@@ -2953,16 +3120,17 @@ where
 }
 
 /// Cluster runtime overview with instance list.
-pub async fn runtime_overview<'e, E>(executor: E) -> Result<RuntimeOverview, AwaError>
+pub async fn runtime_overview<'a, A>(conn: A) -> Result<RuntimeOverview, AwaError>
 where
-    E: PgExecutor<'e>,
+    A: Acquire<'a, Database = Postgres>,
 {
-    let instances = list_runtime_instances(executor).await?;
+    let instances = list_runtime_instances(conn).await?;
     let total_instances = instances.len();
     let stale_instances = instances.iter().filter(|i| i.stale).count();
     let live_instances = total_instances.saturating_sub(stale_instances);
     let healthy_instances = instances.iter().filter(|i| !i.stale && i.healthy).count();
     let leader_instances = instances.iter().filter(|i| !i.stale && i.leader).count();
+    let leader_eligible_instances = instances.iter().filter(|i| i.can_take_leadership()).count();
 
     Ok(RuntimeOverview {
         total_instances,
@@ -2970,16 +3138,17 @@ where
         stale_instances,
         healthy_instances,
         leader_instances,
+        leader_eligible_instances,
         instances,
     })
 }
 
 /// Queue runtime/config summary aggregated across worker snapshots.
-pub async fn queue_runtime_summary<'e, E>(executor: E) -> Result<Vec<QueueRuntimeSummary>, AwaError>
+pub async fn queue_runtime_summary<'a, A>(conn: A) -> Result<Vec<QueueRuntimeSummary>, AwaError>
 where
-    E: PgExecutor<'e>,
+    A: Acquire<'a, Database = Postgres>,
 {
-    let instances = list_runtime_instances(executor).await?;
+    let instances = list_runtime_instances(conn).await?;
     let mut by_queue: HashMap<String, Vec<(bool, bool, QueueRuntimeSnapshot)>> = HashMap::new();
 
     for instance in instances {
@@ -3125,7 +3294,9 @@ pub async fn queue_overviews(pool: &PgPool) -> Result<Vec<QueueOverview>, AwaErr
                 COALESCE(sg.waiting_external, 0) AS waiting_external,
                 COALESCE(sg.completed_last_hour, 0) AS completed_last_hour,
                 sg.lag_seconds,
-                COALESCE(qm.paused, FALSE) AS paused
+                COALESCE(qm.paused, FALSE) AS paused,
+                CASE WHEN qm.paused THEN qm.paused_at END AS paused_at,
+                CASE WHEN qm.paused THEN qm.paused_by END AS paused_by
             FROM all_queues q
             LEFT JOIN signals sg ON sg.queue = q.queue
             LEFT JOIN awa.queue_descriptors qd ON qd.queue = q.queue
@@ -3139,16 +3310,22 @@ pub async fn queue_overviews(pool: &PgPool) -> Result<Vec<QueueOverview>, AwaErr
             )
         );
 
-        // JIT compiles this statement for longer than it runs (about 1.2 s
-        // against 0.35 s with 100k retained completions).
-        let mut tx = pool.begin().await?;
-        sqlx::query("SET LOCAL jit = off")
-            .execute(tx.as_mut())
-            .await?;
-        let rows = sqlx::query_as::<_, QueueOverview>(audited_sql(sql))
-            .fetch_all(tx.as_mut())
-            .await?;
-        tx.commit().await?;
+        // Open receipt claims are counted slot by slot first; see
+        // `queue_storage_open_claims`.
+        let rows = queue_storage_read_with_open_claims(&store, pool, |conn, heads, open| {
+            let sql = sql.clone();
+            let heads = heads.clone();
+            let queues = open.queues.clone();
+            Box::pin(async move {
+                Ok(
+                    bind_lane_heads!(sqlx::query_as::<_, QueueOverview>(audited_sql(sql)), heads)
+                        .bind(queues)
+                        .fetch_all(conn)
+                        .await?,
+                )
+            })
+        })
+        .await?;
         return Ok(rows);
     }
 
@@ -3224,7 +3401,9 @@ pub async fn queue_overviews(pool: &PgPool) -> Result<Vec<QueueOverview>, AwaErr
             COALESCE(qs.waiting_external, 0) AS waiting_external,
             COALESCE(cr.completed_last_hour, 0) AS completed_last_hour,
             al.lag_seconds,
-            COALESCE(qm.paused, FALSE) AS paused
+            COALESCE(qm.paused, FALSE) AS paused,
+            CASE WHEN qm.paused THEN qm.paused_at END AS paused_at,
+            CASE WHEN qm.paused THEN qm.paused_by END AS paused_by
         FROM all_queues q
         LEFT JOIN awa.queue_state_counts qs ON qs.queue = q.queue
         LEFT JOIN awa.queue_descriptors qd ON qd.queue = q.queue
@@ -3373,6 +3552,10 @@ where
 }
 
 /// List jobs with optional filters.
+///
+/// Superseded by [`JobFilter`](crate::filter::JobFilter) and [`find_jobs`]
+/// (ADR-049), which add multiple tags and states, ids, created-at bounds and
+/// dead-lettered jobs, and keep paging out of the filter.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ListJobsFilter {
     pub state: Option<JobState>,
@@ -3383,36 +3566,92 @@ pub struct ListJobsFilter {
     pub limit: Option<i64>,
 }
 
-/// List jobs matching the given filter.
-pub async fn list_jobs(pool: &PgPool, filter: &ListJobsFilter) -> Result<Vec<JobRow>, AwaError> {
-    if let Some(store) = active_queue_storage(pool).await? {
-        return list_queue_storage_jobs(&store, pool, filter).await;
+impl ListJobsFilter {
+    /// The equivalent filter and page.
+    pub fn split(&self) -> (crate::filter::JobFilter, crate::filter::JobPage) {
+        let filter = crate::filter::JobFilter {
+            kind: self.kind.clone(),
+            queue: self.queue.clone(),
+            states: self.state.into_iter().collect(),
+            tags: self.tag.clone().into_iter().collect(),
+            ..Default::default()
+        };
+        let page = crate::filter::JobPage {
+            before_id: self.before_id,
+            limit: self.limit.unwrap_or(crate::filter::DEFAULT_PAGE_LIMIT),
+        };
+        (filter, page)
     }
+}
 
-    let limit = filter.limit.unwrap_or(100);
+/// List jobs matching the given filter.
+#[deprecated(
+    since = "0.7.0",
+    note = "use `find_jobs` with a `JobFilter` and `JobPage`"
+)]
+pub async fn list_jobs(pool: &PgPool, filter: &ListJobsFilter) -> Result<Vec<JobRow>, AwaError> {
+    let (filter, page) = filter.split();
+    find_jobs(pool, &filter, page).await
+}
 
-    let rows = sqlx::query_as::<_, JobRow>(
-        r#"
-        SELECT * FROM awa.jobs
-        WHERE ($1::awa.job_state IS NULL OR state = $1)
-          AND ($2::text IS NULL OR kind = $2)
-          AND ($3::text IS NULL OR queue = $3)
-          AND ($4::text IS NULL OR tags @> ARRAY[$4]::text[])
-          AND ($5::bigint IS NULL OR id < $5)
-        ORDER BY id DESC
-        LIMIT $6
-        "#,
+/// Jobs matching `filter`, newest first, one page at a time (ADR-049).
+///
+/// Each job appears once, in its current state. A job whose claim is in
+/// flight may be missed or shown in its previous state; keyset paging on ids
+/// never repeats a job across pages, though a job can change state between
+/// them.
+pub async fn find_jobs(
+    pool: &PgPool,
+    filter: &crate::filter::JobFilter,
+    page: crate::filter::JobPage,
+) -> Result<Vec<JobRow>, AwaError> {
+    filter.validate()?;
+    crate::job_query::find(
+        pool,
+        filter,
+        &crate::job_query::ALL_STATES,
+        crate::job_query::Window::NewestFirst {
+            before_id: page.before_id,
+            limit: page.clamped_limit(),
+        },
     )
-    .bind(filter.state)
-    .bind(&filter.kind)
-    .bind(&filter.queue)
-    .bind(&filter.tag)
-    .bind(filter.before_id)
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
+    .await
+}
 
-    Ok(rows)
+/// [`find_jobs`], with DLQ metadata for each job that is dead-lettered, so
+/// a caller can send actions on it through the DLQ rather than the job
+/// endpoints.
+pub async fn find_jobs_with_source(
+    pool: &PgPool,
+    filter: &crate::filter::JobFilter,
+    page: crate::filter::JobPage,
+) -> Result<Vec<(JobRow, Option<DlqMetadata>)>, AwaError> {
+    let jobs = find_jobs(pool, filter, page).await?;
+    let ids: Vec<i64> = jobs.iter().map(|job| job.id).collect();
+    let mut dlq = crate::dlq::dlq_metadata_for(pool, &ids).await?;
+    Ok(jobs
+        .into_iter()
+        .map(|job| {
+            let metadata = dlq.remove(&job.id);
+            (job, metadata)
+        })
+        .collect())
+}
+
+/// How many jobs `filter` selects: exact up to
+/// [`COUNT_CAP`](crate::filter::COUNT_CAP), otherwise at least that many.
+pub async fn count_jobs(
+    pool: &PgPool,
+    filter: &crate::filter::JobFilter,
+) -> Result<crate::filter::JobCount, AwaError> {
+    filter.validate()?;
+    crate::job_query::count(
+        pool,
+        filter,
+        &crate::job_query::ALL_STATES,
+        Some(crate::filter::COUNT_CAP),
+    )
+    .await
 }
 
 /// Get a single job by ID.
@@ -3594,7 +3833,7 @@ pub async fn state_counts(pool: &PgPool) -> Result<HashMap<JobState, i64>, AwaEr
                 COALESCE((SELECT count(*)::bigint FROM {schema}.deferred_jobs WHERE state = 'scheduled'), 0) AS scheduled,
                 COALESCE((SELECT sum(available)::bigint FROM ({available}) AS lanes), 0) AS available,
                 COALESCE((SELECT count(*)::bigint FROM {schema}.leases WHERE state = 'running'), 0)
-                  + COALESCE((SELECT count(*)::bigint FROM ({open_running}) AS open_running), 0) AS running,
+                  + $6::bigint AS running,
                 -- A completion batch carries its size, so completed jobs are
                 -- counted without expanding batches through `terminal_jobs`.
                 -- Tombstones mark batch members deleted or retried since.
@@ -3619,11 +3858,11 @@ pub async fn state_counts(pool: &PgPool) -> Result<HashMap<JobState, i64>, AwaEr
                 -- publish_queue_storage_health_metrics.)
                 COALESCE((SELECT count(*)::bigint FROM {schema}.leases WHERE state = 'waiting_external'), 0) AS waiting_external
             "#,
-            available = crate::queue_storage::available_by_queue_sql(store.schema()),
+            available = crate::queue_storage::available_by_queue_sql_from(
+                store.schema(),
+                CAPTURED_LANE_HEADS_SQL
+            ),
             schema = store.schema(),
-            // Compact receipt claims (#246) live in `lease_claim_batches` until
-            // materialised; count them as running alongside the `leases` leg.
-            open_running = crate::queue_storage::open_receipt_running_claims_sql(store.schema()),
         );
 
         let (
@@ -3635,18 +3874,22 @@ pub async fn state_counts(pool: &PgPool) -> Result<HashMap<JobState, i64>, AwaEr
             failed,
             cancelled,
             waiting_external,
-        ): (i64, i64, i64, i64, i64, i64, i64, i64) = {
-            // As in `queue_overviews`: compiling costs more than running.
-            let mut tx = pool.begin().await?;
-            sqlx::query("SET LOCAL jit = off")
-                .execute(tx.as_mut())
-                .await?;
-            let counts = sqlx::query_as(audited_sql(sql))
-                .fetch_one(tx.as_mut())
-                .await?;
-            tx.commit().await?;
-            counts
-        };
+        ): (i64, i64, i64, i64, i64, i64, i64, i64) =
+            // Compact receipt claims (#246) live in `lease_claim_batches` until
+            // materialised; they are counted as running alongside the `leases`
+            // leg, slot by slot first: see `queue_storage_open_claims`.
+            queue_storage_read_with_open_claims(&store, pool, |conn, heads, open| {
+                let sql = sql.clone();
+                let heads = heads.clone();
+                let running_claims = open.job_ids.len() as i64;
+                Box::pin(async move {
+                    Ok(bind_lane_heads!(sqlx::query_as(audited_sql(sql)), heads)
+                        .bind(running_claims)
+                        .fetch_one(conn)
+                        .await?)
+                })
+            })
+            .await?;
 
         return Ok(HashMap::from([
             (JobState::Scheduled, scheduled),
@@ -3694,6 +3937,302 @@ pub async fn state_counts(pool: &PgPool) -> Result<HashMap<JobState, i64>, AwaEr
     Ok(rows.into_iter().collect())
 }
 
+#[derive(sqlx::FromRow)]
+struct LaneHead {
+    queue: String,
+    priority: i16,
+    enqueue_shard: i16,
+    claim_seq: i64,
+    next_seq: i64,
+}
+
+/// Each lane's claim and enqueue head sequences, read as the first statement
+/// of a snapshot read; see [`CAPTURED_LANE_HEADS_SQL`].
+async fn queue_storage_lane_heads(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    store: &QueueStorage,
+) -> Result<Vec<LaneHead>, sqlx::Error> {
+    let schema = store.schema();
+    sqlx::query("SAVEPOINT awa_kind_heads")
+        .execute(tx.as_mut())
+        .await?;
+    let heads = sqlx::query_as::<_, LaneHead>(audited_sql(format!(
+        r#"
+            SELECT
+                claims.queue,
+                claims.priority,
+                claims.enqueue_shard,
+                {schema}.sequence_next_value(claims.seq_name) AS claim_seq,
+                {schema}.sequence_next_value(enqueues.seq_name) AS next_seq
+            FROM {schema}.queue_claim_heads AS claims
+            JOIN {schema}.queue_enqueue_heads AS enqueues
+              ON enqueues.queue = claims.queue
+             AND enqueues.priority = claims.priority
+             AND enqueues.enqueue_shard = claims.enqueue_shard
+    "#
+    )))
+    .fetch_all(tx.as_mut())
+    .await?;
+    sqlx::query("ROLLBACK TO SAVEPOINT awa_kind_heads")
+        .execute(tx.as_mut())
+        .await?;
+    sqlx::query("RELEASE SAVEPOINT awa_kind_heads")
+        .execute(tx.as_mut())
+        .await?;
+    Ok(heads)
+}
+
+/// [`LaneHead`]s as parallel columns, bound as `$1` to `$5` of
+/// [`CAPTURED_LANE_HEADS_SQL`].
+#[derive(Debug, Default, Clone)]
+struct LaneHeads {
+    queues: Vec<String>,
+    priorities: Vec<i16>,
+    enqueue_shards: Vec<i16>,
+    claim_seqs: Vec<i64>,
+    next_seqs: Vec<i64>,
+}
+
+impl From<Vec<LaneHead>> for LaneHeads {
+    fn from(heads: Vec<LaneHead>) -> Self {
+        let mut columns = Self::default();
+        for head in heads {
+            columns.queues.push(head.queue);
+            columns.priorities.push(head.priority);
+            columns.enqueue_shards.push(head.enqueue_shard);
+            columns.claim_seqs.push(head.claim_seq);
+            columns.next_seqs.push(head.next_seq);
+        }
+        columns
+    }
+}
+
+async fn queue_storage_base_kind_counts(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    store: &QueueStorage,
+    heads: LaneHeads,
+) -> Result<Vec<KindQueueCounts>, sqlx::Error> {
+    let mut counts = Vec::new();
+    for source in [
+        KindCountSource::Available,
+        KindCountSource::Leased,
+        KindCountSource::Deferred,
+        KindCountSource::Done,
+        KindCountSource::Receipts,
+        KindCountSource::Dlq,
+    ] {
+        let sql = queue_storage_kind_count_source_sql(store.schema(), source);
+        sqlx::query("SAVEPOINT awa_kind_source")
+            .execute(tx.as_mut())
+            .await?;
+        let mut query = sqlx::query_as::<_, KindQueueCounts>(audited_sql(sql));
+        if source == KindCountSource::Available {
+            query = bind_lane_heads!(query, heads.clone());
+        }
+        counts.extend(query.fetch_all(tx.as_mut()).await?);
+        sqlx::query("ROLLBACK TO SAVEPOINT awa_kind_source")
+            .execute(tx.as_mut())
+            .await?;
+        sqlx::query("RELEASE SAVEPOINT awa_kind_source")
+            .execute(tx.as_mut())
+            .await?;
+    }
+    Ok(counts)
+}
+
+/// The claim slots that may hold an open receipt claim: each installed slot
+/// whose claims the closure ledgers do not all close.
+///
+/// Each slot is checked by counts, the proof claim prune makes before it
+/// truncates a slot, rather than by the open-claim projection, whose
+/// anti-joins over a sealed slot of a million closed claims run for seconds.
+/// A slot with no claims is skipped before its closure partitions are read,
+/// and a slot whose counts match is skipped after one count. Each check runs
+/// in a savepoint that is rolled back, so it holds the slot's locks only for
+/// its own statements, and the sealed slot prune waits for costs a reader a
+/// count rather than a scan.
+async fn queue_storage_claim_slots(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    store: &QueueStorage,
+) -> Result<Vec<usize>, AwaError> {
+    let schema = store.schema();
+    let installed: Vec<i32> = sqlx::query_scalar(audited_sql(format!(
+        "SELECT slot FROM {schema}.claim_ring_slots ORDER BY slot"
+    )))
+    .fetch_all(tx.as_mut())
+    .await?;
+    let mut slots = Vec::new();
+    for slot in installed {
+        // A schema-only admin store carries the default slot count, so take
+        // the installed slot numbers as they are rather than bounding them
+        // by it.
+        let slot = crate::queue_storage::ring_slot_number(slot, "claim")?;
+        sqlx::query("SAVEPOINT awa_claim_slots")
+            .execute(tx.as_mut())
+            .await?;
+        // Each statement names one slot's partitions, so it runs unprepared
+        // rather than staying in a pooled connection's statement cache.
+        let claimed: i64 = sqlx::query_scalar(audited_sql(
+            crate::queue_storage::claim_slot_claimed_count_sql(schema, slot),
+        ))
+        .persistent(false)
+        .fetch_one(tx.as_mut())
+        .await?;
+        let may_be_open = claimed > 0
+            && claimed
+                != sqlx::query_scalar::<_, i64>(audited_sql(
+                    crate::queue_storage::claim_slot_closed_count_sql(schema, slot),
+                ))
+                .persistent(false)
+                .fetch_one(tx.as_mut())
+                .await?;
+        sqlx::query("ROLLBACK TO SAVEPOINT awa_claim_slots")
+            .execute(tx.as_mut())
+            .await?;
+        sqlx::query("RELEASE SAVEPOINT awa_claim_slots")
+            .execute(tx.as_mut())
+            .await?;
+        if may_be_open {
+            slots.push(slot);
+        }
+    }
+    Ok(slots)
+}
+
+/// Receipt claims that are running without a `leases` row, as parallel
+/// columns ready to bind as arrays.
+#[derive(Debug, Default)]
+struct OpenClaims {
+    job_ids: Vec<i64>,
+    run_leases: Vec<i64>,
+    queues: Vec<String>,
+}
+
+/// The open receipt claims, read one claim slot at a time.
+///
+/// Each slot is read inside a savepoint that is then rolled back, which
+/// releases the locks on that slot's partitions before the next slot is read.
+/// One statement over the claim-ring parents would hold `ACCESS SHARE` on every
+/// claim partition until the transaction ends; admin reads polled back to back
+/// then leave claim prune no moment to lock the sealed slot, and once the ring
+/// stalls the growing current slot makes each read slower still.
+async fn queue_storage_open_claims(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    store: &QueueStorage,
+) -> Result<OpenClaims, AwaError> {
+    let schema = store.schema();
+    let mut open = OpenClaims::default();
+    for slot in queue_storage_claim_slots(tx, store).await? {
+        let open_running =
+            crate::queue_storage::open_receipt_running_claims_sql_in_slot(schema, slot);
+        sqlx::query("SAVEPOINT awa_open_claims")
+            .execute(tx.as_mut())
+            .await?;
+        let rows: Vec<(i64, i64, String)> = sqlx::query_as(audited_sql(format!(
+            "SELECT job_id, run_lease, queue FROM ({open_running}) AS open_claims"
+        )))
+        .persistent(false)
+        .fetch_all(tx.as_mut())
+        .await?;
+        sqlx::query("ROLLBACK TO SAVEPOINT awa_open_claims")
+            .execute(tx.as_mut())
+            .await?;
+        sqlx::query("RELEASE SAVEPOINT awa_open_claims")
+            .execute(tx.as_mut())
+            .await?;
+        for (job_id, run_lease, queue) in rows {
+            open.job_ids.push(job_id);
+            open.run_leases.push(run_lease);
+            open.queues.push(queue);
+        }
+    }
+    Ok(open)
+}
+
+/// The future one [`queue_storage_read_with_open_claims`] read returns.
+type OpenClaimsRead<'t, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, AwaError>> + Send + 't>>;
+
+/// Runs `read` in a repeatable-read, read-only snapshot, after the lane heads
+/// and the open receipt claims of the same snapshot have been read: the heads
+/// first, which takes the snapshot (see [`CAPTURED_LANE_HEADS_SQL`]), then the
+/// claims slot by slot (see [`queue_storage_open_claims`]). `read` gets both
+/// to bind, so its own statement neither reads a head sequence live nor
+/// touches the claim-ring partitions.
+async fn queue_storage_read_with_open_claims<T, F>(
+    store: &QueueStorage,
+    pool: &PgPool,
+    read: F,
+) -> Result<T, AwaError>
+where
+    F: for<'t> Fn(
+        &'t mut sqlx::PgConnection,
+        &'t LaneHeads,
+        &'t OpenClaims,
+    ) -> OpenClaimsRead<'t, T>,
+{
+    let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool).await?;
+    let mut tx = sqlx::Connection::begin_with(
+        &mut *begin_guard.connection,
+        "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+    )
+    .await?;
+    begin_guard.begin_pending = false;
+    // JIT compiles these statements for longer than they run (about 1.2 s
+    // against 0.35 s for `queue_overviews` with 100k retained completions).
+    sqlx::query("SET LOCAL jit = off")
+        .execute(tx.as_mut())
+        .await?;
+    let heads = LaneHeads::from(queue_storage_lane_heads(&mut tx, store).await?);
+    let open = queue_storage_open_claims(&mut tx, store).await?;
+    let value = read(tx.as_mut(), &heads, &open).await?;
+    tx.commit().await?;
+    drop(begin_guard);
+    Ok(value)
+}
+
+// Keep only per-kind, per-queue aggregates in Rust, not every claim identity.
+async fn queue_storage_running_kind_counts(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    store: &QueueStorage,
+) -> Result<Vec<(String, String, i64)>, AwaError> {
+    let schema = store.schema();
+    let slots = queue_storage_claim_slots(tx, store).await?;
+    let mut counts = Vec::new();
+    for slot in slots {
+        let open_running =
+            crate::queue_storage::open_receipt_running_claims_sql_in_slot(schema, slot);
+        sqlx::query("SAVEPOINT awa_kind_counts")
+            .execute(tx.as_mut())
+            .await?;
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(audited_sql(format!(
+            r#"
+            -- A queue or priority move copies a ready row with its kind, so
+            -- any one of the job's ready rows gives it.
+            SELECT created.kind, open_claims.queue, count(*)::bigint
+            FROM ({open_running}) AS open_claims
+            CROSS JOIN LATERAL (
+                SELECT ready.kind
+                FROM {schema}.ready_entries AS ready
+                WHERE ready.job_id = open_claims.job_id
+                LIMIT 1
+            ) AS created
+            GROUP BY created.kind, open_claims.queue
+        "#
+        )))
+        .fetch_all(tx.as_mut())
+        .await?;
+        sqlx::query("ROLLBACK TO SAVEPOINT awa_kind_counts")
+            .execute(tx.as_mut())
+            .await?;
+        sqlx::query("RELEASE SAVEPOINT awa_kind_counts")
+            .execute(tx.as_mut())
+            .await?;
+        counts.extend(rows);
+    }
+    Ok(counts)
+}
+
 /// Get job-kind overviews for all known kinds.
 pub async fn job_kind_overviews(pool: &PgPool) -> Result<Vec<JobKindOverview>, AwaError> {
     if let Some(store) = active_queue_storage(pool).await? {
@@ -3739,25 +4278,78 @@ pub async fn job_kind_overviews(pool: &PgPool) -> Result<Vec<JobKindOverview>, A
                 COALESCE(kdv.descriptor_variant_count, 0) > 1 AS descriptor_mismatch,
                 COALESCE(kc.job_count, 0) AS job_count,
                 COALESCE(kc.queue_count, 0) AS queue_count,
-                COALESCE(kc.completed_last_hour, 0) AS completed_last_hour
+                COALESCE(kc.queues, ARRAY[]::text[]) AS queues,
+                COALESCE(kc.completed_last_hour, 0) AS completed_last_hour,
+                COALESCE(kc.available, 0) AS available,
+                COALESCE(kc.retryable, 0) AS retryable,
+                COALESCE(kc.running, 0) AS running,
+                COALESCE(kc.failed, 0) AS failed,
+                COALESCE(kc.dead_lettered, 0) AS dead_lettered
             FROM all_kinds k
             LEFT JOIN kind_counts kc ON kc.kind = k.kind
             LEFT JOIN awa.job_kind_descriptors kd ON kd.kind = k.kind
             LEFT JOIN live_kind_descriptor_variants kdv ON kdv.kind = k.kind
             ORDER BY k.kind
             "#,
-            kind_counts_cte = queue_storage_kind_counts_cte(store.schema())
+            kind_counts_cte = queue_storage_kind_counts_cte()
         );
 
         // As in `queue_overviews`: compiling costs more than running.
-        let mut tx = pool.begin().await?;
+        let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool).await?;
+        let mut tx = sqlx::Connection::begin_with(
+            &mut *begin_guard.connection,
+            "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+        )
+        .await?;
+        begin_guard.begin_pending = false;
         sqlx::query("SET LOCAL jit = off")
             .execute(tx.as_mut())
             .await?;
-        let rows = sqlx::query_as::<_, JobKindOverview>(audited_sql(sql))
-            .fetch_all(tx.as_mut())
-            .await?;
+        let heads = queue_storage_lane_heads(&mut tx, &store).await?;
+        let mut sources = queue_storage_base_kind_counts(&mut tx, &store, heads.into()).await?;
+        sources.extend(
+            queue_storage_running_kind_counts(&mut tx, &store)
+                .await?
+                .into_iter()
+                .map(|(kind, queue, n)| KindQueueCounts {
+                    kind,
+                    queue,
+                    n,
+                    n_recent: 0,
+                    available: 0,
+                    retryable: 0,
+                    running: n,
+                    failed: 0,
+                    dead_lettered: 0,
+                }),
+        );
+        let mut columns: [Vec<i64>; 7] = Default::default();
+        let mut kinds = Vec::with_capacity(sources.len());
+        let mut queues = Vec::with_capacity(sources.len());
+        for source in sources {
+            kinds.push(source.kind);
+            queues.push(source.queue);
+            for (column, value) in columns.iter_mut().zip([
+                source.n,
+                source.n_recent,
+                source.available,
+                source.retryable,
+                source.running,
+                source.failed,
+                source.dead_lettered,
+            ]) {
+                column.push(value);
+            }
+        }
+        let mut query = sqlx::query_as::<_, JobKindOverview>(audited_sql(sql))
+            .bind(kinds)
+            .bind(queues);
+        for column in columns {
+            query = query.bind(column);
+        }
+        let rows = query.fetch_all(tx.as_mut()).await?;
         tx.commit().await?;
+        drop(begin_guard);
         return Ok(rows);
     }
 
@@ -3805,11 +4397,23 @@ pub async fn job_kind_overviews(pool: &PgPool) -> Result<Vec<JobKindOverview>, A
             -- semantic this produces — "queues this kind is currently
             -- active on" — is the one admin surfaces actually care about;
             -- a kind that hasn't enqueued in 3 months shouldn't be
-            -- counted as still spanning N queues.
+            -- counted as still spanning N queues. The per-state counts
+            -- ride on the same pass.
             SELECT
                 kind,
-                count(DISTINCT queue)::bigint AS queue_count
+                count(DISTINCT queue)::bigint AS queue_count,
+                array_agg(DISTINCT queue ORDER BY queue) AS queues,
+                count(*) FILTER (WHERE state = 'available')::bigint AS available,
+                count(*) FILTER (WHERE state = 'running')::bigint AS running,
+                count(*) FILTER (WHERE state = 'failed')::bigint AS failed
             FROM awa.jobs_hot
+            GROUP BY kind
+        ),
+        retryable_counts AS (
+            -- `retryable` jobs live only in `scheduled_jobs`.
+            SELECT kind, count(*)::bigint AS retryable
+            FROM awa.scheduled_jobs
+            WHERE state = 'retryable'
             GROUP BY kind
         )
         SELECT
@@ -3831,12 +4435,19 @@ pub async fn job_kind_overviews(pool: &PgPool) -> Result<Vec<JobKindOverview>, A
             COALESCE(kdv.descriptor_variant_count, 0) > 1 AS descriptor_mismatch,
             COALESCE(kc.ref_count, 0) AS job_count,
             COALESCE(qc.queue_count, 0) AS queue_count,
-            COALESCE(cr.completed_last_hour, 0) AS completed_last_hour
+            COALESCE(qc.queues, ARRAY[]::text[]) AS queues,
+            COALESCE(cr.completed_last_hour, 0) AS completed_last_hour,
+            COALESCE(qc.available, 0) AS available,
+            COALESCE(rc.retryable, 0) AS retryable,
+            COALESCE(qc.running, 0) AS running,
+            COALESCE(qc.failed, 0) AS failed,
+            0::bigint AS dead_lettered
         FROM all_kinds k
         LEFT JOIN awa.job_kind_catalog kc ON kc.kind = k.kind
         LEFT JOIN awa.job_kind_descriptors kd ON kd.kind = k.kind
         LEFT JOIN live_kind_descriptor_variants kdv ON kdv.kind = k.kind
         LEFT JOIN queue_counts qc ON qc.kind = k.kind
+        LEFT JOIN retryable_counts rc ON rc.kind = k.kind
         LEFT JOIN completed_recent cr ON cr.kind = k.kind
         ORDER BY k.kind
         "#,
@@ -3860,17 +4471,42 @@ pub async fn job_kind_overview(
 /// Reads from the `job_kind_catalog` cache table.
 pub async fn distinct_kinds(pool: &PgPool) -> Result<Vec<String>, AwaError> {
     if let Some(store) = active_queue_storage(pool).await? {
+        // Open receipt claims are read slot by slot and their kinds added
+        // here, rather than through `current_jobs`' claim legs; see
+        // `queue_storage_open_claims`.
         let sql = format!(
             "{} \
-             SELECT DISTINCT kind \
-             FROM current_jobs \
+             SELECT kind FROM current_jobs \
+             UNION \
+             SELECT created.kind \
+             FROM {} \
              ORDER BY kind",
-            queue_storage_current_jobs_cte(store.schema())
+            current_jobs_cte(
+                store.schema(),
+                &format!("({CAPTURED_LANE_HEADS_SQL}) AS claims"),
+                "claims.claim_seq",
+                "",
+            ),
+            open_claims_with_kind_sql(store.schema()),
         );
-        return sqlx::query_scalar(audited_sql(sql))
-            .fetch_all(pool)
-            .await
-            .map_err(AwaError::from);
+        return queue_storage_read_with_open_claims(&store, pool, |conn, heads, open| {
+            let sql = sql.clone();
+            let heads = heads.clone();
+            let job_ids = open.job_ids.clone();
+            let run_leases = open.run_leases.clone();
+            let queues = open.queues.clone();
+            Box::pin(async move {
+                Ok(
+                    bind_lane_heads!(sqlx::query_scalar(audited_sql(sql)), heads)
+                        .bind(job_ids)
+                        .bind(run_leases)
+                        .bind(queues)
+                        .fetch_all(conn)
+                        .await?,
+                )
+            })
+        })
+        .await;
     }
 
     let rows = sqlx::query_scalar::<_, String>(
@@ -3882,22 +4518,75 @@ pub async fn distinct_kinds(pool: &PgPool) -> Result<Vec<String>, AwaError> {
     Ok(rows)
 }
 
+/// The open receipt claims bound as `$6` (`job_id`), `$7` (`run_lease`) and
+/// `$8` (`queue`), each with the `kind` of its current ready attempt, as
+/// `open_claims` and `created`. A claim whose ready attempt is gone or
+/// tombstoned is left out, as `current_jobs` leaves it out.
+fn open_claims_with_kind_sql(schema: &str) -> String {
+    format!(
+        r#"unnest($6::bigint[], $7::bigint[], $8::text[]) AS open_claims(job_id, run_lease, queue)
+        CROSS JOIN LATERAL (
+            SELECT ready.kind
+            FROM {schema}.ready_entries AS ready
+            WHERE ready.job_id = open_claims.job_id
+              AND ready.run_lease + 1 = open_claims.run_lease
+              AND ready.queue = open_claims.queue
+              AND NOT EXISTS (
+                  SELECT 1 FROM {schema}.ready_tombstones AS tomb
+                  WHERE tomb.ready_slot = ready.ready_slot
+                    AND tomb.ready_generation = ready.ready_generation
+                    AND tomb.queue = ready.queue
+                    AND tomb.priority = ready.priority
+                    AND tomb.enqueue_shard = ready.enqueue_shard
+                    AND tomb.lane_seq = ready.lane_seq
+                    OFFSET 0
+              )
+            LIMIT 1
+        ) AS created"#
+    )
+}
+
 /// Return all distinct queue names.
 ///
 /// Reads from the `job_queue_catalog` cache table.
 pub async fn distinct_queues(pool: &PgPool) -> Result<Vec<String>, AwaError> {
     if let Some(store) = active_queue_storage(pool).await? {
+        // Open receipt claims are read slot by slot and their queues added
+        // here, rather than through `current_jobs`' claim legs; see
+        // `queue_storage_open_claims`.
         let sql = format!(
             "{} \
-             SELECT DISTINCT queue \
-             FROM current_jobs \
+             SELECT queue FROM current_jobs \
+             UNION \
+             SELECT open_claims.queue \
+             FROM {} \
              ORDER BY queue",
-            queue_storage_current_jobs_cte(store.schema())
+            current_jobs_cte(
+                store.schema(),
+                &format!("({CAPTURED_LANE_HEADS_SQL}) AS claims"),
+                "claims.claim_seq",
+                "",
+            ),
+            open_claims_with_kind_sql(store.schema()),
         );
-        return sqlx::query_scalar(audited_sql(sql))
-            .fetch_all(pool)
-            .await
-            .map_err(AwaError::from);
+        return queue_storage_read_with_open_claims(&store, pool, |conn, heads, open| {
+            let sql = sql.clone();
+            let heads = heads.clone();
+            let job_ids = open.job_ids.clone();
+            let run_leases = open.run_leases.clone();
+            let queues = open.queues.clone();
+            Box::pin(async move {
+                Ok(
+                    bind_lane_heads!(sqlx::query_scalar(audited_sql(sql)), heads)
+                        .bind(job_ids)
+                        .bind(run_leases)
+                        .bind(queues)
+                        .fetch_all(conn)
+                        .await?,
+                )
+            })
+        })
+        .await;
     }
 
     let rows = sqlx::query_scalar::<_, String>(
@@ -3976,7 +4665,26 @@ pub async fn bulk_retry(pool: &PgPool, ids: &[i64]) -> Result<Vec<JobRow>, AwaEr
             finalized_at = NULL, heartbeat_at = NULL, deadline_at = NULL,
             callback_id = NULL, callback_timeout_at = NULL,
             callback_filter = NULL, callback_on_complete = NULL,
-            callback_on_fail = NULL, callback_transform = NULL
+            callback_on_fail = NULL, callback_transform = NULL,
+            unique_states = CASE
+                WHEN state = 'cancelled' THEN COALESCE(
+                    (SELECT (entry->>'duplicate_unique_states')::bit(8)
+                     FROM unnest(errors) WITH ORDINALITY AS e(entry, n)
+                     WHERE entry->>'error' IN (
+                           'snoozed as duplicate: unique claim held by a newer job',
+                           'retried as duplicate: unique claim held by a newer job',
+                           'promoted as duplicate: unique claim held by another job',
+                           'rescued as duplicate: heartbeat stale and unique claim held by a newer job',
+                           'rescued as duplicate: deadline expired and unique claim held by a newer job',
+                           'rescued as duplicate: callback timed out and unique claim held by a newer job'
+                       )
+                       AND entry->>'duplicate_unique_states' IS NOT NULL
+                     ORDER BY n DESC
+                     LIMIT 1),
+                    unique_states
+                )
+                ELSE unique_states
+            END
         WHERE id = ANY($1) AND state IN ('failed', 'cancelled', 'waiting_external')
         RETURNING *
         "#,
@@ -4020,7 +4728,11 @@ pub struct StateTimeseriesBucket {
     pub count: i64,
 }
 
-/// Return time-bucketed state counts over the last N minutes.
+/// Return time-bucketed state counts over the last N minutes, by creation
+/// time and each job's current state.
+///
+/// This backs `GET /api/stats/timeseries`, which is deprecated: the admin UI
+/// no longer reads it. [`job_outcomes`] counts terminal outcomes over time.
 pub async fn state_timeseries(
     pool: &PgPool,
     minutes: i32,
@@ -4035,26 +4747,35 @@ pub async fn state_timeseries(
              FROM recent_jobs \
              GROUP BY bucket, state \
              ORDER BY bucket",
-            queue_storage_recent_jobs_cte(store.schema(), "$1")
+            queue_storage_recent_jobs_cte(store.schema(), "$6")
         );
-        let mut tx = pool.begin().await?;
-        sqlx::query("SET LOCAL jit = off")
-            .execute(tx.as_mut())
-            .await?;
-        // The window is measured on the database's clock, as on the canonical
-        // engine, but bound as a value: Postgres won't push an expression
-        // like `clock_timestamp()` into a bound on `finalized_at`.
-        let since: chrono::DateTime<chrono::Utc> =
-            sqlx::query_scalar("SELECT clock_timestamp() - make_interval(mins => $1)")
-                .bind(minutes)
-                .fetch_one(tx.as_mut())
-                .await?;
-        let rows =
-            sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, JobState, i64)>(audited_sql(sql))
+        let rows = queue_storage_read_with_open_claims(&store, pool, |conn, heads, open| {
+            let sql = sql.clone();
+            let heads = heads.clone();
+            let job_ids = open.job_ids.clone();
+            Box::pin(async move {
+                // The window is measured on the database's clock, as on the
+                // canonical engine, but bound as a value: Postgres won't push
+                // an expression like `clock_timestamp()` into a bound on
+                // `finalized_at`.
+                let since: chrono::DateTime<chrono::Utc> =
+                    sqlx::query_scalar("SELECT clock_timestamp() - make_interval(mins => $1)")
+                        .bind(minutes)
+                        .fetch_one(&mut *conn)
+                        .await?;
+                Ok(bind_lane_heads!(
+                    sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, JobState, i64)>(
+                        audited_sql(sql)
+                    ),
+                    heads
+                )
                 .bind(since)
-                .fetch_all(tx.as_mut())
-                .await?;
-        tx.commit().await?;
+                .bind(job_ids)
+                .fetch_all(&mut *conn)
+                .await?)
+            })
+        })
+        .await?;
 
         return Ok(rows
             .into_iter()
@@ -4092,6 +4813,655 @@ pub async fn state_timeseries(
         .collect())
 }
 
+/// The longest window [`job_outcomes`] reads, in minutes.
+pub const MAX_OUTCOME_MINUTES: u32 = 24 * 60;
+
+/// The bucket widths [`job_outcomes`] accepts, in seconds.
+pub const OUTCOME_BUCKET_SECONDS: [u32; 4] = [60, 300, 900, 3600];
+
+/// The window, bucket width and population of a [`job_outcomes`] read.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OutcomeQuery {
+    /// How far back the window reaches, in minutes: a whole number of
+    /// buckets, at most [`MAX_OUTCOME_MINUTES`].
+    pub minutes: u32,
+    /// Bucket width in seconds, one of [`OUTCOME_BUCKET_SECONDS`].
+    pub bucket_seconds: u32,
+    /// Only jobs on this queue.
+    pub queue: Option<String>,
+    /// Only jobs of this kind.
+    pub kind: Option<String>,
+}
+
+impl Default for OutcomeQuery {
+    fn default() -> Self {
+        Self {
+            minutes: 60,
+            bucket_seconds: 60,
+            queue: None,
+            kind: None,
+        }
+    }
+}
+
+impl OutcomeQuery {
+    pub fn validate(&self) -> Result<(), AwaError> {
+        if !OUTCOME_BUCKET_SECONDS.contains(&self.bucket_seconds) {
+            return Err(AwaError::Validation(format!(
+                "bucket must be one of {}",
+                OUTCOME_BUCKET_SECONDS
+                    .iter()
+                    .map(|seconds| format!("{seconds}s"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        if self.minutes == 0 || self.minutes > MAX_OUTCOME_MINUTES {
+            return Err(AwaError::Validation(format!(
+                "minutes must be between 1 and {MAX_OUTCOME_MINUTES}"
+            )));
+        }
+        if !(self.minutes * 60).is_multiple_of(self.bucket_seconds) {
+            return Err(AwaError::Validation(format!(
+                "minutes must be a whole number of {}s buckets",
+                self.bucket_seconds
+            )));
+        }
+        for (name, value) in [("queue", &self.queue), ("kind", &self.kind)] {
+            if value
+                .as_deref()
+                .is_some_and(|value| value.trim().is_empty())
+            {
+                return Err(AwaError::Validation(format!("`{name}` needs a value")));
+            }
+        }
+        Ok(())
+    }
+
+    fn bucket_count(&self) -> i64 {
+        i64::from(self.minutes * 60 / self.bucket_seconds)
+    }
+}
+
+/// Jobs that reached each terminal outcome within one bucket, by the time
+/// they reached it. A count is `None` where it is not known: unknown, not
+/// zero.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OutcomeBucket {
+    /// The start of the bucket.
+    pub bucket: DateTime<Utc>,
+    /// Reserved; `None` until terminal coverage can be reported (see
+    /// [`job_outcomes`]).
+    pub completed: Option<i64>,
+    /// Reserved, as `completed`.
+    pub failed: Option<i64>,
+    /// Reserved, as `completed`.
+    pub cancelled: Option<i64>,
+    /// Dead letters still in the DLQ whose `dlq_at` falls in the bucket.
+    /// Retrying or purging a dead letter deletes its row, so a past bucket's
+    /// count goes down; it is not how many arrived.
+    pub dead_lettered: Option<i64>,
+}
+
+/// Terminal outcomes over time; see [`job_outcomes`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobOutcomes {
+    /// The earliest time the completed, failed and cancelled counts are
+    /// complete from. Reserved: `None` on both engines, which record no time
+    /// at which terminal rows leave, so no retained count can be told
+    /// complete.
+    pub covered_since: Option<DateTime<Utc>>,
+    /// The earliest time the dead-lettered counts cover, the window start:
+    /// every dead letter still in the DLQ from then on is counted.
+    pub dead_lettered_covered_since: DateTime<Utc>,
+    /// Every bucket of the window, oldest first; the last holds the current
+    /// time. A bucket with no dead letters has a zero count.
+    pub buckets: Vec<OutcomeBucket>,
+}
+
+/// Dead letters still in the DLQ per bucket of `$2` seconds from `$1`,
+/// optionally for the queue and kind bound after them.
+fn queue_storage_dead_letter_sql(schema: &str, query: &OutcomeQuery) -> String {
+    let bucket = "date_bin($2::bigint * interval '1 second', dlq.dlq_at, \
+                  TIMESTAMPTZ '1970-01-01 00:00:00+00')";
+    let kind = match (&query.queue, &query.kind) {
+        (_, None) => "",
+        (Some(_), Some(_)) => " AND dlq.kind = $4",
+        (None, Some(_)) => " AND dlq.kind = $3",
+    };
+    if query.queue.is_some() {
+        format!(
+            r#"
+            SELECT {bucket} AS bucket, count(*)::bigint
+            FROM {schema}.dlq_entries AS dlq
+            WHERE dlq.queue = $3 AND dlq.dlq_at >= $1{kind}
+            GROUP BY 1
+            "#
+        )
+    } else {
+        // Dead letters are kept for weeks: read each queue's window along its
+        // `(queue, dlq_at)` index, one probe per queue, rather than scanning
+        // them all.
+        let table = format!("{schema}.dlq_entries");
+        format!(
+            r#"
+            WITH RECURSIVE queues AS (
+                (SELECT queue FROM {table} ORDER BY queue LIMIT 1)
+                UNION ALL
+                SELECT (
+                    SELECT next.queue FROM {table} AS next
+                    WHERE next.queue > queues.queue
+                    ORDER BY next.queue
+                    LIMIT 1
+                )
+                FROM queues
+                WHERE queues.queue IS NOT NULL
+            )
+            SELECT {bucket} AS bucket, count(*)::bigint
+            FROM queues
+            CROSS JOIN LATERAL (
+                SELECT dlq.dlq_at
+                FROM {table} AS dlq
+                WHERE dlq.queue = queues.queue AND dlq.dlq_at >= $1{kind}
+            ) AS dlq
+            WHERE queues.queue IS NOT NULL
+            GROUP BY 1
+            "#
+        )
+    }
+}
+
+/// Dead letters still in the DLQ per bucket of their `dlq_at`, over the
+/// last `query.minutes`, with the completed, failed and cancelled series
+/// reserved.
+///
+/// Terminal counts are not reported on either engine: every count is
+/// `None` and [`JobOutcomes::covered_since`] is `None`. Queue-ring prune
+/// truncates a generation's terminal rows whenever their jobs finished, and
+/// canonical cleanup removes them past `completed_retention` and
+/// `failed_retention` (worker settings with per-queue overrides); neither
+/// records when rows leave, so no retained count can be told complete, and a
+/// missing completion would read as a higher failure rate. The fields stay
+/// in the response for when prune or a rollup records that time.
+///
+/// Dead letters are counted on queue storage from the rows `dlq_entries`
+/// holds now, which ring prune does not touch. Retrying or purging a dead
+/// letter deletes its row, so a past bucket's count goes down: the series
+/// counts what remains, not arrivals. DLQ cleanup removes them past a retention (30 days
+/// by default, configurable per queue) that the database does not record;
+/// it is taken to be longer than the window, at most 24 hours, so
+/// [`JobOutcomes::dead_lettered_covered_since`] is the window start. A
+/// shorter retention undercounts. No dead letter exists on the canonical
+/// engine, so the series is zero there and nothing is read.
+pub async fn job_outcomes(pool: &PgPool, query: &OutcomeQuery) -> Result<JobOutcomes, AwaError> {
+    query.validate()?;
+    let width = i64::from(query.bucket_seconds);
+    let count = query.bucket_count();
+    // The window ends with the bucket holding the database's current time.
+    let last: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT date_bin($1::bigint * interval '1 second', clock_timestamp(), \
+         TIMESTAMPTZ '1970-01-01 00:00:00+00')",
+    )
+    .bind(width)
+    .fetch_one(pool)
+    .await?;
+    let since = last - Duration::seconds(width * (count - 1));
+
+    let rows: Vec<(DateTime<Utc>, i64)> = match active_queue_storage(pool).await? {
+        Some(store) => {
+            let mut statement = sqlx::query_as::<_, (DateTime<Utc>, i64)>(audited_sql(
+                queue_storage_dead_letter_sql(store.schema(), query),
+            ))
+            .bind(since)
+            .bind(width);
+            if let Some(queue) = &query.queue {
+                statement = statement.bind(queue);
+            }
+            if let Some(kind) = &query.kind {
+                statement = statement.bind(kind);
+            }
+            statement.fetch_all(pool).await?
+        }
+        None => Vec::new(),
+    };
+
+    let mut buckets: Vec<OutcomeBucket> = (0..count)
+        .map(|n| OutcomeBucket {
+            bucket: since + Duration::seconds(width * n),
+            completed: None,
+            failed: None,
+            cancelled: None,
+            dead_lettered: Some(0),
+        })
+        .collect();
+    for (bucket, n) in rows {
+        let offset = (bucket - since).num_seconds();
+        if offset < 0 || offset % width != 0 || offset / width >= count {
+            continue;
+        }
+        if let Some(total) = &mut buckets[(offset / width) as usize].dead_lettered {
+            *total += n;
+        }
+    }
+    Ok(JobOutcomes {
+        covered_since: None,
+        dead_lettered_covered_since: since,
+        buckets,
+    })
+}
+
+/// The most example job ids each count of [`attention_counts`] carries.
+pub const ATTENTION_EXAMPLES: usize = 5;
+
+/// Heartbeat intervals a running attempt may go without a heartbeat before
+/// [`attention_counts`] reads it as stale. Three is the ratio of the
+/// worker's defaults (a 30-second interval, 90-second rescue staleness) and
+/// the ratio below which the worker warns that `heartbeat_staleness` is
+/// unsafe, so one late heartbeat never counts.
+pub const STALE_HEARTBEAT_INTERVALS: u32 = 3;
+
+/// The worker's default heartbeat interval, in milliseconds: what
+/// [`attention_counts`] assumes when no live runtime reports its own.
+pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 30_000;
+
+/// The furthest ahead [`attention_counts`] looks for callback timeouts, in
+/// minutes.
+pub const MAX_CALLBACK_WINDOW_MINUTES: u32 = 24 * 60;
+
+/// The parameters of an [`attention_counts`] read.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AttentionQuery {
+    /// A waiting job's callback timeout counts when it falls within this
+    /// many minutes, or has passed: 1 to [`MAX_CALLBACK_WINDOW_MINUTES`].
+    pub callback_minutes: u32,
+}
+
+impl Default for AttentionQuery {
+    fn default() -> Self {
+        Self {
+            callback_minutes: 10,
+        }
+    }
+}
+
+impl AttentionQuery {
+    pub fn validate(&self) -> Result<(), AwaError> {
+        if self.callback_minutes == 0 || self.callback_minutes > MAX_CALLBACK_WINDOW_MINUTES {
+            return Err(AwaError::Validation(format!(
+                "callback_minutes must be between 1 and {MAX_CALLBACK_WINDOW_MINUTES}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// How many jobs match one condition of [`attention_counts`], with a few of
+/// them to link to.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttentionCount {
+    pub count: i64,
+    /// Up to [`ATTENTION_EXAMPLES`] job ids, the one longest in the
+    /// condition first.
+    pub examples: Vec<i64>,
+}
+
+/// Where [`AttentionCounts::heartbeat_interval_ms`] came from.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HeartbeatIntervalSource {
+    /// The longest interval among live runtimes, at least one of which
+    /// reports one; a live runtime that reports none counts as
+    /// [`DEFAULT_HEARTBEAT_INTERVAL_MS`].
+    Runtime,
+    /// [`DEFAULT_HEARTBEAT_INTERVAL_MS`]: no live runtime reports one.
+    Default,
+}
+
+/// Running and waiting jobs that need an operator; see [`attention_counts`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttentionCounts {
+    /// The database time the conditions were checked against.
+    pub observed_at: DateTime<Utc>,
+    /// Running jobs past their deadline, with a stale heartbeat, or both:
+    /// each job once.
+    pub stuck: AttentionCount,
+    /// Running jobs whose deadline has passed.
+    pub past_deadline: AttentionCount,
+    /// Running jobs whose last heartbeat, or claim before their first, is
+    /// older than [`Self::stale_after_ms`].
+    pub stale_heartbeat: AttentionCount,
+    /// The heartbeat interval staleness is measured in.
+    pub heartbeat_interval_ms: u64,
+    pub heartbeat_interval_source: HeartbeatIntervalSource,
+    /// [`STALE_HEARTBEAT_INTERVALS`] heartbeat intervals.
+    pub stale_after_ms: u64,
+    /// Jobs waiting for a callback whose timeout falls within
+    /// [`Self::callback_minutes`] or has passed, the earliest timeout first.
+    pub callback_timeouts: AttentionCount,
+    /// Of [`Self::callback_timeouts`], those whose timeout has passed: rescue
+    /// has not reached them yet.
+    pub callbacks_overdue: i64,
+    pub callback_minutes: u32,
+}
+
+/// Counts each condition of [`attention_counts`] over `live`, the body of a
+/// CTE of running and waiting attempts with `job_id`, `state`,
+/// `deadline_at`, `callback_timeout_at` and `beat` (the attempt's last
+/// heartbeat, or its claim time before the first). `$1` is the read time,
+/// `$2` the stale-heartbeat cutoff, `$3` the callback horizon and `$4` the
+/// number of examples. Each row is a condition, its count, and its earliest
+/// examples with the time each entered the condition.
+fn attention_sql(live: &str) -> String {
+    format!(
+        r#"
+        WITH live AS MATERIALIZED ({live}),
+        flagged AS (
+            SELECT 'past_deadline' AS category, job_id, deadline_at AS at
+            FROM live
+            WHERE state = 'running' AND deadline_at < $1
+            UNION ALL
+            SELECT 'stale_heartbeat', job_id, beat
+            FROM live
+            WHERE state = 'running' AND beat < $2
+            UNION ALL
+            -- When the job became stuck: its deadline, or the moment its
+            -- heartbeat went stale, whichever came first.
+            SELECT
+                'stuck',
+                job_id,
+                LEAST(
+                    CASE WHEN deadline_at < $1 THEN deadline_at END,
+                    CASE WHEN beat < $2 THEN beat + ($1 - $2) END
+                )
+            FROM live
+            WHERE state = 'running' AND (deadline_at < $1 OR beat < $2)
+            UNION ALL
+            SELECT 'callback_timeout', job_id, callback_timeout_at
+            FROM live
+            WHERE state = 'waiting_external' AND callback_timeout_at < $3
+            UNION ALL
+            SELECT 'callback_overdue', job_id, callback_timeout_at
+            FROM live
+            WHERE state = 'waiting_external' AND callback_timeout_at < $1
+        )
+        SELECT
+            category,
+            count(*)::bigint,
+            (array_agg(job_id ORDER BY at, job_id))[1:$4],
+            (array_agg(at ORDER BY at, job_id))[1:$4]
+        FROM flagged
+        GROUP BY category
+        "#
+    )
+}
+
+/// A condition, its count, and examples with the time each entered it.
+type AttentionRow = (String, i64, Vec<i64>, Vec<DateTime<Utc>>);
+
+/// The read time and the bounds [`attention_sql`] binds.
+#[derive(Debug, Clone, Copy)]
+struct AttentionBounds {
+    at: DateTime<Utc>,
+    stale_cutoff: DateTime<Utc>,
+    callback_horizon: DateTime<Utc>,
+    interval_ms: u64,
+    source: HeartbeatIntervalSource,
+}
+
+/// The database time and the longest heartbeat interval among live
+/// runtimes, counting one that reports none as
+/// [`DEFAULT_HEARTBEAT_INTERVAL_MS`], the interval it runs at by default. A
+/// runtime is live as `RuntimeInstance::stale` has it: seen within three
+/// snapshot intervals, and at least 30 seconds.
+async fn attention_bounds<'e, E: PgExecutor<'e>>(
+    executor: E,
+    query: &AttentionQuery,
+) -> Result<AttentionBounds, AwaError> {
+    let (at, longest, any_reported): (DateTime<Utc>, Option<i64>, Option<bool>) = sqlx::query_as(
+        r#"
+        WITH live AS (
+            SELECT queue_config.value -> 'config' -> 'heartbeat_interval_ms' AS reported
+            FROM awa.runtime_instances AS runtime
+            CROSS JOIN LATERAL jsonb_array_elements(
+                CASE WHEN jsonb_typeof(runtime.queues) = 'array'
+                     THEN runtime.queues ELSE '[]'::jsonb END
+            ) AS queue_config(value)
+            WHERE runtime.last_seen_at >= clock_timestamp() - make_interval(
+                secs => GREATEST(GREATEST(runtime.snapshot_interval_ms, 1000) * 3, 30000) / 1000.0
+            )
+        )
+        SELECT
+            clock_timestamp(),
+            (SELECT max(CASE WHEN jsonb_typeof(reported) = 'number'
+                             THEN (reported #>> '{}')::bigint ELSE $1 END)
+             FROM live),
+            (SELECT bool_or(jsonb_typeof(reported) = 'number') FROM live)
+        "#,
+    )
+    .bind(DEFAULT_HEARTBEAT_INTERVAL_MS as i64)
+    .fetch_one(executor)
+    .await?;
+    let reported = longest.filter(|_| any_reported == Some(true));
+    let (interval_ms, source) = match reported.and_then(|ms| u64::try_from(ms).ok()) {
+        Some(ms) if ms > 0 => (ms, HeartbeatIntervalSource::Runtime),
+        _ => (
+            DEFAULT_HEARTBEAT_INTERVAL_MS,
+            HeartbeatIntervalSource::Default,
+        ),
+    };
+    let stale_after = interval_ms.saturating_mul(u64::from(STALE_HEARTBEAT_INTERVALS));
+    let stale_after = Duration::milliseconds(i64::try_from(stale_after).unwrap_or(i64::MAX / 2));
+    Ok(AttentionBounds {
+        at,
+        stale_cutoff: at - stale_after,
+        callback_horizon: at + Duration::minutes(i64::from(query.callback_minutes)),
+        interval_ms,
+        source,
+    })
+}
+
+fn bind_attention<'q>(
+    sql: String,
+    bounds: &AttentionBounds,
+) -> sqlx::query::QueryAs<'q, sqlx::Postgres, AttentionRow, sqlx::postgres::PgArguments> {
+    sqlx::query_as::<_, AttentionRow>(audited_sql(sql))
+        .bind(bounds.at)
+        .bind(bounds.stale_cutoff)
+        .bind(bounds.callback_horizon)
+        .bind(ATTENTION_EXAMPLES as i32)
+}
+
+/// Running attempts on `awa.jobs_hot`, along its partial heartbeat index,
+/// and waiting ones along its partial callback-timeout index.
+const CANONICAL_ATTENTION_LIVE: &str = r#"
+    SELECT id AS job_id, state, deadline_at, callback_timeout_at,
+           COALESCE(heartbeat_at, attempted_at) AS beat
+    FROM awa.jobs_hot
+    WHERE state = 'running'
+    UNION ALL
+    SELECT id, state, deadline_at, callback_timeout_at, NULL::timestamptz
+    FROM awa.jobs_hot
+    WHERE state = 'waiting_external' AND callback_timeout_at < $3
+"#;
+
+/// Materialised attempts: every running or waiting row of `leases`, with the
+/// heartbeat `attempt_state` holds for it.
+fn queue_storage_lease_attention_live(schema: &str) -> String {
+    format!(
+        r#"
+        SELECT
+            lease.job_id,
+            lease.state,
+            lease.deadline_at,
+            lease.callback_timeout_at,
+            COALESCE(attempt.heartbeat_at, lease.heartbeat_at, lease.attempted_at) AS beat
+        FROM {schema}.leases AS lease
+        LEFT JOIN {schema}.attempt_state AS attempt
+          ON attempt.job_id = lease.job_id
+         AND attempt.run_lease = lease.run_lease
+        WHERE lease.state IN ('running', 'waiting_external')
+        "#
+    )
+}
+
+/// The open receipt claims of one claim slot. A claim never waits for a
+/// callback: registering one materialises it into `leases` first.
+fn queue_storage_claim_attention_live(schema: &str, slot: usize) -> String {
+    let open = crate::queue_storage::open_receipt_running_claim_times_sql_in_slot(schema, slot);
+    format!(
+        r#"
+        SELECT
+            open_claims.job_id,
+            'running'::awa.job_state AS state,
+            open_claims.deadline_at,
+            NULL::timestamptz AS callback_timeout_at,
+            COALESCE(attempt.heartbeat_at, open_claims.claimed_at) AS beat
+        FROM ({open}) AS open_claims
+        LEFT JOIN {schema}.attempt_state AS attempt
+          ON attempt.job_id = open_claims.job_id
+         AND attempt.run_lease = open_claims.run_lease
+        "#
+    )
+}
+
+/// [`attention_sql`] over `leases`, then over each claim slot that may hold
+/// an open claim, in one repeatable-read snapshot so an attempt that
+/// materialises between the two is read once. Each statement runs in a
+/// savepoint that is rolled back, releasing its ring partitions' locks
+/// before the next, as [`queue_storage_open_claims`] does.
+async fn queue_storage_attention(
+    store: &QueueStorage,
+    pool: &PgPool,
+    query: &AttentionQuery,
+) -> Result<(AttentionBounds, Vec<AttentionRow>), AwaError> {
+    let schema = store.schema();
+    let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool).await?;
+    let mut tx = sqlx::Connection::begin_with(
+        &mut *begin_guard.connection,
+        "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+    )
+    .await?;
+    begin_guard.begin_pending = false;
+    sqlx::query("SET LOCAL jit = off")
+        .execute(tx.as_mut())
+        .await?;
+    let bounds = attention_bounds(tx.as_mut(), query).await?;
+    let mut rows = Vec::new();
+    let mut statements = vec![attention_sql(&queue_storage_lease_attention_live(schema))];
+    for slot in queue_storage_claim_slots(&mut tx, store).await? {
+        statements.push(attention_sql(&queue_storage_claim_attention_live(
+            schema, slot,
+        )));
+    }
+    for sql in statements {
+        sqlx::query("SAVEPOINT awa_attention")
+            .execute(tx.as_mut())
+            .await?;
+        // A claim slot's statement names its partitions, so none is kept in
+        // a pooled connection's statement cache.
+        rows.extend(
+            bind_attention(sql, &bounds)
+                .persistent(false)
+                .fetch_all(tx.as_mut())
+                .await?,
+        );
+        sqlx::query("ROLLBACK TO SAVEPOINT awa_attention")
+            .execute(tx.as_mut())
+            .await?;
+        sqlx::query("RELEASE SAVEPOINT awa_attention")
+            .execute(tx.as_mut())
+            .await?;
+    }
+    tx.commit().await?;
+    drop(begin_guard);
+    Ok((bounds, rows))
+}
+
+/// Running and waiting jobs that need an operator, counted on whichever
+/// engine is active, each count with up to [`ATTENTION_EXAMPLES`] job ids.
+///
+/// - **Past deadline**: a running attempt whose `deadline_at` has passed.
+///   Deadline rescue fails or retries it on the maintenance leader's next
+///   pass, so a lasting count means rescue is not running.
+/// - **Stale heartbeat**: a running attempt whose last heartbeat is older
+///   than [`STALE_HEARTBEAT_INTERVALS`] heartbeat intervals. An attempt with
+///   no heartbeat yet (a receipt claim stores none until the runtime's first
+///   heartbeat pass) is measured from its claim time instead, so it counts
+///   only once it has gone that long since being claimed, as heartbeat
+///   rescue treats it. The interval is the longest one a live runtime
+///   reports in its snapshot, and [`DEFAULT_HEARTBEAT_INTERVAL_MS`] when
+///   none does; attempts do not record which runtime holds them, so the
+///   longest keeps a slower runtime's attempts from counting early.
+/// - **Stuck**: either of the above, each job once.
+/// - **Callback timeouts**: a job waiting for a callback whose
+///   `callback_timeout_at` falls within `query.callback_minutes`, or has
+///   passed; `callbacks_overdue` counts those that have passed.
+///
+/// On queue storage, running attempts are the `leases` rows and the open
+/// receipt claims, read slot by slot; the reads cost what the live attempts
+/// do, not what the retained history does. On the canonical engine they are
+/// `awa.jobs_hot`'s running and waiting rows, read along its partial
+/// heartbeat and callback-timeout indexes.
+///
+/// The last outcome of each cron schedule is not reported: it would need the
+/// newest job carrying the schedule's `cron_name` metadata, which no index
+/// leads to on either engine, and terminal rows leave through prune and
+/// cleanup without a record, so a missing last fire could not be told from
+/// one never made.
+pub async fn attention_counts(
+    pool: &PgPool,
+    query: &AttentionQuery,
+) -> Result<AttentionCounts, AwaError> {
+    query.validate()?;
+    let (bounds, rows) = match active_queue_storage(pool).await? {
+        Some(store) => queue_storage_attention(&store, pool, query).await?,
+        None => {
+            let bounds = attention_bounds(pool, query).await?;
+            let rows = bind_attention(attention_sql(CANONICAL_ATTENTION_LIVE), &bounds)
+                .fetch_all(pool)
+                .await?;
+            (bounds, rows)
+        }
+    };
+
+    // Each condition's count and its examples, keyed by when each entered it.
+    type Merged = (i64, Vec<(DateTime<Utc>, i64)>);
+    let mut merged: HashMap<String, Merged> = HashMap::new();
+    for (category, count, ids, ats) in rows {
+        let entry = merged.entry(category).or_default();
+        entry.0 += count;
+        entry.1.extend(ats.into_iter().zip(ids));
+    }
+    let mut take = |category: &str| {
+        let (count, mut examples) = merged.remove(category).unwrap_or_default();
+        examples.sort();
+        examples.truncate(ATTENTION_EXAMPLES);
+        AttentionCount {
+            count,
+            examples: examples.into_iter().map(|(_, id)| id).collect(),
+        }
+    };
+    let stuck = take("stuck");
+    let past_deadline = take("past_deadline");
+    let stale_heartbeat = take("stale_heartbeat");
+    let callback_timeouts = take("callback_timeout");
+    let callbacks_overdue = take("callback_overdue").count;
+    Ok(AttentionCounts {
+        observed_at: bounds.at,
+        stuck,
+        past_deadline,
+        stale_heartbeat,
+        heartbeat_interval_ms: bounds.interval_ms,
+        heartbeat_interval_source: bounds.source,
+        stale_after_ms: bounds
+            .interval_ms
+            .saturating_mul(u64::from(STALE_HEARTBEAT_INTERVALS)),
+        callback_timeouts,
+        callbacks_overdue,
+        callback_minutes: query.callback_minutes,
+    })
+}
+
 /// Register a callback for a running job, writing the callback_id and timeout
 /// to the database immediately.
 ///
@@ -4106,7 +5476,7 @@ pub async fn register_callback(
     run_lease: i64,
     timeout: std::time::Duration,
 ) -> Result<Uuid, AwaError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_read_committed().await?;
     if let Some(store) = callback_job_queue_storage_in_tx(&mut tx, job_id).await? {
         tx.commit().await?;
         return store
@@ -4155,7 +5525,7 @@ pub async fn complete_external(
     payload: Option<serde_json::Value>,
     run_lease: Option<i64>,
 ) -> Result<JobRow, AwaError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_read_committed().await?;
     let row = complete_external_in_tx(&mut tx, callback_id, payload, run_lease).await?;
     tx.commit().await?;
     Ok(row)
@@ -4236,7 +5606,7 @@ pub async fn complete_external_with(
     callback_id: Uuid,
     opts: ExternalCompletion,
 ) -> Result<JobRow, AwaError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_read_committed().await?;
     let row = complete_external_with_in_tx(&mut tx, callback_id, opts).await?;
     tx.commit().await?;
     Ok(row)
@@ -4263,7 +5633,7 @@ pub async fn complete_external_reporting_output(
     callback_id: Uuid,
     opts: ExternalCompletion,
 ) -> Result<(JobRow, Option<&'static str>), AwaError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_read_committed().await?;
     let reported = complete_external_reporting_output_in_tx(&mut tx, callback_id, opts).await?;
     tx.commit().await?;
     Ok(reported)
@@ -4361,7 +5731,7 @@ pub async fn resume_external(
     payload: Option<serde_json::Value>,
     run_lease: Option<i64>,
 ) -> Result<JobRow, AwaError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_read_committed().await?;
     let row = resume_external_in_tx(&mut tx, callback_id, payload, run_lease).await?;
     tx.commit().await?;
     Ok(row)
@@ -4463,7 +5833,7 @@ pub async fn fail_external(
     error: &str,
     run_lease: Option<i64>,
 ) -> Result<JobRow, AwaError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_read_committed().await?;
     let row = fail_external_in_tx(&mut tx, callback_id, error, run_lease).await?;
     tx.commit().await?;
     Ok(row)
@@ -4535,7 +5905,7 @@ pub async fn retry_external(
     callback_id: Uuid,
     run_lease: Option<i64>,
 ) -> Result<JobRow, AwaError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_read_committed().await?;
     let row = retry_external_in_tx(&mut tx, callback_id, run_lease).await?;
     tx.commit().await?;
     Ok(row)
@@ -4601,7 +5971,7 @@ pub async fn heartbeat_callback(
     callback_id: Uuid,
     timeout: std::time::Duration,
 ) -> Result<JobRow, AwaError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_read_committed().await?;
     if let Some(store) = callback_queue_storage_in_tx(&mut tx, callback_id).await? {
         tx.commit().await?;
         return store.heartbeat_callback(pool, callback_id, timeout).await;
@@ -4633,7 +6003,7 @@ pub async fn heartbeat_callback(
 /// `Ok(false)` if no match (already resolved, rescued, or wrong lease).
 /// Callers should not treat `false` as an error.
 pub async fn cancel_callback(pool: &PgPool, job_id: i64, run_lease: i64) -> Result<bool, AwaError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_read_committed().await?;
     if let Some(store) = callback_job_queue_storage_in_tx(&mut tx, job_id).await? {
         tx.commit().await?;
         return store.cancel_callback(pool, job_id, run_lease).await;
@@ -4666,6 +6036,22 @@ pub async fn cancel_callback(pool: &PgPool, job_id: i64, run_lease: i64) -> Resu
 // so that both the Rust `JobContext` and the Python bridge call the same
 // code paths.
 
+/// Shortest wait between two `wait_for_callback` polls of a pending callback.
+pub const CALLBACK_POLL_MIN_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Longest wait between two `wait_for_callback` polls of a pending callback.
+pub const CALLBACK_POLL_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long `wait_for_callback` waits after its `pending_polls`-th poll that
+/// found the callback still pending (counting from 1): the minimum delay,
+/// doubled per poll up to the maximum.
+pub fn callback_poll_delay(pending_polls: u32) -> std::time::Duration {
+    let doublings = pending_polls.saturating_sub(1).min(16);
+    CALLBACK_POLL_MIN_DELAY
+        .saturating_mul(1u32 << doublings)
+        .min(CALLBACK_POLL_MAX_DELAY)
+}
+
 /// Result of a single poll iteration inside `wait_for_callback`.
 #[derive(Debug)]
 pub enum CallbackPollResult {
@@ -4695,7 +6081,7 @@ pub async fn enter_callback_wait(
     run_lease: i64,
     callback_id: Uuid,
 ) -> Result<bool, AwaError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_read_committed().await?;
     if let Some(store) = callback_job_queue_storage_in_tx(&mut tx, job_id).await? {
         tx.commit().await?;
         return store
@@ -4732,7 +6118,7 @@ pub async fn check_callback_state(
     job_id: i64,
     callback_id: Uuid,
 ) -> Result<CallbackPollResult, AwaError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_read_committed().await?;
     if let Some(store) = callback_job_queue_storage_in_tx(&mut tx, job_id).await? {
         tx.commit().await?;
         return store.check_callback_state(pool, job_id, callback_id).await;
@@ -4924,7 +6310,7 @@ pub async fn register_callback_with_config(
         }
     }
 
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_read_committed().await?;
     if let Some(store) = callback_job_queue_storage_in_tx(&mut tx, job_id).await? {
         tx.commit().await?;
         return store
@@ -4985,7 +6371,7 @@ pub async fn resolve_callback(
     default_action: DefaultAction,
     run_lease: Option<i64>,
 ) -> Result<ResolveOutcome, AwaError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_read_committed().await?;
     let outcome =
         resolve_callback_in_tx(&mut tx, callback_id, payload, default_action, run_lease).await?;
     tx.commit().await?;
@@ -5359,5 +6745,241 @@ fn apply_transform(job: &JobRow, payload_value: &serde_json::Value) -> serde_jso
             );
             payload_value.clone()
         }
+    }
+}
+
+#[cfg(test)]
+mod callback_poll_delay_tests {
+    use super::{callback_poll_delay, CALLBACK_POLL_MAX_DELAY, CALLBACK_POLL_MIN_DELAY};
+    use std::time::Duration;
+
+    #[test]
+    fn doubles_from_the_minimum_to_the_maximum() {
+        assert_eq!(callback_poll_delay(0), CALLBACK_POLL_MIN_DELAY);
+        assert_eq!(callback_poll_delay(1), Duration::from_millis(200));
+        assert_eq!(callback_poll_delay(2), Duration::from_millis(400));
+        assert_eq!(callback_poll_delay(3), Duration::from_millis(800));
+        assert_eq!(callback_poll_delay(4), Duration::from_millis(1600));
+        assert_eq!(callback_poll_delay(5), Duration::from_millis(3200));
+        assert_eq!(callback_poll_delay(6), CALLBACK_POLL_MAX_DELAY);
+        assert_eq!(callback_poll_delay(u32::MAX), CALLBACK_POLL_MAX_DELAY);
+    }
+}
+
+#[cfg(test)]
+mod open_claim_read_tests {
+    use super::{
+        queue_storage_claim_slots, queue_storage_open_claims, queue_storage_read_with_open_claims,
+        LaneHeads, CAPTURED_LANE_HEADS_SQL,
+    };
+    use crate::audited_sql;
+    use crate::queue_storage::{QueueStorage, QueueStorageConfig};
+    use sqlx::PgPool;
+
+    /// Claim prune needs `ACCESS EXCLUSIVE` on the sealed claim slot's
+    /// partitions. Once an admin read has read the open receipt claims, its
+    /// transaction holds no lock on any claim partition, so reads polled back
+    /// to back still leave prune a moment to take it. One statement over the
+    /// claim-ring parents, as these reads used to run, holds every claim
+    /// partition until its transaction ends.
+    #[sqlx::test(migrations = false)]
+    async fn open_claims_are_read_without_holding_claim_partition_locks(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        crate::migrations::run(&pool).await?;
+        let schema = "open_claim_locks";
+        let store = QueueStorage::new(QueueStorageConfig {
+            schema: schema.into(),
+            queue_slot_count: 4,
+            lease_slot_count: 2,
+            claim_slot_count: 2,
+            ..Default::default()
+        })?;
+        store.install(&pool).await?;
+        store.enqueue_batch(&pool, "locks", 1, 5).await?;
+        let claimed = store
+            .claim_runtime_batch(&pool, "locks", 3, std::time::Duration::from_secs(60))
+            .await?;
+        assert_eq!(claimed.len(), 3);
+
+        let partitions: Vec<String> = sqlx::query_scalar(
+            "SELECT child.oid::regclass::text
+             FROM pg_catalog.pg_inherits AS inheritance
+             JOIN pg_catalog.pg_class AS child ON child.oid = inheritance.inhrelid
+             WHERE inheritance.inhparent = ANY (
+                 ARRAY(SELECT to_regclass($1 || '.' || parent)
+                       FROM unnest(ARRAY['lease_claims', 'lease_claim_batches',
+                                         'lease_claim_closures', 'lease_claim_closure_batches'])
+                            AS parent)::oid[]
+             )",
+        )
+        .bind(schema)
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(partitions.len(), 8, "two claim slots of four tables");
+        let lock_all = format!(
+            "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE NOWAIT",
+            partitions.join(", ")
+        );
+
+        let mut reader = pool.acquire().await?;
+        let mut tx = sqlx::Connection::begin_with(
+            &mut *reader,
+            "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+        )
+        .await?;
+        let open = queue_storage_open_claims(&mut tx, &store).await?;
+        assert_eq!(open.job_ids.len(), 3);
+        assert_eq!(open.queues, vec!["locks".to_string(); 3]);
+
+        let mut prune = pool.begin().await?;
+        sqlx::query(audited_sql(lock_all.clone()))
+            .execute(&mut *prune)
+            .await?;
+        prune.rollback().await?;
+
+        sqlx::query(audited_sql(format!(
+            "SELECT count(*) FROM ({}) AS open_claims",
+            crate::queue_storage::open_receipt_running_claims_sql(schema)
+        )))
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut prune = pool.begin().await?;
+        let blocked = sqlx::query(audited_sql(lock_all))
+            .execute(&mut *prune)
+            .await;
+        prune.rollback().await?;
+        assert!(
+            blocked.is_err(),
+            "a statement over the claim-ring parents holds the claim partitions until commit"
+        );
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    /// Only claim slots whose claims the closure ledgers do not all close are
+    /// projected for open claims. A sealed slot whose claims have all
+    /// completed costs a reader one count, not the anti-joins over every
+    /// claim in it, so a large sealed slot claim prune waits for is not held
+    /// for the length of a scan.
+    #[sqlx::test(migrations = false)]
+    async fn only_claim_slots_with_unclosed_claims_are_projected(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        crate::migrations::run(&pool).await?;
+        let schema = "closed_claim_slots";
+        let store = QueueStorage::new(QueueStorageConfig {
+            schema: schema.into(),
+            queue_slot_count: 4,
+            lease_slot_count: 2,
+            claim_slot_count: 4,
+            ..Default::default()
+        })?;
+        store.install(&pool).await?;
+        store.enqueue_batch(&pool, "closed", 1, 6).await?;
+        let deadline = std::time::Duration::from_secs(60);
+        let finished = store
+            .claim_runtime_batch(&pool, "closed", 3, deadline)
+            .await?;
+        let first_slot = finished[0].claim.claim_slot;
+        store.complete_runtime_batch(&pool, &finished).await?;
+        store.rotate_claims(&pool).await?;
+        let running = store
+            .claim_runtime_batch(&pool, "closed", 2, deadline)
+            .await?;
+        let running_slot = running[0].claim.claim_slot;
+        assert_ne!(first_slot, running_slot, "the ring rotated between claims");
+
+        let mut reader = pool.acquire().await?;
+        let mut tx = sqlx::Connection::begin_with(
+            &mut *reader,
+            "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+        )
+        .await?;
+        let slots = queue_storage_claim_slots(&mut tx, &store).await?;
+        assert_eq!(
+            slots,
+            vec![usize::try_from(running_slot)?],
+            "the slot whose claims all completed is not projected"
+        );
+        let open = queue_storage_open_claims(&mut tx, &store).await?;
+        assert_eq!(open.job_ids.len(), 2, "the running claims are still read");
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    /// A job claimed after a snapshot read has captured its lane heads and
+    /// open claims, but before its main statement runs, is still counted
+    /// once: as available, from the heads its snapshot captured. Reading the
+    /// head sequences live in that statement would see the claim advance
+    /// them while the snapshot cannot see the claim, so the job would be
+    /// neither available nor running.
+    #[sqlx::test(migrations = false)]
+    async fn a_claim_during_a_snapshot_read_is_counted_once(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        crate::migrations::run(&pool).await?;
+        let schema = "snapshot_claim_race";
+        let store = std::sync::Arc::new(QueueStorage::new(QueueStorageConfig {
+            schema: schema.into(),
+            queue_slot_count: 4,
+            lease_slot_count: 2,
+            claim_slot_count: 2,
+            ..Default::default()
+        })?);
+        store.install(&pool).await?;
+        store.enqueue_batch(&pool, "race", 1, 5).await?;
+        let claimed = store
+            .claim_runtime_batch(&pool, "race", 1, std::time::Duration::from_secs(60))
+            .await?;
+        assert_eq!(claimed.len(), 1);
+
+        let captured_sql = format!(
+            "SELECT COALESCE(sum(available), 0)::bigint FROM ({}) AS by_queue",
+            crate::queue_storage::available_by_queue_sql_from(schema, CAPTURED_LANE_HEADS_SQL)
+        );
+        let live_sql = format!(
+            "SELECT COALESCE(sum(available), 0)::bigint FROM ({}) AS by_queue",
+            crate::queue_storage::available_by_queue_sql(schema)
+        );
+        let leased_sql = format!("SELECT count(*)::bigint FROM {schema}.leases");
+        let (captured, live, leased, open) =
+            queue_storage_read_with_open_claims(&store, &pool, |conn, heads, open| {
+                let (pool, store) = (pool.clone(), store.clone());
+                let (captured_sql, live_sql, leased_sql) =
+                    (captured_sql.clone(), live_sql.clone(), leased_sql.clone());
+                let heads: LaneHeads = heads.clone();
+                let open = open.job_ids.len() as i64;
+                Box::pin(async move {
+                    let claimed = store
+                        .claim_runtime_batch(&pool, "race", 1, std::time::Duration::from_secs(60))
+                        .await?;
+                    assert_eq!(claimed.len(), 1, "claimed after the snapshot");
+                    let captured: i64 =
+                        bind_lane_heads!(sqlx::query_scalar(audited_sql(captured_sql)), heads)
+                            .fetch_one(&mut *conn)
+                            .await?;
+                    let live: i64 = sqlx::query_scalar(audited_sql(live_sql))
+                        .fetch_one(&mut *conn)
+                        .await?;
+                    let leased: i64 = sqlx::query_scalar(audited_sql(leased_sql))
+                        .fetch_one(&mut *conn)
+                        .await?;
+                    Ok((captured, live, leased, open))
+                })
+            })
+            .await?;
+        assert_eq!(
+            (open, leased),
+            (1, 0),
+            "the claim before the snapshot is open"
+        );
+        assert_eq!(captured + open + leased, 5, "every job counted once");
+        assert_eq!(
+            live,
+            captured - 1,
+            "live head sequences drop the job claimed after the snapshot"
+        );
+        Ok(())
     }
 }

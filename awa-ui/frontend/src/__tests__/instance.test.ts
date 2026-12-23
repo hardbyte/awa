@@ -1,10 +1,12 @@
 import { describe, it, expect } from "vitest";
 import {
   DEFAULT_FAVICON_COLOR,
+  documentTitle,
   faviconDataUri,
   faviconSvg,
   instanceTitle,
   normalizeInstanceColor,
+  pageTitle,
 } from "@/lib/instance";
 
 describe("instanceTitle", () => {
@@ -17,6 +19,26 @@ describe("instanceTitle", () => {
   it("prefixes the instance name", () => {
     expect(instanceTitle("cloudsql-prod")).toBe("cloudsql-prod — AWA");
     expect(instanceTitle("  alloydb  ")).toBe("alloydb — AWA");
+  });
+});
+
+describe("documentTitle", () => {
+  it("names the page for each route", () => {
+    expect(documentTitle("/", null)).toBe("Overview · AWA");
+    expect(documentTitle("/jobs", null)).toBe("Jobs · AWA");
+    expect(documentTitle("/jobs/42", null)).toBe("Job #42 · AWA");
+    expect(documentTitle("/dlq", null)).toBe("Dead letters · AWA");
+    expect(documentTitle("/queues/email%20out", null)).toBe("Queue email out · AWA");
+    expect(documentTitle("/batch-ops/", null)).toBe("Bulk operations · AWA");
+    expect(documentTitle("/batch-ops/new", null)).toBe("New operation · AWA");
+    expect(documentTitle("/kinds/send_email", null)).toBe("Job kind send_email · AWA");
+    expect(documentTitle("/cron/nightly%20report", null)).toBe("Schedule nightly report · AWA");
+    expect(documentTitle("/batch-ops/11111111-1111-4111-8111-111111111111", null)).toBe("Operation 11111111 · AWA");
+    expect(documentTitle("/nope", null)).toBe("Not found · AWA");
+  });
+
+  it("keeps the instance name", () => {
+    expect(documentTitle("/cron", "cloudsql-prod")).toBe("Schedules · cloudsql-prod — AWA");
   });
 });
 
@@ -54,5 +76,16 @@ describe("favicon", () => {
     const uri = faviconDataUri("#0ea5e9");
     expect(uri.startsWith("data:image/svg+xml,")).toBe(true);
     expect(decodeURIComponent(uri)).toContain("#0ea5e9");
+  });
+});
+
+describe("pageTitle", () => {
+  it("names detail pages from the decoded segment", () => {
+    expect(pageTitle("/queues/email%20high")).toBe("Queue email high");
+    expect(pageTitle("/jobs/42")).toBe("Job #42");
+  });
+
+  it("keeps a malformed escape as written instead of throwing", () => {
+    expect(pageTitle("/queues/%")).toBe("Queue %");
   });
 });
