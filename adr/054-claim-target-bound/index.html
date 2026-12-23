@@ -2576,7 +2576,7 @@ read at the cursor. See the
 <li><strong>Not split a multi-row segment</strong> unless it rewrites both halves' segments, and the evidence and tombstones of the rows in them, in the same transaction. A claim that straddles the split would otherwise record evidence under one slot for rows that now belong to the other.</li>
 <li><strong>Act on the current cursor.</strong> A mover working from a cursor read before a concurrent claim committed can relocate rows that claim has taken.</li>
 </ul>
-<p><code>AwaClaimTargetBound</code> models none of these (its cursor moves in the claim's own step, and it has no evidence). They are covered by the obligations above and by <code>claim_target_bound_test</code> only for the layouts it builds, not by a proof.</p>
+<p><code>AwaClaimTargetBound</code> models none of these (its cursor moves in the claim's own step, and it has no evidence). They are covered by the obligations above and by <code>claim_target_bound_test</code> only for the layouts it builds. The mover in <a href="../058-parked-slots/">ADR-058</a> meets them. <code>AwaParkedSlots</code> models its row positions, claim evidence and cursor; it has no segments, so <code>ring_parking_test</code> covers the second obligation.</p>
 <h2 id="alternatives-considered">Alternatives considered<a class="headerlink" href="#alternatives-considered" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Row locks on the ready rows.</strong> A claim that locks the rows it reads (<code>FOR UPDATE SKIP LOCKED</code>) would make a mover wait or skip them. It does not stop the cursor passing a row the claim never read, which is the interleaved case, and it puts a row lock on every claimed row of the hot path.</li>
