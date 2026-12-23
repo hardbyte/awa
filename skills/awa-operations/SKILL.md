@@ -87,6 +87,13 @@ already exists. The Rust migrator does this automatically. Cron evaluation
 pauses until commit; the lock prevents a released enqueue from deadlocking with
 earlier storage DDL. See the 0.6→0.7 upgrade guide for the rollout boundary.
 
+Leave v066 compact claim routing off during rolling upgrades. Activation
+is a separate owner operation for receipt-mode schemas. Check the fleet
+gate and grants in the 0.6→0.7 upgrade guide. Run guard installation and
+summary refresh in separate transactions after activation. Watch uncovered
+slots, rotation latency and vacuum progress on `route_ends`. Switching
+readers back leaves maintenance active for in-flight claims.
+
 Do not skip a major version. 0.5 → 0.7 is unsupported; step through 0.6.
 
 ## Restricted Database Roles
@@ -479,7 +486,8 @@ over from 18; migrations across many queue-storage schemas need the room.
   `min_connections`, and ongoing queries open replacements. In Python pass
   `max_lifetime_seconds=300` to `awa.Client` or `awa.AsyncClient` (default
   1800; `None` disables it). Never set
-  `statement_cache_capacity(0)`, which leaks prepared statements in sqlx 0.9.
+  `statement_cache_capacity(0)`: every query is then parsed again, and sqlx
+  0.9.0 also leaks a prepared statement per query.
 - **DDL creds.** Migrations and custom-schema prep need DDL-capable credentials.
   Cloud SQL IAM service accounts need a one-shot manual `cloudsqlsuperuser`
   grant; AlloyDB grants `alloydbsuperuser` automatically.
