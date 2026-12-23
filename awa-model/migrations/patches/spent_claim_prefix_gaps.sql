@@ -13,6 +13,11 @@
 -- hold its reservation lock until they end. Tracking:
 -- https://github.com/hardbyte/awa/issues/813
 --
+-- 0.6.19 and 0.6.20 installed the new spent prefix as a count of unspent rows
+-- compared with zero, which PostgreSQL 15 and 16 fail to plan ("WindowFunc not
+-- found in subplan target lists"), so every claim that met a spent head row
+-- failed. This patch replaces that form too.
+--
 -- The versioned v023 installer is unchanged, so checksum-validating runners
 -- see the same versioned files as 0.6.18. This patch rewrites the installed
 -- definitions instead: awa.install_queue_storage_substrate, so substrates
@@ -56,14 +61,23 @@ DECLARE
     v_definition TEXT;
     v_updated TEXT;
     v_old CONSTANT TEXT := 'selected_with_spent[.]lane_seq[[:space:]]+-[[:space:]]+row_number[(][)][[:space:]]+OVER[[:space:]]+[(]ORDER BY selected_with_spent[.]lane_seq[)]::bigint[[:space:]]+AS[[:space:]]+prefix_group([[:space:]]+)FROM[[:space:]]+selected_with_spent[[:space:]]+WHERE[[:space:]]+attempt_spent([[:space:]]+[)][[:space:]]+SELECT[[:space:]]+max[(]spent_prefix[.]lane_seq[)][[:space:]]+[+][[:space:]]+1[[:space:]]+INTO[[:space:]]+v_spent_next_seq[[:space:]]+FROM[[:space:]]+spent_prefix[[:space:]]+)WHERE[[:space:]]+prefix_group[[:space:]]+=[[:space:]]+v_lane_claim_seq[[:space:]]+-[[:space:]]+1;';
-    v_new CONSTANT TEXT := 'count(*) FILTER (WHERE NOT selected_with_spent.attempt_spent)
-                        OVER (ORDER BY selected_with_spent.lane_seq) AS unspent_through\1FROM selected_with_spent\2WHERE unspent_through = 0;';
+    v_spent_through CONSTANT TEXT := '-- bool_and, not a count compared with zero: PostgreSQL 15
+                    -- and 16 push that comparison into the WindowAgg as a run
+                    -- condition and then fail to plan the statement when the
+                    -- argument holds a subquery.
+                    bool_and(selected_with_spent.attempt_spent)
+                        OVER (ORDER BY selected_with_spent.lane_seq) AS spent_through';
+    v_new CONSTANT TEXT := v_spent_through || '\1FROM selected_with_spent\2WHERE spent_through;';
+    -- What 0.6.19 and 0.6.20 installed.
+    v_counted CONSTANT TEXT := 'count[(][*][)] FILTER [(]WHERE NOT selected_with_spent[.]attempt_spent[)][[:space:]]+OVER [(]ORDER BY selected_with_spent[.]lane_seq[)] AS unspent_through';
 BEGIN
     IF to_regprocedure('awa.install_queue_storage_substrate(text,integer,integer,integer,boolean)') IS NOT NULL THEN
         v_definition := pg_get_functiondef(
             'awa.install_queue_storage_substrate(text,integer,integer,integer,boolean)'::regprocedure
         );
         v_updated := regexp_replace(v_definition, v_old, v_new, 'g');
+        v_updated := regexp_replace(v_updated, v_counted, v_spent_through, 'g');
+        v_updated := replace(v_updated, 'WHERE unspent_through = 0;', 'WHERE spent_through;');
         IF v_updated <> v_definition THEN
             EXECUTE v_updated;
         END IF;
@@ -110,6 +124,8 @@ BEGIN
         LOOP
             v_definition := pg_get_functiondef(v_function.oid);
             v_updated := regexp_replace(v_definition, v_old, v_new, 'g');
+            v_updated := regexp_replace(v_updated, v_counted, v_spent_through, 'g');
+            v_updated := replace(v_updated, 'WHERE unspent_through = 0;', 'WHERE spent_through;');
             IF v_updated <> v_definition THEN
                 EXECUTE v_updated;
             END IF;

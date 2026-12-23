@@ -427,7 +427,7 @@ macro_rules! correlated_claim_tombstones_pending_sql {
 /// Rows naming what still lacks the `spent_claim_prefix_gaps` patch: the
 /// installer, and each claim function of an installed queue-storage substrate
 /// (found as for `correlated_claim_tombstones`) whose spent prefix still has to
-/// start at the claim cursor.
+/// start at the claim cursor, or is the count 0.6.19 and 0.6.20 installed.
 macro_rules! spent_claim_prefix_gaps_pending_sql {
     () => {
         "SELECT 'awa.install_queue_storage_substrate'::text AS target \
@@ -435,14 +435,14 @@ macro_rules! spent_claim_prefix_gaps_pending_sql {
              SELECT 1 FROM pg_proc AS p \
              WHERE p.pronamespace = 'awa'::regnamespace \
                AND p.proname = 'install_queue_storage_substrate' \
-               AND p.prosrc ~ 'prefix_group[[:space:]]+=[[:space:]]+v_lane_claim_seq') \
+               AND p.prosrc ~ '(prefix_group[[:space:]]+=[[:space:]]+v_lane_claim_seq|unspent_through[[:space:]]+=[[:space:]]+0)') \
          UNION ALL \
          SELECT format('claim function %s.%s', n.nspname, p.proname) \
          FROM pg_proc AS p \
          JOIN pg_namespace AS n ON n.oid = p.pronamespace \
          WHERE p.prokind = 'f' \
            AND (p.proname = 'claim_ready_runtime' OR p.proname ~ '^claim_ready_slot_[0-9]+$') \
-           AND p.prosrc ~ 'prefix_group[[:space:]]+=[[:space:]]+v_lane_claim_seq' \
+           AND p.prosrc ~ '(prefix_group[[:space:]]+=[[:space:]]+v_lane_claim_seq|unspent_through[[:space:]]+=[[:space:]]+0)' \
            AND EXISTS (SELECT 1 FROM pg_class AS c \
                        WHERE c.relnamespace = n.oid \
                          AND c.relname = 'ready_tombstones' \
