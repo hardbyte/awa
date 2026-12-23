@@ -8207,6 +8207,11 @@ async fn test_ring_pin_aging_escalation_on_a_runtime_that_is_not_the_leader() {
         CompleteWorker,
     );
     leader.start().await.expect("start leader");
+    let deadline = Instant::now() + ci_timing::scaled_timeout(Duration::from_secs(10));
+    while !leader.health_check().await.leader {
+        assert!(Instant::now() < deadline, "the first runtime leads");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let follower = Client::builder(pool.clone())
@@ -8217,7 +8222,6 @@ async fn test_ring_pin_aging_escalation_on_a_runtime_that_is_not_the_leader() {
             Duration::from_millis(100),
         )
         .register_worker(SlowRecordingWorker { seen: seen.clone() })
-        //TMP.maintenance_leader(false)
         .build()
         .expect("build follower");
     follower.start().await.expect("start follower");
@@ -8229,6 +8233,7 @@ async fn test_ring_pin_aging_escalation_on_a_runtime_that_is_not_the_leader() {
         "the follower reads the pin and claims the starved lane",
     )
     .await;
+    assert!(!follower.health_check().await.leader);
 
     stop.store(true, Ordering::SeqCst);
     feeder.await.expect("feeder");
