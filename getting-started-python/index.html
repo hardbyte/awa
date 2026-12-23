@@ -771,6 +771,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#schedules-created-at-runtime" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Schedules created at runtime
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#orm-transaction-bridging" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2696,6 +2707,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#schedules-created-at-runtime" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Schedules created at runtime
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#orm-transaction-bridging" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2933,63 +2955,138 @@
 <h2 id="useful-variants">Useful Variants<a class="headerlink" href="#useful-variants" title="Permanent link">&para;</a></h2>
 <ul>
 <li><code>await client.migrate()</code> runs migrations from Python instead of the CLI.</li>
+<li>The Python client and schedule bridge preserve integers from <code>-2**63</code> through
+  <code>2**64 - 1</code> in arguments and metadata. Use strings for larger identifiers
+  to avoid <code>awa.ValidationError</code>.</li>
 <li><code>awa.Client</code> provides a synchronous API for worker/admin/direct-producer code — all methods are plain (e.g., <code>client.insert(...)</code>, <code>client.migrate()</code>).</li>
 <li>A script that enqueues and exits should close its client (<code>client.close()</code>, or <code>with awa.Client(...) as client:</code>): closing sends the queue wake-ups still pending, so workers pick the jobs up at once rather than at their next poll.</li>
 <li><code>client.start()</code> accepts tuple queue configs for hard-reserved mode and dict configs for weighted mode. See <a href="../configuration/">Configuration reference</a>.</li>
 <li><code>awa.PartitionedQueue</code> helps one hot logical queue use several physical queues while keeping routing deterministic. See <a href="../configuration/#partitioned-queues">Partitioned queues</a>.</li>
 </ul>
+<h2 id="schedules-created-at-runtime">Schedules created at runtime<a class="headerlink" href="#schedules-created-at-runtime" title="Permanent link">&para;</a></h2>
+<p><code>client.periodic(...)</code> declares a schedule in code before <code>start()</code>. To create
+or change a cron schedule while the application is running, upsert it directly:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="nd">@dataclass</span>
+</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="k">class</span><span class="w"> </span><span class="nc">NightlyReport</span><span class="p">:</span>
+</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>    <span class="n">region</span><span class="p">:</span> <span class="nb">str</span>
+</span><span id="__span-8-4"><a id="__codelineno-8-4" name="__codelineno-8-4" href="#__codelineno-8-4"></a>
+</span><span id="__span-8-5"><a id="__codelineno-8-5" name="__codelineno-8-5" href="#__codelineno-8-5"></a><span class="k">await</span> <span class="n">client</span><span class="o">.</span><span class="n">upsert_cron_job</span><span class="p">(</span>
+</span><span id="__span-8-6"><a id="__codelineno-8-6" name="__codelineno-8-6" href="#__codelineno-8-6"></a>    <span class="s2">"nightly-report-nz"</span><span class="p">,</span>
+</span><span id="__span-8-7"><a id="__codelineno-8-7" name="__codelineno-8-7" href="#__codelineno-8-7"></a>    <span class="s2">"0 2 * * *"</span><span class="p">,</span>
+</span><span id="__span-8-8"><a id="__codelineno-8-8" name="__codelineno-8-8" href="#__codelineno-8-8"></a>    <span class="n">NightlyReport</span><span class="p">(</span><span class="n">region</span><span class="o">=</span><span class="s2">"nz"</span><span class="p">),</span>
+</span><span id="__span-8-9"><a id="__codelineno-8-9" name="__codelineno-8-9" href="#__codelineno-8-9"></a>    <span class="n">timezone</span><span class="o">=</span><span class="s2">"Pacific/Auckland"</span><span class="p">,</span>
+</span><span id="__span-8-10"><a id="__codelineno-8-10" name="__codelineno-8-10" href="#__codelineno-8-10"></a>    <span class="n">queue</span><span class="o">=</span><span class="s2">"reports"</span><span class="p">,</span>
+</span><span id="__span-8-11"><a id="__codelineno-8-11" name="__codelineno-8-11" href="#__codelineno-8-11"></a><span class="p">)</span>
+</span><span id="__span-8-12"><a id="__codelineno-8-12" name="__codelineno-8-12" href="#__codelineno-8-12"></a>
+</span><span id="__span-8-13"><a id="__codelineno-8-13" name="__codelineno-8-13" href="#__codelineno-8-13"></a><span class="k">await</span> <span class="n">client</span><span class="o">.</span><span class="n">pause_cron_job</span><span class="p">(</span><span class="s2">"nightly-report-nz"</span><span class="p">)</span>
+</span><span id="__span-8-14"><a id="__codelineno-8-14" name="__codelineno-8-14" href="#__codelineno-8-14"></a><span class="k">await</span> <span class="n">client</span><span class="o">.</span><span class="n">resume_cron_job</span><span class="p">(</span><span class="s2">"nightly-report-nz"</span><span class="p">)</span>
+</span><span id="__span-8-15"><a id="__codelineno-8-15" name="__codelineno-8-15" href="#__codelineno-8-15"></a><span class="n">job</span> <span class="o">=</span> <span class="k">await</span> <span class="n">client</span><span class="o">.</span><span class="n">trigger_cron_job</span><span class="p">(</span><span class="s2">"nightly-report-nz"</span><span class="p">)</span>  <span class="c1"># enqueue one job now</span>
+</span><span id="__span-8-16"><a id="__codelineno-8-16" name="__codelineno-8-16" href="#__codelineno-8-16"></a>
+</span><span id="__span-8-17"><a id="__codelineno-8-17" name="__codelineno-8-17" href="#__codelineno-8-17"></a><span class="c1"># Preview when a schedule will fire, using the same evaluation as the scheduler.</span>
+</span><span id="__span-8-18"><a id="__codelineno-8-18" name="__codelineno-8-18" href="#__codelineno-8-18"></a><span class="n">fire_times</span> <span class="o">=</span> <span class="n">awa</span><span class="o">.</span><span class="n">cron_next_fire_times</span><span class="p">(</span>
+</span><span id="__span-8-19"><a id="__codelineno-8-19" name="__codelineno-8-19" href="#__codelineno-8-19"></a>    <span class="s2">"0 2 * * *"</span><span class="p">,</span> <span class="s2">"Pacific/Auckland"</span><span class="p">,</span> <span class="n">count</span><span class="o">=</span><span class="mi">3</span>
+</span><span id="__span-8-20"><a id="__codelineno-8-20" name="__codelineno-8-20" href="#__codelineno-8-20"></a><span class="p">)</span>  <span class="c1"># timezone-aware UTC datetimes</span>
+</span></code></pre></div>
+<p>The row is written to <code>awa.cron_jobs</code> immediately and the elected maintenance
+leader evaluates it on its next pass; no restart is needed. <code>upsert_cron_job</code> is
+idempotent by name, validates the cron expression and timezone, and is also
+available on transactions (<code>tx.upsert_cron_job(...)</code>), so the schedule commits
+or rolls back with the rest of the transaction. <code>Client</code> has the same methods
+without <code>await</code>.</p>
+<ul>
+<li>The job kind comes from the class of <code>args</code> (or the <code>kind=</code> argument). A
+  worker in the fleet must register that args type with <code>client.task(...)</code> for
+  the fired jobs to run.</li>
+<li>Runtime schedules have no owner. <a href="../configuration/#owner-scoped-periodic-reconciliation">Owner-scoped
+  reconciliation</a> only
+  retires schedules its owner declared, so it never retires a runtime schedule.
+  A runtime schedule is also not claimed by an owner: if an authoritative
+  client later declares the same name, startup fails until the schedule is
+  explicitly adopted, and <code>upsert_cron_job</code> on a name an owner holds, or on a
+  retired schedule, raises
+  <code>awa.ValidationError</code>.</li>
+<li>Do not also declare the name with <code>client.periodic(...)</code>. The leader writes its
+  declared schedules again on every sync, so the declaration replaces the
+  runtime definition even though <code>upsert_cron_job</code> succeeded.</li>
+<li>Changing a schedule's expression or timezone makes it take effect from the
+  change: the evaluation cursor moves to the update time, so neither <code>catch_up</code>
+  nor <code>coalesce</code> fires times from before the change. Changing only arguments,
+  queue or other fields keeps the cursor, as do pause and resume.</li>
+<li>When clocks go back, the leader and <code>cron_next_fire_times</code> use the first
+  occurrence of each repeated local time. A daily 01:30 schedule fires once
+  on a day with two 01:30s.</li>
+<li>A schedule is removed with <code>delete_cron_job(name)</code>.</li>
+</ul>
+<p>To change a schedule in the same transaction as your own tables, use
+<code>awa.bridge</code> on that connection or session (see <a href="#orm-transaction-bridging">ORM Transaction
+Bridging</a>):</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">awa.bridge</span><span class="w"> </span><span class="kn">import</span> <span class="n">delete_cron_job</span><span class="p">,</span> <span class="n">upsert_cron_job</span>
+</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a>
+</span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a><span class="k">async</span> <span class="k">with</span> <span class="n">session</span><span class="o">.</span><span class="n">begin</span><span class="p">():</span>  <span class="c1"># SQLAlchemy AsyncSession; asyncpg and psycopg work too</span>
+</span><span id="__span-9-4"><a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a>    <span class="n">session</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">report</span><span class="p">)</span>
+</span><span id="__span-9-5"><a id="__codelineno-9-5" name="__codelineno-9-5" href="#__codelineno-9-5"></a>    <span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">flush</span><span class="p">()</span>
+</span><span id="__span-9-6"><a id="__codelineno-9-6" name="__codelineno-9-6" href="#__codelineno-9-6"></a>    <span class="n">schedule</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"report:</span><span class="si">{</span><span class="n">report</span><span class="o">.</span><span class="n">id</span><span class="si">}</span><span class="s2">"</span>  <span class="c1"># the commit expires report.id</span>
+</span><span id="__span-9-7"><a id="__codelineno-9-7" name="__codelineno-9-7" href="#__codelineno-9-7"></a>    <span class="k">await</span> <span class="n">upsert_cron_job</span><span class="p">(</span><span class="n">session</span><span class="p">,</span> <span class="n">schedule</span><span class="p">,</span> <span class="n">report</span><span class="o">.</span><span class="n">cron</span><span class="p">,</span> <span class="n">BuildReport</span><span class="p">(</span><span class="n">report</span><span class="o">.</span><span class="n">id</span><span class="p">))</span>
+</span><span id="__span-9-8"><a id="__codelineno-9-8" name="__codelineno-9-8" href="#__codelineno-9-8"></a>
+</span><span id="__span-9-9"><a id="__codelineno-9-9" name="__codelineno-9-9" href="#__codelineno-9-9"></a><span class="k">async</span> <span class="k">with</span> <span class="n">session</span><span class="o">.</span><span class="n">begin</span><span class="p">():</span>
+</span><span id="__span-9-10"><a id="__codelineno-9-10" name="__codelineno-9-10" href="#__codelineno-9-10"></a>    <span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">delete</span><span class="p">(</span><span class="n">report</span><span class="p">)</span>
+</span><span id="__span-9-11"><a id="__codelineno-9-11" name="__codelineno-9-11" href="#__codelineno-9-11"></a>    <span class="k">await</span> <span class="n">delete_cron_job</span><span class="p">(</span><span class="n">session</span><span class="p">,</span> <span class="n">schedule</span><span class="p">)</span>
+</span></code></pre></div>
+<p>They take the same arguments, validate the same way and run the same statement
+as the client methods. Sync forms are <code>upsert_cron_job_sync</code> and
+<code>delete_cron_job_sync</code>.</p>
 <h2 id="orm-transaction-bridging">ORM Transaction Bridging<a class="headerlink" href="#orm-transaction-bridging" title="Permanent link">&para;</a></h2>
 <p>Most applications should keep using their normal database stack for business tables. Use <code>AsyncClient</code>/<code>Client</code> for workers, admin calls, migrations, and queue-only producers; when a web request already has a transaction, enqueue through <code>awa.bridge</code> on that same connection/session.</p>
 <p>Install the app database libraries you already use, for example:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>uv<span class="w"> </span>add<span class="w"> </span><span class="s1">'sqlalchemy[asyncio]'</span><span class="w"> </span>asyncpg
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a>uv<span class="w"> </span>add<span class="w"> </span><span class="s1">'sqlalchemy[asyncio]'</span><span class="w"> </span>asyncpg
 </span></code></pre></div>
 <p>Then enqueue in the same SQLAlchemy transaction as your application write:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span>
-</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a>
-</span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">awa.bridge</span><span class="w"> </span><span class="kn">import</span> <span class="n">insert_job</span>
-</span><span id="__span-9-4"><a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a><span class="kn">from</span><span class="w"> </span><span class="nn">sqlalchemy</span><span class="w"> </span><span class="kn">import</span> <span class="n">text</span>
-</span><span id="__span-9-5"><a id="__codelineno-9-5" name="__codelineno-9-5" href="#__codelineno-9-5"></a><span class="kn">from</span><span class="w"> </span><span class="nn">sqlalchemy.ext.asyncio</span><span class="w"> </span><span class="kn">import</span> <span class="n">AsyncSession</span>
-</span><span id="__span-9-6"><a id="__codelineno-9-6" name="__codelineno-9-6" href="#__codelineno-9-6"></a>
-</span><span id="__span-9-7"><a id="__codelineno-9-7" name="__codelineno-9-7" href="#__codelineno-9-7"></a>
-</span><span id="__span-9-8"><a id="__codelineno-9-8" name="__codelineno-9-8" href="#__codelineno-9-8"></a><span class="nd">@dataclass</span>
-</span><span id="__span-9-9"><a id="__codelineno-9-9" name="__codelineno-9-9" href="#__codelineno-9-9"></a><span class="k">class</span><span class="w"> </span><span class="nc">SendEmail</span><span class="p">:</span>
-</span><span id="__span-9-10"><a id="__codelineno-9-10" name="__codelineno-9-10" href="#__codelineno-9-10"></a>    <span class="n">to</span><span class="p">:</span> <span class="nb">str</span>
-</span><span id="__span-9-11"><a id="__codelineno-9-11" name="__codelineno-9-11" href="#__codelineno-9-11"></a>    <span class="n">subject</span><span class="p">:</span> <span class="nb">str</span>
-</span><span id="__span-9-12"><a id="__codelineno-9-12" name="__codelineno-9-12" href="#__codelineno-9-12"></a>
-</span><span id="__span-9-13"><a id="__codelineno-9-13" name="__codelineno-9-13" href="#__codelineno-9-13"></a>
-</span><span id="__span-9-14"><a id="__codelineno-9-14" name="__codelineno-9-14" href="#__codelineno-9-14"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">create_order</span><span class="p">(</span><span class="n">session</span><span class="p">:</span> <span class="n">AsyncSession</span><span class="p">,</span> <span class="n">order_id</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">email</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
-</span><span id="__span-9-15"><a id="__codelineno-9-15" name="__codelineno-9-15" href="#__codelineno-9-15"></a>    <span class="k">async</span> <span class="k">with</span> <span class="n">session</span><span class="o">.</span><span class="n">begin</span><span class="p">():</span>
-</span><span id="__span-9-16"><a id="__codelineno-9-16" name="__codelineno-9-16" href="#__codelineno-9-16"></a>        <span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">execute</span><span class="p">(</span>
-</span><span id="__span-9-17"><a id="__codelineno-9-17" name="__codelineno-9-17" href="#__codelineno-9-17"></a>            <span class="n">text</span><span class="p">(</span><span class="s2">"INSERT INTO orders (id, email) VALUES (:id, :email)"</span><span class="p">),</span>
-</span><span id="__span-9-18"><a id="__codelineno-9-18" name="__codelineno-9-18" href="#__codelineno-9-18"></a>            <span class="p">{</span><span class="s2">"id"</span><span class="p">:</span> <span class="n">order_id</span><span class="p">,</span> <span class="s2">"email"</span><span class="p">:</span> <span class="n">email</span><span class="p">},</span>
-</span><span id="__span-9-19"><a id="__codelineno-9-19" name="__codelineno-9-19" href="#__codelineno-9-19"></a>        <span class="p">)</span>
-</span><span id="__span-9-20"><a id="__codelineno-9-20" name="__codelineno-9-20" href="#__codelineno-9-20"></a>        <span class="n">job</span> <span class="o">=</span> <span class="k">await</span> <span class="n">insert_job</span><span class="p">(</span>
-</span><span id="__span-9-21"><a id="__codelineno-9-21" name="__codelineno-9-21" href="#__codelineno-9-21"></a>            <span class="n">session</span><span class="p">,</span>
-</span><span id="__span-9-22"><a id="__codelineno-9-22" name="__codelineno-9-22" href="#__codelineno-9-22"></a>            <span class="n">SendEmail</span><span class="p">(</span><span class="n">to</span><span class="o">=</span><span class="n">email</span><span class="p">,</span> <span class="n">subject</span><span class="o">=</span><span class="s2">"Order confirmed"</span><span class="p">),</span>
-</span><span id="__span-9-23"><a id="__codelineno-9-23" name="__codelineno-9-23" href="#__codelineno-9-23"></a>            <span class="n">queue</span><span class="o">=</span><span class="s2">"email"</span><span class="p">,</span>
-</span><span id="__span-9-24"><a id="__codelineno-9-24" name="__codelineno-9-24" href="#__codelineno-9-24"></a>        <span class="p">)</span>
-</span><span id="__span-9-25"><a id="__codelineno-9-25" name="__codelineno-9-25" href="#__codelineno-9-25"></a>    <span class="k">return</span> <span class="n">job</span><span class="p">[</span><span class="s2">"id"</span><span class="p">]</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span>
+</span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a>
+</span><span id="__span-11-3"><a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">awa.bridge</span><span class="w"> </span><span class="kn">import</span> <span class="n">insert_job</span>
+</span><span id="__span-11-4"><a id="__codelineno-11-4" name="__codelineno-11-4" href="#__codelineno-11-4"></a><span class="kn">from</span><span class="w"> </span><span class="nn">sqlalchemy</span><span class="w"> </span><span class="kn">import</span> <span class="n">text</span>
+</span><span id="__span-11-5"><a id="__codelineno-11-5" name="__codelineno-11-5" href="#__codelineno-11-5"></a><span class="kn">from</span><span class="w"> </span><span class="nn">sqlalchemy.ext.asyncio</span><span class="w"> </span><span class="kn">import</span> <span class="n">AsyncSession</span>
+</span><span id="__span-11-6"><a id="__codelineno-11-6" name="__codelineno-11-6" href="#__codelineno-11-6"></a>
+</span><span id="__span-11-7"><a id="__codelineno-11-7" name="__codelineno-11-7" href="#__codelineno-11-7"></a>
+</span><span id="__span-11-8"><a id="__codelineno-11-8" name="__codelineno-11-8" href="#__codelineno-11-8"></a><span class="nd">@dataclass</span>
+</span><span id="__span-11-9"><a id="__codelineno-11-9" name="__codelineno-11-9" href="#__codelineno-11-9"></a><span class="k">class</span><span class="w"> </span><span class="nc">SendEmail</span><span class="p">:</span>
+</span><span id="__span-11-10"><a id="__codelineno-11-10" name="__codelineno-11-10" href="#__codelineno-11-10"></a>    <span class="n">to</span><span class="p">:</span> <span class="nb">str</span>
+</span><span id="__span-11-11"><a id="__codelineno-11-11" name="__codelineno-11-11" href="#__codelineno-11-11"></a>    <span class="n">subject</span><span class="p">:</span> <span class="nb">str</span>
+</span><span id="__span-11-12"><a id="__codelineno-11-12" name="__codelineno-11-12" href="#__codelineno-11-12"></a>
+</span><span id="__span-11-13"><a id="__codelineno-11-13" name="__codelineno-11-13" href="#__codelineno-11-13"></a>
+</span><span id="__span-11-14"><a id="__codelineno-11-14" name="__codelineno-11-14" href="#__codelineno-11-14"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">create_order</span><span class="p">(</span><span class="n">session</span><span class="p">:</span> <span class="n">AsyncSession</span><span class="p">,</span> <span class="n">order_id</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">email</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+</span><span id="__span-11-15"><a id="__codelineno-11-15" name="__codelineno-11-15" href="#__codelineno-11-15"></a>    <span class="k">async</span> <span class="k">with</span> <span class="n">session</span><span class="o">.</span><span class="n">begin</span><span class="p">():</span>
+</span><span id="__span-11-16"><a id="__codelineno-11-16" name="__codelineno-11-16" href="#__codelineno-11-16"></a>        <span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">execute</span><span class="p">(</span>
+</span><span id="__span-11-17"><a id="__codelineno-11-17" name="__codelineno-11-17" href="#__codelineno-11-17"></a>            <span class="n">text</span><span class="p">(</span><span class="s2">"INSERT INTO orders (id, email) VALUES (:id, :email)"</span><span class="p">),</span>
+</span><span id="__span-11-18"><a id="__codelineno-11-18" name="__codelineno-11-18" href="#__codelineno-11-18"></a>            <span class="p">{</span><span class="s2">"id"</span><span class="p">:</span> <span class="n">order_id</span><span class="p">,</span> <span class="s2">"email"</span><span class="p">:</span> <span class="n">email</span><span class="p">},</span>
+</span><span id="__span-11-19"><a id="__codelineno-11-19" name="__codelineno-11-19" href="#__codelineno-11-19"></a>        <span class="p">)</span>
+</span><span id="__span-11-20"><a id="__codelineno-11-20" name="__codelineno-11-20" href="#__codelineno-11-20"></a>        <span class="n">job</span> <span class="o">=</span> <span class="k">await</span> <span class="n">insert_job</span><span class="p">(</span>
+</span><span id="__span-11-21"><a id="__codelineno-11-21" name="__codelineno-11-21" href="#__codelineno-11-21"></a>            <span class="n">session</span><span class="p">,</span>
+</span><span id="__span-11-22"><a id="__codelineno-11-22" name="__codelineno-11-22" href="#__codelineno-11-22"></a>            <span class="n">SendEmail</span><span class="p">(</span><span class="n">to</span><span class="o">=</span><span class="n">email</span><span class="p">,</span> <span class="n">subject</span><span class="o">=</span><span class="s2">"Order confirmed"</span><span class="p">),</span>
+</span><span id="__span-11-23"><a id="__codelineno-11-23" name="__codelineno-11-23" href="#__codelineno-11-23"></a>            <span class="n">queue</span><span class="o">=</span><span class="s2">"email"</span><span class="p">,</span>
+</span><span id="__span-11-24"><a id="__codelineno-11-24" name="__codelineno-11-24" href="#__codelineno-11-24"></a>        <span class="p">)</span>
+</span><span id="__span-11-25"><a id="__codelineno-11-25" name="__codelineno-11-25" href="#__codelineno-11-25"></a>    <span class="k">return</span> <span class="n">job</span><span class="p">[</span><span class="s2">"id"</span><span class="p">]</span>
 </span></code></pre></div>
 <p>The same bridge supports asyncpg, psycopg3, SQLAlchemy, and Django; see <a href="../bridge-adapters/">Bridge Adapters</a> for driver-specific examples.</p>
 <h3 id="routing-related-jobs-to-the-same-shard">Routing related jobs to the same shard<a class="headerlink" href="#routing-related-jobs-to-the-same-shard" title="Permanent link">&para;</a></h3>
 <p>By default, a queue is strict FIFO per <code>(queue, priority)</code>. Operators can opt a contended queue into <strong>partitioned FIFO</strong> by raising <code>awa.queue_meta.enqueue_shards</code> — order is then preserved within each shard, but not across shards. If your producer enqueues jobs that must be processed in order (per-customer events, sequential workflow steps), pass <code>ordering_key</code> so they all land on one shard:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="k">await</span> <span class="n">client</span><span class="o">.</span><span class="n">insert</span><span class="p">(</span>
-</span><span id="__span-10-2"><a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a>    <span class="n">UpdateCustomer</span><span class="p">(</span><span class="n">customer_id</span><span class="o">=</span><span class="mi">42</span><span class="p">,</span> <span class="n">payload</span><span class="o">=...</span><span class="p">),</span>
-</span><span id="__span-10-3"><a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a>    <span class="n">queue</span><span class="o">=</span><span class="s2">"customer-updates"</span><span class="p">,</span>
-</span><span id="__span-10-4"><a id="__codelineno-10-4" name="__codelineno-10-4" href="#__codelineno-10-4"></a>    <span class="n">ordering_key</span><span class="o">=</span><span class="sa">b</span><span class="s2">"customer-42"</span><span class="p">,</span>  <span class="c1"># str also accepted; UTF-8 encoded</span>
-</span><span id="__span-10-5"><a id="__codelineno-10-5" name="__codelineno-10-5" href="#__codelineno-10-5"></a><span class="p">)</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a><span class="k">await</span> <span class="n">client</span><span class="o">.</span><span class="n">insert</span><span class="p">(</span>
+</span><span id="__span-12-2"><a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a>    <span class="n">UpdateCustomer</span><span class="p">(</span><span class="n">customer_id</span><span class="o">=</span><span class="mi">42</span><span class="p">,</span> <span class="n">payload</span><span class="o">=...</span><span class="p">),</span>
+</span><span id="__span-12-3"><a id="__codelineno-12-3" name="__codelineno-12-3" href="#__codelineno-12-3"></a>    <span class="n">queue</span><span class="o">=</span><span class="s2">"customer-updates"</span><span class="p">,</span>
+</span><span id="__span-12-4"><a id="__codelineno-12-4" name="__codelineno-12-4" href="#__codelineno-12-4"></a>    <span class="n">ordering_key</span><span class="o">=</span><span class="sa">b</span><span class="s2">"customer-42"</span><span class="p">,</span>  <span class="c1"># str also accepted; UTF-8 encoded</span>
+</span><span id="__span-12-5"><a id="__codelineno-12-5" name="__codelineno-12-5" href="#__codelineno-12-5"></a><span class="p">)</span>
 </span></code></pre></div>
 <p>At the default <code>enqueue_shards = 1</code> the key is ignored (everything is on shard 0 anyway). See <a href="../adr/025-sharded-enqueue-heads/">ADR-025</a> for the partitioned-FIFO contract and <a href="../configuration/#sharding-the-enqueue-head-per-queue">queue configuration</a> for the operator-side knob.</p>
 <h3 id="exporting-opentelemetry-metrics">Exporting OpenTelemetry metrics<a class="headerlink" href="#exporting-opentelemetry-metrics" title="Permanent link">&para;</a></h3>
 <p>awa records 20+ metrics (throughput, pickup latency, in-flight jobs, rescues, …) on the Rust side. Python workers enable OTLP export by calling <code>awa.init_telemetry(...)</code> once before the worker starts:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
-</span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">awa</span>
-</span><span id="__span-11-3"><a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a>
-</span><span id="__span-11-4"><a id="__codelineno-11-4" name="__codelineno-11-4" href="#__codelineno-11-4"></a><span class="n">awa</span><span class="o">.</span><span class="n">init_telemetry</span><span class="p">(</span>
-</span><span id="__span-11-5"><a id="__codelineno-11-5" name="__codelineno-11-5" href="#__codelineno-11-5"></a>    <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="p">[</span><span class="s2">"OTEL_EXPORTER_OTLP_ENDPOINT"</span><span class="p">],</span>   <span class="c1"># e.g. http://localhost:4317</span>
-</span><span id="__span-11-6"><a id="__codelineno-11-6" name="__codelineno-11-6" href="#__codelineno-11-6"></a>    <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"OTEL_SERVICE_NAME"</span><span class="p">,</span> <span class="s2">"my-service"</span><span class="p">),</span>
-</span><span id="__span-11-7"><a id="__codelineno-11-7" name="__codelineno-11-7" href="#__codelineno-11-7"></a><span class="p">)</span>
-</span><span id="__span-11-8"><a id="__codelineno-11-8" name="__codelineno-11-8" href="#__codelineno-11-8"></a><span class="c1"># ... then build the client and start workers as normal.</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-13-1"><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
+</span><span id="__span-13-2"><a id="__codelineno-13-2" name="__codelineno-13-2" href="#__codelineno-13-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">awa</span>
+</span><span id="__span-13-3"><a id="__codelineno-13-3" name="__codelineno-13-3" href="#__codelineno-13-3"></a>
+</span><span id="__span-13-4"><a id="__codelineno-13-4" name="__codelineno-13-4" href="#__codelineno-13-4"></a><span class="n">awa</span><span class="o">.</span><span class="n">init_telemetry</span><span class="p">(</span>
+</span><span id="__span-13-5"><a id="__codelineno-13-5" name="__codelineno-13-5" href="#__codelineno-13-5"></a>    <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="p">[</span><span class="s2">"OTEL_EXPORTER_OTLP_ENDPOINT"</span><span class="p">],</span>   <span class="c1"># e.g. http://localhost:4317</span>
+</span><span id="__span-13-6"><a id="__codelineno-13-6" name="__codelineno-13-6" href="#__codelineno-13-6"></a>    <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"OTEL_SERVICE_NAME"</span><span class="p">,</span> <span class="s2">"my-service"</span><span class="p">),</span>
+</span><span id="__span-13-7"><a id="__codelineno-13-7" name="__codelineno-13-7" href="#__codelineno-13-7"></a><span class="p">)</span>
+</span><span id="__span-13-8"><a id="__codelineno-13-8" name="__codelineno-13-8" href="#__codelineno-13-8"></a><span class="c1"># ... then build the client and start workers as normal.</span>
 </span></code></pre></div>
 <p><code>init_telemetry</code> is idempotent; only the first call installs a provider. Call <code>awa.shutdown_telemetry()</code> at the end of short-lived scripts to flush pending metrics. See <a href="https://github.com/hardbyte/awa/blob/main/awa-python/examples/telemetry.py"><code>awa-python/examples/telemetry.py</code></a> for a runnable example.</p>
 <h3 id="distributed-tracing">Distributed tracing<a class="headerlink" href="#distributed-tracing" title="Permanent link">&para;</a></h3>
