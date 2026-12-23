@@ -852,6 +852,10 @@ fn map_sqlx_error(err: sqlx::Error) -> AwaError {
     AwaError::Database(err)
 }
 
+/// How long a scan for orphaned unique claims waits for a prune to let go of
+/// its partitions before leaving the batch to a later pass.
+const UNIQUE_CLAIM_SCAN_LOCK_TIMEOUT: Duration = Duration::from_millis(100);
+
 fn is_lock_contention_error(err: &sqlx::Error) -> bool {
     matches!(
         err,
@@ -21489,6 +21493,14 @@ impl QueueStorage {
                 0
             };
 
+            self.record_pruned_unique_claims_tx(
+                &mut tx,
+                &done_child,
+                &ready_child,
+                failed_retention_secs,
+            )
+            .await?;
+
             // #290: scan the about-to-be-truncated partition for the rollup
             // fold. The rollup column is *permanent* state, so we MUST fold
             // from ground truth (the `{done_child}` partition itself), not
@@ -21668,6 +21680,253 @@ impl QueueStorage {
             }
         }
         Ok(outcome)
+    }
+
+    /// Whether this role can record unique claims for release: false before
+    /// the `unique_claim_releases` patch, or when the role was not granted the table.
+    async fn can_release_unique_claims_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+    ) -> Result<bool, AwaError> {
+        sqlx::query_scalar(
+            r#"
+            SELECT COALESCE(
+                bool_and(has_table_privilege(releases.oid, wanted.privilege)),
+                FALSE
+            )
+            FROM (SELECT to_regclass('awa.unique_claim_releases')::oid AS oid) AS releases
+            CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']) AS wanted(privilege)
+            "#,
+        )
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)
+    }
+
+    /// Record the unique claims held by the terminal rows prune is about to
+    /// truncate, so [`Self::release_due_unique_claims`] can release them.
+    /// Failed rows inside the retention floor are carried forward and keep
+    /// their claims. Runs under the prune's writer freeze and only appends,
+    /// so it never waits for a claim another transaction holds.
+    async fn record_pruned_unique_claims_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        done_child: &str,
+        ready_child: &str,
+        failed_retention_secs: i64,
+    ) -> Result<(), AwaError> {
+        if !self.can_release_unique_claims_tx(tx).await? {
+            return Ok(());
+        }
+        // A terminal row usually leaves its key on the ready row it completed,
+        // so keys come from both. Starting from the keyed rows keeps this to
+        // two filtered scans in a slot with no unique jobs.
+        sqlx::query(&format!(
+            r#"
+            INSERT INTO awa.unique_claim_releases (job_id, unique_key, finalized_at)
+            SELECT claims.job_id, claims.unique_key, done.finalized_at
+            FROM (
+                SELECT job_id, unique_key FROM {ready_child} WHERE unique_key IS NOT NULL
+                UNION
+                SELECT job_id, unique_key FROM {done_child} WHERE unique_key IS NOT NULL
+            ) AS keyed
+            JOIN {done_child} AS done ON done.job_id = keyed.job_id
+            JOIN awa.job_unique_claims AS claims
+              ON claims.unique_key = keyed.unique_key
+             AND claims.job_id = keyed.job_id
+            WHERE done.state <> 'failed'
+               OR $1::bigint <= 0
+               OR done.finalized_at < now() - make_interval(secs => $1::bigint)
+            ON CONFLICT (job_id) DO NOTHING
+            "#
+        ))
+        .bind(failed_retention_secs)
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(())
+    }
+
+    /// Release up to `limit` unique claims of pruned jobs that finished more
+    /// than `retention` ago, oldest first. Returns how many were due.
+    #[tracing::instrument(skip(self, pool), name = "queue_storage.release_due_unique_claims")]
+    pub async fn release_due_unique_claims(
+        &self,
+        pool: &PgPool,
+        retention: Duration,
+        limit: i64,
+    ) -> Result<u64, AwaError> {
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        if !self.can_release_unique_claims_tx(&mut tx).await? {
+            return Ok(0);
+        }
+        // Capped at a century: now() minus a longer interval can leave the
+        // timestamp range.
+        let due: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+            r#"
+            SELECT job_id, unique_key
+            FROM awa.unique_claim_releases
+            WHERE finalized_at < now() - make_interval(secs => LEAST($1::float8, 3155760000))
+            ORDER BY finalized_at
+            LIMIT $2
+            FOR UPDATE SKIP LOCKED
+            "#,
+        )
+        .bind(retention.as_secs_f64())
+        .bind(limit)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        if due.is_empty() {
+            return Ok(0);
+        }
+        let changes = due
+            .iter()
+            .map(|(job_id, key)| (key.as_slice(), false, *job_id))
+            .collect();
+        self.apply_unique_claim_changes_tx(&mut tx, changes, false)
+            .await?;
+        let job_ids: Vec<i64> = due.iter().map(|(job_id, _)| *job_id).collect();
+        sqlx::query("DELETE FROM awa.unique_claim_releases WHERE job_id = ANY($1)")
+            .bind(&job_ids)
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(due.len() as u64)
+    }
+
+    /// Record unique claims whose job no longer exists anywhere, which
+    /// binaries before the `unique_claim_releases` patch left behind when they pruned it. Reads up to
+    /// `limit` claims after `after` in key order and returns the last key
+    /// read, `after` itself if a prune holds the job tables, or `None` once
+    /// every claim has been read. When the job finished is unknown, so a claim recorded here is released a full retention from
+    /// now.
+    #[tracing::instrument(
+        skip(self, pool, after),
+        name = "queue_storage.record_orphaned_unique_claims"
+    )]
+    pub async fn record_orphaned_unique_claims(
+        &self,
+        pool: &PgPool,
+        after: &[u8],
+        limit: i64,
+    ) -> Result<Option<Vec<u8>>, AwaError> {
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        if !self.can_release_unique_claims_tx(&mut tx).await? {
+            return Ok(None);
+        }
+        // Unique claims are shared by every queue-storage schema in the
+        // database, so a claim is orphaned only if none of them has the job.
+        // A schema this role may not read could hold it, so one stops the
+        // scan instead of being skipped.
+        let found: Vec<(String, bool)> = sqlx::query_as(
+            r#"
+            WITH trusted_owners AS (
+                SELECT nspowner AS owner FROM pg_namespace WHERE nspname = 'awa'
+                UNION
+                SELECT oid FROM pg_roles WHERE rolname = current_user
+            )
+            SELECT namespace.nspname::text,
+                   (namespace.nspowner IN (SELECT owner FROM trusted_owners)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM pg_class AS relation
+                        WHERE relation.relnamespace = namespace.oid
+                          AND relation.relkind <> 'S'
+                          AND relation.relowner NOT IN (SELECT owner FROM trusted_owners)
+                    ))
+            FROM pg_namespace AS namespace
+            WHERE EXISTS (
+                SELECT 1 FROM pg_class AS ring
+                WHERE ring.relnamespace = namespace.oid AND ring.relname = 'queue_ring_state'
+            )
+            ORDER BY namespace.nspname
+            "#,
+        )
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        let mut schemas = Vec::with_capacity(found.len());
+        for (schema, trusted) in found {
+            if !trusted && schema != "awa" && schema != self.schema() {
+                return Err(AwaError::Validation(format!(
+                    "queue-storage schema {schema} has another owner, so its jobs' unique claims cannot be checked"
+                )));
+            }
+            validate_ident(&schema)?;
+            schemas.push(schema);
+        }
+        let mut sources = vec![
+            ("awa.jobs_hot".to_string(), "id"),
+            ("awa.scheduled_jobs".to_string(), "id"),
+        ];
+        for schema in &schemas {
+            for table in [
+                "ready_entries",
+                "deferred_jobs",
+                "leases",
+                "done_entries",
+                "dlq_entries",
+            ] {
+                sources.push((format!("{schema}.{table}"), "job_id"));
+            }
+        }
+
+        // TRUNCATE is not MVCC-safe: a snapshot older than a prune sees the
+        // slot empty but not the failed rows the prune carried elsewhere.
+        // Holding the locks before the scan's snapshot rules that out.
+        set_lock_timeout_tx(&mut tx, UNIQUE_CLAIM_SCAN_LOCK_TIMEOUT).await?;
+        let tables = sources
+            .iter()
+            .map(|(table, _)| table.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if let Err(err) = sqlx::query(&format!("LOCK TABLE {tables} IN ACCESS SHARE MODE"))
+            .execute(tx.as_mut())
+            .await
+        {
+            if is_lock_contention_error(&err) {
+                return Ok(Some(after.to_vec()));
+            }
+            return Err(map_sqlx_error(err));
+        }
+
+        let absent = sources
+            .iter()
+            .map(|(table, id)| {
+                format!(
+                    "AND NOT EXISTS (SELECT 1 FROM {table} AS job WHERE job.{id} = batch.job_id)"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n                  ");
+        let last: Option<Vec<u8>> = sqlx::query_scalar(&format!(
+            r#"
+            WITH batch AS MATERIALIZED (
+                SELECT unique_key, job_id
+                FROM awa.job_unique_claims
+                WHERE unique_key > $1
+                ORDER BY unique_key
+                LIMIT $2
+            ),
+            recorded AS (
+                INSERT INTO awa.unique_claim_releases (job_id, unique_key, finalized_at)
+                SELECT batch.job_id, batch.unique_key, now()
+                FROM batch
+                WHERE TRUE
+                  {absent}
+                ON CONFLICT (job_id) DO NOTHING
+            )
+            SELECT unique_key FROM batch ORDER BY unique_key DESC LIMIT 1
+            "#
+        ))
+        .bind(after)
+        .bind(limit)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(last)
     }
 
     /// The lanes keeping queue prune from reclaiming the oldest sealed queue

@@ -828,6 +828,13 @@ pub const SCHEMA_PATCHES: &[SchemaPatch] = &[
             ")"
         ),
     },
+    SchemaPatch {
+        name: "unique_claim_releases",
+        description: "Release the unique keys of pruned jobs",
+        // A new table only: it locks no existing relation.
+        sql: include_str!("../migrations/patches/unique_claim_releases.sql"),
+        applied_probe: "SELECT to_regclass('awa.unique_claim_releases') IS NOT NULL",
+    },
 ];
 
 /// Schema patches a database still needs to reach this binary's schema shape.

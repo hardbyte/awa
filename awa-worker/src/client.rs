@@ -844,6 +844,9 @@ impl ClientBuilder {
     }
 
     /// Set retention for completed jobs (default: 24h).
+    ///
+    /// On queue storage this is how long a finished unique job keeps refusing
+    /// duplicates after it is pruned; it does not keep the job queryable.
     pub fn completed_retention(mut self, retention: Duration) -> Self {
         self.completed_retention = Some(retention);
         self
