@@ -1410,6 +1410,8 @@
       
         
       
+        
+      
     
     
     
@@ -1482,6 +1484,34 @@
     
   
     Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../runtime-controls/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Runtime controls
   
 
     
@@ -1582,10 +1612,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_5" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_6" >
         
           
-          <label class="md-nav__link" for="__nav_5_5" id="__nav_5_5_label" tabindex="">
+          <label class="md-nav__link" for="__nav_5_6" id="__nav_5_6_label" tabindex="">
             
   
   
@@ -1603,8 +1633,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_5_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_5_5">
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5_6">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -2061,6 +2091,17 @@
     <span class="md-ellipsis">
       
         What To Check
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#no-runtime-may-lead" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        No Runtime May Lead
       
     </span>
   </a>
@@ -3266,6 +3307,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#no-runtime-may-lead" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        No Runtime May Lead
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#tuning" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3878,6 +3930,17 @@ engine wedges identically but logs <code>error: unique conflict</code> instead):
 <li>confirm the worker process actually called <code>start()</code></li>
 <li>make sure the pool is not exhausted</li>
 </ul>
+<h3 id="no-runtime-may-lead">No Runtime May Lead<a class="headerlink" href="#no-runtime-may-lead" title="Permanent link">&para;</a></h3>
+<p>A runtime started with <code>maintenance_leader(false)</code> (Python <code>maintenance_leader=False</code>) never takes leadership. If every live runtime is started that way, leadership stays vacant: jobs that are already available still run, but scheduled and retryable jobs stop being promoted, abandoned attempts are not rescued, and queue storage stops rotating. An alert on a missing maintenance leader fires and does not clear on its own.</p>
+<p>Signs:</p>
+<ul>
+<li>an opted-out runtime logs <code>no live runtime that may lead is visible</code></li>
+<li><code>awa.maintenance.leader_eligible_runtimes</code> is <code>0</code> on an opted-out runtime</li>
+<li><code>awa control status</code> shows <code>"leader_eligible_runtimes": 0</code>, and each runtime shows <code>"maintenance_leader": false</code></li>
+<li>the admin UI marks every runtime "Never leads"</li>
+</ul>
+<p>Start or scale up a deployment that may lead (the default), and leadership is taken within one <code>leader_election_interval</code>. If leadership instead keeps moving between deployments, or lands on one you would rather keep it off, opt those deployments out and keep at least two runtimes that may lead, so a restart of one does not leave leadership vacant.</p>
+<p><code>awa control status</code> and the admin UI show opted-out runtimes only when the runtime role can write <code>awa.runtime_maintenance_eligibility</code> and the reader can read it. Otherwise every runtime reads as eligible. See <a href="../configuration/#leader-election">maintenance leader election</a>.</p>
 <h3 id="tuning">Tuning<a class="headerlink" href="#tuning" title="Permanent link">&para;</a></h3>
 <p>If you want faster leader failover:</p>
 <ul>
