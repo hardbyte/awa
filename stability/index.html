@@ -2819,8 +2819,10 @@ referenced conformance artifacts, and record any transition from an older covere
 the changelog and upgrade guide.</p>
 <p><strong>Reserved metadata namespace.</strong> Job <code>metadata</code> keys prefixed <code>awa:</code> are
 reserved for awa itself (today: <code>awa:traceparent</code>,
-<a href="../adr/039-trace-propagation/">ADR-039</a>). A caller-supplied value under a
-documented reserved key is honored as authoritative, but awa may add,
+<a href="../adr/039-trace-propagation/">ADR-039</a>, and <code>awa:unique_until</code>,
+<a href="../adr/057-unique-claim-lifetime/">ADR-057</a>). A caller-supplied value under a
+documented reserved key is honored as authoritative, except that asking for a
+period with <code>unique_for_period</code> or <code>period</code> sets <code>awa:unique_until</code>. Awa may add,
 interpret, or stop writing reserved keys in any release. Keys without the
 prefix are user-owned and pass through untouched.</p>
 <h2 id="what-supported-means-for-binaryschema-skew">What "supported" means for binary/schema skew<a class="headerlink" href="#what-supported-means-for-binaryschema-skew" title="Permanent link">&para;</a></h2>

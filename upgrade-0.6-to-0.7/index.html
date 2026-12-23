@@ -2045,6 +2045,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#unique-keys-are-released-with-their-jobs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Unique keys are released with their jobs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#the-one-gate" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3201,6 +3212,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#unique-keys-are-released-with-their-jobs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Unique keys are released with their jobs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#the-one-gate" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3826,6 +3848,10 @@ from an old replica, never a wider operation. Scripts that call the 0.6
 DLQ purge does, unless it sets <code>allow_all</code>. A script that submits one with
 only a state, such as <code>{"state": "available"}</code>, changed every job in that
 state on 0.6 and is refused on 0.7.</p>
+<h2 id="unique-keys-are-released-with-their-jobs">Unique keys are released with their jobs<a class="headerlink" href="#unique-keys-are-released-with-their-jobs" title="Permanent link">&para;</a></h2>
+<p>From 0.7.0-alpha.2, queue prune releases the unique key of each job it removes (ADR-057, <a href="https://github.com/hardbyte/awa/issues/577">#577</a>). Before, the key of a pruned job stayed claimed for ever. There is no migration.</p>
+<p>If you rely on a completed job blocking duplicates for longer than it is retained, including with <code>by_period</code>, switch those inserts to <code>unique_for_period</code> (Rust) or <code>unique_opts={"period": ...}</code> (Python) before you upgrade the workers. A window that is open during the rollout can still accept a duplicate: jobs already enqueued with <code>by_period</code> carry no end time, a key that had no <code>by_period</code> before is a different key once it has a period, and a hold is only recorded when the maintenance leader that prunes the job runs 0.7.0-alpha.2 or later. From the first window that starts after every worker is upgraded, the key is held to the end. <a href="https://github.com/hardbyte/awa/releases/tag/v0.6.21">0.6.21</a> has the same option. A job enqueued with <code>by_period</code> alone keeps its key only until it is pruned, which on a busy queue can be seconds after it finishes.</p>
+<p>The maintenance leader deletes the claims left by earlier releases in the background. <code>awa storage release-unique-claims</code> deletes them at once, and <code>--dry-run</code> counts them.</p>
 <h2 id="the-one-gate">The one gate<a class="headerlink" href="#the-one-gate" title="Permanent link">&para;</a></h2>
 <p><code>awa migrate</code> on a 0.7 binary refuses to apply migrations unless one of these holds:</p>
 <ul>

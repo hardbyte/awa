@@ -2904,6 +2904,12 @@
 <td>Each runtime publishes the <code>(job_id, run_lease)</code> pairs of the attempts it has held for more than a snapshot interval, at most 1,000 and only when the list or their total changes, to a per-instance <code>runtime_attempts</code> row, and admin reads join them to running jobs for job-to-instance links and the runtime page's long-running list; claim, heartbeat and finalize rows are unchanged, and the cost per runtime is bounded independent of throughput.</td>
 <td><span class="awa-status awa-status--accepted">Accepted</span></td>
 </tr>
+<tr>
+<td style="text-align: right;">057</td>
+<td><a href="057-unique-claim-lifetime/">A unique key lasts as long as its job, or until a chosen period ends</a></td>
+<td>Queue prune releases the keys of the jobs it removes; <code>unique_for_period</code> holds a key until its window ends; a sweep collects ended holds and orphaned claims.</td>
+<td></td>
+</tr>
 </tbody>
 </table>
 <h2 id="correctness-evidence">Correctness evidence<a class="headerlink" href="#correctness-evidence" title="Permanent link">&para;</a></h2>

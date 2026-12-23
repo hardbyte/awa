@@ -329,6 +329,10 @@
          <lastmod>2026-12-23</lastmod>
     </url>
     <url>
+         <loc>https://hardbyte.github.io/awa/adr/057-unique-claim-lifetime/</loc>
+         <lastmod>2026-12-23</lastmod>
+    </url>
+    <url>
          <loc>https://hardbyte.github.io/awa/adr/bench/019-queue-storage-validation-2026-04-19/</loc>
          <lastmod>2026-12-23</lastmod>
     </url>

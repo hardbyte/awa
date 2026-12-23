@@ -2508,6 +2508,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#relationship-to-adr-057" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Relationship to ADR-057
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -2612,6 +2623,8 @@
 <li><strong>Not a standard cryptographic commitment:</strong> BLAKE3 truncated to 128 bits is not suitable for adversarial collision resistance (an attacker with ~2^64 work could find a collision). This is irrelevant for Awa -- uniqueness keys are not security-critical, and the input space (job kind + args) is not adversarially controlled.</li>
 <li><strong>Truncation discards bits:</strong> Using the full 256-bit output would be "safer," but the 16 extra bytes per row and per index entry are wasted storage for no practical benefit.</li>
 </ul>
+<h2 id="relationship-to-adr-057">Relationship to ADR-057<a class="headerlink" href="#relationship-to-adr-057" title="Permanent link">&para;</a></h2>
+<p><a href="../057-unique-claim-lifetime/">ADR-057</a> decides how long a key stays claimed.</p>
 
 
 
