@@ -66,11 +66,11 @@ pub use partitioned_queue::{
 };
 pub use queue_storage::{
     ClaimedEntry, ClaimedRuntimeJob, PendingReadyLane, PromoteOutcome, PromotionLane,
-    PruneDurations, PruneOutcome, QueueCounts, QueueRingPin, QueueStorage, QueueStorageConfig,
-    RescueBatch, RescueBatchOptions, RescueScanCursor, RescueScanProgress, RescueSlotOrder,
-    RingLedgerFoldOutcome, RingRotationCadence, RotateOutcome, RuntimeBatchCompletion, SkipReason,
-    SpentClaimHeadAdvance, SpentClaimHeadAdvances, SpentClaimHeadFailure,
-    TerminalDeltaRollupOutcome, TerminalRollupFoldOutcome,
+    PruneDurations, PruneOutcome, QueueCounts, QueueRingPin, QueueServingState, QueueStorage,
+    QueueStorageConfig, RescueBatch, RescueBatchOptions, RescueScanCursor, RescueScanProgress,
+    RescueSlotOrder, RingLedgerFoldOutcome, RingRotationCadence, RotateOutcome,
+    RuntimeBatchCompletion, SkipReason, SpentClaimHeadAdvance, SpentClaimHeadAdvances,
+    SpentClaimHeadFailure, TerminalDeltaRollupOutcome, TerminalRollupFoldOutcome,
 };
 pub use storage::StorageStatus;
 

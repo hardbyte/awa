@@ -273,6 +273,11 @@ pub async fn stall_completions(shared: Arc<Shared>) {
     };
     *shared.memory.stall_started.lock().expect("stall start") = Some(hold);
     shared.chaos_window(hold + shared.config.chaos_slack);
+    let _holds_locks = shared.declare(
+        None,
+        super::intent::Intent::HoldsLocks,
+        "completion stall: SHARE locks on the completion tables",
+    );
     shared.note(
         "memory",
         format!("completions stalled for {}s", hold.as_secs()),

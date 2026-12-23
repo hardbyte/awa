@@ -1,4 +1,5 @@
 use crate::args::{derive_kind, get_type_class_name, serialize_args};
+use crate::client::{build_periodic_job, schedule_kind, PeriodicJobSpec};
 use crate::errors::{map_awa_error, map_sqlx_error, state_error, validation_error};
 use crate::job::{json_to_py, py_to_json, PyJob};
 use awa_model::unique::compute_unique_key;
@@ -220,6 +221,50 @@ impl PyTransaction {
             .await
             .map_err(map_awa_error)?;
             Ok(PyJob::from(row))
+        })
+    }
+
+    #[pyo3(signature = (name, cron_expr, args, *, kind=None, timezone="UTC".to_string(), queue="default".to_string(), priority=2, max_attempts=25, tags=vec![], metadata=None, missed_fire_policy="coalesce".to_string()))]
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_cron_job<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        cron_expr: String,
+        args: Py<PyAny>,
+        kind: Option<String>,
+        timezone: String,
+        queue: String,
+        priority: i16,
+        max_attempts: i16,
+        tags: Vec<String>,
+        metadata: Option<Py<PyAny>>,
+        missed_fire_policy: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let kind = schedule_kind(args.bind(py), kind)?;
+        let job = build_periodic_job(
+            py,
+            PeriodicJobSpec {
+                name,
+                cron_expr,
+                kind,
+                timezone,
+                queue,
+                priority,
+                max_attempts,
+                tags,
+                missed_fire_policy,
+            },
+            args.bind(py),
+            metadata.as_ref(),
+        )?;
+        let tx = self.tx.clone();
+        crate::async_bridge::future_into_py(py, async move {
+            let mut guard = tx.lock().await;
+            let tx_ref = tx_ref(&mut guard)?;
+            awa_model::cron::upsert_runtime_cron_job(&mut **tx_ref, &job)
+                .await
+                .map_err(map_awa_error)
         })
     }
 
@@ -775,6 +820,52 @@ impl PySyncTransaction {
                 .await
                 .map_err(map_awa_error)?;
                 Ok(PyJob::from(row))
+            })
+        })
+    }
+
+    #[pyo3(signature = (name, cron_expr, args, *, kind=None, timezone="UTC".to_string(), queue="default".to_string(), priority=2, max_attempts=25, tags=vec![], metadata=None, missed_fire_policy="coalesce".to_string()))]
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_cron_job(
+        &self,
+        py: Python<'_>,
+        name: String,
+        cron_expr: String,
+        args: Py<PyAny>,
+        kind: Option<String>,
+        timezone: String,
+        queue: String,
+        priority: i16,
+        max_attempts: i16,
+        tags: Vec<String>,
+        metadata: Option<Py<PyAny>>,
+        missed_fire_policy: String,
+    ) -> PyResult<()> {
+        let kind = schedule_kind(args.bind(py), kind)?;
+        let job = build_periodic_job(
+            py,
+            PeriodicJobSpec {
+                name,
+                cron_expr,
+                kind,
+                timezone,
+                queue,
+                priority,
+                max_attempts,
+                tags,
+                missed_fire_policy,
+            },
+            args.bind(py),
+            metadata.as_ref(),
+        )?;
+        let tx = self.tx.clone();
+        py.detach(|| {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+                let mut guard = tx.lock().await;
+                let tx_ref = sync_tx_ref(&mut guard)?;
+                awa_model::cron::upsert_runtime_cron_job(&mut **tx_ref, &job)
+                    .await
+                    .map_err(map_awa_error)
             })
         })
     }

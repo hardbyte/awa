@@ -649,10 +649,11 @@ async fn sample_heartbeats(
     let (rows, oldest, newest, now) = match row {
         Ok(row) => row,
         Err(error) => {
-            shared.incomplete(format!("heartbeat sample query failed: {error}"), vec![]);
+            shared.oracle_query_failed(HEARTBEAT_CHECK, &error);
             return true;
         }
     };
+    shared.check_answered(HEARTBEAT_CHECK);
     if rows == 0 {
         return false;
     }
@@ -667,6 +668,12 @@ async fn sample_heartbeats(
     true
 }
 
+/// The monitor's queries, as the evidence tracking names them.
+const HEARTBEAT_CHECK: &str = "abandon heartbeat";
+const CLAIM_RING_CHECK: &str = "abandon claim ring";
+const CLAIM_SLOT_CHECK: &str = "abandon claim slot";
+const BACKLOG_CHECK: &str = "abandon backlog";
+
 /// Probes the backlog every few seconds and the claim ring every second, until the
 /// run is over.
 async fn monitor(shared: Arc<Shared>, queues: Vec<String>) {
@@ -675,11 +682,24 @@ async fn monitor(shared: Arc<Shared>, queues: Vec<String>) {
         .queue_storage_schema
         .clone()
         .unwrap_or_else(|| "awa".to_string());
-    let Ok(pool) = connect_pool_with_timeout(
+    // The backlog probes read every claim slot, so they keep their longer statement bound.
+    let timeouts = super::super::db::SamplerTimeouts {
+        statement: Duration::from_secs(60),
+        lock: shared.config.checks.sampler_lock_timeout,
+    };
+    shared.samplers.register_pool(
+        "soak_abandon_monitor (claim backlog and ring probes, lock capture)",
+        format!(
+            "statement_timeout {} ms, lock_timeout {} ms",
+            timeouts.statement.as_millis(),
+            timeouts.lock.as_millis()
+        ),
+    );
+    let Ok(pool) = super::super::db::connect_sampler_pool(
         &shared.config.database_url,
         "soak_abandon_monitor",
         2,
-        Some(Duration::from_secs(60)),
+        timeouts,
     )
     .await
     else {
@@ -717,10 +737,11 @@ async fn monitor(shared: Arc<Shared>, queues: Vec<String>) {
         let (slot, ring_generation, slot_count) = match ring {
             Ok(ring) => ring,
             Err(error) => {
-                shared.incomplete(format!("claim-ring monitor query failed: {error}"), vec![]);
+                shared.oracle_query_failed(CLAIM_RING_CHECK, &error);
                 continue;
             }
         };
+        shared.check_answered(CLAIM_RING_CHECK);
         if let Some((generation, spawned)) = shared.abandon.live() {
             let holding = shared.abandon.child_active.load(Ordering::Relaxed);
             if sample_heartbeats(&shared, &pool, &schema, spawned).await || holding <= 0 {
@@ -738,6 +759,7 @@ async fn monitor(shared: Arc<Shared>, queues: Vec<String>) {
             }
         } else {
             empty_samples = 0;
+            shared.evidence.not_due(HEARTBEAT_CHECK, shared.now_ms());
         }
         // While the ring is still, look at the slot it has to enter next: live claims
         // there explain the stall.
@@ -750,12 +772,16 @@ async fn monitor(shared: Arc<Shared>, queues: Vec<String>) {
                 0,
             )
             .await
-            .map(|probe| (probe.open - probe.expired, probe.expired))
-            .map_err(|error| {
-                shared.incomplete(format!("claim-slot monitor query failed: {error}"), vec![])
+            .map(|probe| {
+                shared.check_answered(CLAIM_SLOT_CHECK);
+                (probe.open - probe.expired, probe.expired)
             })
+            .map_err(|error| shared.oracle_query_failed(CLAIM_SLOT_CHECK, &error))
             .ok()
         } else {
+            if !shared.abandon.ring_stalled() {
+                shared.evidence.not_due(CLAIM_SLOT_CHECK, shared.now_ms());
+            }
             None
         };
         shared
@@ -788,18 +814,18 @@ async fn monitor(shared: Arc<Shared>, queues: Vec<String>) {
             )
             .await
             {
-                Ok(probe) => shared.abandon.observe(
-                    &shared,
-                    &probe,
-                    live_check,
-                    ring_generation,
-                    started.elapsed().as_millis() as i64,
-                ),
+                Ok(probe) => {
+                    shared.check_answered(BACKLOG_CHECK);
+                    shared.abandon.observe(
+                        &shared,
+                        &probe,
+                        live_check,
+                        ring_generation,
+                        started.elapsed().as_millis() as i64,
+                    )
+                }
                 Err(error) => {
-                    shared.incomplete(
-                        format!("abandoned-claim backlog query failed: {error}"),
-                        vec![],
-                    );
+                    shared.oracle_query_failed(BACKLOG_CHECK, &error);
                     shared.stats(Persona::ClaimAbandon).add("probe_errors", 1);
                     if shared.stats(Persona::ClaimAbandon).get("probe_errors") <= 3 {
                         shared.note("abandon", format!("backlog probe failed: {error}"));
