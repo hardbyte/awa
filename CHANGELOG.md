@@ -12,6 +12,10 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 - **Admin queue views bound the cost of a deep backlog** (#720). The per-queue `available` count reads at most about 5,000 unclaimed rows per lane (`admin::AVAILABLE_LANE_EXACT_COUNT_CAP`), however many jobs one bulk insert put in the lane; 0.6.17 to 0.6.20 read the whole of such a batch. Rows tombstoned by a cancel, move or priority change are passed over as well, at one index probe each, so a lane with many of them costs more. A deeper lane reports its head-sequence depth, as the worker queue-depth gauge does, and sets `QueueOverview::available_is_estimate`; the UI shows `≈N` and `awa queue stats` shows `~N`. While a queue's count is an estimate, its `lag_seconds` is a lower bound. The state timeseries reads each lane's newest 5,000 available rows, so a lane that gained more than that inside the window is undercounted there. `admin::state_counts` now returns `StateCounts { counts, available_is_estimate }`, and `/api/stats` returns `{ "counts": {...}, "available_is_estimate": bool }` instead of a bare state map. No schema change.
 
+### Changed
+
+- **A batch of ready jobs is enqueued in three round trips instead of eight ([#522](https://github.com/hardbyte/awa/issues/522)).** `QueueStorage::enqueue_params_batch`, and `enqueue_params_copy` below its 2,048-row `COPY` threshold, now write a batch of ready jobs without uniqueness claims in one statement between `BEGIN` and `COMMIT`. It reserves the lanes, reads the ring cursor, allocates the job ids, and appends the rows and their segments. Lane order, segments and wakeups are unchanged. Batches with deferred or unique jobs, lanes not provisioned yet, and schemas before v062 take the separate statements as before. No configuration or schema change.
+
 ### Fixed
 
 - **`awa.jobs` lists running jobs that were claimed at an aged priority (schema v068)** ([#569](https://github.com/hardbyte/awa/issues/569)).

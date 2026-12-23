@@ -35233,3 +35233,293 @@ async fn test_enqueue_after_reset_registers_the_lane_again() {
         "the enqueue after reset registers its lane"
     );
 }
+
+fn one_statement_params(queue: &str, priority: i16, count: i64) -> Vec<awa_model::InsertParams> {
+    (0..count)
+        .map(|n| awa_model::InsertParams {
+            kind: "one_statement".into(),
+            args: serde_json::json!({ "queue": queue, "priority": priority, "n": n }),
+            opts: InsertOpts {
+                queue: queue.to_string(),
+                priority,
+                ..Default::default()
+            },
+        })
+        .collect()
+}
+
+/// The lane sequences of each job's ready row in job-argument order, and
+/// whether one command wrote the lane's rows and segments.
+async fn ready_lane(
+    pool: &sqlx::PgPool,
+    schema: &str,
+    queue: &str,
+    priority: i16,
+) -> (Vec<i64>, bool) {
+    let lane_seqs = sqlx::query_scalar(audited_sql(format!(
+        "SELECT lane_seq FROM {schema}.ready_entries \
+         WHERE queue = $1 AND priority = $2 ORDER BY (args->>'n')::bigint, job_id"
+    )))
+    .bind(queue)
+    .bind(priority)
+    .fetch_all(pool)
+    .await
+    .expect("read lane sequences");
+    let one_command = sqlx::query_scalar(audited_sql(format!(
+        "SELECT count(DISTINCT (written.xmin::text, written.cmin::text)) = 1 FROM ( \
+             SELECT xmin, cmin FROM {schema}.ready_entries WHERE queue = $1 AND priority = $2 \
+             UNION ALL \
+             SELECT xmin, cmin FROM {schema}.ready_segments WHERE queue = $1 AND priority = $2 \
+         ) AS written"
+    )))
+    .bind(queue)
+    .bind(priority)
+    .fetch_one(pool)
+    .await
+    .expect("read the writing commands");
+    (lane_seqs, one_command)
+}
+
+/// #522: a ready batch without uniqueness claims is one statement on
+/// provisioned lanes, and keeps every lane's order and segments. A batch the
+/// statement can't serve still enqueues: a new lane, a schema without
+/// `enqueue_ring_cursor()`, and a batch with uniqueness claims. A session that
+/// defaults to REPEATABLE READ changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ready_batch_enqueues_in_one_statement_with_fallback() {
+    let (_guard, pool) = setup_pool(6).await;
+    let store = create_store(&pool, "awa_qs_one_statement").await;
+    let schema = store.schema();
+
+    let batch = |queue: &str| {
+        let mut jobs = one_statement_params(queue, 3, 2);
+        jobs.extend(one_statement_params(queue, 1, 5));
+        jobs
+    };
+
+    // A new lane is provisioned first.
+    let queue = "one_statement_new_lane";
+    assert_eq!(
+        store
+            .enqueue_params_batch(&pool, &batch(queue))
+            .await
+            .unwrap(),
+        7
+    );
+    assert_eq!(
+        ready_lane(&pool, schema, queue, 1).await,
+        (vec![1, 2, 3, 4, 5], false)
+    );
+
+    for copy in [false, true] {
+        let queue = format!("one_statement_{copy}");
+        store.prepare_queue(&pool, &queue, 1).await.unwrap();
+        let inserted = if copy {
+            store.enqueue_params_copy(&pool, &batch(&queue)).await
+        } else {
+            store.enqueue_params_batch(&pool, &batch(&queue)).await
+        };
+        assert_eq!(inserted.unwrap(), 7);
+        assert_eq!(
+            ready_lane(&pool, schema, &queue, 1).await,
+            (vec![1, 2, 3, 4, 5], true)
+        );
+        assert_eq!(
+            ready_lane(&pool, schema, &queue, 3).await,
+            (vec![1, 2], true)
+        );
+        let segments: Vec<(i16, i64, i64)> = sqlx::query_as(audited_sql(format!(
+            "SELECT priority, first_lane_seq, next_lane_seq FROM {schema}.ready_segments \
+             WHERE queue = $1 ORDER BY priority, first_lane_seq"
+        )))
+        .bind(&queue)
+        .fetch_all(&pool)
+        .await
+        .expect("read segments");
+        assert_eq!(segments, vec![(1, 1, 6), (3, 1, 3)]);
+        for (priority, jobs) in [(1, 5), (3, 2)] {
+            let claimed = store.claim_batch(&pool, &queue, 10).await.expect("claim");
+            assert!(claimed.iter().all(|job| job.priority == priority));
+            assert_eq!(claimed.len(), jobs);
+        }
+    }
+
+    let queue = "one_statement_repeatable_read";
+    store.prepare_queue(&pool, queue, 1).await.unwrap();
+    let repeatable_read = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET default_transaction_isolation = 'repeatable read'")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .expect("connect");
+    store
+        .enqueue_params_batch(&repeatable_read, &one_statement_params(queue, 1, 3))
+        .await
+        .unwrap();
+    assert_eq!(
+        ready_lane(&pool, schema, queue, 1).await,
+        (vec![1, 2, 3], true)
+    );
+
+    let queue = "one_statement_unique";
+    store.prepare_queue(&pool, queue, 1).await.unwrap();
+    let mut unique = one_statement_params(queue, 1, 2);
+    for job in &mut unique {
+        job.opts.unique = Some(UniqueOpts {
+            by_args: true,
+            ..Default::default()
+        });
+    }
+    store.enqueue_params_batch(&pool, &unique).await.unwrap();
+    assert!(!ready_lane(&pool, schema, queue, 1).await.1);
+    let duplicate = store.enqueue_params_batch(&pool, &unique).await;
+    assert!(
+        matches!(duplicate, Err(AwaError::UniqueConflict { .. })),
+        "{duplicate:?}"
+    );
+
+    // The store has already used the function when it goes away.
+    let queue = "one_statement_no_cursor";
+    store.prepare_queue(&pool, queue, 1).await.unwrap();
+    sqlx::query(audited_sql(format!(
+        "DROP FUNCTION {schema}.enqueue_ring_cursor()"
+    )))
+    .execute(&pool)
+    .await
+    .expect("drop the function");
+    store
+        .enqueue_params_batch(&pool, &one_statement_params(queue, 1, 3))
+        .await
+        .unwrap();
+    let (lane_seqs, one_command) = ready_lane(&pool, schema, queue, 1).await;
+    assert_eq!(lane_seqs.len(), 3);
+    assert!(lane_seqs.windows(2).all(|pair| pair[1] == pair[0] + 1));
+    assert!(!one_command);
+}
+
+/// #522: concurrent one-statement batches over two lanes, racing queue-ring
+/// rotation, keep every lane contiguous, never deadlock, and never write a
+/// later lane position into an older generation than an earlier one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_one_statement_enqueues_keep_lane_order_across_rotations() {
+    const PRODUCERS: usize = 8;
+    const BATCHES: usize = 40;
+    let (_guard, pool) = setup_pool(12).await;
+    let store = create_store_with_config(
+        &pool,
+        QueueStorageConfig {
+            schema: "awa_qs_one_statement_race".to_string(),
+            queue_slot_count: 16,
+            ..Default::default()
+        },
+    )
+    .await;
+    let store = Arc::new(store);
+    let queue = "one_statement_race";
+    store.prepare_queue(&pool, queue, 1).await.unwrap();
+
+    let mut producers = tokio::task::JoinSet::new();
+    for _ in 0..PRODUCERS {
+        let (pool, store) = (pool.clone(), store.clone());
+        producers.spawn(async move {
+            for _ in 0..BATCHES {
+                let mut jobs = one_statement_params(queue, 2, 3);
+                jobs.extend(one_statement_params(queue, 1, 4));
+                assert_eq!(store.enqueue_params_batch(&pool, &jobs).await.unwrap(), 7);
+            }
+        });
+    }
+    let mut rotations = 0;
+    while !producers.is_empty() {
+        tokio::select! {
+            joined = producers.join_next() => joined.unwrap().expect("producer"),
+            _ = tokio::time::sleep(Duration::from_millis(20)), if rotations < 14 => {
+                if matches!(store.rotate(&pool).await.expect("rotate"), RotateOutcome::Rotated { .. }) {
+                    rotations += 1;
+                }
+            }
+        }
+    }
+    assert!(rotations > 0, "the ring rotated during the race");
+
+    for (priority, per_batch) in [(1_i16, 4_i64), (2, 3)] {
+        let rows: Vec<(i64, i64)> = sqlx::query_as(audited_sql(format!(
+            "SELECT lane_seq, ready_generation FROM {}.ready_entries \
+             WHERE queue = $1 AND priority = $2 ORDER BY lane_seq",
+            store.schema()
+        )))
+        .bind(queue)
+        .bind(priority)
+        .fetch_all(&pool)
+        .await
+        .expect("read the lane");
+        assert_eq!(rows.len() as i64, (PRODUCERS * BATCHES) as i64 * per_batch);
+        for (index, pair) in rows.windows(2).enumerate() {
+            assert_eq!(pair[1].0, pair[0].0 + 1, "row {index} of lane {priority}");
+            assert!(
+                pair[1].1 >= pair[0].1,
+                "lane {priority} went back a generation at row {index}"
+            );
+        }
+    }
+}
+
+/// #522: an enqueue whose caller stops waiting leaves nothing behind, so a
+/// caller that times out and retries does not enqueue the batch twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_dropped_ready_batch_enqueue_rolls_back() {
+    let (_guard, pool) = setup_pool(6).await;
+    let store = create_store(&pool, "awa_qs_dropped_enqueue").await;
+    let schema = store.schema();
+    let queue = "dropped_enqueue";
+    store.prepare_queue(&pool, queue, 1).await.unwrap();
+    let jobs = one_statement_params(queue, 1, 3);
+
+    let mut lane_holder = pool.begin().await.expect("begin");
+    sqlx::query(audited_sql(format!(
+        "SELECT {schema}.reserve_enqueue_seq($1, 1::smallint, 0::smallint, 1)"
+    )))
+    .bind(queue)
+    .execute(&mut *lane_holder)
+    .await
+    .expect("hold the lane");
+    let waiting = async {
+        loop {
+            let waits: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks JOIN pg_stat_activity USING (pid) \
+                 WHERE locktype = 'advisory' AND NOT granted AND datname = current_database())",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("read lock waits");
+            if waits {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        enqueued = store.enqueue_params_batch(&pool, &jobs) => {
+            panic!("the enqueue finished while its lane was held: {enqueued:?}")
+        }
+        waited = tokio::time::timeout(scaled_timeout(Duration::from_secs(10)), waiting) => {
+            waited.expect("the enqueue waits for its lane");
+        }
+    }
+    lane_holder.rollback().await.expect("release the lane");
+
+    // The lane is free again only once the dropped enqueue's transaction ends.
+    store
+        .enqueue_params_batch(&pool, &jobs)
+        .await
+        .expect("retry");
+    let (lane_seqs, _) = ready_lane(&pool, schema, queue, 1).await;
+    assert_eq!(lane_seqs.len(), 3, "only the retry is enqueued");
+}
