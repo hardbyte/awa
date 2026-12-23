@@ -2056,6 +2056,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#v070-repeat-installs-beside-a-live-fleet" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v070: repeat installs beside a live fleet
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#tag-indexes-adr-049" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3245,6 +3256,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#v070-repeat-installs-beside-a-live-fleet" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v070: repeat installs beside a live fleet
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#tag-indexes-adr-049" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3872,6 +3894,10 @@ workers report not ready until the migration runs, as for any version bump.</p>
 <h2 id="v069-fleet-rate-limit-overrides">v069: fleet rate limit overrides<a class="headerlink" href="#v069-fleet-rate-limit-overrides" title="Permanent link">&para;</a></h2>
 <p>v069 adds <code>override_fleet_rate_limit</code>, <code>override_fleet_rate_burst</code>, <code>override_rate_burst</code>, <code>overrides_revision</code>, <code>overrides_updated_by</code> and <code>overrides_reason</code> to <code>awa.queue_meta</code> (<a href="../adr/056-fleet-rate-limits/">ADR-056</a>). It takes an <code>ACCESS EXCLUSIVE</code> lock on <code>awa.queue_meta</code>, a small control table, until the migration commits, waiting at most 2 s when no <code>lock_timeout</code> is set; <code>overrides_revision</code> has a constant default, so the table is not rewritten. Binaries before v069 read and write the ADR-038 override columns by name, so they can run before or after it; their writes leave the new columns alone and do not advance the revision. Binaries from this release read the ADR-038 columns when the new ones are missing, so they can run before the migration, but setting a fleet limit or a burst needs it.</p>
 <p>A runtime before this release ignores fleet limits and reports no applied revision. While it serves a queue, the other runtimes count its worker capacity in their shares, so the fleet stays nearer the limit, but its own starts are not limited. <code>awa queue overrides show</code> lists it as reporting no rate control. External migration runners apply <code>awa migrate --sql --from 68 --to 69</code>.</p>
+<h2 id="v070-repeat-installs-beside-a-live-fleet">v070: repeat installs beside a live fleet<a class="headerlink" href="#v070-repeat-installs-beside-a-live-fleet" title="Permanent link">&para;</a></h2>
+<p>v070 replaces <code>awa.install_queue_storage_substrate</code> and <code>awa.apply_receipt_plane_fillfactor</code>. It replaces functions only: no schema is reinstalled, no table is locked, and the schema an install produces is the same.</p>
+<p>Before v070, preparing a schema that was already current locked nearly every table in it against writes, and could deadlock with producers and workers. From v070 it runs beside them: it locks a table only to make a change that is missing. Preparing a schema that does have changes to make, such as a custom schema that a migration did not discover, still locks the tables it changes until it commits, so do that in a quiet period and retry on <code>40P01</code>.</p>
+<p>Binaries before v070 can run before or after it. External migration runners apply <code>awa migrate --sql --from 69 --to 70</code>.</p>
 <h2 id="tag-indexes-adr-049">Tag indexes (ADR-049)<a class="headerlink" href="#tag-indexes-adr-049" title="Permanent link">&para;</a></h2>
 <p>Tags become the indexed way to find jobs on queue storage. There is no
 migration: new schemas, and the empty partitions of existing ones, get their
