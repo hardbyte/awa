@@ -3585,6 +3585,12 @@ datasource. Run the whole thing locally with <code>scripts/telemetry-e2e-local.s
 <td>Age of the first pending ready row of each lane keeping queue prune from reclaiming the oldest sealed queue ring slot (prune reason <code>queue.pending_ready</code>); <code>0</code> once the lane no longer pins it. See <a href="../troubleshooting/#queue-ring-stops-wrapping-behind-an-unclaimed-lane">queue ring stops wrapping behind an unclaimed lane</a></td>
 </tr>
 <tr>
+<td><code>awa.maintenance.prune.claim_cursor_advances</code></td>
+<td>Counter</td>
+<td>ring, outcome, queue, priority, enqueue_shard</td>
+<td>Claim-cursor advances the maintenance leader made (<code>outcome</code> <code>advanced</code>), or failed to make (<code>failed</code>), over the moved, reprioritised, cancelled or already-claimed rows at the head of a lane pinning the oldest sealed queue ring slot; one per lane per attempt. See <a href="../troubleshooting/#queue-ring-stops-wrapping-behind-an-unclaimed-lane">queue ring stops wrapping behind an unclaimed lane</a></td>
+</tr>
+<tr>
 <td><code>awa.maintenance.prune.duration</code></td>
 <td>Histogram (s)</td>
 <td>ring, phase</td>
