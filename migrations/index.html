@@ -2724,6 +2724,7 @@
 </div>
 </div>
 </div>
+<p>The first worker that starts on a fresh database moves it to queue storage. A job enqueued before that, such as a seed job or one from a producer deployed ahead of its workers, counts as a canonical job: the database then stays on canonical storage, which <code>awa storage status</code> shows as <code>state: canonical</code>, until it goes through the <a href="../upgrade-0.5-to-0.6/">staged transition</a>. To start on queue storage, start a worker before anything enqueues.</p>
 <h2 id="upgrade-an-existing-database">Upgrade an Existing Database<a class="headerlink" href="#upgrade-an-existing-database" title="Permanent link">&para;</a></h2>
 <p>Read the release-specific guide before applying migrations:</p>
 <ul>

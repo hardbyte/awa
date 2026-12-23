@@ -2034,6 +2034,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#v068-aged-running-jobs-in-awajobs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v068: aged running jobs in awa.jobs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#tag-indexes-adr-049" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3201,6 +3212,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#v068-aged-running-jobs-in-awajobs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v068: aged running jobs in awa.jobs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#tag-indexes-adr-049" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3823,6 +3845,8 @@ workers report not ready until the migration runs, as for any version bump.</p>
 <p>A pruning halt that is in force when you upgrade stays in force. 0.6.16 and later runtimes honour it, so a mixed fleet from those versions does too.</p>
 <p>If you grant privileges on all tables or all functions in <code>awa</code> after this migration, run the last three statements in <a href="../security/database-roles/#runtime-grants">Database roles</a> again, or runtimes can halt and resume pruning. Run all three: the <code>REVOKE</code> on <code>awa.runtime_controls</code> also removes the <code>SELECT</code> that the next statement restores, and a runtime without it does not prune.</p>
 <p>Rolling back binaries needs no schema change. Runtimes without <code>maintenance_leader(false)</code> contend for leadership again.</p>
+<h2 id="v068-aged-running-jobs-in-awajobs">v068: aged running jobs in <code>awa.jobs</code><a class="headerlink" href="#v068-aged-running-jobs-in-awajobs" title="Permanent link">&para;</a></h2>
+<p>v068 replaces the function behind the <code>awa.jobs</code> view, so a job claimed at an aged priority is listed as <code>running</code> instead of missing until it finishes. It changes no table and no claim or completion function, so 0.7 binaries from before it run against it unchanged.</p>
 <h2 id="tag-indexes-adr-049">Tag indexes (ADR-049)<a class="headerlink" href="#tag-indexes-adr-049" title="Permanent link">&para;</a></h2>
 <p>Tags become the indexed way to find jobs on queue storage. There is no
 migration: new schemas, and the empty partitions of existing ones, get their

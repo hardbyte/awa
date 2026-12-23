@@ -505,6 +505,10 @@ If you grant privileges on all tables or all functions in `awa` after this migra
 
 Rolling back binaries needs no schema change. Runtimes without `maintenance_leader(false)` contend for leadership again.
 
+## v068: aged running jobs in `awa.jobs`
+
+v068 replaces the function behind the `awa.jobs` view, so a job claimed at an aged priority is listed as `running` instead of missing until it finishes. It changes no table and no claim or completion function, so 0.7 binaries from before it run against it unchanged.
+
 ## Tag indexes (ADR-049)
 
 Tags become the indexed way to find jobs on queue storage. There is no
