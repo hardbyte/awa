@@ -15,7 +15,7 @@ waits on a callback for a long time no longer stop storage reclamation for the
 other queues. Once a ring is full, the maintenance leader moves what holds it
 to slots outside it. Stalled jobs keep their order and are claimed as usual
 when the queue is served again. Attempts go on running and end as usual. See
-[ADR-056](../adr/056-parked-slots/index.md) for when and how.
+[ADR-058](../adr/058-parked-slots/index.md) for when and how.
 
 Run as the schema owner once every runtime is on 0.7.0 or later, with your
 storage schema in place of `awa`:
@@ -34,8 +34,18 @@ needs it on the `_1000` and `_1001` partitions (`leases` has only `_1000`),
 `parked_slots` and
 `ring_parking_state` too.
 
-`SELECT awa.configure_ring_parking('awa', false)` stops further moves. Rows
-already parked are still claimed, attempts already parked end as usual, and
+An older runtime that joins later can still claim and complete jobs. While it
+is live, long attempts stay in the rings.
+
+To stop further moves:
+
+```sql
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT awa.configure_ring_parking('awa', false);
+COMMIT;
+```
+
+Rows already parked are still claimed, attempts already parked end as usual, and
 their slots are still emptied.
 
 `awa.maintenance.prune.parked_rows` counts the jobs moved, by lane, and
@@ -544,6 +554,20 @@ Rolling back binaries needs no schema change. Runtimes without `maintenance_lead
 ## v068: aged running jobs in `awa.jobs`
 
 v068 replaces the function behind the `awa.jobs` view, so a job claimed at an aged priority is listed as `running` instead of missing until it finishes. It changes no table and no claim or completion function, so 0.7 binaries from before it run against it unchanged.
+
+## v069: fleet rate limit overrides
+
+v069 adds `override_fleet_rate_limit`, `override_fleet_rate_burst`, `override_rate_burst`, `overrides_revision`, `overrides_updated_by` and `overrides_reason` to `awa.queue_meta` ([ADR-056](../adr/056-fleet-rate-limits/index.md)). It takes an `ACCESS EXCLUSIVE` lock on `awa.queue_meta`, a small control table, until the migration commits, waiting at most 2 s when no `lock_timeout` is set; `overrides_revision` has a constant default, so the table is not rewritten. Binaries before v069 read and write the ADR-038 override columns by name, so they can run before or after it; their writes leave the new columns alone and do not advance the revision. Binaries from this release read the ADR-038 columns when the new ones are missing, so they can run before the migration, but setting a fleet limit or a burst needs it.
+
+A runtime before this release ignores fleet limits and reports no applied revision. While it serves a queue, the other runtimes count its worker capacity in their shares, so the fleet stays nearer the limit, but its own starts are not limited. `awa queue overrides show` lists it as reporting no rate control. External migration runners apply `awa migrate --sql --from 68 --to 69`.
+
+## v070: repeat installs beside a live fleet
+
+v070 replaces `awa.install_queue_storage_substrate` and `awa.apply_receipt_plane_fillfactor`. It replaces functions only: no schema is reinstalled, no table is locked, and the schema an install produces is the same.
+
+Before v070, preparing a schema that was already current locked nearly every table in it against writes, and could deadlock with producers and workers. From v070 it runs beside them: it locks a table only to make a change that is missing. Preparing a schema that does have changes to make, such as a custom schema that a migration did not discover, still locks the tables it changes until it commits, so do that in a quiet period and retry on `40P01`.
+
+Binaries before v070 can run before or after it. External migration runners apply `awa migrate --sql --from 69 --to 70`.
 
 ## Tag indexes (ADR-049)
 

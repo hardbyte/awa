@@ -3594,13 +3594,13 @@ datasource. Run the whole thing locally with <code>scripts/telemetry-e2e-local.s
 <td><code>awa.maintenance.prune.parked_rows</code></td>
 <td>Counter</td>
 <td>ring, queue, priority, enqueue_shard</td>
-<td>Unclaimed ready rows the maintenance leader moved out of the oldest sealed queue ring slot so that the ring could reclaim it, when <a href="../adr/056-parked-slots/">parked slots</a> are enabled</td>
+<td>Unclaimed ready rows the maintenance leader moved out of the oldest sealed queue ring slot so that the ring could reclaim it, when <a href="../adr/058-parked-slots/">parked slots</a> are enabled</td>
 </tr>
 <tr>
 <td><code>awa.maintenance.prune.parked_attempts</code></td>
 <td>Counter</td>
 <td>—</td>
-<td>Long-running attempts the maintenance leader moved out of the queue, claim and lease rings so that they could reclaim their slots, when <a href="../adr/056-parked-slots/">parked slots</a> are enabled. The attempts go on running</td>
+<td>Long-running attempts the maintenance leader moved out of the queue, claim and lease rings so that they could reclaim their slots, when <a href="../adr/058-parked-slots/">parked slots</a> are enabled. The attempts go on running</td>
 </tr>
 <tr>
 <td><code>awa.maintenance.prune.duration</code></td>

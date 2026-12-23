@@ -1,6 +1,6 @@
 > For the complete AWA documentation index, see [`llms.txt`](../../llms.txt).
 
-# ADR-056: Stalled lanes and long attempts are moved out of the rings
+# ADR-058: Stalled lanes and long attempts are moved out of the rings
 
 ## Status
 
@@ -28,7 +28,7 @@ An attempt that runs, or waits on a callback, for longer than a trip round a rin
 
 Cancelled rows are dropped rather than moved. Their terminal rows stay in the source slot and first copy what they still read from the ready row.
 
-**Long-running attempts move too.** When a full queue, claim or lease ring is held by an open attempt, the leader moves every attempt that is at least 60 seconds old. Moving an attempt puts its lease in `leases_1000`, a partition outside the lease ring, puts its ready row in the active parked slot, and closes its claim with the outcome `parked`. The attempt keeps its `run_lease`, heartbeat, deadline and callback, and its handler is not interrupted. It ends through the same calls, which find it by `job_id` and `run_lease`.
+**Long-running attempts move too.** When a full queue, claim or lease ring is held by an open attempt, the leader moves every attempt that is at least 60 seconds old. Moving an attempt puts its lease in `leases_1000`, a partition outside the lease ring, puts its ready row in the active parked slot, and closes its claim with the outcome `parked`. An attempt moves only once its lane's claim cursor has passed it: a claim commits before the cursor moves, and the fold that moves it otherwise looks for evidence in the slot the lane now routes to, where a moved row has none. If the cursor lags, the leader advances it and moves the attempt on a later tick. The attempt keeps its `run_lease`, heartbeat, deadline and callback, and its handler is not interrupted. It ends through the same calls, which find it by `job_id` and `run_lease`.
 
 One transaction moves at most 200 attempts. It holds the ring serializer, each attempt's advisory lock and `EXCLUSIVE` on the `leases` parent. It never queues for an attempt lock and waits at most 100 ms for the table; whatever it cannot have, it leaves for the next tick.
 
@@ -38,9 +38,9 @@ One transaction moves at most 200 attempts. It holds the ring serializer, each a
 
 `leases_1000` is never truncated. It holds one row per long attempt and relies on autovacuum.
 
-**The parked slots take turns.** Moved rows go to the active slot. When nothing in it is pending or running, it is truncated in place. When at least half of it is spent the two swap roles, what is still pending or running moves to the new active slot, and the old one is truncated. Each swap copies at most as many rows as were spent, so parked storage stays within a constant factor of the parked backlog. Emptying a parked slot uses the same checks, retention of failed jobs and counter folding as pruning a ring slot.
+**The parked slots take turns.** Moved rows go to the active slot. When nothing in it is pending or running, it is truncated in place. When at least 1,000 of its positions, and at least half of them, are spent, the two swap roles, what is still pending or running moves to the new active slot, and the old one is truncated. Each swap copies at most as many rows as were spent, so parked storage stays within a constant factor of the parked backlog. Emptying a parked slot uses the same checks, retention of failed jobs and counter folding as pruning a ring slot.
 
-`AwaParkedSlots` models the lane with evidence that commits before the cursor moves, two-step cancels, batched moves, slot swaps and prune. No row is skipped, lost or run twice, and a job reported cancelled never runs. Dropping the evidence check runs a job twice; dropping the lock on the source partition runs a cancelled job.
+`AwaParkedSlots` models the lane with evidence that commits before the cursor moves, two-step cancels, batched moves, slot swaps and prune. It also moves claimed rows, as the attempt mover does. No row is skipped, lost or run twice, a job reported cancelled never runs, and maintenance can always free a full ring slot without waiting for a claim. Dropping the evidence check, or the attempt mover's cursor check, runs a job twice; dropping the lock on the source partition runs a cancelled job.
 
 `AwaParkedAttempts` models one attempt against the calls that end it, its heartbeat and prune. It ends once, is never reported lost while it runs, keeps its ready row until it ends, can always be heartbeaten, and leaves no state behind. Each of the four guards (the table lock, completion by identity, the heartbeat's second look and its row lock) breaks one of these when removed.
 
@@ -48,7 +48,7 @@ One transaction moves at most 200 attempts. It holds the ring serializer, each a
 
 The migration installs functions only. A schema that does not enable parking keeps its partitions, claim functions and plans.
 
-A binary before 0.7.0 claims, completes and cancels parked rows correctly, but as maintenance leader it never empties a parked slot, so enabling is refused while one is live, by the fleet check v066 uses. Turning parking off stops new moves; rows already parked are still claimed and their slots still emptied.
+A binary before 0.7.0 claims, completes and cancels parked rows correctly, but as maintenance leader it never empties a parked slot, so enabling is refused while one is live, by the fleet check v066 uses. That check covers only the moment of enabling. Its completion also cannot end an attempt whose row has moved, so attempts stay where they are while an older runtime that joined later is live, and move again once it is gone. Turning parking off stops new moves; rows already parked are still claimed and their slots still emptied.
 
 Parking is not available together with [compact claim routing](../../upgrade-0.6-to-0.7/index.md#optional-compact-claim-routing-v066), whose directory describes ring slots only. Enabling either refuses while the other is on. It needs receipt mode.
 

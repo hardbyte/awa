@@ -10,7 +10,7 @@
       
       
       
-        <link rel="canonical" href="https://hardbyte.github.io/awa/adr/056-parked-slots/">
+        <link rel="canonical" href="https://hardbyte.github.io/awa/adr/058-parked-slots/">
       
       
       
@@ -23,7 +23,7 @@
     
     
       
-        <title>ADR-056: Stalled lanes and long attempts are moved out of the rings - AWA</title>
+        <title>ADR-058: Stalled lanes and long attempts are moved out of the rings - AWA</title>
       
     
     
@@ -68,10 +68,10 @@
   
   
   <meta name="theme-color" content="#17633e">
-  <meta property="og:title" content="ADR-056: Stalled lanes and long attempts are moved out of the rings — AWA">
+  <meta property="og:title" content="ADR-058: Stalled lanes and long attempts are moved out of the rings — AWA">
   <meta property="og:description" content="Postgres-native background jobs for Rust and Python">
   <meta property="og:type" content="website">
-  <meta property="og:url" content="https://hardbyte.github.io/awa/adr/056-parked-slots/">
+  <meta property="og:url" content="https://hardbyte.github.io/awa/adr/058-parked-slots/">
   
     <link rel="alternate" type="text/markdown" href="index.md">
   
@@ -96,7 +96,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#adr-056-stalled-lanes-and-long-attempts-are-moved-out-of-the-rings" class="md-skip">
+        <a href="#adr-058-stalled-lanes-and-long-attempts-are-moved-out-of-the-rings" class="md-skip">
           Skip to content
         </a>
       
@@ -142,7 +142,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              ADR-056: Stalled lanes and long attempts are moved out of the rings
+              ADR-058: Stalled lanes and long attempts are moved out of the rings
             
           </span>
         </div>
@@ -2508,7 +2508,7 @@
   
 
 
-<h1 id="adr-056-stalled-lanes-and-long-attempts-are-moved-out-of-the-rings">ADR-056: Stalled lanes and long attempts are moved out of the rings<a class="headerlink" href="#adr-056-stalled-lanes-and-long-attempts-are-moved-out-of-the-rings" title="Permanent link">&para;</a></h1>
+<h1 id="adr-058-stalled-lanes-and-long-attempts-are-moved-out-of-the-rings">ADR-058: Stalled lanes and long attempts are moved out of the rings<a class="headerlink" href="#adr-058-stalled-lanes-and-long-attempts-are-moved-out-of-the-rings" title="Permanent link">&para;</a></h1>
 <h2 id="status">Status<a class="headerlink" href="#status" title="Permanent link">&para;</a></h2>
 <p>Accepted. Ships in migration v071, off until an owner enables it. Tracked in <a href="https://github.com/hardbyte/awa/issues/779">#779</a>. Builds on <a href="../054-claim-target-bound/">ADR-054</a>.</p>
 <h2 id="context">Context<a class="headerlink" href="#context" title="Permanent link">&para;</a></h2>
@@ -2525,7 +2525,7 @@
 <li><code>EXCLUSIVE</code> on the source ready partition keeps out a cancel that has found and locked its row but not yet written the tombstone. Readers continue.</li>
 </ul>
 <p>Cancelled rows are dropped rather than moved. Their terminal rows stay in the source slot and first copy what they still read from the ready row.</p>
-<p><strong>Long-running attempts move too.</strong> When a full queue, claim or lease ring is held by an open attempt, the leader moves every attempt that is at least 60 seconds old. Moving an attempt puts its lease in <code>leases_1000</code>, a partition outside the lease ring, puts its ready row in the active parked slot, and closes its claim with the outcome <code>parked</code>. The attempt keeps its <code>run_lease</code>, heartbeat, deadline and callback, and its handler is not interrupted. It ends through the same calls, which find it by <code>job_id</code> and <code>run_lease</code>.</p>
+<p><strong>Long-running attempts move too.</strong> When a full queue, claim or lease ring is held by an open attempt, the leader moves every attempt that is at least 60 seconds old. Moving an attempt puts its lease in <code>leases_1000</code>, a partition outside the lease ring, puts its ready row in the active parked slot, and closes its claim with the outcome <code>parked</code>. An attempt moves only once its lane's claim cursor has passed it: a claim commits before the cursor moves, and the fold that moves it otherwise looks for evidence in the slot the lane now routes to, where a moved row has none. If the cursor lags, the leader advances it and moves the attempt on a later tick. The attempt keeps its <code>run_lease</code>, heartbeat, deadline and callback, and its handler is not interrupted. It ends through the same calls, which find it by <code>job_id</code> and <code>run_lease</code>.</p>
 <p>One transaction moves at most 200 attempts. It holds the ring serializer, each attempt's advisory lock and <code>EXCLUSIVE</code> on the <code>leases</code> parent. It never queues for an attempt lock and waits at most 100 ms for the table; whatever it cannot have, it leaves for the next tick.</p>
 <ul>
 <li>A completion, cancel or rescue that waited on a lease row would find it gone after the move and report a running attempt as lost. The table lock makes it wait before its statement takes a snapshot, so it finds the row in its new partition.</li>
@@ -2533,12 +2533,12 @@
 <li>An attempt that had no lease gets one whose heartbeat is its start time, unless <code>attempt_state</code> holds a newer one, so moving it cannot make a dead worker look alive.</li>
 </ul>
 <p><code>leases_1000</code> is never truncated. It holds one row per long attempt and relies on autovacuum.</p>
-<p><strong>The parked slots take turns.</strong> Moved rows go to the active slot. When nothing in it is pending or running, it is truncated in place. When at least half of it is spent the two swap roles, what is still pending or running moves to the new active slot, and the old one is truncated. Each swap copies at most as many rows as were spent, so parked storage stays within a constant factor of the parked backlog. Emptying a parked slot uses the same checks, retention of failed jobs and counter folding as pruning a ring slot.</p>
-<p><code>AwaParkedSlots</code> models the lane with evidence that commits before the cursor moves, two-step cancels, batched moves, slot swaps and prune. No row is skipped, lost or run twice, and a job reported cancelled never runs. Dropping the evidence check runs a job twice; dropping the lock on the source partition runs a cancelled job.</p>
+<p><strong>The parked slots take turns.</strong> Moved rows go to the active slot. When nothing in it is pending or running, it is truncated in place. When at least 1,000 of its positions, and at least half of them, are spent, the two swap roles, what is still pending or running moves to the new active slot, and the old one is truncated. Each swap copies at most as many rows as were spent, so parked storage stays within a constant factor of the parked backlog. Emptying a parked slot uses the same checks, retention of failed jobs and counter folding as pruning a ring slot.</p>
+<p><code>AwaParkedSlots</code> models the lane with evidence that commits before the cursor moves, two-step cancels, batched moves, slot swaps and prune. It also moves claimed rows, as the attempt mover does. No row is skipped, lost or run twice, a job reported cancelled never runs, and maintenance can always free a full ring slot without waiting for a claim. Dropping the evidence check, or the attempt mover's cursor check, runs a job twice; dropping the lock on the source partition runs a cancelled job.</p>
 <p><code>AwaParkedAttempts</code> models one attempt against the calls that end it, its heartbeat and prune. It ends once, is never reported lost while it runs, keeps its ready row until it ends, can always be heartbeaten, and leaves no state behind. Each of the four guards (the table lock, completion by identity, the heartbeat's second look and its row lock) breaks one of these when removed.</p>
 <h3 id="opt-in-and-mixed-versions">Opt-in, and mixed versions<a class="headerlink" href="#opt-in-and-mixed-versions" title="Permanent link">&para;</a></h3>
 <p>The migration installs functions only. A schema that does not enable parking keeps its partitions, claim functions and plans.</p>
-<p>A binary before 0.7.0 claims, completes and cancels parked rows correctly, but as maintenance leader it never empties a parked slot, so enabling is refused while one is live, by the fleet check v066 uses. Turning parking off stops new moves; rows already parked are still claimed and their slots still emptied.</p>
+<p>A binary before 0.7.0 claims, completes and cancels parked rows correctly, but as maintenance leader it never empties a parked slot, so enabling is refused while one is live, by the fleet check v066 uses. That check covers only the moment of enabling. Its completion also cannot end an attempt whose row has moved, so attempts stay where they are while an older runtime that joined later is live, and move again once it is gone. Turning parking off stops new moves; rows already parked are still claimed and their slots still emptied.</p>
 <p>Parking is not available together with <a href="../../upgrade-0.6-to-0.7/#optional-compact-claim-routing-v066">compact claim routing</a>, whose directory describes ring slots only. Enabling either refuses while the other is on. It needs receipt mode.</p>
 <h2 id="consequences">Consequences<a class="headerlink" href="#consequences" title="Permanent link">&para;</a></h2>
 <ul>
