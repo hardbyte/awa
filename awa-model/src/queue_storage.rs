@@ -11077,33 +11077,9 @@ impl QueueStorage {
             }
 
             if !materialized_claimed.is_empty() {
-                let ready_slots: Vec<i32> = materialized_claimed
-                    .iter()
-                    .map(|entry| entry.claim.ready_slot)
-                    .collect();
-                let ready_generations: Vec<i64> = materialized_claimed
-                    .iter()
-                    .map(|entry| entry.claim.ready_generation)
-                    .collect();
                 let job_ids: Vec<i64> = materialized_claimed
                     .iter()
                     .map(|entry| entry.job.id)
-                    .collect();
-                let queues: Vec<String> = materialized_claimed
-                    .iter()
-                    .map(|entry| entry.claim.queue.clone())
-                    .collect();
-                let priorities: Vec<i16> = materialized_claimed
-                    .iter()
-                    .map(|entry| entry.claim.priority)
-                    .collect();
-                let enqueue_shards: Vec<i16> = materialized_claimed
-                    .iter()
-                    .map(|entry| entry.claim.enqueue_shard)
-                    .collect();
-                let lane_seqs: Vec<i64> = materialized_claimed
-                    .iter()
-                    .map(|entry| entry.claim.lane_seq)
                     .collect();
                 let run_leases: Vec<i64> = materialized_claimed
                     .iter()
@@ -11111,25 +11087,18 @@ impl QueueStorage {
                     .collect();
 
                 // CTE-as-DML: delete the leases and the matching attempt_state
-                // rows in one round-trip. Receipt claims may materialize a
-                // lease after the original claim, so the materialized lease can
-                // live in a newer lease slot than the claim carried. Match on
-                // the stable ready-lane and attempt identity instead.
+                // rows in one round-trip. Match on the attempt's identity: an
+                // aged claim's lease holds the priority it was claimed at,
+                // not its lane's.
                 let deleted: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
                     r#"
-                    WITH completed(ready_slot, ready_generation, job_id, queue, priority, enqueue_shard, lane_seq, run_lease) AS (
-                        SELECT * FROM unnest($1::int[], $2::bigint[], $3::bigint[], $4::text[], $5::smallint[], $6::smallint[], $7::bigint[], $8::bigint[])
+                    WITH completed(job_id, run_lease) AS (
+                        SELECT * FROM unnest($1::bigint[], $2::bigint[])
                     ),
                     deleted AS (
                         DELETE FROM {schema}.leases AS leases
                         USING completed
-                        WHERE leases.ready_slot = completed.ready_slot
-                          AND leases.ready_generation = completed.ready_generation
-                          AND leases.job_id = completed.job_id
-                          AND leases.queue = completed.queue
-                          AND leases.priority = completed.priority
-                          AND leases.enqueue_shard = completed.enqueue_shard
-                          AND leases.lane_seq = completed.lane_seq
+                        WHERE leases.job_id = completed.job_id
                           AND leases.run_lease = completed.run_lease
                         RETURNING
                             leases.ready_slot,
@@ -11176,13 +11145,7 @@ impl QueueStorage {
                     FROM deleted
                     "#
                 )))
-                .bind(&ready_slots)
-                .bind(&ready_generations)
                 .bind(&job_ids)
-                .bind(&queues)
-                .bind(&priorities)
-                .bind(&enqueue_shards)
-                .bind(&lane_seqs)
                 .bind(&run_leases)
                 .fetch_all(tx.as_mut())
                 .await
@@ -11198,10 +11161,12 @@ impl QueueStorage {
 
                     let finalized_at = Utc::now();
                     for deleted_row in deleted {
-                        if let Some(runtime_job) = claimed_map
+                        if let Some(mut runtime_job) = claimed_map
                             .get(&(deleted_row.job_id, deleted_row.run_lease))
                             .cloned()
                         {
+                            runtime_job.claim.ready_slot = deleted_row.ready_slot;
+                            runtime_job.claim.ready_generation = deleted_row.ready_generation;
                             done_rows.push(runtime_job.into_done_row(finalized_at)?);
                             updated_all.push((deleted_row.job_id, deleted_row.run_lease));
                         }
@@ -11215,16 +11180,7 @@ impl QueueStorage {
         }
 
         let lease_slots: Vec<i32> = claimed.iter().map(|entry| entry.claim.lease_slot).collect();
-        let queues: Vec<String> = claimed
-            .iter()
-            .map(|entry| entry.claim.queue.clone())
-            .collect();
-        let priorities: Vec<i16> = claimed.iter().map(|entry| entry.claim.priority).collect();
-        let enqueue_shards: Vec<i16> = claimed
-            .iter()
-            .map(|entry| entry.claim.enqueue_shard)
-            .collect();
-        let lane_seqs: Vec<i64> = claimed.iter().map(|entry| entry.claim.lane_seq).collect();
+        let job_ids: Vec<i64> = claimed.iter().map(|entry| entry.job.id).collect();
         let run_leases: Vec<i64> = claimed.iter().map(|entry| entry.job.run_lease).collect();
 
         // Single CTE-as-DML statement: delete the leases and the matching
@@ -11232,20 +11188,19 @@ impl QueueStorage {
         // the lease deletion (so its RETURNING is observable to the
         // attempt-state delete and to the final SELECT), and `del_attempts`
         // hangs off it. Saves one round-trip per completion batch versus
-        // issuing the attempt-state delete as a separate statement.
+        // issuing the attempt-state delete as a separate statement. An aged
+        // claim's lease holds another priority than its lane's, so the match
+        // is on the attempt's identity.
         let deleted: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
             r#"
-            WITH completed(lease_slot, queue, priority, enqueue_shard, lane_seq, run_lease) AS (
-                SELECT * FROM unnest($1::int[], $2::text[], $3::smallint[], $4::smallint[], $5::bigint[], $6::bigint[])
+            WITH completed(lease_slot, job_id, run_lease) AS (
+                SELECT * FROM unnest($1::int[], $2::bigint[], $3::bigint[])
             ),
             deleted AS (
                 DELETE FROM {schema}.leases AS leases
                 USING completed
                 WHERE leases.lease_slot = completed.lease_slot
-                  AND leases.queue = completed.queue
-                  AND leases.priority = completed.priority
-                  AND leases.enqueue_shard = completed.enqueue_shard
-                  AND leases.lane_seq = completed.lane_seq
+                  AND leases.job_id = completed.job_id
                   AND leases.run_lease = completed.run_lease
                 RETURNING
                     leases.ready_slot,
@@ -11293,10 +11248,7 @@ impl QueueStorage {
             "#
         )))
         .bind(&lease_slots)
-        .bind(&queues)
-        .bind(&priorities)
-        .bind(&enqueue_shards)
-        .bind(&lane_seqs)
+        .bind(&job_ids)
         .bind(&run_leases)
         .fetch_all(tx.as_mut())
         .await
