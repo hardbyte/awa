@@ -2195,6 +2195,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#cron-on-06-runtimes-still-running-after-v045" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Cron on 0.6 runtimes still running after v045
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#v048-claim-cursor-compatibility" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3340,6 +3351,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#cron-on-06-runtimes-still-running-after-v045" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Cron on 0.6 runtimes still running after v045
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#v048-claim-cursor-compatibility" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4038,6 +4060,29 @@ time. Foreign ownership still fails startup and requires explicit transfer.
 During mixed-manifest rollouts, existing definitions retain their last agreed
 value; new names can be inserted immediately. Definition updates wait for fresh
 capable fleet agreement, while removals additionally wait through grace.</p>
+<h3 id="cron-on-06-runtimes-still-running-after-v045">Cron on 0.6 runtimes still running after v045<a class="headerlink" href="#cron-on-06-runtimes-still-running-after-v045" title="Permanent link">&para;</a></h3>
+<p>v045 adds columns to <code>awa.cron_jobs</code>. A 0.6 runtime up to 0.6.20 that is still
+running loads its schedules with a prepared <code>SELECT *</code>, which PostgreSQL then
+rejects on every connection that ran it before the migration:</p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>Failed to load cron jobs for evaluation error=... cached plan must not change result type
+</span></code></pre></div>
+<p>The connection keeps failing until the pool replaces it, by default within 30
+minutes. While that runtime leads maintenance, schedules fire late, and a
+schedule that comes due more than once in the gap follows its missed-fire
+policy. Jobs, claims and the other maintenance work are not affected.</p>
+<p>If a 0.6 runtime will stay up after <code>awa migrate</code> and you rely on cron, close
+the idle connections of the runtime role once, right after the migration:</p>
+<div class="language-sql highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="k">SELECT</span><span class="w"> </span><span class="k">count</span><span class="p">(</span><span class="n">pg_terminate_backend</span><span class="p">(</span><span class="n">pid</span><span class="p">))</span>
+</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="k">FROM</span><span class="w"> </span><span class="n">pg_stat_activity</span>
+</span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a><span class="k">WHERE</span><span class="w"> </span><span class="n">datname</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">current_database</span><span class="p">()</span>
+</span><span id="__span-9-4"><a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a><span class="w">  </span><span class="k">AND</span><span class="w"> </span><span class="n">usename</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'awa_runtime'</span><span class="w">  </span><span class="c1">-- your runtime role</span>
+</span><span id="__span-9-5"><a id="__codelineno-9-5" name="__codelineno-9-5" href="#__codelineno-9-5"></a><span class="w">  </span><span class="k">AND</span><span class="w"> </span><span class="k">state</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'idle'</span>
+</span><span id="__span-9-6"><a id="__codelineno-9-6" name="__codelineno-9-6" href="#__codelineno-9-6"></a><span class="w">  </span><span class="k">AND</span><span class="w"> </span><span class="n">pid</span><span class="w"> </span><span class="o">&lt;&gt;</span><span class="w"> </span><span class="n">pg_backend_pid</span><span class="p">();</span>
+</span></code></pre></div>
+<p>This needs membership in the runtime role or <code>pg_signal_backend</code>. The pools
+reconnect and the maintenance leader may be re-elected. It closes idle
+connections of anything else that uses the role, so run it where a reconnect
+is acceptable. Replacing the 0.6 runtimes promptly has the same effect.</p>
 <h3 id="v048-claim-cursor-compatibility">v048 claim cursor compatibility<a class="headerlink" href="#v048-claim-cursor-compatibility" title="Permanent link">&para;</a></h3>
 <p>Current runtimes work against both the pre-v048 and the v048 claim result shape and advance the lane cursor after every committed claim on either schema. <code>claim_ready_runtime</code> still returns <code>lane_drained</code>; current runtimes ignore it. v048 adds same-lane committed-evidence catch-up inside the claim, which covers an advance that never ran (for example a claimer that stopped between commit and advance). Legacy materialized-lease claims write no attempt evidence, so only their post-commit advance moves the cursor. Cursor folding uses committed evidence for the selected ready generation and re-routes before claiming a newer segment; it does not make asynchronous acknowledgments durable or change at-least-once delivery. See the correctness mapping for the bounded range and crash/promotion proof boundaries.</p>
 <p>For v048 use <code>awa migrate</code> or the complete generated
