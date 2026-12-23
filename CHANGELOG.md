@@ -4,6 +4,21 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ## [Unreleased]
 
+### Upgrading
+
+- **A unique key is released when its job is pruned
+  ([#577](https://github.com/hardbyte/awa/issues/577), ADR-057).** Queue prune
+  left the key claimed for ever, so with the default options, which count
+  `completed`, a job could never be inserted again once it had run. Now the key
+  is free as soon as the completed job is pruned, which on a busy queue can be
+  seconds after it finished. If you relied on the old behaviour to refuse
+  duplicates for a while, including with `by_period`, switch to the new
+  `InsertOpts::unique_for_period` (Rust) or `unique_opts={"period": ...}`
+  (Python), which hold the key until a fixed window ends. Holds are reliable
+  once every worker runs this release. The maintenance leader deletes claims
+  that earlier releases left behind; `awa storage release-unique-claims` does
+  it at once, and `--dry-run` counts them. No migration.
+
 ## [0.7.0-alpha.2] — 2026-12-23
 
 The first published 0.7 build. The 0.7.0-alpha.1 section below was dated but

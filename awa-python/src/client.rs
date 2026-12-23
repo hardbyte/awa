@@ -732,7 +732,7 @@ impl PyClient {
                             derive_kind(&class_name)
                         }
                     };
-                    let metadata_json = metadata
+                    let mut metadata_json = metadata
                         .as_ref()
                         .map(|value| py_to_json(py, value.bind(py)))
                         .transpose()?
@@ -743,7 +743,7 @@ impl PyClient {
                         .transpose()?;
                     let unique = unique_opts
                         .as_ref()
-                        .map(|value| parse_unique_opts(py, value.bind(py)))
+                        .map(|value| parse_unique_opts(value.bind(py), &mut metadata_json))
                         .transpose()?;
                     let ordering_key = ordering_key
                         .as_ref()
@@ -3119,7 +3119,7 @@ impl PyClient {
                 derive_kind(&class_name)
             }
         };
-        let metadata_json = metadata
+        let mut metadata_json = metadata
             .as_ref()
             .map(|value| py_to_json(py, value.bind(py)))
             .transpose()?
@@ -3131,7 +3131,7 @@ impl PyClient {
         let args_json = serialize_args(py, args_bound)?;
         let unique = unique_opts
             .as_ref()
-            .map(|value| parse_unique_opts(py, value.bind(py)))
+            .map(|value| parse_unique_opts(value.bind(py), &mut metadata_json))
             .transpose()?;
         let ordering_key = ordering_key
             .as_ref()
@@ -3987,7 +3987,7 @@ fn prepare_insert_many_params(
     ordering_key: Option<&Py<PyAny>>,
     opts: Option<&[Py<PyAny>]>,
 ) -> PyResult<Vec<InsertParams>> {
-    let metadata_json = metadata
+    let mut metadata_json = metadata
         .map(|value| py_to_json(py, value.bind(py)))
         .transpose()?
         .unwrap_or(serde_json::json!({}));
@@ -3995,7 +3995,7 @@ fn prepare_insert_many_params(
         .map(|value| parse_run_at(py, value.bind(py)))
         .transpose()?;
     let unique = unique_opts
-        .map(|value| parse_unique_opts(py, value.bind(py)))
+        .map(|value| parse_unique_opts(value.bind(py), &mut metadata_json))
         .transpose()?;
     let ordering_key = ordering_key
         .map(|value| parse_ordering_key(py, value.bind(py)))

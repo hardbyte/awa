@@ -18,6 +18,7 @@
 //! impls of [`EnqueueFollowUp`] and accumulate them in a two-level
 //! `outcome -> kind -> specs` registry.
 
+use awa_model::unique_claims::UNIQUE_UNTIL_METADATA_KEY;
 use awa_model::{
     insert_prepared, insert_with, map_sqlx_error, AwaError, InsertOpts, JobArgs, JobRow,
     PreparedJobInsert, UniqueOpts,
@@ -75,11 +76,26 @@ impl<F: JobArgs> EnqueueRequest<F> {
         self
     }
 
+    /// Make the follow-up unique for the current `period`, keeping its key
+    /// claimed until the period ends; see [`InsertOpts::unique_for_period`].
+    pub fn unique_for_period(mut self, unique: UniqueOpts, period: std::time::Duration) -> Self {
+        self.opts = self.opts.unique_for_period(unique, period);
+        self
+    }
+
     /// Set the follow-up's metadata without replacing the rest of its
     /// [`InsertOpts`]. Metadata is outside the unique key, so it can carry
-    /// context that must not affect deduplication.
+    /// context that must not affect deduplication. A period set earlier with
+    /// `.unique_for_period()` is kept.
     pub fn metadata(mut self, metadata: serde_json::Value) -> Self {
-        self.opts.metadata = metadata;
+        let unique_until = self.opts.metadata.get(UNIQUE_UNTIL_METADATA_KEY).cloned();
+        self.opts.metadata = match metadata {
+            serde_json::Value::Null => serde_json::json!({}),
+            metadata => metadata,
+        };
+        if let (Some(until), Some(map)) = (unique_until, self.opts.metadata.as_object_mut()) {
+            map.entry(UNIQUE_UNTIL_METADATA_KEY).or_insert(until);
+        }
         self
     }
 
@@ -566,7 +582,29 @@ pub(crate) async fn insert_staged_in_tx(
 
 #[cfg(test)]
 mod tests {
-    use super::is_duplicate_follow_up;
+    use super::{is_duplicate_follow_up, EnqueueRequest, UNIQUE_UNTIL_METADATA_KEY};
+    use awa_model::{JobArgs, UniqueOpts};
+    use serde::{Deserialize, Serialize};
+    use std::time::Duration;
+
+    #[derive(Debug, Serialize, Deserialize, JobArgs)]
+    struct FollowUp {}
+
+    #[test]
+    fn a_follow_up_keeps_its_period_when_its_metadata_is_set_later() {
+        let request = EnqueueRequest::new(FollowUp {})
+            .unique_for_period(UniqueOpts::default(), Duration::from_secs(60))
+            .metadata(serde_json::json!({"a": 1}));
+        let metadata = request.opts.metadata;
+        assert_eq!(metadata["a"], 1);
+        assert!(metadata[UNIQUE_UNTIL_METADATA_KEY].is_i64());
+        assert!(request.opts.unique.unwrap().by_period.is_some());
+
+        let request = EnqueueRequest::new(FollowUp {})
+            .unique_for_period(UniqueOpts::default(), Duration::from_secs(60))
+            .metadata(serde_json::Value::Null);
+        assert!(request.opts.metadata[UNIQUE_UNTIL_METADATA_KEY].is_i64());
+    }
 
     #[test]
     fn only_the_unique_key_constraint_counts_as_a_duplicate() {

@@ -675,6 +675,10 @@ RotateReadyPlan(nextSlot) ==
 \*   freeze child writes, recheck proofs, carry failed rows and roll up
 \*   totals. ModeShared captures the freeze's conflict with schema-wide
 \*   exclusive locks. AwaQueuePruneTwoPhase models its effect on writers.
+\*   delete or hold the pruned jobs' unique claims, locked in key order. A
+\*   transition that revives a retained job locks its claim before it deletes
+\*   the terminal row prune has frozen, so prune waits for a claim only up
+\*   to its lock_timeout and then rolls back; TryStep models giving up
 \*   bounded ACCESS EXCLUSIVE upgrade on segments, NOWAIT on the tail
 \*   recheck active leases and pending rows before TRUNCATE
 PruneReadyPlan(slot) ==
@@ -694,6 +698,8 @@ PruneReadyPlan(slot) ==
        TryStep(TerminalDeltaChildResource(slot), ModeShared),
        Step(DoneParentResource, ModeShared),
        Step(TerminalDeltaParentResource, ModeShared),
+       TryStep(UniqueClaimResource(1), ModeExclusive),
+       TryStep(UniqueClaimResource(2), ModeExclusive),
        Step(ReadySegmentChildResource(slot), ModeExclusive),
        TryStep(ReadyChildResource(slot), ModeExclusive),
        TryStep(ReadyClaimAttemptBatchChildResource(slot), ModeExclusive),
