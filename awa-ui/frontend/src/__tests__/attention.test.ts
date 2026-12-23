@@ -466,11 +466,21 @@ describe("healthFigures", () => {
         queue({ queue: "s", scheduled: 3000 }),
       ],
     });
-    expect(figures.ready).toBe(15);
+    expect(figures.ready).toEqual({ jobs: 15, isEstimate: false });
     expect(figures.oldestReady).toEqual({ seconds: 90, queue: "b" });
-    expect(figures.pausedReady).toEqual({ jobs: 140, queues: 1 });
+    expect(figures.pausedReady).toEqual({ jobs: 140, isEstimate: false, queues: 1 });
     expect(figures.topRetrying).toEqual({ queue: "b", count: 7 });
     expect(figures.completedLastHour).toBe(6);
+  });
+
+  it("marks a ready count as an estimate when any counted queue's is", () => {
+    const deep = queue({ queue: "deep", available: 1_000_000, available_is_estimate: true });
+    const queues = [deep, queue({ queue: "held", available: 3, paused: true })];
+    const figures = healthFigures({ now: NOW, queues });
+    expect(figures.ready).toEqual({ jobs: 1_000_000, isEstimate: true });
+    expect(figures.pausedReady).toEqual({ jobs: 3, isEstimate: false, queues: 1 });
+    const items = attentionItems({ now: NOW, queues: [{ ...deep, paused: true }] });
+    expect(items[0]?.title).toContain(`≈${(1_000_000).toLocaleString()} ready jobs`);
   });
 
   it("is null wherever a read is missing", () => {

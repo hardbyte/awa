@@ -131,12 +131,15 @@ export function QueueJobsTab() {
       lockedFilter={{ queue: name }}
       stateCounts={
         queue && {
-          available: queue.available,
-          running: queue.running,
-          scheduled: queue.scheduled,
-          retryable: queue.retryable,
-          failed: queue.failed,
-          waiting_external: queue.waiting_external,
+          counts: {
+            available: queue.available,
+            running: queue.running,
+            scheduled: queue.scheduled,
+            retryable: queue.retryable,
+            failed: queue.failed,
+            waiting_external: queue.waiting_external,
+          },
+          available_is_estimate: queue.available_is_estimate ?? false,
         }
       }
     />

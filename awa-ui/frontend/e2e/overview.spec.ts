@@ -167,7 +167,7 @@ async function mockOverview(page: Page, fixture: Fixture) {
     const url = new URL(request.url());
     switch (url.pathname) {
       case "/api/stats":
-        return route.fulfill(json(fixture.stats));
+        return route.fulfill(json({ counts: fixture.stats, available_is_estimate: false }));
       case "/api/queues":
         return route.fulfill(json(fixture.queues));
       case "/api/queues/runtime":

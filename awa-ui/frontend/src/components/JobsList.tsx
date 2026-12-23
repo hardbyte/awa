@@ -1,4 +1,6 @@
 import { useManagedQuery } from "@/hooks/use-managed-query";
+import { AvailableCount } from "@/components/AvailableCount";
+import { formatCount } from "@/lib/number";
 import { Time } from "@/components/Time";
 import {
   useMutation,
@@ -157,7 +159,7 @@ export interface JobsListProps {
   lockedFilter?: { queue?: string; kind?: string };
   /** Per-state counts for the pills when the global ones don't apply, e.g.
    * one queue's. Without them the pills show the whole install's counts. */
-  stateCounts?: Partial<StateCounts>;
+  stateCounts?: StateCounts;
 }
 
 /** The filterable jobs list: state pills, search, selection actions, table
@@ -243,7 +245,8 @@ export function JobsList({ lockedFilter, stateCounts }: JobsListProps) {
     queryFn: fetchStats,
     enabled: !stateCounts,
   });
-  const counts: Partial<StateCounts> | undefined = stateCounts ?? statsQuery.data;
+  const stats = stateCounts ?? statsQuery.data;
+  const counts = stats?.counts;
 
   const finishSelection = (action: "retry" | "cancel", requested: number, changed: JobRow[]) => {
     const outcome = selectionOutcome(action, selectedJobs, requested, changed.length);
@@ -332,7 +335,7 @@ export function JobsList({ lockedFilter, stateCounts }: JobsListProps) {
   };
 
   const total = statsQuery.data && !stateCounts
-    ? Object.values(statsQuery.data).reduce((a, b) => a + b, 0)
+    ? Object.values(statsQuery.data.counts).reduce((a, b) => a + b, 0)
     : undefined;
 
   const lastJob = jobs[jobs.length - 1];
@@ -379,7 +382,11 @@ export function JobsList({ lockedFilter, stateCounts }: JobsListProps) {
                       : "text-muted-fg text-xs"
                   }
                 >
-                  {count.toLocaleString()}
+                  {s === "available" ? (
+                    <AvailableCount count={count} isEstimate={stats?.available_is_estimate} />
+                  ) : (
+                    formatCount(count, s === "all" && stats?.available_is_estimate)
+                  )}
                 </span>
               )}
             </button>

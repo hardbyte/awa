@@ -6,6 +6,7 @@ import {
   fetchQueueRuntime,
 } from "@/lib/api";
 import { useQueueActions } from "@/hooks/use-queue-actions";
+import { AvailableCount } from "@/components/AvailableCount";
 import { AdminButton, DisabledReason, useAdminGate } from "@/components/AdminAction";
 import { DrainDialog } from "@/components/DrainDialog";
 import type { QueueRuntimeSummary, QueueStats } from "@/lib/api";
@@ -37,7 +38,7 @@ import {
 import { Segmented } from "@/components/Segmented";
 import { ShowMore, useSteppedList } from "@/components/ShowMore";
 import { SearchField, SearchInput } from "@/components/ui/search-field";
-import { formatNumber } from "@/lib/number";
+import { formatCount, formatNumber } from "@/lib/number";
 import { timeAgo } from "@/lib/time";
 import { DlqOnBadge } from "@/components/RuntimeDisplay";
 import { RowCards } from "@/components/RowCards";
@@ -89,7 +90,7 @@ function queueWhy({ queue: q, failed, deadLetters }: QueueRow): string {
     deadLetters !== null && deadLetters > 0 && `${formatNumber(deadLetters)} dead letters`,
     q.retryable > 0 && `${formatNumber(q.retryable)} retrying`,
     q.available > 0 &&
-      `${formatNumber(q.available)} ready${q.lag_seconds !== null ? `, oldest ${formatDuration(q.lag_seconds)}` : ""}`,
+      `${formatCount(q.available, q.available_is_estimate)} ready${q.lag_seconds !== null ? `, oldest ${formatDuration(q.lag_seconds)}` : ""}`,
   ].filter(Boolean);
   return parts.length > 0 ? parts.join(" · ") : "Nothing waiting";
 }
@@ -314,7 +315,7 @@ export function QueuesPage() {
                     )}
                   </TableCell>
                   <TableCell className={`text-right tabular-nums ${q.available === 0 ? "text-muted-fg" : ""}`}>
-                    {formatNumber(q.available)}
+                    <AvailableCount count={q.available} isEstimate={q.available_is_estimate} />
                   </TableCell>
                   <TableCell className="text-right tabular-nums text-muted-fg">
                     {q.available > 0 ? <LagValue seconds={q.lag_seconds} /> : "—"}

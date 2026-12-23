@@ -8,6 +8,7 @@ import { liveFailedCount } from "@/lib/attention";
 import { groupFailures } from "@/lib/errors";
 import { formatNumber } from "@/lib/number";
 import { formatDuration } from "@/lib/time";
+import { AvailableCount } from "@/components/AvailableCount";
 import { describeCron } from "@/components/CronExpr";
 import { InstanceLink, KindLink, ScheduleLink } from "@/components/links";
 import { ListState } from "@/components/ListState";
@@ -26,7 +27,7 @@ function Stat({
   testId,
 }: {
   label: string;
-  value: string;
+  value: React.ReactNode;
   hint?: string;
   to?: { tab: "jobs" | "dlq"; state?: string; liveOnly?: boolean };
   testId: string;
@@ -99,7 +100,7 @@ export function QueueOverviewTab() {
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 xl:grid-cols-8">
-        <Stat name={name} testId="queue-stat-ready" label="Ready" value={formatNumber(queue.available)} to={{ tab: "jobs", state: "available" }} />
+        <Stat name={name} testId="queue-stat-ready" label="Ready" value={<AvailableCount count={queue.available} isEstimate={queue.available_is_estimate} />} to={{ tab: "jobs", state: "available" }} />
         <Stat
           name={name}
           testId="queue-stat-lag"

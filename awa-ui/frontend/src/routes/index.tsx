@@ -46,7 +46,8 @@ import {
   OVERVIEW_RUNNING_SAMPLE,
 } from "@/lib/constants";
 import { formatDuration, formatRelative } from "@/lib/time";
-import { formatNumber, formatPercent, plural } from "@/lib/number";
+import { formatCount, formatNumber, formatPercent, plural } from "@/lib/number";
+import { AvailableCount } from "@/components/AvailableCount";
 import { Page, PageHeader } from "@/components/Page";
 import { Card, CardAction, CardContent, CardHeader } from "@/components/ui/card";
 import {
@@ -76,6 +77,7 @@ interface TileProps {
   label: string;
   /** The figure; undefined while loading. */
   value: number | undefined;
+  isEstimate?: boolean;
   error?: Error | null;
   tone?: Tone;
   link: LinkProps;
@@ -84,7 +86,7 @@ interface TileProps {
 }
 
 /** One figure of the health strip, linking to the jobs behind it. */
-function HealthTile({ label, value, error, tone = "neutral", link, testId, children }: TileProps) {
+function HealthTile({ label, value, isEstimate, error, tone = "neutral", link, testId, children }: TileProps) {
   return (
     <Link
       {...link}
@@ -104,7 +106,7 @@ function HealthTile({ label, value, error, tone = "neutral", link, testId, child
         ) : value === undefined ? (
           <span className="inline-block h-8 w-14 animate-pulse rounded bg-muted" aria-label="Loading" />
         ) : (
-          formatNumber(value)
+          formatCount(value, isEstimate)
         )}
       </div>
       <div className="mt-1 min-h-5 text-xs text-muted-fg">
@@ -222,7 +224,7 @@ export function DashboardPage() {
   const loadingChecks = checks.some(([, q]) => q.isLoading);
   const checkedAt = Math.max(queuesQuery.dataUpdatedAt, runtimeQuery.dataUpdatedAt, failedQuery.dataUpdatedAt);
 
-  const stats = statsQuery.data;
+  const stats = statsQuery.data?.counts;
   const runtime = runtimeQuery.data;
   const leader = runtime?.instances.find((i) => i.leader && !i.stale);
   const nextFire = (cronQuery.data ?? [])
@@ -251,7 +253,8 @@ export function DashboardPage() {
         <HealthTile
           label="Ready"
           testId="tile-ready"
-          value={figures.ready ?? undefined}
+          value={figures.ready?.jobs}
+          isEstimate={figures.ready?.isEstimate}
           error={queuesQuery.isError ? queuesQuery.error : null}
           link={{ to: "/jobs", search: { state: "available" } }}
         >
@@ -260,7 +263,7 @@ export function DashboardPage() {
             : "nothing waiting"}
           {figures.pausedReady && figures.pausedReady.jobs > 0 && (
             <div>
-              +{formatNumber(figures.pausedReady.jobs)} held in {plural(figures.pausedReady.queues, "paused queue")}
+              +{formatCount(figures.pausedReady.jobs, figures.pausedReady.isEstimate)} held in {plural(figures.pausedReady.queues, "paused queue")}
             </div>
           )}
         </HealthTile>
@@ -454,7 +457,7 @@ export function DashboardPage() {
                     </div>
                     <div className="mt-1 text-sm text-muted-fg">
                       {[
-                        q.available > 0 && `${formatNumber(q.available)} ready`,
+                        q.available > 0 && `${formatCount(q.available, q.available_is_estimate)} ready`,
                         q.retryable > 0 && `${formatNumber(q.retryable)} retrying`,
                         q.liveFailed === null
                           ? q.failed > 0 && "failed: —"
@@ -485,7 +488,7 @@ export function DashboardPage() {
                           {q.paused && <PausedBadge queue={q} />}
                         </span>
                       </TableCell>
-                      <TableCell className="text-right tabular-nums">{formatNumber(q.available)}</TableCell>
+                      <TableCell className="text-right tabular-nums"><AvailableCount count={q.available} isEstimate={q.available_is_estimate} /></TableCell>
                       <TableCell className="text-right tabular-nums">
                         {q.available > 0 && q.lag_seconds !== null ? formatDuration(q.lag_seconds) : "—"}
                       </TableCell>
