@@ -53,7 +53,7 @@ The frontend is a React 19 SPA built with Vite and embedded into the binary via 
 ### API Endpoints
 
 ```
-GET  /api/stats                         Job counts by state
+GET  /api/stats                         Job counts by state (`{counts, available_is_estimate}`)
 GET  /api/stats/outcomes?minutes=60&bucket=60s
                                         Optional `queue=<name>` and `kind=<kind>` narrow it.
                                         { covered_since, dead_lettered_covered_since, buckets: [{ bucket,

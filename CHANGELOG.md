@@ -4,6 +4,15 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ## [Unreleased]
 
+### Forward-ported from 0.6.18
+
+- **Admin queue views bound the cost of a deep backlog** (#720). The per-queue `available` count reads at most 5,000 unclaimed rows per lane (`admin::AVAILABLE_LANE_EXACT_COUNT_CAP`), and tombstone checks in the admin SQL are index probes per row. A deeper lane reports its head-sequence depth, as the worker queue-depth gauge does, and sets `QueueOverview::available_is_estimate`; the UI shows `≈N` and `awa queue stats` shows `~N`. While a queue's count is an estimate, its `lag_seconds` is a lower bound. The state timeseries reads each lane's newest 5,000 available rows, so a lane that gained more than that inside the window is undercounted there. `admin::state_counts` now returns `StateCounts { counts, available_is_estimate }`, and `/api/stats` returns `{ "counts": {...}, "available_is_estimate": bool }` instead of a bare state map. No schema change.
+
+### Fixed
+
+- Admin reads no longer omit or undercount a failed job while queue prune moves its row out of the slot being pruned (#704). `admin::list_jobs`, `find_jobs`, `job_kind_overviews`, `queue_overviews`, `state_counts`, `state_timeseries` and `attention_counts` read several queries from one snapshot and release partition locks between them, so the queries after a prune committed saw neither the truncated slot's rows nor the moved ones. They now compare the relfilenode of every ring partition before the snapshot and after it ends, and read again if one was truncated in between. After three overlapped reads, a fourth locks the ring partitions first, and a prune that cannot get its locks in time reports `Blocked`. Each read costs two more catalog lookups and otherwise takes no new locks. Reads of single jobs already locked the partitions first.
+- Python handlers receive an asyncio cancellation request when the Rust executor abandons their attempt after its deadline grace or shutdown exceeds its worker timeout (#697). Previously, dropping the Rust result receiver left the Python coroutine running, so repeated abandoned attempts leaked live handlers and could produce late effects. Shutdown also waits up to one additional second for that client's Python handlers to finish cancellation cleanup, then warns if any remain. Cancellable handlers receive `asyncio.CancelledError` and can release resources in `finally`; cancellation is cooperative and cannot stop blocking code, spawned threads, child tasks or handlers that suppress cancellation. No schema change.
+
 ## [0.7.0-alpha.2] — 2026-12-23
 
 The first published 0.7 build. The 0.7.0-alpha.1 section below was dated but
