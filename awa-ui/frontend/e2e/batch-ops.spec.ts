@@ -37,9 +37,15 @@ async function stubSharedApi(page, operations) {
     if (url.pathname !== "/api/batch-ops") return route.fallback();
     return route.fulfill({ json: operations });
   });
+  await page.route("**/api/batch-ops/*", (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    const id = new URL(route.request().url()).pathname.split("/").pop();
+    const found = operations.find((op) => op.id === id);
+    return found ? route.fulfill({ json: found }) : route.fallback();
+  });
 }
 
-test.describe("Batch operations page", () => {
+test.describe("Bulk operations form", () => {
   test("previews and submits a set-priority operation", async ({ page }) => {
     const operations = [];
 
@@ -69,7 +75,9 @@ test.describe("Batch operations page", () => {
     });
 
     await page.goto("/batch-ops");
-    await expect(page.getByRole("heading", { name: "Batch Operations" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Bulk operations" })).toBeVisible();
+    await page.getByRole("link", { name: "New operation" }).click();
+    await expect(page).toHaveURL(/\/batch-ops\/new$/);
     await page.getByLabel("Queue filter").fill("e2e_test");
     await page.getByRole("textbox", { name: "Priority" }).fill("1");
     await page.getByRole("button", { name: "Preview" }).click();
@@ -79,8 +87,9 @@ test.describe("Batch operations page", () => {
     await expect(dialog).toContainText(
       "Set priority to 1 on 2 available or scheduled jobs with queue e2e_test."
     );
-    await dialog.getByRole("button", { name: "Submit" }).click();
-    await expect(page.getByRole("gridcell", { name: "11111111" })).toBeVisible();
+    await dialog.getByRole("button", { name: "Set priority on 2 jobs" }).click();
+    await expect(page).toHaveURL(/\/batch-ops\/11111111-1111-4111-8111-111111111111$/);
+    await expect(page.getByRole("heading", { name: "Set priority" })).toBeVisible();
   });
 
   test("submits a move-queue operation with filters", async ({ page }) => {
@@ -130,7 +139,7 @@ test.describe("Batch operations page", () => {
       await route.fallback();
     });
 
-    await page.goto("/batch-ops");
+    await page.goto("/batch-ops/new");
     await page.getByRole("combobox", { name: /^Operation/ }).selectOption("move_queue");
     await page.getByLabel("Queue filter").fill("e2e_test");
     await page.getByLabel("Kind filter").fill("e2e_job");
@@ -144,8 +153,25 @@ test.describe("Batch operations page", () => {
     await expect(dialog).toContainText(
       "Move 1 available or scheduled jobs with queue e2e_test, kind e2e_job, id 800006 to queue escalations at priority 2."
     );
-    await dialog.getByRole("button", { name: "Submit" }).click();
-    await expect(page.getByRole("gridcell", { name: "move queue" })).toBeVisible();
+    await dialog.getByRole("button", { name: "Move 1 job" }).click();
+    await expect(page.getByRole("heading", { name: "Move queue" })).toBeVisible();
+    await expect(page.getByTestId("batch-op-spec")).toHaveText("To queue escalations, priority 2");
+  });
+
+  test("a prefilled link opens the form and the form lives in the URL", async ({ page }) => {
+    await stubSharedApi(page, []);
+    await page.goto("/batch-ops?queue=e2e_test&kind=e2e_job");
+    await expect(page).toHaveURL(/\/batch-ops\/new\?/);
+    await expect(page.getByLabel("Queue filter")).toHaveValue("e2e_test");
+    await expect(page.getByLabel("Kind filter")).toHaveValue("e2e_job");
+
+    await page.getByRole("combobox", { name: /^Operation/ }).selectOption("retry");
+    await page.getByLabel("Tags filter").fill("e2e");
+    await expect(page).toHaveURL(/op=retry/);
+    await page.reload();
+    await expect(page.getByRole("combobox", { name: /^Operation/ })).toHaveValue("retry");
+    await expect(page.getByLabel("Tags filter")).toHaveValue("e2e");
+    await expect(page.getByLabel("Queue filter")).toHaveValue("e2e_test");
   });
 
   test("sends tags, state and created bounds in the shared filter", async ({ page }) => {
@@ -235,7 +261,7 @@ test.describe("Batch operations page", () => {
 
     await page.goto("/batch-ops?state=available");
     await expect(page.getByTestId("batch-narrowing")).toHaveText(
-      "Add a queue, kind, tag, ID or created bound."
+      "Add a queue, kind, tag, schedule, ID or created bound."
     );
     await expect(page.getByRole("button", { name: "Preview" })).toBeDisabled();
     await expect(page.getByRole("button", { name: "Submit" })).toBeDisabled();
@@ -267,9 +293,40 @@ test.describe("Batch operations page", () => {
     await expect(dialog).toContainText(
       "Set priority to 1 on at least 10,000 scheduled jobs with kind e2e_job."
     );
-    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await dialog.getByRole("button", { name: "Keep", exact: true }).click();
     await expect(dialog).toHaveCount(0);
     expect(submits).toEqual([]);
+  });
+
+  test("cancelling an at-least count asks for the count to be typed", async ({ page }) => {
+    await stubSharedApi(page, []);
+    await page.route("**/api/batch-ops/preview", (route) =>
+      route.fulfill({ json: { total_matched: { kind: "at_least", value: 10000 }, sample: [] } })
+    );
+    await page.goto("/batch-ops/new?op=cancel&kind=e2e_job");
+    await page.getByRole("button", { name: "Preview" }).click();
+    await page.getByRole("button", { name: "Submit" }).click();
+    const dialog = page.getByRole("alertdialog");
+    const confirm = dialog.getByRole("button", { name: "Cancel at least 10,000 jobs" });
+    await expect(confirm).toBeDisabled();
+    await expect(dialog).not.toContainText("undone");
+    await dialog.getByRole("textbox", { name: /Type 10000/ }).fill("10000");
+    await expect(confirm).toBeEnabled();
+  });
+
+  test("retrying an at-least count asks for the count to be typed", async ({ page }) => {
+    await stubSharedApi(page, []);
+    await page.route("**/api/batch-ops/preview", (route) =>
+      route.fulfill({ json: { total_matched: { kind: "at_least", value: 10000 }, sample: [] } })
+    );
+    await page.goto("/batch-ops/new?op=retry&kind=e2e_job");
+    await page.getByRole("button", { name: "Preview" }).click();
+    await page.getByRole("button", { name: "Submit" }).click();
+    const dialog = page.getByRole("alertdialog");
+    const confirm = dialog.getByRole("button", { name: /^Retry at least 10,000/ });
+    await expect(confirm).toBeDisabled();
+    await dialog.getByRole("textbox", { name: /Type 10000/ }).fill("10000");
+    await expect(confirm).toBeEnabled();
   });
 
   test("a created date that doesn't parse blocks preview and submit", async ({ page }) => {
@@ -290,6 +347,9 @@ test.describe("Batch operations page", () => {
     await expect(page.getByRole("button", { name: "Submit" })).toBeDisabled();
   });
 
+});
+
+test.describe("Bulk operations history", () => {
   test("requests cancellation for an active operation", async ({ page }) => {
     const operations = [
       operation({
@@ -312,9 +372,72 @@ test.describe("Batch operations page", () => {
     });
 
     await page.goto("/batch-ops");
-    await expect(page.getByRole("gridcell", { name: "running" })).toBeVisible();
-    await page.getByRole("button", { name: "Cancel" }).click();
-    await expect(page.getByText("Cancellation requested")).toBeVisible();
-    await expect(page.getByRole("gridcell", { name: "cancelling" })).toBeVisible();
+    await expect(page.getByRole("gridcell", { name: "Running" })).toBeVisible();
+    await page.getByRole("button", { name: "Cancel operation 11111111" }).click();
+    const dialog = page.getByRole("alertdialog");
+    await expect(dialog).toContainText("The 3 of 10 job(s) it has already changed stay changed.");
+    await dialog.getByRole("button", { name: "Cancel operation 11111111" }).click();
+    await expect(page.getByText("Cancellation of operation 11111111 requested")).toBeVisible();
+    await expect(page.getByRole("gridcell", { name: "Cancelling" })).toBeVisible();
+  });
+
+  test("a row opens the operation's page", async ({ page }) => {
+    await stubSharedApi(page, [operation({ state: "completed", total_matched: 2, processed: 2 })]);
+    await page.goto("/batch-ops");
+    await page.getByRole("link", { name: "11111111" }).click();
+    await expect(page).toHaveURL(/\/batch-ops\/11111111-1111-4111-8111-111111111111$/);
+    await expect(page.getByTestId("batch-op-outcome")).toHaveText("2 changed, 0 skipped");
+  });
+
+  test("pages to older operations by submitted time and id, and back", async ({ page }) => {
+    const base = Date.parse("2026-03-01T12:00:00Z");
+    const newest = Array.from({ length: 50 }, (_, n) =>
+      operation({
+        id: `aaaaaaaa-0000-4000-8000-${String(n).padStart(12, "0")}`,
+        state: "completed",
+        submitted_at: new Date(base - n * 60_000).toISOString(),
+      })
+    );
+    const older = [
+      operation({ id: "bbbbbbbb-0000-4000-8000-000000000001", state: "completed", submitted_at: new Date(base - 3_600_000).toISOString() }),
+    ];
+    const cursors: Array<string | null> = [];
+    await stubSharedApi(page, newest);
+    await page.route("**/api/batch-ops*", (route) => {
+      const url = new URL(route.request().url());
+      if (route.request().method() !== "GET" || url.pathname !== "/api/batch-ops") return route.fallback();
+      const at = url.searchParams.get("before_submitted_at");
+      const id = url.searchParams.get("before_id");
+      cursors.push(at && id ? `${at}|${id}` : null);
+      return route.fulfill({ json: at && id ? older : newest });
+    });
+
+    await page.goto("/batch-ops");
+    const paging = page.getByTestId("batch-ops-paging");
+    await expect(paging).toContainText("Showing the 50 most recent operations.");
+    await expect(paging.getByRole("button", { name: "Newest operations" })).toHaveCount(0);
+    await paging.getByRole("button", { name: "Older operations" }).click();
+
+    const last = newest[49]!;
+    await expect(page).toHaveURL((url) =>
+      url.searchParams.get("before_id") === last.id && url.searchParams.get("before_submitted_at") === last.submitted_at
+    );
+    await expect(page.getByRole("link", { name: "bbbbbbbb" }).last()).toBeVisible();
+    await expect(page.getByRole("link", { name: "aaaaaaaa" })).toHaveCount(0);
+    expect(cursors).toContain(`${last.submitted_at}|${last.id}`);
+    // A short page is the last one.
+    await expect(paging.getByRole("button", { name: "Older operations" })).toHaveCount(0);
+
+    await paging.getByRole("button", { name: "Newest operations" }).click();
+    await expect(page).toHaveURL(/\/batch-ops$/);
+    await expect(paging).toContainText("Showing the 50 most recent operations.");
+  });
+
+  test("an older page with no operations says so", async ({ page }) => {
+    await stubSharedApi(page, []);
+    await page.goto("/batch-ops?before_submitted_at=2026-01-01T00%3A00%3A00Z&before_id=cccccccc-0000-4000-8000-000000000000");
+    await expect(page.getByText("No older operations.")).toBeVisible();
+    await page.getByRole("button", { name: "Newest operations" }).click();
+    await expect(page.getByText("No batch operations yet.")).toBeVisible();
   });
 });

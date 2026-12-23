@@ -267,13 +267,13 @@ V25 adds a focused `AwaKeyedExecution` model for grant safety, partial-legacy co
 | --- | --- | --- | --- | --- |
 | V1 | Broad integration suite green under `AWA_TEST_ENGINE=queue_storage` | ✓ | ✓ | #360 |
 | V2 | Engine guard rejects canonical-only raw-SQL helpers under queue_storage | ✓ |  | #360 |
-| V3 | Pinned 0.6.2 binary: enqueue→claim→complete→cancel against the 0.7 schema in columns authority, then fail after flip | | ✓ | #367/#427 — nightly `scripts/compat-matrix.sh`; the 0.6.0 wheel remains an additional data-plane regression leg |
-| V3a | Released 0.6.3 plus current under live traffic: migrate v040→v043, mixed completions, old-only final rotation, guarded flip/reconciliation, returning-old fence, exact drain, and hard-killed old-leader deadline rescue | ✓ | ✓ | #427 — nightly `rolling_upgrade_rehearsal_test` |
+| V3 | Pinned 0.6.2 and 0.6.19 binaries: enqueue→claim→complete→cancel against the 0.7 schema in columns authority; 0.6.2 then fails after the flip | | ✓ | #367/#427 — nightly `scripts/compat-matrix.sh` |
+| V3a | Released 0.6.19 plus current under live traffic: migrate v040→v043, mixed completions, old-only final rotation, guarded flip/reconciliation, returning-old fence, exact drain, and hard-killed old-leader deadline rescue | ✓ | ✓ | #427 — nightly `rolling_upgrade_rehearsal_test` |
 | V3b | Live v043 migration deadlock rolls back and retries the complete atomic transaction | ✓ | | #427 — `migration_test::test_live_migration_retries_hot_table_deadlock` |
 | V3c | Binary-first order: current runtime refuses the v040 schema loudly (naming `awa migrate`), released fleet keeps draining through the refusal, the roll completes unaided after migration, and a hard-killed released worker's in-flight work is rescued | ✓ | ✓ | #427 — nightly `rolling_upgrade_rehearsal_test` binary-first cell |
 | V3d | Overlapped order: a crash-looping current deployment races the live v041→v043 migration, comes up unaided at commit, and both versions complete concurrently before the flip | ✓ | ✓ | #427 — nightly `rolling_upgrade_rehearsal_test` overlap cell |
 | V3e | Designed-outcome workload across migrate-first: v040-banked backlog of retries, terminal/exhausted failures with exact DLQ depth, snoozes, handler and admin cancellations, callback waits, scheduled/deadline/multi-second jobs, and cron fires on both sides of the flip, each reconciled to its exact terminal state and attempt | ✓ | ✓ | #427 — nightly `rolling_upgrade_rehearsal_test` workload cell |
-| V4 | Newest binary against a pre-migrate old schema fails loudly (message + exit code asserted) | ✓ |  | #367 — asserted against a 0.5.7 schema with canonical work; the 0.6-schema variant activates with the first 0.7 migration |
+| V4 | Newest binary against a pre-migrate old schema fails loudly (message + exit code asserted) | ✓ |  | #367 — asserted against a 0.5.7 schema and an unfinalized 0.6.19 schema, each with canonical work |
 | V5 | `awa migrate` refuses non-`active` storage state, names finalize steps | ✓ |  | #370 — `migration_test` gate tests + the nightly backward-guard leg |
 
 ### Deployment & operations
@@ -409,6 +409,30 @@ Environment:
 The report records the engine, server version, `max_connections`, connections at start and the per-persona connection budget. A failed run leaves `reproducer.md` with the seed, personas and duration, the violating rows, the timeline around each violation and the relevant server log excerpt. `scripts/persona-soak.sh` runs the engine matrix (`postgres:17`, `postgres:18`, and an assert-enabled PostgreSQL 18 image) in private containers on separate ports and removes them afterwards.
 
 After-exit retained-session findings require a successful `CLOSED` acknowledgement and a valid final session observation. Forced or unproven exits remain incomplete evidence. Pool-budget and idle-transaction checks after readiness remain independent.
+
+### Investigating a memory growth failure
+
+The gate measures the resident set of the whole Rust process. That includes
+the producers, the oracle's job ledger, pooled connection buffers and pages
+that the allocator can reuse. A rising slope warrants investigation even
+when all jobs drain.
+
+Compare `memory.csv` with the burst times in the run log. Priya starts a
+large `insert_many` about 10 seconds in and repeats it every 180 seconds.
+With the default warm-up, the second burst falls inside the measurement
+window. Compare the levels between successive bursts of similar size.
+
+Priya runs its producer on the test thread using a Tokio local task. This
+lets successive bursts reuse the same allocator arena on glibc. The worker
+runtimes still process jobs concurrently. Record the seed, scale, build
+profile and allocator settings when replaying a run. A fixed seed reproduces
+the workload mix, but thread scheduling and allocator behavior can vary.
+
+If RSS rises in steps, compare it with live heap allocations after each
+batch drops. On glibc, a separate replay with `MALLOC_ARENA_MAX=2` can help
+isolate arena retention. Keep the original run and thresholds. Changing the
+allocator can change contention, and a passing replay alone cannot rule out
+a leak.
 
 ### Optional completion proof and metric capture
 

@@ -525,6 +525,116 @@ async fn test_queues_endpoint_surfaces_total_queued_and_retryable_counts() {
             .unwrap_or(0.0)
             > 0.0
     );
+    assert_eq!(queue_stats["paused_by"], Value::from("test"));
+    assert!(queue_stats["paused_at"].is_string(), "{queue_stats}");
+
+    awa_model::admin::resume_queue(&pool, queue)
+        .await
+        .expect("resume should succeed");
+    let payload = get_json(&app, &format!("/api/queues/{queue}")).await;
+    assert_eq!(payload["paused"], Value::from(false));
+    assert!(payload["paused_at"].is_null(), "{payload}");
+    assert!(payload["paused_by"].is_null(), "{payload}");
+}
+
+#[tokio::test]
+async fn test_kinds_endpoint_breaks_out_states_and_lists_queues() {
+    let _guard = test_lock().lock().await;
+    let pool = setup_pool().await;
+    let kind = "api_kind_state_counts";
+    let queues = ["api_kind_counts_b", "api_kind_counts_a"];
+    clean_jobs(&pool, &queues, &[kind]).await;
+
+    sqlx::query(
+        r#"
+        INSERT INTO awa.jobs (kind, queue, args, state, run_at, finalized_at)
+        VALUES
+            ($1, $2, '{}'::jsonb, 'available', now(), NULL),
+            ($1, $2, '{}'::jsonb, 'available', now(), NULL),
+            ($1, $2, '{}'::jsonb, 'retryable', now() + interval '10 minutes', NULL),
+            ($1, $3, '{}'::jsonb, 'running', now(), NULL),
+            ($1, $3, '{}'::jsonb, 'waiting_external', now(), NULL),
+            ($1, $3, '{}'::jsonb, 'failed', now(), now()),
+            ($1, $3, '{}'::jsonb, 'completed', now(), now())
+        "#,
+    )
+    .bind(kind)
+    .bind(queues[0])
+    .bind(queues[1])
+    .execute(&pool)
+    .await
+    .expect("fixture insert should succeed");
+    awa_model::admin::flush_dirty_admin_metadata(&pool)
+        .await
+        .unwrap();
+
+    let app = awa_ui::router(pool.clone(), std::time::Duration::ZERO)
+        .await
+        .expect("router should initialize");
+    let payload = get_json(&app, "/api/kinds").await;
+    let overview = payload
+        .as_array()
+        .expect("kinds payload should be an array")
+        .iter()
+        .find(|entry| entry["kind"] == kind)
+        .expect("seeded kind should be present")
+        .clone();
+    clean_jobs(&pool, &queues, &[kind]).await;
+
+    assert_eq!(overview["available"], Value::from(2));
+    assert_eq!(overview["retryable"], Value::from(1));
+    assert_eq!(
+        overview["running"],
+        Value::from(1),
+        "waiting jobs are apart"
+    );
+    assert_eq!(overview["failed"], Value::from(1));
+    assert_eq!(overview["dead_lettered"], Value::from(0));
+    assert_eq!(overview["queue_count"], Value::from(2));
+    assert_eq!(
+        overview["queues"],
+        serde_json::json!(["api_kind_counts_a", "api_kind_counts_b"])
+    );
+}
+
+#[tokio::test]
+async fn test_queue_and_kind_overviews_on_queue_storage() {
+    let db = queue_storage_db().await;
+    let pool = db.pool().clone();
+    let kind = "qs_overview_kind";
+    insert_job(&pool, kind, "qs_overview_b", 2).await;
+    insert_job(&pool, kind, "qs_overview_a", 2).await;
+    insert_job(&pool, kind, "qs_overview_a", 2).await;
+    awa_model::admin::pause_queue(&pool, "qs_overview_a", Some("ops"))
+        .await
+        .expect("pause should succeed");
+
+    let app = awa_ui::router(pool.clone(), std::time::Duration::ZERO)
+        .await
+        .expect("router should build");
+    let queue = get_json(&app, "/api/queues/qs_overview_a").await;
+    assert_eq!(queue["paused"], Value::from(true));
+    assert_eq!(queue["paused_by"], Value::from("ops"));
+    assert!(queue["paused_at"].is_string(), "{queue}");
+    let other = get_json(&app, "/api/queues/qs_overview_b").await;
+    assert!(other["paused_at"].is_null() && other["paused_by"].is_null());
+
+    let kinds = get_json(&app, "/api/kinds").await;
+    let overview = kinds
+        .as_array()
+        .expect("kinds payload should be an array")
+        .iter()
+        .find(|entry| entry["kind"] == kind)
+        .expect("inserted kind should be present");
+    assert_eq!(overview["available"], Value::from(3));
+    assert_eq!(overview["retryable"], Value::from(0));
+    assert_eq!(overview["running"], Value::from(0));
+    assert_eq!(overview["failed"], Value::from(0));
+    assert_eq!(overview["dead_lettered"], Value::from(0));
+    assert_eq!(
+        overview["queues"],
+        serde_json::json!(["qs_overview_a", "qs_overview_b"])
+    );
 }
 
 #[tokio::test]
@@ -1132,6 +1242,112 @@ async fn test_batch_ops_api_preview_submit_and_cancel() {
     assert_eq!(patch_response.status(), StatusCode::OK);
 }
 
+async fn get_status(app: &axum::Router, path: &str) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .body(Body::empty())
+                .expect("request should build"),
+        )
+        .await
+        .expect("request should succeed");
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body should read");
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn test_batch_op_detail_is_404_for_unknown_and_malformed_ids() {
+    let db = queue_storage_db().await;
+    let app = awa_ui::router(db.pool().clone(), std::time::Duration::ZERO)
+        .await
+        .expect("router should build");
+
+    for path in [
+        format!("/api/batch-ops/{}", Uuid::new_v4()),
+        "/api/batch-ops/not-a-uuid".to_string(),
+    ] {
+        let (status, body) = get_status(&app, &path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("not found")),
+            "{path}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_batch_ops_list_pages_by_submitted_at_and_id() {
+    let db = queue_storage_db().await;
+    let pool = db.pool().clone();
+    let app = awa_ui::router(pool.clone(), std::time::Duration::ZERO)
+        .await
+        .expect("router should build");
+
+    // Five operations, three of them submitted at the same instant, so the
+    // cursor has to break ties on id.
+    let tied: chrono::DateTime<chrono::Utc> = "2026-01-02T03:04:05.123456Z".parse().unwrap();
+    let mut expected: Vec<(chrono::DateTime<chrono::Utc>, Uuid)> = vec![
+        ("2026-01-01T00:00:00Z".parse().unwrap(), Uuid::new_v4()),
+        (tied, Uuid::new_v4()),
+        (tied, Uuid::new_v4()),
+        (tied, Uuid::new_v4()),
+        ("2026-01-03T00:00:00Z".parse().unwrap(), Uuid::new_v4()),
+    ];
+    for (submitted_at, id) in &expected {
+        sqlx::query(
+            "INSERT INTO awa.batch_operations (id, op_kind, filter, spec, state, submitted_at) \
+             VALUES ($1, 'set_priority', '{}'::jsonb, '{\"op_kind\": \"set_priority\", \"priority\": 1}'::jsonb, 'completed', $2)",
+        )
+        .bind(id)
+        .bind(submitted_at)
+        .execute(&pool)
+        .await
+        .expect("fixture operation should insert");
+    }
+    expected.sort_by(|a, b| b.cmp(a));
+    let expected: Vec<String> = expected.iter().map(|(_, id)| id.to_string()).collect();
+
+    let mut seen = Vec::new();
+    let mut path = "/api/batch-ops?limit=2".to_string();
+    loop {
+        let page = get_json(&app, &path).await;
+        let page = page.as_array().expect("list should be an array").clone();
+        assert!(page.len() <= 2);
+        seen.extend(page.iter().map(|op| op["id"].as_str().unwrap().to_string()));
+        let Some(last) = page.last().filter(|_| page.len() == 2) else {
+            break;
+        };
+        let at = last["submitted_at"].as_str().unwrap();
+        let id = last["id"].as_str().unwrap();
+        path = format!(
+            "/api/batch-ops?limit=2&before_submitted_at={}&before_id={id}",
+            url::form_urlencoded::byte_serialize(at.as_bytes()).collect::<String>()
+        );
+    }
+    assert_eq!(
+        seen, expected,
+        "pages walk the whole list once, newest first"
+    );
+
+    for bad in [
+        "/api/batch-ops?before_submitted_at=yesterday&before_id=00000000-0000-0000-0000-000000000000",
+        "/api/batch-ops?before_submitted_at=2026-01-01T00:00:00Z&before_id=nope",
+        "/api/batch-ops?before_submitted_at=2026-01-01T00:00:00Z",
+        "/api/batch-ops?before_id=00000000-0000-0000-0000-000000000000",
+    ] {
+        let (status, body) = get_status(&app, bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        assert!(body["error"].is_string(), "{bad}: {body}");
+    }
+}
+
 #[tokio::test]
 async fn test_batch_ops_api_accepts_bulk_action_kinds() {
     let db = queue_storage_db().await;
@@ -1252,6 +1468,38 @@ async fn post_status(app: &axum::Router, path: &str, payload: Value) -> StatusCo
         .await
         .expect("request should succeed")
         .status()
+}
+
+/// A never-used install has no queue_storage backend yet, so its DLQ is
+/// empty; the read endpoints say so instead of failing, and writes still
+/// report that the DLQ is unavailable.
+#[tokio::test]
+async fn test_dlq_reads_are_empty_before_queue_storage_is_active() {
+    let db = awa_testing::setup::TestDatabase::canonical().await;
+    let pool = db.pool().clone();
+    assert!(awa_model::queue_storage::QueueStorage::active_schema(&pool)
+        .await
+        .unwrap()
+        .is_none());
+    let app = awa_ui::router(pool.clone(), std::time::Duration::ZERO)
+        .await
+        .expect("router should build");
+
+    assert_eq!(get_json(&app, "/api/dlq").await, serde_json::json!([]));
+    assert_eq!(
+        get_json(&app, "/api/dlq?queue=billing").await,
+        serde_json::json!([])
+    );
+    assert_eq!(
+        get_json(&app, "/api/dlq/depth").await,
+        serde_json::json!({ "total": 0, "by_queue": [] })
+    );
+    assert_eq!(get_json(&app, "/api/dlq/42").await, Value::Null);
+
+    assert_eq!(
+        post_status(&app, "/api/dlq/42/retry", serde_json::json!({})).await,
+        StatusCode::BAD_REQUEST
+    );
 }
 
 /// A 0.6 server reads any body on the bulk-retry and bulk-purge paths as its
@@ -1518,4 +1766,141 @@ async fn test_dlq_matching_endpoints_submit_batch_operations() {
             .is_none(),
         "the purged row is gone"
     );
+}
+
+/// `cron=` and `reason=` narrow the job and DLQ listings, and
+/// `/api/dlq/reasons` groups the DLQ by reason, queue and kind.
+#[tokio::test]
+async fn test_cron_and_reason_filters_and_dlq_reasons() {
+    use awa_model::queue_storage::QueueStorage;
+
+    let db = queue_storage_db().await;
+    let pool = db.pool().clone();
+    let schema = QueueStorage::active_schema(&pool)
+        .await
+        .unwrap()
+        .expect("queue storage should be active");
+    let store = QueueStorage::from_existing_schema(schema).unwrap();
+    let queue = "api_cron_reason";
+    let params: Vec<awa_model::InsertParams> = ["nightly", "nightly", "hourly"]
+        .iter()
+        .map(|cron| awa_model::InsertParams {
+            kind: "api_cron_reason_job".to_string(),
+            args: serde_json::json!({}),
+            opts: awa_model::InsertOpts {
+                queue: queue.to_string(),
+                metadata: serde_json::json!({ "cron_name": cron }),
+                ..Default::default()
+            },
+        })
+        .collect();
+    let inserted = awa_model::insert_many(&pool, &params).await.unwrap();
+    let claimed = store
+        .claim_runtime_batch(&pool, queue, 3, Duration::from_secs(300))
+        .await
+        .unwrap();
+    for claim in &claimed {
+        let reason = if claim.job.id == inserted[2].id {
+            "timeout"
+        } else {
+            "poison"
+        };
+        store
+            .fail_to_dlq(
+                &pool,
+                claim.job.id,
+                claim.job.run_lease,
+                reason,
+                "bad",
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let app = awa_ui::router(pool.clone(), std::time::Duration::ZERO)
+        .await
+        .expect("router should build");
+    let ids = |value: Value| -> Vec<i64> {
+        let mut ids: Vec<i64> = value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_i64().unwrap())
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+
+    assert_eq!(
+        ids(get_json(&app, "/api/jobs?cron=nightly").await),
+        vec![inserted[0].id, inserted[1].id]
+    );
+    assert_eq!(
+        ids(get_json(&app, "/api/dlq?cron=hourly").await),
+        vec![inserted[2].id]
+    );
+    assert_eq!(
+        ids(get_json(&app, &format!("/api/dlq?queue={queue}&reason=poison")).await),
+        vec![inserted[0].id, inserted[1].id]
+    );
+    assert_eq!(
+        ids(get_json(&app, "/api/jobs?reason=timeout").await),
+        vec![inserted[2].id],
+        "a reason lists dead-lettered jobs"
+    );
+    assert_eq!(
+        get_json(&app, "/api/jobs?reason=timeout&dead_lettered=false").await,
+        serde_json::json!([]),
+        "as dead_lettered does, a reason that cannot match lists nothing"
+    );
+    assert_eq!(
+        get_json(&app, "/api/jobs/count?cron=nightly&reason=poison").await["value"],
+        serde_json::json!(2)
+    );
+
+    let groups = get_json(&app, "/api/dlq/reasons").await;
+    let groups = groups.as_array().unwrap();
+    assert_eq!(groups.len(), 2, "{groups:?}");
+    assert_eq!(groups[0]["reason"], serde_json::json!("poison"));
+    assert_eq!(groups[0]["queue"], serde_json::json!(queue));
+    assert_eq!(groups[0]["kind"], serde_json::json!("api_cron_reason_job"));
+    assert_eq!(groups[0]["count"], serde_json::json!(2));
+    assert!(groups[0]["oldest"].is_string() && groups[0]["newest"].is_string());
+    assert_eq!(groups[1]["reason"], serde_json::json!("timeout"));
+    assert_eq!(
+        get_json(&app, "/api/dlq/reasons?queue=elsewhere").await,
+        serde_json::json!([])
+    );
+    assert_eq!(
+        get_json(&app, "/api/dlq/reasons?kind=api_cron_reason_job&limit=1")
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    for path in [
+        "/api/dlq/reasons?reason=poison",
+        "/api/dlq/reasons?queue=",
+        "/api/dlq/reasons?limit=x",
+    ] {
+        assert_eq!(
+            get_status(&app, path).await.0,
+            StatusCode::BAD_REQUEST,
+            "{path}"
+        );
+    }
+
+    let (status, body) = post_json(
+        &app,
+        "/api/batch-ops/preview",
+        serde_json::json!({
+            "op_kind": "retry",
+            "filter": { "queue": queue, "dlq_reason": "poison" },
+            "spec": {}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }

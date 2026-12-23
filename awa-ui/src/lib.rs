@@ -146,12 +146,15 @@ pub async fn router_with_identity(
         // Stats
         .route("/stats", get(handlers::stats::get_stats))
         .route("/stats/timeseries", get(handlers::stats::get_timeseries))
+        .route("/stats/outcomes", get(handlers::stats::get_outcomes))
+        .route("/stats/attention", get(handlers::stats::get_attention))
         .route("/stats/kinds", get(handlers::stats::get_distinct_kinds))
         .route("/stats/queues", get(handlers::stats::get_distinct_queues))
         .route("/capabilities", get(handlers::stats::get_capabilities))
         // DLQ
         .route("/dlq", get(handlers::dlq::list_dlq))
         .route("/dlq/depth", get(handlers::dlq::dlq_depth))
+        .route("/dlq/reasons", get(handlers::dlq::dlq_reasons))
         .route("/dlq/{id}", get(handlers::dlq::get_dlq_job))
         .route("/dlq/{id}", delete(handlers::dlq::purge_dlq_job))
         .route("/dlq/{id}/retry", post(handlers::dlq::retry_dlq_job))
