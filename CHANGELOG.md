@@ -4,8 +4,15 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ## [Unreleased]
 
+### Added
+
+- **Python: manage cron schedules at runtime.** `Client` and `AsyncClient` gain `upsert_cron_job`, `pause_cron_job`, `resume_cron_job` and `trigger_cron_job`, and `Transaction` and `SyncTransaction` gain `upsert_cron_job`, so a schedule can be created, changed, paused or fired while the application runs and, inside a transaction, commits or rolls back with it. `upsert_cron_job` is idempotent by name, validates the cron expression and timezone, and writes a row that the maintenance leader evaluates without a restart. `awa.cron_next_fire_times(cron_expr, timezone, after=, count=)` returns the next fire times (up to 1000), evaluated as the scheduler does. `awa.bridge` gains `upsert_cron_job` and `delete_cron_job` (and `_sync` forms), which write a schedule on the application's own asyncpg, psycopg, SQLAlchemy or Django connection, so it commits with the application's rows; they run the same statement as the client. See [Schedules created at runtime](docs/getting-started-python.md#schedules-created-at-runtime). No migration is required.
+- **Cron: a changed schedule takes effect from the change.** When an upsert changes a schedule's expression or timezone, its evaluation cursor (`last_enqueued_at`) moves to the update time, so `catch_up` and `coalesce` never fire times from before the new schedule existed. Identical upserts, argument-only changes and pause/resume keep the cursor. The leader also claims a fire only while the schedule it evaluated still has the same expression, timezone and missed-fire policy, so an edit between evaluation and enqueue no longer fires a time from the old schedule. A change to the arguments alone does not hold the fire back: the job gets the new arguments. A schedule that an open transaction is editing is skipped until a later evaluation, so it no longer holds back every other schedule.
+
 ### Fixed
 
+- The Python client and schedule bridge preserve unsigned 64-bit integers in arguments and metadata. The shared JSON serializer raises `awa.ValidationError` for Python integers outside `-2**63` through `2**64 - 1`. Earlier versions could silently round them to floating point. Use strings for identifiers outside that range.
+- Cron evaluation advances past the repeated hour when clocks go back. A schedule matching the last second before the change could keep the leader in a loop and prevent other schedules from firing. Each ambiguous local time fires only on its first occurrence.
 - **Ring prune under overlapping claims** ([#721](https://github.com/hardbyte/awa/issues/721)). After a lock timeout, queue prune can give readers two more opportunities to run between capped requests without raising the maximum single wait. Stale receipt rescue now locks row claims before compact batches, matching claim prune. No migration is required.
 
 ## [0.6.20] — 2026-12-08

@@ -45,6 +45,16 @@ Usage with SQLAlchemy::
         session.execute(...)
         job = insert_job_sync(session, SendEmail(to="a@b.com", subject="Hi"))
 
+Schedules created at runtime can be written the same way, so a schedule
+commits or rolls back with the application's own rows::
+
+    async with conn.transaction():
+        await conn.execute("INSERT INTO reports ...")
+        await upsert_cron_job(conn, "report:42", "0 9 * * 1", BuildReport(report_id=42))
+
+``upsert_cron_job`` and ``delete_cron_job`` (and their ``_sync`` forms) take
+the same arguments and give the same results as the ``Client`` methods.
+
 Usage with Django::
 
     from django.db import connection, transaction
@@ -60,10 +70,16 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any
 
-from awa._awa import derive_kind
+from awa._awa import (
+    CRON_DELETE_SQL,
+    CRON_UPSERT_SQL,
+    cron_job_bind_values,
+    derive_kind,
+)
 
 # ---------------------------------------------------------------------------
 # SQL
@@ -543,3 +559,191 @@ def insert_job_sync(
         f"connection. For async connections, use insert_job(). "
         f"Got: {type(conn).__qualname__}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Runtime schedules
+# ---------------------------------------------------------------------------
+
+_PLACEHOLDER = re.compile(r"\$(\d+)")
+
+# args and metadata are serialized already. Binding them as text keeps a jsonb
+# codec registered on the caller's connection from encoding them again.
+_CRON_UPSERT_SQL = re.sub(
+    r"\$(6|10)\b", r"CAST(CAST($\1 AS text) AS jsonb)", CRON_UPSERT_SQL
+)
+
+
+def _pyformat(sql: str) -> str:
+    """``$N`` placeholders as psycopg/Django named ``%(pN)s``."""
+    return _PLACEHOLDER.sub(r"%(p\1)s", sql)
+
+
+def _named(sql: str) -> str:
+    """``$N`` placeholders as SQLAlchemy ``:pN``."""
+    return _PLACEHOLDER.sub(r":p\1", sql)
+
+
+def _by_name(values: tuple[Any, ...]) -> dict[str, Any]:
+    return {f"p{position}": value for position, value in enumerate(values, start=1)}
+
+
+def _sqlalchemy_statement(sql: str, values: tuple[Any, ...]) -> Any:
+    from sqlalchemy import bindparam, text
+    from sqlalchemy.dialects.postgresql import ARRAY
+    from sqlalchemy.types import String
+
+    statement = text(_named(sql))
+    array_params = [
+        bindparam(f"p{position}", type_=ARRAY(String()))
+        for position, value in enumerate(values, start=1)
+        if isinstance(value, list)
+    ]
+    return statement.bindparams(*array_params) if array_params else statement
+
+
+def _upsert_values(
+    name: str,
+    cron_expr: str,
+    args: Any,
+    *,
+    kind: str | None,
+    timezone: str,
+    queue: str,
+    priority: int,
+    max_attempts: int,
+    tags: list[str] | None,
+    metadata: dict[str, Any] | None,
+    missed_fire_policy: str,
+) -> tuple[Any, ...]:
+    return cron_job_bind_values(
+        name,
+        cron_expr,
+        args,
+        kind=kind,
+        timezone=timezone,
+        queue=queue,
+        priority=priority,
+        max_attempts=max_attempts,
+        tags=tags if tags is not None else [],
+        metadata=metadata,
+        missed_fire_policy=missed_fire_policy,
+    )
+
+
+async def _scalar_async(conn: Any, sql: str, values: tuple[Any, ...], caller: str) -> Any:
+    driver = _detect_driver(conn)
+    if driver == "asyncpg":
+        return await conn.fetchval(sql, *values)
+    if driver == "psycopg_async":
+        from psycopg.rows import tuple_row
+
+        async with conn.cursor(row_factory=tuple_row) as cursor:
+            await cursor.execute(_pyformat(sql), _by_name(values))
+            return (await cursor.fetchone())[0]
+    if driver == "sqlalchemy_async":
+        result = await conn.execute(_sqlalchemy_statement(sql, values), _by_name(values))
+        return result.scalar_one()
+    raise TypeError(
+        f"{caller}() requires an async connection; use {caller}_sync() for "
+        f"sync psycopg3/SQLAlchemy/Django connections. Got: {type(conn).__qualname__}"
+    )
+
+
+def _scalar_sync(conn: Any, sql: str, values: tuple[Any, ...], caller: str) -> Any:
+    driver = _detect_driver(conn)
+    if driver == "psycopg_sync":
+        from psycopg.rows import tuple_row
+
+        with conn.cursor(row_factory=tuple_row) as cursor:
+            cursor.execute(_pyformat(sql), _by_name(values))
+            return cursor.fetchone()[0]
+    if driver == "sqlalchemy_sync":
+        return conn.execute(_sqlalchemy_statement(sql, values), _by_name(values)).scalar_one()
+    if driver == "django_sync":
+        with conn.cursor() as cursor:
+            cursor.execute(_pyformat(sql), _by_name(values))
+            return cursor.fetchone()[0]
+    caller_async = caller.removesuffix("_sync")
+    raise TypeError(
+        f"{caller}() requires a sync psycopg3/SQLAlchemy/Django connection; "
+        f"use {caller_async}() for async connections. Got: {type(conn).__qualname__}"
+    )
+
+
+async def upsert_cron_job(
+    conn: Any,
+    name: str,
+    cron_expr: str,
+    args: Any,
+    *,
+    kind: str | None = None,
+    timezone: str = "UTC",
+    queue: str = "default",
+    priority: int = 2,
+    max_attempts: int = 25,
+    tags: list[str] | None = None,
+    metadata: dict[str, Any] | None = None,
+    missed_fire_policy: str = "coalesce",
+) -> None:
+    """Create or replace a runtime schedule within the caller's transaction.
+
+    Same arguments, validation and result as ``AsyncClient.upsert_cron_job``.
+    The schedule is visible to the leader once the caller commits.
+    """
+    values = _upsert_values(
+        name,
+        cron_expr,
+        args,
+        kind=kind,
+        timezone=timezone,
+        queue=queue,
+        priority=priority,
+        max_attempts=max_attempts,
+        tags=tags,
+        metadata=metadata,
+        missed_fire_policy=missed_fire_policy,
+    )
+    await _scalar_async(conn, _CRON_UPSERT_SQL, values, "upsert_cron_job")
+
+
+def upsert_cron_job_sync(
+    conn: Any,
+    name: str,
+    cron_expr: str,
+    args: Any,
+    *,
+    kind: str | None = None,
+    timezone: str = "UTC",
+    queue: str = "default",
+    priority: int = 2,
+    max_attempts: int = 25,
+    tags: list[str] | None = None,
+    metadata: dict[str, Any] | None = None,
+    missed_fire_policy: str = "coalesce",
+) -> None:
+    """Sync form of :func:`upsert_cron_job`."""
+    values = _upsert_values(
+        name,
+        cron_expr,
+        args,
+        kind=kind,
+        timezone=timezone,
+        queue=queue,
+        priority=priority,
+        max_attempts=max_attempts,
+        tags=tags,
+        metadata=metadata,
+        missed_fire_policy=missed_fire_policy,
+    )
+    _scalar_sync(conn, _CRON_UPSERT_SQL, values, "upsert_cron_job_sync")
+
+
+async def delete_cron_job(conn: Any, name: str) -> bool:
+    """Delete a schedule within the caller's transaction. Returns whether one existed."""
+    return await _scalar_async(conn, CRON_DELETE_SQL, (name,), "delete_cron_job")
+
+
+def delete_cron_job_sync(conn: Any, name: str) -> bool:
+    """Sync form of :func:`delete_cron_job`."""
+    return _scalar_sync(conn, CRON_DELETE_SQL, (name,), "delete_cron_job_sync")

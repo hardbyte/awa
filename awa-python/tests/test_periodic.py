@@ -3,6 +3,8 @@
 import asyncio
 import os
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -30,6 +32,20 @@ async def client():
         yield c
     finally:
         await c.shutdown()
+        await c.close()
+
+
+@pytest.fixture
+async def schedule_client():
+    """Client for schedule-row tests that start no workers."""
+    c = awa.AsyncClient(DATABASE_URL)
+    await c.migrate()
+    for row in await c.list_cron_jobs():
+        if row["name"].startswith("test_"):
+            await c.delete_cron_job(row["name"])
+    try:
+        yield c
+    finally:
         await c.close()
 
 
@@ -218,3 +234,291 @@ async def test_periodic_fires_and_executes(client):
         assert args["format"] == "html"
     else:
         assert args.format == "html"
+
+
+# ── Runtime schedules ─────────────────────────────────────────────────
+
+
+async def _cron_row(client, name: str):
+    return next((r for r in await client.list_cron_jobs() if r["name"] == name), None)
+
+
+@pytest.mark.asyncio
+async def test_upsert_cron_job_fires_while_running(client):
+    queue = "runtime_cron_fire"
+    executed = []
+
+    @client.task(HourlySync, queue=queue)
+    async def handle(job):
+        executed.append(job.args)
+        return None
+
+    await client.start([(queue, 1)], **RUNTIME_START_KWARGS)
+    await client.upsert_cron_job(
+        "test_runtime_fire",
+        "* * * * * *",
+        HourlySync(source="runtime"),
+        queue=queue,
+        tags=["runtime"],
+        metadata={"team": "ops"},
+    )
+
+    row = await _cron_row(client, "test_runtime_fire")
+    assert row is not None
+    assert row["kind"] == "hourly_sync"
+    assert row["tags"] == ["runtime"]
+    assert row["metadata"] == {"team": "ops"}
+
+    for _ in range(60):
+        if executed:
+            break
+        await asyncio.sleep(0.25)
+    await client.shutdown()
+
+    assert executed, "runtime schedule should fire without a restart"
+    args = executed[0]
+    assert (args["source"] if isinstance(args, dict) else args.source) == "runtime"
+
+
+@pytest.mark.asyncio
+async def test_upsert_cron_job_is_idempotent_by_name(schedule_client):
+    await schedule_client.upsert_cron_job(
+        "test_runtime_upsert", "0 9 * * *", HourlySync(source="a")
+    )
+    await schedule_client.upsert_cron_job(
+        "test_runtime_upsert",
+        "30 10 * * *",
+        HourlySync(source="b"),
+        timezone="Pacific/Auckland",
+        priority=3,
+    )
+
+    rows = [r for r in await schedule_client.list_cron_jobs() if r["name"] == "test_runtime_upsert"]
+    assert len(rows) == 1
+    assert rows[0]["cron_expr"] == "30 10 * * *"
+    assert rows[0]["timezone"] == "Pacific/Auckland"
+    assert rows[0]["priority"] == 3
+    assert rows[0]["args"] == {"source": "b"}
+
+
+@pytest.mark.asyncio
+async def test_upsert_cron_job_accepts_dict_with_kind(schedule_client):
+    await schedule_client.upsert_cron_job(
+        "test_runtime_dict", "0 9 * * *", {"source": "x"}, kind="hourly_sync"
+    )
+    assert (await _cron_row(schedule_client, "test_runtime_dict"))["kind"] == "hourly_sync"
+
+
+@pytest.mark.asyncio
+async def test_schedule_integer_precision(schedule_client):
+    name = "test_runtime_integers"
+    args = {"ids": [-(2**63), 2**63 + 1, 2**64 - 1]}
+    metadata = {"owner": 2**63 + 3}
+    await schedule_client.upsert_cron_job(
+        name, "0 9 * * *", args, kind="report", metadata=metadata
+    )
+    job = await schedule_client.trigger_cron_job(name)
+    assert job.args == args
+    assert job.metadata["owner"] == metadata["owner"]
+
+    with pytest.raises(awa.ValidationError, match="JSON integer"):
+        await schedule_client.upsert_cron_job(name, "0 10 * * *", {"ids": [2**64]}, kind="report")
+    with pytest.raises(awa.ValidationError, match="JSON integer"):
+        await schedule_client.upsert_cron_job(
+            name, "0 10 * * *", args, kind="report", metadata={"owner": -(2**63) - 1}
+        )
+    assert (await _cron_row(schedule_client, name))["cron_expr"] == "0 9 * * *"
+
+
+@pytest.mark.asyncio
+async def test_pause_resume_trigger_cron_job(schedule_client):
+    name = "test_runtime_pause"
+    queue = "runtime_cron_pause"
+    await schedule_client.upsert_cron_job(name, "0 9 * * *", HourlySync(source="p"), queue=queue)
+
+    assert await schedule_client.pause_cron_job(name, paused_by="tester") is True
+    row = await _cron_row(schedule_client, name)
+    assert row["paused_at"] is not None and row["paused_by"] == "tester"
+
+    # Trigger works on a paused schedule and does not move last_enqueued_at.
+    job = await schedule_client.trigger_cron_job(name)
+    assert job.kind == "hourly_sync"
+    assert job.queue == queue
+    assert job.metadata["cron_name"] == name
+    assert (await _cron_row(schedule_client, name))["last_enqueued_at"] is None
+
+    assert await schedule_client.resume_cron_job(name) is True
+    row = await _cron_row(schedule_client, name)
+    assert row["paused_at"] is None and row["paused_by"] is None
+
+    assert await schedule_client.pause_cron_job("test_runtime_missing") is False
+    assert await schedule_client.resume_cron_job("test_runtime_missing") is False
+    with pytest.raises(awa.ValidationError):
+        await schedule_client.trigger_cron_job("test_runtime_missing")
+
+
+@pytest.mark.asyncio
+async def test_paused_runtime_schedule_does_not_fire(client):
+    queue = "runtime_cron_paused_idle"
+    name = "test_runtime_paused_idle"
+
+    @client.task(HourlySync, queue=queue)
+    async def handle(job):
+        return None
+
+    await client.upsert_cron_job(name, "* * * * * *", HourlySync(source="x"), queue=queue)
+    await client.pause_cron_job(name)
+    await client.start([(queue, 1)], **RUNTIME_START_KWARGS)
+    await asyncio.sleep(3)
+    await client.shutdown()
+
+    assert (await _cron_row(client, name))["last_enqueued_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_upsert_cron_job_in_transaction(schedule_client):
+    tx = await schedule_client.transaction()
+    await tx.upsert_cron_job("test_runtime_rollback", "0 9 * * *", HourlySync(source="r"))
+    await tx.rollback()
+    assert await _cron_row(schedule_client, "test_runtime_rollback") is None
+
+    tx = await schedule_client.transaction()
+    await tx.upsert_cron_job("test_runtime_commit", "0 9 * * *", HourlySync(source="c"))
+    await tx.commit()
+    assert await _cron_row(schedule_client, "test_runtime_commit") is not None
+
+
+@pytest.mark.asyncio
+async def test_upsert_cron_job_rejects_invalid_values(schedule_client):
+    with pytest.raises(awa.ValidationError):
+        await schedule_client.upsert_cron_job("test_bad", "not a cron", HourlySync(source="x"))
+    with pytest.raises(awa.ValidationError):
+        await schedule_client.upsert_cron_job(
+            "test_bad", "0 9 * * *", HourlySync(source="x"), timezone="Not/A/Zone"
+        )
+    with pytest.raises(awa.ValidationError):
+        await schedule_client.upsert_cron_job(
+            "test_bad", "0 9 * * *", HourlySync(source="x"), missed_fire_policy="nope"
+        )
+    tx = await schedule_client.transaction()
+    with pytest.raises(awa.ValidationError):
+        await tx.upsert_cron_job("test_bad", "not a cron", HourlySync(source="x"))
+    await tx.rollback()
+    assert await _cron_row(schedule_client, "test_bad") is None
+
+
+def test_sync_runtime_cron_api():
+    c = awa.Client(DATABASE_URL)
+    name = "test_sync_runtime_cron"
+    try:
+        c.migrate()
+        c.delete_cron_job(name)
+        c.upsert_cron_job(name, "0 9 * * *", HourlySync(source="s"), queue="runtime_sync")
+        assert any(r["name"] == name for r in c.list_cron_jobs())
+        assert c.pause_cron_job(name) is True
+        assert c.resume_cron_job(name) is True
+        job = c.trigger_cron_job(name)
+        assert job.kind == "hourly_sync"
+
+        with c.transaction() as tx:
+            tx.upsert_cron_job(name + "_tx", "0 9 * * *", HourlySync(source="t"))
+        assert any(r["name"] == name + "_tx" for r in c.list_cron_jobs())
+
+        tx = c.transaction()
+        tx.upsert_cron_job(name + "_rb", "0 9 * * *", HourlySync(source="t"))
+        tx.rollback()
+        assert not any(r["name"] == name + "_rb" for r in c.list_cron_jobs())
+    finally:
+        for suffix in ("", "_tx", "_rb"):
+            c.delete_cron_job(name + suffix)
+        c.close()
+
+
+# ── cron_next_fire_times ──────────────────────────────────────────────
+
+
+def test_cron_next_fire_times_count_and_order():
+    after = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
+    times = awa.cron_next_fire_times("0 * * * *", after=after, count=3)
+    assert times == [
+        datetime(2026, 1, 1, 1, 0, tzinfo=timezone.utc),
+        datetime(2026, 1, 1, 2, 0, tzinfo=timezone.utc),
+        datetime(2026, 1, 1, 3, 0, tzinfo=timezone.utc),
+    ]
+    assert all(t.tzinfo is not None and t.utcoffset().total_seconds() == 0 for t in times)
+    # Strictly after `after`: a time exactly on a fire is not repeated.
+    assert awa.cron_next_fire_times("0 * * * *", after=times[0])[0] == times[1]
+    assert len(awa.cron_next_fire_times("* * * * *")) == 1
+
+
+def test_cron_next_fire_times_dst_gap():
+    # Pacific/Auckland springs forward on 2026-09-27 (02:00 -> 03:00), so a
+    # daily 02:30 local time does not exist that day.
+    after = datetime(2026, 9, 24, 0, 0, tzinfo=timezone.utc)
+    times = awa.cron_next_fire_times(
+        "30 2 * * *", "Pacific/Auckland", after=after, count=6
+    )
+    assert len(times) == 6
+    assert all(t.tzinfo is not None for t in times)
+    assert times == sorted(set(times))
+    zone = ZoneInfo("Pacific/Auckland")
+    local_days = [t.astimezone(zone).date() for t in times]
+    assert len(set(local_days)) == len(local_days), "at most one fire per local day"
+    # Outside the gap the fire is at 02:30 local time.
+    assert times[0].astimezone(zone).strftime("%H:%M") == "02:30"
+    assert times[-1].astimezone(zone).strftime("%H:%M") == "02:30"
+    # Pins today's gap-day instant (croner moves it to the first valid minute);
+    # this change does not define that mapping, it only exposes it.
+    assert times[2] == datetime(2026, 9, 26, 14, 0, tzinfo=timezone.utc)
+
+
+def test_cron_next_fire_times_dst_fall_back_moves_forward():
+    # New York falls back on 2026-11-01: 01:30 local happens at 05:30Z (EDT)
+    # and again at 06:30Z (EST). From 06:15Z the next fire is the next day.
+    after = datetime(2026, 11, 1, 6, 15, tzinfo=timezone.utc)
+    times = awa.cron_next_fire_times(
+        "30 1 * * *", "America/New_York", after=after, count=3
+    )
+    assert all(t > after for t in times)
+    assert times == sorted(set(times))
+    zone = ZoneInfo("America/New_York")
+    assert [t.astimezone(zone).strftime("%H:%M") for t in times] == ["01:30"] * 3
+
+
+def test_cron_next_fire_times_does_not_skip_fires_after_fall_back():
+    # From inside the repeated hour, the next minute fire is 02:00 EST (07:00Z).
+    after = datetime(2026, 11, 1, 6, 15, tzinfo=timezone.utc)
+    times = awa.cron_next_fire_times(
+        "* * * * *", "America/New_York", after=after, count=2
+    )
+    assert times == [
+        datetime(2026, 11, 1, 7, 0, tzinfo=timezone.utc),
+        datetime(2026, 11, 1, 7, 1, tzinfo=timezone.utc),
+    ]
+
+
+def test_cron_next_fire_times_of_a_schedule_that_never_fires():
+    assert awa.cron_next_fire_times("0 0 30 2 *", count=3) == []
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"cron_expr": "not a cron"},
+        {"cron_expr": "0 9 * * *", "timezone": "Not/A/Zone"},
+        {"cron_expr": "0 9 * * *", "count": 0},
+        {"cron_expr": "0 9 * * *", "count": 1001},
+        {"cron_expr": "0 9 * * *", "count": -1},
+    ],
+)
+def test_cron_next_fire_times_rejects_invalid(kwargs):
+    with pytest.raises(awa.ValidationError):
+        awa.cron_next_fire_times(**kwargs)
+
+
+def test_cron_next_fire_times_accepts_naive_after_as_utc():
+    naive = datetime(2026, 1, 1, 0, 0)
+    aware = naive.replace(tzinfo=timezone.utc)
+    assert awa.cron_next_fire_times("0 * * * *", after=naive) == awa.cron_next_fire_times(
+        "0 * * * *", after=aware
+    )

@@ -12,7 +12,14 @@ from urllib.parse import urlparse
 import pytest
 
 import awa
-from awa.bridge import insert_job, insert_job_sync
+from awa.bridge import (
+    delete_cron_job,
+    delete_cron_job_sync,
+    insert_job,
+    insert_job_sync,
+    upsert_cron_job,
+    upsert_cron_job_sync,
+)
 from storage_reset import reset_sync
 
 DATABASE_URL = os.environ.get(
@@ -646,3 +653,186 @@ def test_django_atomic_rollback():
     with connection.cursor() as cursor:
         cursor.execute("SELECT count(*) FROM awa.jobs WHERE id = %s", (job_id,))
         assert cursor.fetchone()[0] == 0
+
+
+# ---------------------------------------------------------------------------
+# Runtime schedules
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class BridgeReport:
+    report_id: int
+
+
+def _schedule(awa_client, name):
+    return next((row for row in awa_client.list_cron_jobs() if row["name"] == name), None)
+
+
+async def _asyncpg_session():
+    import asyncpg
+
+    return await asyncpg.connect(_DSN)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("driver", ["asyncpg", "psycopg_async", "sqlalchemy_async"])
+async def test_async_drivers_write_schedules_in_the_callers_transaction(awa_client, driver):
+    import uuid
+
+    name = f"bridge_schedule_{driver}_{uuid.uuid4().hex[:8]}"
+
+    async def write(operation):
+        if driver == "asyncpg":
+            conn = await _asyncpg_session()
+            try:
+                async with conn.transaction():
+                    return await operation(conn)
+            finally:
+                await conn.close()
+        if driver == "psycopg_async":
+            import psycopg
+
+            async with await psycopg.AsyncConnection.connect(DATABASE_URL) as conn:
+                async with conn.transaction():
+                    return await operation(conn)
+        from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+        engine = create_async_engine(_SQLALCHEMY_ASYNC_DSN)
+        try:
+            async with AsyncSession(engine) as session, session.begin():
+                return await operation(session)
+        finally:
+            await engine.dispose()
+
+    await write(
+        lambda conn: upsert_cron_job(
+            conn,
+            name,
+            "0 9 * * 1",
+            BridgeReport(report_id=2**63 + 1),
+            timezone="Pacific/Auckland",
+            queue="bridge_schedules",
+            tags=["bridge"],
+            metadata={"source": driver, "account": 2**64 - 1},
+        )
+    )
+    row = _schedule(awa_client, name)
+    assert row["cron_expr"] == "0 9 * * 1"
+    assert row["timezone"] == "Pacific/Auckland"
+    assert row["kind"] == "bridge_report"
+    assert row["args"] == {"report_id": 2**63 + 1}
+    assert row["tags"] == ["bridge"]
+    assert row["metadata"] == {"source": driver, "account": 2**64 - 1}
+
+    assert await write(lambda conn: delete_cron_job(conn, name)) is True
+    assert _schedule(awa_client, name) is None
+    assert await write(lambda conn: delete_cron_job(conn, name)) is False
+
+
+@pytest.mark.parametrize("driver", ["psycopg_sync", "sqlalchemy_sync", "django_sync"])
+def test_sync_drivers_write_schedules_in_the_callers_transaction(awa_client, driver):
+    import uuid
+
+    name = f"bridge_schedule_{driver}_{uuid.uuid4().hex[:8]}"
+
+    def write(operation):
+        if driver == "psycopg_sync":
+            import psycopg
+
+            with psycopg.Connection.connect(DATABASE_URL) as conn, conn.transaction():
+                return operation(conn)
+        if driver == "sqlalchemy_sync":
+            from sqlalchemy import create_engine
+            from sqlalchemy.orm import Session
+
+            engine = create_engine(_SQLALCHEMY_SYNC_DSN)
+            try:
+                with Session(engine) as session, session.begin():
+                    return operation(session)
+            finally:
+                engine.dispose()
+        _configure_django()
+        from django.db import connection, transaction
+
+        try:
+            with transaction.atomic():
+                return operation(connection)
+        finally:
+            connection.close()
+
+    write(lambda conn: upsert_cron_job_sync(conn, name, "*/5 * * * *", BridgeReport(report_id=7)))
+    assert _schedule(awa_client, name)["args"] == {"report_id": 7}
+    assert write(lambda conn: delete_cron_job_sync(conn, name)) is True
+    assert _schedule(awa_client, name) is None
+
+
+@pytest.mark.asyncio
+async def test_schedule_rolls_back_with_the_callers_transaction(awa_client):
+    import uuid
+
+    name = f"bridge_schedule_rollback_{uuid.uuid4().hex[:8]}"
+    conn = await _asyncpg_session()
+    try:
+        with pytest.raises(RuntimeError):
+            async with conn.transaction():
+                await upsert_cron_job(conn, name, "0 9 * * *", BridgeReport(report_id=1))
+                raise RuntimeError("roll back")
+    finally:
+        await conn.close()
+    assert _schedule(awa_client, name) is None
+
+
+@pytest.mark.asyncio
+async def test_bridge_upsert_validates_cron_and_timezone(awa_client):
+    import uuid
+
+    name = f"bridge_schedule_invalid_{uuid.uuid4().hex[:8]}"
+    conn = await _asyncpg_session()
+    try:
+        with pytest.raises(awa.ValidationError):
+            await upsert_cron_job(conn, name, "not a cron", BridgeReport(report_id=1))
+        with pytest.raises(awa.ValidationError):
+            await upsert_cron_job(
+                conn, name, "0 9 * * *", BridgeReport(report_id=1), timezone="Mars/Olympus"
+            )
+    finally:
+        await conn.close()
+    assert _schedule(awa_client, name) is None
+
+
+@pytest.mark.asyncio
+async def test_schedules_ignore_the_callers_json_codec(awa_client):
+    import json
+    import uuid
+
+    name = f"bridge_schedule_codec_{uuid.uuid4().hex[:8]}"
+    conn = await _asyncpg_session()
+    try:
+        await conn.set_type_codec(
+            "jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog"
+        )
+        await upsert_cron_job(
+            conn, name, "0 9 * * *", BridgeReport(report_id=1), metadata={"source": "codec"}
+        )
+    finally:
+        await conn.close()
+    row = _schedule(awa_client, name)
+    assert row["args"] == {"report_id": 1}
+    assert row["metadata"] == {"source": "codec"}
+
+
+@pytest.mark.asyncio
+async def test_schedules_ignore_the_callers_row_factory(awa_client):
+    import uuid
+
+    import psycopg
+    from psycopg.rows import dict_row
+
+    name = f"bridge_schedule_dict_row_{uuid.uuid4().hex[:8]}"
+    async with await psycopg.AsyncConnection.connect(DATABASE_URL, row_factory=dict_row) as conn:
+        await upsert_cron_job(conn, name, "0 9 * * *", BridgeReport(report_id=1))
+        assert await delete_cron_job(conn, name) is True
+    with psycopg.connect(DATABASE_URL, row_factory=dict_row) as conn:
+        upsert_cron_job_sync(conn, name, "0 9 * * *", BridgeReport(report_id=1))
+        assert delete_cron_job_sync(conn, name) is True

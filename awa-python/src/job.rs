@@ -656,6 +656,11 @@ pub fn json_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult<Py<PyAn
                     .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?
                     .into_any()
                     .unbind())
+            } else if let Some(u) = n.as_u64() {
+                Ok(u.into_pyobject(py)
+                    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?
+                    .into_any()
+                    .unbind())
             } else if let Some(f) = n.as_f64() {
                 Ok(f.into_pyobject(py)
                     .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?
@@ -715,6 +720,14 @@ fn py_to_json_inner(
         Ok(serde_json::Value::Bool(b))
     } else if let Ok(i) = obj.extract::<i64>() {
         Ok(serde_json::json!(i))
+    } else if obj.is_instance_of::<pyo3::types::PyInt>() {
+        obj.extract::<u64>()
+            .map(serde_json::Value::from)
+            .map_err(|_| {
+                crate::errors::validation_error(
+                    "JSON integer outside the range -2**63 to 2**64 - 1",
+                )
+            })
     } else if let Ok(f) = obj.extract::<f64>() {
         Ok(serde_json::json!(f))
     } else if let Ok(s) = obj.extract::<String>() {

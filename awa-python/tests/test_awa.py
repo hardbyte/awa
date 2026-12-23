@@ -188,6 +188,16 @@ async def test_insert_dict(client):
 
 
 @pytest.mark.asyncio
+async def test_insert_integer_precision(client):
+    args = {"id": 2**64 - 1, "enabled": True, "weight": 0.25}
+    job = await client.insert(args, kind="report")
+    assert job.args == args
+    assert job.args["enabled"] is True
+    with pytest.raises(awa.ValidationError, match="JSON integer"):
+        await client.insert({"id": 2**64}, kind="report")
+
+
+@pytest.mark.asyncio
 async def test_kind_auto_derivation(client):
     """Verify auto kind derivation matches PRD spec."""
     job1 = await client.insert(SMTPEmail(server="mail.example.com", port=587))

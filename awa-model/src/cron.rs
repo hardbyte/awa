@@ -5,7 +5,8 @@
 
 use crate::error::AwaError;
 use crate::job::JobRow;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeZone, Utc};
+use chrono_tz::Tz;
 use croner::Cron;
 use serde::Serialize;
 use sqlx::PgExecutor;
@@ -141,9 +142,7 @@ impl PeriodicJob {
         let mut latest_fire: Option<DateTime<Utc>> = None;
 
         // Iterate forward from search_start, collecting fire times <= now
-        for fire_time in cron.clone().iter_from(search_start) {
-            let fire_utc = fire_time.with_timezone(&Utc);
-
+        for fire_utc in fire_times_from(&cron, search_start) {
             // Stop once we've passed now
             if fire_utc > now {
                 break;
@@ -230,16 +229,7 @@ impl PeriodicJobBuilder {
 
     /// Build from raw kind and args JSON (used by Python bindings).
     pub fn build_raw(self, kind: String, args: serde_json::Value) -> Result<PeriodicJob, AwaError> {
-        // Validate cron expression
-        Cron::new(&self.cron_expr)
-            .with_seconds_optional()
-            .parse()
-            .map_err(|err| AwaError::Validation(format!("invalid cron expression: {err}")))?;
-
-        // Validate timezone
-        self.timezone
-            .parse::<chrono_tz::Tz>()
-            .map_err(|err| AwaError::Validation(format!("invalid timezone: {err}")))?;
+        parse_schedule(&self.cron_expr, &self.timezone)?;
 
         // Validate priority
         if !(1..=4).contains(&self.priority) {
@@ -314,10 +304,38 @@ pub async fn upsert_cron_job<'e, E>(executor: E, job: &PeriodicJob) -> Result<()
 where
     E: PgExecutor<'e>,
 {
-    sqlx::query(
-        r#"
-        INSERT INTO awa.cron_jobs (name, cron_expr, timezone, kind, queue, args, priority, max_attempts, tags, metadata, missed_fire_policy)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+    sqlx::query(UPSERT_CRON_JOB_SQL)
+        .bind(&job.name)
+        .bind(&job.cron_expr)
+        .bind(&job.timezone)
+        .bind(&job.kind)
+        .bind(&job.queue)
+        .bind(&job.args)
+        .bind(job.priority)
+        .bind(job.max_attempts)
+        .bind(&job.tags)
+        .bind(&job.metadata)
+        .bind(job.missed_fire_policy.as_str())
+        .execute(executor)
+        .await?;
+
+    Ok(())
+}
+
+/// The statement behind [`upsert_cron_job`], for callers that write a
+/// schedule on a connection awa does not own. Binds `$1`..`$11` to name,
+/// cron_expr, timezone, kind, queue, args, priority, max_attempts, tags,
+/// metadata and missed_fire_policy. Returns one count: the rows written, 0 when
+/// the definition matches the stored row.
+///
+/// A definition identical to the stored row writes nothing. A new expression
+/// or timezone moves `last_enqueued_at` to the write time, so the missed-fire
+/// policy never replays times from before the schedule existed. Timestamps use
+/// `clock_timestamp()` because `now()` is when the enclosing transaction began.
+pub const UPSERT_CRON_JOB_SQL: &str = r#"
+        WITH upsert AS (
+        INSERT INTO awa.cron_jobs (name, cron_expr, timezone, kind, queue, args, priority, max_attempts, tags, metadata, missed_fire_policy, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, clock_timestamp(), clock_timestamp())
         ON CONFLICT (name) DO UPDATE SET
             cron_expr = EXCLUDED.cron_expr,
             timezone = EXCLUDED.timezone,
@@ -329,32 +347,29 @@ where
             tags = EXCLUDED.tags,
             metadata = EXCLUDED.metadata,
             missed_fire_policy = EXCLUDED.missed_fire_policy,
-            updated_at = now()
-        WHERE (cron_jobs.cron_expr, cron_jobs.timezone, cron_jobs.kind, cron_jobs.queue,
-               cron_jobs.args, cron_jobs.priority, cron_jobs.max_attempts, cron_jobs.tags,
-               cron_jobs.metadata, cron_jobs.missed_fire_policy)
+            last_enqueued_at = CASE
+                WHEN (awa.cron_jobs.cron_expr, awa.cron_jobs.timezone)
+                     IS DISTINCT FROM (EXCLUDED.cron_expr, EXCLUDED.timezone)
+                THEN GREATEST(clock_timestamp(), COALESCE(awa.cron_jobs.last_enqueued_at, clock_timestamp()))
+                ELSE awa.cron_jobs.last_enqueued_at
+            END,
+            updated_at = clock_timestamp()
+        WHERE (awa.cron_jobs.cron_expr, awa.cron_jobs.timezone, awa.cron_jobs.kind,
+               awa.cron_jobs.queue, awa.cron_jobs.args, awa.cron_jobs.priority,
+               awa.cron_jobs.max_attempts, awa.cron_jobs.tags, awa.cron_jobs.metadata,
+               awa.cron_jobs.missed_fire_policy)
             IS DISTINCT FROM
               (EXCLUDED.cron_expr, EXCLUDED.timezone, EXCLUDED.kind, EXCLUDED.queue,
                EXCLUDED.args, EXCLUDED.priority, EXCLUDED.max_attempts, EXCLUDED.tags,
                EXCLUDED.metadata, EXCLUDED.missed_fire_policy)
-        "#,
-    )
-    .bind(&job.name)
-    .bind(&job.cron_expr)
-    .bind(&job.timezone)
-    .bind(&job.kind)
-    .bind(&job.queue)
-    .bind(&job.args)
-    .bind(job.priority)
-    .bind(job.max_attempts)
-    .bind(&job.tags)
-    .bind(&job.metadata)
-    .bind(job.missed_fire_policy.as_str())
-    .execute(executor)
-    .await?;
+        RETURNING 1
+        )
+        SELECT count(*) FROM upsert
+        "#;
 
-    Ok(())
-}
+/// The statement behind [`delete_cron_job`]. Binds `$1` to the name and
+/// returns one boolean: whether a row was deleted.
+pub const DELETE_CRON_JOB_SQL: &str = "WITH deleted AS (DELETE FROM awa.cron_jobs WHERE name = $1 RETURNING 1) SELECT EXISTS(SELECT 1 FROM deleted)";
 
 /// Compute the next fire time for a cron expression after now.
 ///
@@ -372,11 +387,81 @@ pub fn next_fire_time_after(
     timezone: &str,
     after: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
-    let cron = Cron::new(cron_expr).with_seconds_optional().parse().ok()?;
-    let tz: chrono_tz::Tz = timezone.parse().ok()?;
-    let after_tz = after.with_timezone(&tz);
-    let next = cron.iter_from(after_tz).next()?;
-    Some(next.with_timezone(&Utc))
+    let (cron, tz) = parse_schedule(cron_expr, timezone).ok()?;
+    let next = fire_times_from(&cron, after.with_timezone(&tz)).next();
+    next
+}
+
+fn parse_schedule(cron_expr: &str, timezone: &str) -> Result<(Cron, Tz), AwaError> {
+    let cron = Cron::new(cron_expr)
+        .with_seconds_optional()
+        .parse()
+        .map_err(|err| AwaError::Validation(format!("invalid cron expression: {err}")))?;
+    let tz = timezone
+        .parse::<Tz>()
+        .map_err(|err| AwaError::Validation(format!("invalid timezone: {err}")))?;
+    Ok((cron, tz))
+}
+
+/// Preview up to `count` fires strictly after `after`.
+pub fn next_fire_times_after(
+    cron_expr: &str,
+    timezone: &str,
+    after: DateTime<Utc>,
+    count: usize,
+) -> Result<Vec<DateTime<Utc>>, AwaError> {
+    let (cron, tz) = parse_schedule(cron_expr, timezone)?;
+    let times = fire_times_from(&cron, after.with_timezone(&tz))
+        .filter(|time| *time > after)
+        .take(count)
+        .collect();
+    Ok(times)
+}
+
+/// Iterate in increasing UTC order, including the starting second.
+/// Ambiguous local times fire on their first occurrence only.
+pub fn fire_times_from(
+    cron: &Cron,
+    mut cursor: DateTime<Tz>,
+) -> impl Iterator<Item = DateTime<Utc>> + '_ {
+    std::iter::from_fn(move || {
+        let mut next = cron.find_next_occurrence(&cursor, true).ok()?;
+        if next.timestamp() < cursor.timestamp() {
+            // Croner maps an ambiguous match back to its first occurrence.
+            // Advancing from that match could replay the same hour forever.
+            cursor = end_of_fold(cursor)?;
+            next = cron.find_next_occurrence(&cursor, true).ok()?;
+        }
+        cursor = next.checked_add_signed(chrono::Duration::seconds(1))?;
+        Some(next.to_utc())
+    })
+}
+
+fn end_of_fold(cursor: DateTime<Tz>) -> Option<DateTime<Tz>> {
+    let tz = cursor.timezone();
+    let chrono::LocalResult::Ambiguous(first, second) =
+        tz.from_local_datetime(&cursor.naive_local())
+    else {
+        return None;
+    };
+    // The offset change bounds the remaining repeated interval, even for
+    // zones with a half-hour transition. Find the first unambiguous second.
+    let mut low = 0;
+    let mut high = (second - first).num_seconds();
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        let probe = cursor.checked_add_signed(chrono::Duration::seconds(middle))?;
+        if tz
+            .from_local_datetime(&probe.naive_local())
+            .single()
+            .is_some()
+        {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    cursor.checked_add_signed(chrono::Duration::seconds(high))
 }
 
 /// Load all cron job rows from `awa.cron_jobs`.
@@ -395,11 +480,11 @@ pub async fn delete_cron_job<'e, E>(executor: E, name: &str) -> Result<bool, Awa
 where
     E: PgExecutor<'e>,
 {
-    let result = sqlx::query("DELETE FROM awa.cron_jobs WHERE name = $1")
+    let deleted: bool = sqlx::query_scalar(DELETE_CRON_JOB_SQL)
         .bind(name)
-        .execute(executor)
+        .fetch_one(executor)
         .await?;
-    Ok(result.rows_affected() > 0)
+    Ok(deleted)
 }
 
 /// Pause a cron schedule. The evaluator skips paused schedules and
@@ -472,6 +557,48 @@ pub async fn atomic_enqueue<'e, E>(
 where
     E: PgExecutor<'e>,
 {
+    claim_and_enqueue(executor, cron_name, fire_time, previous_enqueued_at, None).await
+}
+
+/// Like [`atomic_enqueue`], but claims the fire only while the stored
+/// schedule is the one `fire_time` was computed from: the same row, with the
+/// expression, timezone and missed-fire policy in `evaluated`. Otherwise the
+/// fire is left unclaimed and the next evaluation reads the new schedule. The
+/// job is built from the stored row, so a change to any other field, such as
+/// `args`, does not hold the fire back.
+///
+/// A schedule another transaction has locked is also left for the next
+/// evaluation. The leader evaluates schedules one after another, so waiting
+/// for an application's open transaction would hold back all the others.
+pub async fn atomic_enqueue_evaluated<'e, E>(
+    executor: E,
+    evaluated: &CronJobRow,
+    fire_time: DateTime<Utc>,
+    previous_enqueued_at: Option<DateTime<Utc>>,
+) -> Result<Option<JobRow>, AwaError>
+where
+    E: PgExecutor<'e>,
+{
+    claim_and_enqueue(
+        executor,
+        &evaluated.name,
+        fire_time,
+        previous_enqueued_at,
+        Some(evaluated),
+    )
+    .await
+}
+
+async fn claim_and_enqueue<'e, E>(
+    executor: E,
+    cron_name: &str,
+    fire_time: DateTime<Utc>,
+    previous_enqueued_at: Option<DateTime<Utc>>,
+    evaluated: Option<&CronJobRow>,
+) -> Result<Option<JobRow>, AwaError>
+where
+    E: PgExecutor<'e>,
+{
     let row = sqlx::query_as::<_, JobRow>(
         r#"
         WITH mark AS (
@@ -480,6 +607,11 @@ where
             WHERE name = $1
               AND (last_enqueued_at IS NOT DISTINCT FROM $3)
               AND paused_at IS NULL
+              AND (NOT $4 OR (cron_expr, timezone, missed_fire_policy, created_at)
+                             = ($5, $6, $7, $8))
+              AND (NOT $4 OR name = (
+                    SELECT name FROM awa.cron_jobs WHERE name = $1
+                    FOR UPDATE SKIP LOCKED))
             RETURNING name, kind, queue, args, priority, max_attempts, tags, metadata
         )
         SELECT inserted.*
@@ -502,6 +634,11 @@ where
     .bind(cron_name)
     .bind(fire_time)
     .bind(previous_enqueued_at)
+    .bind(evaluated.is_some())
+    .bind(evaluated.map(|row| row.cron_expr.as_str()))
+    .bind(evaluated.map(|row| row.timezone.as_str()))
+    .bind(evaluated.map(|row| row.missed_fire_policy.as_str()))
+    .bind(evaluated.map(|row| row.created_at))
     .fetch_optional(executor)
     .await?;
 
@@ -777,6 +914,19 @@ mod tests {
             .max_attempts(0)
             .build_raw("test_job".to_string(), serde_json::json!({}));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn next_fire_times_skip_the_repeated_half_hour_on_lord_howe() {
+        let after = Utc.with_ymd_and_hms(2026, 4, 4, 14, 59, 58).unwrap();
+        let times = next_fire_times_after("* * * * * *", "Australia/Lord_Howe", after, 2).unwrap();
+        assert_eq!(
+            times,
+            [
+                Utc.with_ymd_and_hms(2026, 4, 4, 14, 59, 59).unwrap(),
+                Utc.with_ymd_and_hms(2026, 4, 4, 15, 30, 0).unwrap(),
+            ]
+        );
     }
 
     #[test]

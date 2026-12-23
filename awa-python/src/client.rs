@@ -497,6 +497,151 @@ pub struct PyClient {
     metrics: awa_worker::AwaMetrics,
 }
 
+/// Validated inputs for a cron schedule, shared by `periodic()` and the
+/// runtime `upsert_cron_job` bindings (client and transaction).
+pub(crate) struct PeriodicJobSpec {
+    pub name: String,
+    pub cron_expr: String,
+    pub kind: String,
+    pub timezone: String,
+    pub queue: String,
+    pub priority: i16,
+    pub max_attempts: i16,
+    pub tags: Vec<String>,
+    pub missed_fire_policy: String,
+}
+
+/// Build a `PeriodicJob`, validating the cron expression, timezone, priority,
+/// attempts and missed-fire policy.
+pub(crate) fn build_periodic_job(
+    py: Python<'_>,
+    spec: PeriodicJobSpec,
+    args: &Bound<'_, PyAny>,
+    metadata: Option<&Py<PyAny>>,
+) -> PyResult<PeriodicJob> {
+    let args_json = serialize_args(py, args)?;
+    let metadata_json = metadata
+        .map(|value| py_to_json(py, value.bind(py)))
+        .transpose()?
+        .unwrap_or(serde_json::json!({}));
+    let missed_fire_policy =
+        CronMissedFirePolicy::parse(&spec.missed_fire_policy).map_err(map_awa_error)?;
+
+    PeriodicJob::builder(&spec.name, &spec.cron_expr)
+        .timezone(&spec.timezone)
+        .queue(&spec.queue)
+        .priority(spec.priority)
+        .max_attempts(spec.max_attempts)
+        .tags(spec.tags)
+        .metadata(metadata_json)
+        .missed_fire_policy(missed_fire_policy)
+        .build_raw(spec.kind, args_json)
+        .map_err(map_awa_error)
+}
+
+/// Kind for a runtime schedule: explicit, else derived from the args class
+/// name exactly as `insert` does.
+pub(crate) fn schedule_kind(args: &Bound<'_, PyAny>, kind: Option<String>) -> PyResult<String> {
+    match kind {
+        Some(kind) => Ok(kind),
+        None => Ok(derive_kind(&get_type_class_name(args.get_type().as_any())?)),
+    }
+}
+
+/// Bind values `$1`..`$11` of `UPSERT_CRON_JOB_SQL` for a runtime schedule,
+/// validated and serialized as `Client.upsert_cron_job` does, so `awa.bridge`
+/// can write the schedule on the caller's own connection.
+#[pyfunction]
+#[pyo3(signature = (name, cron_expr, args, *, kind=None, timezone="UTC".to_string(), queue="default".to_string(), priority=2, max_attempts=25, tags=vec![], metadata=None, missed_fire_policy="coalesce".to_string()))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn cron_job_bind_values(
+    py: Python<'_>,
+    name: String,
+    cron_expr: String,
+    args: Py<PyAny>,
+    kind: Option<String>,
+    timezone: String,
+    queue: String,
+    priority: i16,
+    max_attempts: i16,
+    tags: Vec<String>,
+    metadata: Option<Py<PyAny>>,
+    missed_fire_policy: String,
+) -> PyResult<(
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i16,
+    i16,
+    Vec<String>,
+    String,
+    String,
+)> {
+    let kind = schedule_kind(args.bind(py), kind)?;
+    let job = build_periodic_job(
+        py,
+        PeriodicJobSpec {
+            name,
+            cron_expr,
+            kind,
+            timezone,
+            queue,
+            priority,
+            max_attempts,
+            tags,
+            missed_fire_policy,
+        },
+        args.bind(py),
+        metadata.as_ref(),
+    )?;
+    Ok((
+        job.name,
+        job.cron_expr,
+        job.timezone,
+        job.kind,
+        job.queue,
+        job.args.to_string(),
+        job.priority,
+        job.max_attempts,
+        job.tags,
+        job.metadata.to_string(),
+        job.missed_fire_policy.as_str().to_string(),
+    ))
+}
+
+/// Upper bound on `count` for `cron_next_fire_times`.
+const MAX_CRON_NEXT_FIRE_TIMES: usize = 1000;
+
+/// Next `count` fire times of a cron expression, strictly after `after`
+/// (default now), evaluated like the maintenance leader.
+#[pyfunction]
+#[pyo3(signature = (cron_expr, timezone="UTC".to_string(), *, after=None, count=1))]
+pub fn cron_next_fire_times(
+    py: Python<'_>,
+    cron_expr: String,
+    timezone: String,
+    after: Option<Py<PyAny>>,
+    count: i64,
+) -> PyResult<Vec<chrono::DateTime<chrono::Utc>>> {
+    let count = usize::try_from(count)
+        .ok()
+        .filter(|count| (1..=MAX_CRON_NEXT_FIRE_TIMES).contains(count))
+        .ok_or_else(|| {
+            validation_error(format!(
+                "count must be between 1 and {MAX_CRON_NEXT_FIRE_TIMES}, got {count}"
+            ))
+        })?;
+    let after = match after {
+        Some(value) => crate::transaction::parse_run_at(py, value.bind(py))?,
+        None => chrono::Utc::now(),
+    };
+    py.detach(|| awa_model::cron::next_fire_times_after(&cron_expr, &timezone, after, count))
+        .map_err(map_awa_error)
+}
+
 #[pymethods]
 impl PyClient {
     #[new]
@@ -805,30 +950,26 @@ impl PyClient {
         metadata: Option<Py<PyAny>>,
         missed_fire_policy: String,
     ) -> PyResult<()> {
-        let args_bound = args.bind(py);
         let kind = {
             let class_name = get_type_class_name(args_type.bind(py).as_any())?;
             derive_kind(&class_name)
         };
-        let args_json = serialize_args(py, args_bound)?;
-        let metadata_json = metadata
-            .as_ref()
-            .map(|value| py_to_json(py, value.bind(py)))
-            .transpose()?
-            .unwrap_or(serde_json::json!({}));
-        let missed_fire_policy =
-            CronMissedFirePolicy::parse(&missed_fire_policy).map_err(map_awa_error)?;
-
-        let periodic_job = PeriodicJob::builder(&name, &cron_expr)
-            .timezone(&timezone)
-            .queue(&queue)
-            .priority(priority)
-            .max_attempts(max_attempts)
-            .tags(tags)
-            .metadata(metadata_json)
-            .missed_fire_policy(missed_fire_policy)
-            .build_raw(kind, args_json)
-            .map_err(map_awa_error)?;
+        let periodic_job = build_periodic_job(
+            py,
+            PeriodicJobSpec {
+                name,
+                cron_expr,
+                kind,
+                timezone,
+                queue,
+                priority,
+                max_attempts,
+                tags,
+                missed_fire_policy,
+            },
+            args.bind(py),
+            metadata.as_ref(),
+        )?;
 
         self.periodic_jobs
             .lock()
@@ -1247,6 +1388,166 @@ impl PyClient {
                 awa_model::cron::delete_cron_job(&pool, &name)
                     .await
                     .map_err(map_awa_error)
+            })
+        })
+    }
+
+    #[pyo3(signature = (name, cron_expr, args, *, kind=None, timezone="UTC".to_string(), queue="default".to_string(), priority=2, max_attempts=25, tags=vec![], metadata=None, missed_fire_policy="coalesce".to_string()))]
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_cron_job<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        cron_expr: String,
+        args: Py<PyAny>,
+        kind: Option<String>,
+        timezone: String,
+        queue: String,
+        priority: i16,
+        max_attempts: i16,
+        tags: Vec<String>,
+        metadata: Option<Py<PyAny>>,
+        missed_fire_policy: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let kind = schedule_kind(args.bind(py), kind)?;
+        let job = build_periodic_job(
+            py,
+            PeriodicJobSpec {
+                name,
+                cron_expr,
+                kind,
+                timezone,
+                queue,
+                priority,
+                max_attempts,
+                tags,
+                missed_fire_policy,
+            },
+            args.bind(py),
+            metadata.as_ref(),
+        )?;
+        let pool = self.pool.clone();
+        crate::async_bridge::future_into_py(py, async move {
+            awa_model::cron::upsert_cron_job(&pool, &job)
+                .await
+                .map_err(map_awa_error)
+        })
+    }
+
+    #[pyo3(signature = (name, cron_expr, args, *, kind=None, timezone="UTC".to_string(), queue="default".to_string(), priority=2, max_attempts=25, tags=vec![], metadata=None, missed_fire_policy="coalesce".to_string()))]
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_cron_job_sync(
+        &self,
+        py: Python<'_>,
+        name: String,
+        cron_expr: String,
+        args: Py<PyAny>,
+        kind: Option<String>,
+        timezone: String,
+        queue: String,
+        priority: i16,
+        max_attempts: i16,
+        tags: Vec<String>,
+        metadata: Option<Py<PyAny>>,
+        missed_fire_policy: String,
+    ) -> PyResult<()> {
+        let kind = schedule_kind(args.bind(py), kind)?;
+        let job = build_periodic_job(
+            py,
+            PeriodicJobSpec {
+                name,
+                cron_expr,
+                kind,
+                timezone,
+                queue,
+                priority,
+                max_attempts,
+                tags,
+                missed_fire_policy,
+            },
+            args.bind(py),
+            metadata.as_ref(),
+        )?;
+        let pool = self.pool.clone();
+        py.detach(|| {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+                awa_model::cron::upsert_cron_job(&pool, &job)
+                    .await
+                    .map_err(map_awa_error)
+            })
+        })
+    }
+
+    #[pyo3(signature = (name, *, paused_by=None))]
+    fn pause_cron_job<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        paused_by: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let pool = self.pool.clone();
+        crate::async_bridge::future_into_py(py, async move {
+            awa_model::cron::pause_cron_job(&pool, &name, paused_by.as_deref())
+                .await
+                .map_err(map_awa_error)
+        })
+    }
+
+    #[pyo3(signature = (name, *, paused_by=None))]
+    fn pause_cron_job_sync(
+        &self,
+        py: Python<'_>,
+        name: String,
+        paused_by: Option<String>,
+    ) -> PyResult<bool> {
+        let pool = self.pool.clone();
+        py.detach(|| {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+                awa_model::cron::pause_cron_job(&pool, &name, paused_by.as_deref())
+                    .await
+                    .map_err(map_awa_error)
+            })
+        })
+    }
+
+    fn resume_cron_job<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
+        let pool = self.pool.clone();
+        crate::async_bridge::future_into_py(py, async move {
+            awa_model::cron::resume_cron_job(&pool, &name)
+                .await
+                .map_err(map_awa_error)
+        })
+    }
+
+    fn resume_cron_job_sync(&self, py: Python<'_>, name: String) -> PyResult<bool> {
+        let pool = self.pool.clone();
+        py.detach(|| {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+                awa_model::cron::resume_cron_job(&pool, &name)
+                    .await
+                    .map_err(map_awa_error)
+            })
+        })
+    }
+
+    fn trigger_cron_job<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
+        let pool = self.pool.clone();
+        crate::async_bridge::future_into_py(py, async move {
+            let row = awa_model::cron::trigger_cron_job(&pool, &name)
+                .await
+                .map_err(map_awa_error)?;
+            Ok(PyJob::from(row))
+        })
+    }
+
+    fn trigger_cron_job_sync(&self, py: Python<'_>, name: String) -> PyResult<PyJob> {
+        let pool = self.pool.clone();
+        py.detach(|| {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+                let row = awa_model::cron::trigger_cron_job(&pool, &name)
+                    .await
+                    .map_err(map_awa_error)?;
+                Ok(PyJob::from(row))
             })
         })
     }

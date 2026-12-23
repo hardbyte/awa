@@ -399,6 +399,59 @@ class AsyncClient:
         """Delete a cron schedule by name. Returns ``True`` if it existed."""
         return await self._raw.delete_cron_job(name)
 
+    async def upsert_cron_job(
+        self,
+        name: str,
+        cron_expr: str,
+        args: Any,
+        *,
+        kind: str | None = None,
+        timezone: str = "UTC",
+        queue: str = "default",
+        priority: int = 2,
+        max_attempts: int = 25,
+        tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        missed_fire_policy: str = "coalesce",
+    ) -> None:
+        """Create or update a cron schedule while the application runs.
+
+        Unlike :py:meth:`periodic`, the row is written to ``awa.cron_jobs``
+        immediately and the maintenance leader evaluates it without a
+        restart. ``args`` is a dataclass, pydantic model or dict; the job
+        kind comes from its class name as in :py:meth:`insert`, or from
+        ``kind``. Idempotent by ``name``.
+        """
+        return await self._raw.upsert_cron_job(
+            name,
+            cron_expr,
+            args,
+            kind=kind,
+            timezone=timezone,
+            queue=queue,
+            priority=priority,
+            max_attempts=max_attempts,
+            tags=tags if tags is not None else [],
+            metadata=metadata,
+            missed_fire_policy=missed_fire_policy,
+        )
+
+    async def pause_cron_job(self, name: str, *, paused_by: str | None = None) -> bool:
+        """Pause a cron schedule. Returns ``True`` if it existed."""
+        return await self._raw.pause_cron_job(name, paused_by=paused_by)
+
+    async def resume_cron_job(self, name: str) -> bool:
+        """Resume a paused cron schedule. Returns ``True`` if it existed."""
+        return await self._raw.resume_cron_job(name)
+
+    async def trigger_cron_job(self, name: str) -> Job:
+        """Enqueue one job from a schedule now, without moving its next fire.
+
+        Works on paused schedules. Raises ``ValidationError`` if the
+        schedule does not exist.
+        """
+        return await self._raw.trigger_cron_job(name)
+
     async def queue_stats(self) -> list[QueueStat]:
         """Per-queue statistics."""
         return await self._raw.queue_stats()
@@ -1312,6 +1365,59 @@ class Client:
     def delete_cron_job(self, name: str) -> bool:
         """Delete a cron schedule by name. Returns ``True`` if it existed."""
         return self._raw.delete_cron_job_sync(name)
+
+    def upsert_cron_job(
+        self,
+        name: str,
+        cron_expr: str,
+        args: Any,
+        *,
+        kind: str | None = None,
+        timezone: str = "UTC",
+        queue: str = "default",
+        priority: int = 2,
+        max_attempts: int = 25,
+        tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        missed_fire_policy: str = "coalesce",
+    ) -> None:
+        """Create or update a cron schedule while the application runs.
+
+        Unlike :py:meth:`periodic`, the row is written to ``awa.cron_jobs``
+        immediately and the maintenance leader evaluates it without a
+        restart. ``args`` is a dataclass, pydantic model or dict; the job
+        kind comes from its class name as in :py:meth:`insert`, or from
+        ``kind``. Idempotent by ``name``.
+        """
+        return self._raw.upsert_cron_job_sync(
+            name,
+            cron_expr,
+            args,
+            kind=kind,
+            timezone=timezone,
+            queue=queue,
+            priority=priority,
+            max_attempts=max_attempts,
+            tags=tags if tags is not None else [],
+            metadata=metadata,
+            missed_fire_policy=missed_fire_policy,
+        )
+
+    def pause_cron_job(self, name: str, *, paused_by: str | None = None) -> bool:
+        """Pause a cron schedule. Returns ``True`` if it existed."""
+        return self._raw.pause_cron_job_sync(name, paused_by=paused_by)
+
+    def resume_cron_job(self, name: str) -> bool:
+        """Resume a paused cron schedule. Returns ``True`` if it existed."""
+        return self._raw.resume_cron_job_sync(name)
+
+    def trigger_cron_job(self, name: str) -> Job:
+        """Enqueue one job from a schedule now, without moving its next fire.
+
+        Works on paused schedules. Raises ``ValidationError`` if the
+        schedule does not exist.
+        """
+        return self._raw.trigger_cron_job_sync(name)
 
     def queue_stats(self) -> list[QueueStat]:
         """Per-queue statistics."""
