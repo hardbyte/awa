@@ -10,6 +10,12 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Fixed
 
+- **`awa.jobs` lists running jobs that were claimed at an aged priority (schema v068)** ([#569](https://github.com/hardbyte/awa/issues/569)).
+  With priority aging, a claim records the effective priority while the ready
+  row keeps the lane's, and the view matched the two, so a long-waiting job
+  vanished from `awa.jobs` while a worker ran it. Running rows now match the
+  claimed attempt, and show the priority the job was claimed at. The migration
+  replaces only the `awa.jobs_compat()` function.
 - Admin reads no longer omit or undercount a failed job while queue prune moves its row out of the slot being pruned (#704). `admin::list_jobs`, `find_jobs`, `job_kind_overviews`, `queue_overviews`, `state_counts`, `state_timeseries` and `attention_counts` read several queries from one snapshot and release partition locks between them, so the queries after a prune committed saw neither the truncated slot's rows nor the moved ones. They now compare the relfilenode of every ring partition before the snapshot and after it ends, and read again if one was truncated in between. After three overlapped reads, a fourth locks the ring partitions first, and a prune that cannot get its locks in time reports `Blocked`. Each read costs two more catalog lookups and otherwise takes no new locks. Reads of single jobs already locked the partitions first.
 - Python handlers receive an asyncio cancellation request when the Rust executor abandons their attempt after its deadline grace or shutdown exceeds its worker timeout (#697). Previously, dropping the Rust result receiver left the Python coroutine running, so repeated abandoned attempts leaked live handlers and could produce late effects. Shutdown also waits up to one additional second for that client's Python handlers to finish cancellation cleanup, then warns if any remain. Cancellable handlers receive `asyncio.CancelledError` and can release resources in `finally`; cancellation is cooperative and cannot stop blocking code, spawned threads, child tasks or handlers that suppress cancellation. No schema change.
 - A Python handler abandoned by the runtime now stops when it is inside an `asyncio.timeout` that has just expired or a `TaskGroup` that is aborting. Awa skipped its one cancellation request when the task was already being cancelled. The timeout or group then absorbed its own cancellation, so a handler that caught the resulting error carried on and could overlap the job's next attempt (#962). Before Python 3.13, `TaskGroup` itself drops a cancellation that arrives while it aborts.
@@ -17,7 +23,7 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Upgrading
 
-- **Schema v068 adds [optional parked slots](docs/upgrade-0.6-to-0.7.md#optional-parked-slots-v068)**
+- **Schema v071 adds [optional parked slots](docs/upgrade-0.6-to-0.7.md#optional-parked-slots-v071)**
   ([ADR-056](docs/adr/056-parked-slots.md), #779). Once an owner enables
   them, a backlog nobody claims and an attempt that runs or waits on a
   callback for a long time no longer stop storage reclamation for every other

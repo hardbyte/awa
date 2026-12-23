@@ -445,7 +445,7 @@ The warning is logged when a lane first pins the ring and every five minutes aft
 
 Since 0.6.21 and 0.7.0, a `starved` lane above priority 1 is claimed without operator action unless the queue has `ring_pin_aging_escalation` off or a runtime before 0.6.21 serves it. Once a runtime reads the lane as `starved` on two consecutive reads, about 10 to 20 seconds after the pin is first seen, the queue claims with an aging interval of the time since the lane's last write in the slot over its priority minus one (at least one second, and raised so the oldest pending segment of the queue stays within the claim's priority arithmetic; a claim that overflows on an older row is made again with the configured interval), until the lane no longer pins the slot. For a queue that is rate limited or out of workers, `starved` as well, escalation serves the queue oldest-first across priorities as capacity frees. See [escalation while a lane pins the queue ring](configuration.md#escalation-while-a-lane-pins-the-queue-ring) for the details and cost. `awa.dispatch.ring_pin_escalated_claims` shows when it is active. A lane that is `advancing` is not escalated, and escalation does not help when a higher lane's head is older than the starved one's, or when the queue is paused, unserved, rate limited or out of workers.
 
-If [parked slots](upgrade-0.6-to-0.7.md#optional-parked-slots-v068) are enabled (0.7, opt-in), the leader contains this by itself: once the ring is full and the lane's claim cursor has stood still for a minute, it moves the lane's unclaimed rows out of the ring and logs `Parked unclaimed ready rows`. The warning can still appear for the time that takes. Check with `SELECT enabled FROM awa.ring_parking_state`; the table is absent until parking is first enabled.
+If [parked slots](upgrade-0.6-to-0.7.md#optional-parked-slots-v071) are enabled (0.7, opt-in), the leader contains this by itself: once the ring is full and the lane's claim cursor has stood still for a minute, it moves the lane's unclaimed rows out of the ring and logs `Parked unclaimed ready rows`. The warning can still appear for the time that takes. Check with `SELECT enabled FROM awa.ring_parking_state`; the table is absent until parking is first enabled.
 
 A claim on the lane releases the slot:
 
@@ -493,7 +493,7 @@ ORDER BY attempted_at
 LIMIT 20;
 ```
 
-If [parked slots](upgrade-0.6-to-0.7.md#optional-parked-slots-v068) are enabled (0.7, opt-in), the leader contains this by itself: once a ring is full it moves every attempt older than a minute out of the rings, without interrupting it, and logs `Parked long-running attempts`. `awa.maintenance.prune.parked_attempts` counts them.
+If [parked slots](upgrade-0.6-to-0.7.md#optional-parked-slots-v071) are enabled (0.7, opt-in), the leader contains this by itself: once a ring is full it moves every attempt older than a minute out of the rings, without interrupting it, and logs `Parked long-running attempts`. `awa.maintenance.prune.parked_attempts` counts them.
 
 Without parked slots, the slots are released when the attempt completes, fails, is cancelled (`awa job cancel <id>`) or is rescued by its deadline. To avoid the stall:
 

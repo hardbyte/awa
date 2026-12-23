@@ -326,6 +326,136 @@ async fn test_fresh_install_reaches_current_version() {
     );
 }
 
+/// v068: a claim taken at an aged priority was missing from `awa.jobs` while
+/// it ran. Upgrading with such a claim open reports it, without touching the
+/// claim, and the claim still completes.
+#[tokio::test]
+async fn test_v068_reports_aged_running_claims_after_upgrade() {
+    const VERSION: i32 = 68;
+    let db = TestDatabase::empty().await;
+    let pool = db.pool().clone();
+    for (_, _, sql) in migrations::migration_sql_range(0, VERSION - 1) {
+        sqlx::raw_sql(audited_sql(sql))
+            .execute(&pool)
+            .await
+            .expect("install the previous schema");
+    }
+    simulate_non_canonical_compat_routing(&pool).await;
+    let store = QueueStorage::new(awa::model::QueueStorageConfig {
+        schema: "awa_queue_storage".to_string(),
+        lease_claim_receipts: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let queue = "aged_running_upgrade";
+    store.enqueue_batch(&pool, queue, 4, 1).await.unwrap();
+    sqlx::query(
+        "UPDATE awa_queue_storage.ready_entries \
+     SET run_at = now() - interval '5 minutes' WHERE queue = $1",
+    )
+    .bind(queue)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE awa_queue_storage.ready_segments \
+     SET first_run_at = now() - interval '5 minutes' WHERE queue = $1",
+    )
+    .bind(queue)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let claimed = store
+        .claim_runtime_batch_with_aging_for_instance(
+            &pool,
+            queue,
+            1,
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(60),
+            Uuid::new_v4(),
+            4,
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .expect("claim before the jobs-view migration");
+    assert_eq!(claimed.len(), 1);
+    assert!(claimed[0].claim.lease_claim_receipt);
+    assert_eq!(claimed[0].job.priority, 1);
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM awa.jobs WHERE queue = $1")
+        .bind(queue)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        before, 0,
+        "the previous schema loses the aged running claim"
+    );
+    let ledger_before: serde_json::Value = sqlx::query_scalar(
+        "SELECT to_jsonb(batch) FROM awa_queue_storage.lease_claim_batches AS batch \
+     WHERE queue = $1",
+    )
+    .bind(queue)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    migrations::run(&pool).await.expect("upgrade");
+    assert_eq!(
+        migrations::current_version(&pool).await.unwrap(),
+        migrations::CURRENT_VERSION
+    );
+    for _ in 0..2 {
+        let rows: Vec<(i64, i64, i16, serde_json::Value)> = sqlx::query_as(
+            "SELECT id, run_lease, attempt, args FROM awa.jobs \
+         WHERE queue = $1 AND state = 'running'",
+        )
+        .bind(queue)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![(
+                claimed[0].job.id,
+                claimed[0].job.run_lease,
+                claimed[0].job.attempt,
+                claimed[0].job.args.clone(),
+            )],
+            "upgrading must expose exactly the existing running attempt"
+        );
+        let ledger_after: serde_json::Value = sqlx::query_scalar(
+            "SELECT to_jsonb(batch) FROM awa_queue_storage.lease_claim_batches AS batch \
+         WHERE queue = $1",
+        )
+        .bind(queue)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            ledger_after, ledger_before,
+            "the live claim must be unchanged"
+        );
+
+        // Exercise the exported bundle too, including a repeated application.
+        let mut tx = pool.begin().await.unwrap();
+        for (_, _, sql) in migrations::migration_sql_range(VERSION - 1, VERSION) {
+            sqlx::raw_sql(audited_sql(sql))
+                .execute(tx.as_mut())
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+    assert_eq!(
+        store
+            .complete_runtime_batch(&pool, &claimed)
+            .await
+            .expect("the pre-upgrade claim must still complete"),
+        vec![(claimed[0].job.id, claimed[0].job.run_lease)]
+    );
+}
+
 // ── Idempotency ──────────────────────────────────────────────────
 
 #[tokio::test]

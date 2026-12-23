@@ -748,6 +748,16 @@ async fn a_parked_attempt_ends_like_any_other(pool: PgPool) -> TestResult {
     assert_eq!(outcome.prune, None);
     let counts = store.queue_counts(&pool, LANE).await?;
     assert_eq!((counts.available, counts.running), (0, 6));
+    let by_state: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT state::text, count(*) FROM awa.jobs WHERE queue = $1 GROUP BY 1 ORDER BY 1",
+    )
+    .bind(LANE)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        by_state,
+        [("running".into(), 6), ("waiting_external".into(), 1)]
+    );
     let waiting = store.load_job(&pool, waits.job.id).await?.ok_or("no job")?;
     assert_eq!(waiting.state, JobState::WaitingExternal);
     let running = store

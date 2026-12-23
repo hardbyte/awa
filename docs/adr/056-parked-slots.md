@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. Ships in migration v068, off until an owner enables it. Tracked in [#779](https://github.com/hardbyte/awa/issues/779). Builds on [ADR-054](054-claim-target-bound.md).
+Accepted. Ships in migration v071, off until an owner enables it. Tracked in [#779](https://github.com/hardbyte/awa/issues/779). Builds on [ADR-054](054-claim-target-bound.md).
 
 ## Context
 

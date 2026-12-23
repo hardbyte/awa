@@ -3,9 +3,9 @@
 The 0.6 → 0.7 upgrade is short: **the storage step is "be finalized."** Everything else in
 0.7 is additive.
 
-## Optional parked slots (v068)
+## Optional parked slots (v071)
 
-No change is required during rollout. v068 installs functions and leaves
+No change is required during rollout. v071 installs functions and leaves
 partitions, claim functions and plans as they are.
 
 With parking enabled, a backlog nobody claims and an attempt that runs or
@@ -538,6 +538,10 @@ A pruning halt that is in force when you upgrade stays in force. 0.6.16 and late
 If you grant privileges on all tables or all functions in `awa` after this migration, run the last three statements in [Database roles](security/database-roles.md#runtime-grants) again, or runtimes can halt and resume pruning. Run all three: the `REVOKE` on `awa.runtime_controls` also removes the `SELECT` that the next statement restores, and a runtime without it does not prune.
 
 Rolling back binaries needs no schema change. Runtimes without `maintenance_leader(false)` contend for leadership again.
+
+## v068: aged running jobs in `awa.jobs`
+
+v068 replaces the function behind the `awa.jobs` view, so a job claimed at an aged priority is listed as `running` instead of missing until it finishes. It changes no table and no claim or completion function, so 0.7 binaries from before it run against it unchanged.
 
 ## Tag indexes (ADR-049)
 

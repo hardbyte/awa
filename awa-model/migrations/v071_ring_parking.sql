@@ -1,4 +1,4 @@
--- v068: optional parked slots for lanes that pin the queue ring.
+-- v071: optional parked slots for lanes that pin the queue ring.
 -- Tracking: https://github.com/hardbyte/awa/issues/779
 -- Design: docs/adr/056-parked-slots.md
 --
@@ -196,4 +196,4 @@ $configure$;
 REVOKE EXECUTE ON FUNCTION awa.configure_ring_parking(text, boolean) FROM PUBLIC;
 
 INSERT INTO awa.schema_version(version, description)
-VALUES (68, 'Optional parked slots for lanes that pin the queue ring') ON CONFLICT (version) DO NOTHING;
+VALUES (71, 'Optional parked slots for lanes that pin the queue ring') ON CONFLICT (version) DO NOTHING;

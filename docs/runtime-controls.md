@@ -2,7 +2,7 @@
 
 An operator can halt maintenance pruning for a whole database without stopping its workers. The durable `maintenance.prune` control stops runtimes from starting reclamation and housekeeping. Enqueue, dispatch, handlers, cron, promotion, rescue and admin batches continue. `maintenance.prune` with mode `drain` is the only control so far.
 
-A halt lets storage grow: rings stop rotating, nothing is moved to [parked slots](upgrade-0.6-to-0.7.md#optional-parked-slots-v068) and nothing is reclaimed until you resume. Use it to contain an incident, such as lock pressure from prune, and resume as soon as you can.
+A halt lets storage grow: rings stop rotating, nothing is moved to [parked slots](upgrade-0.6-to-0.7.md#optional-parked-slots-v071) and nothing is reclaimed until you resume. Use it to contain an incident, such as lock pressure from prune, and resume as soon as you can.
 
 ## Install
 
