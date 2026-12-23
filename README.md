@@ -313,6 +313,7 @@ Cancellation is cooperative for running handlers:
 - Rust handlers can poll `ctx.is_cancelled()`.
 - Python handlers can poll `job.is_cancelled()`.
 - Shutdown and runtime rescue paths flip that flag.
+- When the runtime abandons an attempt past its deadline grace, or shutdown runs past its timeout, a Python handler also gets `asyncio.CancelledError`. Release resources in `finally` and let the error propagate.
 - Admin cancel (`awa::admin::cancel`, `client.cancel`) updates job state in storage and signals the matching in-flight handler, when that exact running attempt is still alive on a worker process.
 - If a handler ignores the signal or returns too late, stale completion/retry results remain no-ops because the job is already cancelled in storage.
 

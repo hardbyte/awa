@@ -834,6 +834,16 @@ class AsyncClient:
     async def shutdown(self, timeout_ms: int = 2000) -> None:
         """Graceful shutdown: stop workers and drain in-flight jobs.
 
+        Running jobs first observe ``job.is_cancelled()``. When the timeout
+        expires, abandoned Python handlers receive an asyncio cancellation
+        request. Use ``finally`` for resource cleanup and allow
+        ``asyncio.CancelledError`` to propagate. Cancellation is cooperative;
+        it cannot stop blocking code, threads, or separately spawned tasks.
+        After the worker timeout, shutdown allows up to one additional second
+        for Python cancellation cleanup. It warns and returns if handlers
+        still have not finished. Cancelling the shutdown waiter does not stop
+        the accepted shutdown or its cleanup.
+
         The connection pool remains open so you can still query the
         database after shutdown (e.g. to verify final state). Call
         :meth:`close` when you're done to release all connections.
@@ -922,6 +932,13 @@ class AsyncClient:
         of another class, and the kind's descriptor publishes the type's name,
         with its JSON Schema when it is a pydantic model or pydantic is
         installed. Read it back with ``job.output_as(output)``.
+
+        Handlers can check ``job.is_cancelled()`` for graceful cancellation.
+        If an attempt outlives its deadline grace, or shutdown aborts it after
+        its timeout, Awa also requests asyncio task cancellation. Release
+        resources in ``finally`` and propagate ``asyncio.CancelledError``.
+        This is cooperative: blocking code, spawned threads and child tasks
+        require their own lifetime management.
 
         Example::
 
