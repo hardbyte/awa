@@ -1,6 +1,6 @@
 # AWA — Validation Test Plan
 
-Tests run against real Postgres 15+ (not managed services) using a dedicated test database. Most Rust/Python rows below are automated in CI; heavyweight soak, failover, benchmark, TLA+, and managed-service checks are run manually or in scheduled lanes when they need special infrastructure.
+Tests run against real PostgreSQL (not managed services) using a dedicated test database. The oldest supported version is PostgreSQL 15. CI runs the full suite on 17, 18 and 19 and the queue-storage and claim tests on 16. Most Rust/Python rows below are automated in CI; heavyweight soak, failover, benchmark, TLA+, and managed-service checks are run manually or in scheduled lanes when they need special infrastructure.
 
 ## Test Matrix
 

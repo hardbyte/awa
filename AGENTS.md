@@ -42,9 +42,11 @@ crate's `sync` module. Integration test roots (`*/tests/*.rs`) carry
 ### Version matrix
 
 CI runs the sharded Rust suite and the queue-storage leg against **Postgres 17,
-18 and 19** — every major runs the whole suite, because the schema, its
-partitioning, and the planner behaviour the claim path depends on are all
-version-sensitive.
+18 and 19** — every one of those majors runs the whole suite, because the
+schema, its partitioning, and the planner behaviour the claim path depends on
+are all version-sensitive. PostgreSQL 15 is the oldest supported version. CI runs
+only the `heavy` shard on 16 and nothing on 15, so run the claim tests on 15
+locally when changing claim SQL.
 
 The Python suite runs on the **newest two CPython releases**. The support
 window is whatever `requires-python` says (3.10+), and the `abi3-py310` wheel

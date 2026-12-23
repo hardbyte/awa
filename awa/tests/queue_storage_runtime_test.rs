@@ -3428,9 +3428,9 @@ async fn test_rotation_age_ceiling_falls_back_without_a_ledger_time() {
             ready_slot, ready_generation, job_id, kind, queue, state,
             priority, attempt, run_lease, lane_seq, enqueue_shard,
             attempted_at, finalized_at, payload
-        ) SELECT 0, 0, 9_100_000 + n, 'cadence_job', 'cadence_no_ledger_q',
+        ) SELECT 0, 0, 9100000 + n, 'cadence_job', 'cadence_no_ledger_q',
                  'completed'::awa.job_state, 2::smallint, 1::smallint,
-                 1::bigint, 1_000 + n, 0::smallint, now(), now(), '{{}}'::jsonb
+                 1::bigint, 1000 + n, 0::smallint, now(), now(), '{{}}'::jsonb
           FROM generate_series(1, 10) AS n"
     )))
     .execute(&pool)
@@ -3490,9 +3490,9 @@ async fn test_rotation_age_ceiling_survives_a_leader_change() {
             ready_slot, ready_generation, job_id, kind, queue, state,
             priority, attempt, run_lease, lane_seq, enqueue_shard,
             attempted_at, finalized_at, payload
-        ) SELECT 0, 0, 9_000_000 + n, 'cadence_job', 'cadence_leader_q',
+        ) SELECT 0, 0, 9000000 + n, 'cadence_job', 'cadence_leader_q',
                  'completed'::awa.job_state, 2::smallint, 1::smallint,
-                 1::bigint, 1_000 + n, 0::smallint, now(), now(), '{{}}'::jsonb
+                 1::bigint, 1000 + n, 0::smallint, now(), now(), '{{}}'::jsonb
           FROM generate_series(1, 10) AS n"
     )))
     .execute(&pool)
@@ -3548,9 +3548,9 @@ async fn test_rotation_cadence_row_floor_and_age_ceiling() {
                     ready_slot, ready_generation, job_id, kind, queue, state,
                     priority, attempt, run_lease, lane_seq, enqueue_shard,
                     attempted_at, finalized_at, payload
-                ) SELECT $1, $2, 8_000_000 + $2 * 10_000 + n, 'cadence_job', 'cadence_rows_q',
+                ) SELECT $1, $2, 8000000 + $2 * 10000 + n, 'cadence_job', 'cadence_rows_q',
                          'completed'::awa.job_state, 2::smallint, 1::smallint,
-                         1::bigint, 1_000 + n, 0::smallint, now(), now(), '{{}}'::jsonb
+                         1::bigint, 1000 + n, 0::smallint, now(), now(), '{{}}'::jsonb
                   FROM generate_series(1, $3) AS n"
             )))
             .bind(slot)
@@ -23611,7 +23611,13 @@ async fn test_claim_prune_locks_partitions_before_rescue_cursor() {
         .fetch_one(rescue.as_mut())
         .await
         .expect("rescue must be able to update its cursor");
-        sqlx::query("LOCK TABLE awa_qs_prune_cursor.lease_claims_0 IN ROW EXCLUSIVE MODE NOWAIT")
+        // Not NOWAIT: before PostgreSQL 17 it refuses to pass a queued waiter
+        // even when this transaction's held lock already blocks that waiter.
+        sqlx::query("SET LOCAL lock_timeout = '1s'")
+            .execute(rescue.as_mut())
+            .await
+            .unwrap();
+        sqlx::query("LOCK TABLE awa_qs_prune_cursor.lease_claims_0 IN ROW EXCLUSIVE MODE")
             .execute(rescue.as_mut())
             .await
             .expect("claim readers must be able to upgrade to writers");
