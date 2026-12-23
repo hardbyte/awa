@@ -549,6 +549,8 @@ test.describe("Bulk actions", () => {
 
     // The first checkbox is the select-all
     const selectAll = jobTable.getByRole("checkbox").first();
+    // It is disabled until the rows load, which a forced click ignores.
+    await expect(selectAll).toBeEnabled();
     await selectAll.click({ force: true });
 
     // The bar shows the selected count

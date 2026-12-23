@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -9,7 +8,6 @@ use chrono::{DateTime, Utc};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use awa_model::admin;
-use awa_model::job::JobState;
 use awa_model::AwaError;
 use moka::future::Cache;
 
@@ -25,7 +23,7 @@ use crate::handlers::runtime::RuntimeControls;
 /// Each aggregate is generation-keyed to fence obsolete in-flight fills.
 #[derive(Clone)]
 pub struct DashboardCache {
-    pub stats: FencedCache<HashMap<JobState, i64>>,
+    pub stats: FencedCache<admin::StateCounts>,
     pub queues: FencedCache<Vec<admin::QueueOverview>>,
     pub runtime: FencedCache<admin::RuntimeOverview>,
     pub queue_runtime: FencedCache<Vec<admin::QueueRuntimeSummary>>,

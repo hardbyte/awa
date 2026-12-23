@@ -1,5 +1,6 @@
 use crate::executor::{DispatchedJob, JobExecutor};
 use crate::runtime::InFlightMap;
+use crate::runtime_overrides::SharedOverrides;
 use crate::storage::RuntimeStorage;
 use awa_model::JobRow;
 use sqlx::PgPool;
@@ -7,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::sync::{watch, Mutex, Notify, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -325,23 +326,6 @@ impl OverflowPool {
 }
 
 /// Dispatcher polls a single queue for available jobs and dispatches them.
-/// How often dispatchers re-read `queue_meta` overrides (ADR-038). A
-/// deliberate slow cadence: tuning changes apply within seconds without
-/// adding a control query to every poll. `AWA_OVERRIDE_REFRESH_MS`
-/// shortens or lengthens it (read once per process).
-fn override_refresh_interval() -> Duration {
-    static INTERVAL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *INTERVAL.get_or_init(|| {
-        std::env::var("AWA_OVERRIDE_REFRESH_MS")
-            .ok()
-            .and_then(|raw| raw.parse::<u64>().ok())
-            // Floor at 50ms: zero would turn the poll sleep into a busy
-            // loop and make every wake refresh.
-            .map(|ms| Duration::from_millis(ms.max(50)))
-            .unwrap_or(Duration::from_secs(10))
-    })
-}
-
 pub struct Dispatcher {
     queue: String,
     runtime_instance_id: Uuid,
@@ -361,7 +345,9 @@ pub struct Dispatcher {
     base_claim_batch_size: usize,
     base_deadline_duration: Duration,
     base_rate_limit: Option<RateLimit>,
-    overrides_refreshed_at: Option<Instant>,
+    /// The runtime's reading of `queue_meta` overrides (ADR-038). `None`
+    /// keeps the configured values.
+    runtime_overrides: Option<watch::Receiver<SharedOverrides>>,
     applied_overrides: awa_model::admin::QueueRuntimeOverrides,
     storage: RuntimeStorage,
     capacity_wake: Arc<Notify>,
@@ -380,6 +366,17 @@ pub struct Dispatcher {
     /// The lanes pinning the queue ring, for aging escalation. `None` leaves
     /// claims at the configured aging interval.
     ring_pin_watch: Option<Arc<crate::ring_pin::RingPinWatch>>,
+}
+
+/// Resolves when a new override reading is published. Pending without a
+/// refresher, or once it has stopped.
+async fn overrides_changed(overrides: &mut Option<watch::Receiver<SharedOverrides>>) {
+    if let Some(overrides) = overrides {
+        if overrides.changed().await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 /// Whether `err` is the database's `numeric_value_out_of_range`.
@@ -434,7 +431,7 @@ impl Dispatcher {
             cancel,
             job_set,
             rate_limiter,
-            overrides_refreshed_at: None,
+            runtime_overrides: None,
             applied_overrides: awa_model::admin::QueueRuntimeOverrides::default(),
             storage,
             capacity_wake,
@@ -451,6 +448,12 @@ impl Dispatcher {
     /// the queue ring.
     pub(crate) fn ring_pin_watch(mut self, watch: Arc<crate::ring_pin::RingPinWatch>) -> Self {
         self.ring_pin_watch = Some(watch);
+        self
+    }
+
+    /// Apply this queue's overrides as the runtime's refresher publishes them.
+    pub(crate) fn runtime_overrides(mut self, overrides: watch::Receiver<SharedOverrides>) -> Self {
+        self.runtime_overrides = Some(overrides);
         self
     }
 
@@ -501,13 +504,21 @@ impl Dispatcher {
 
         let notify_wake = self.notify_wake.clone();
         let mut idle_polls: u32 = 0;
+        // The first claim already honours the overrides in force.
+        let mut runtime_overrides = self.runtime_overrides.take();
+        if let Some(overrides) = &mut runtime_overrides {
+            tokio::select! {
+                _ = self.cancel.cancelled() => {}
+                _ = overrides.wait_for(Option::is_some) => {}
+            }
+            self.apply_published_overrides(overrides);
+        }
         loop {
             let sleep_for = idle_poll_sleep(
                 self.config.poll_interval,
                 Duration::from_secs(2),
                 idle_polls,
-            )
-            .min(override_refresh_interval());
+            );
             tokio::select! {
                 _ = self.cancel.cancelled() => {
                     debug!(queue = %self.queue, messaging.destination.name = %self.queue, "Dispatcher shutting down");
@@ -526,11 +537,11 @@ impl Dispatcher {
                 _ = self.capacity_wake.notified() => {
                     self.drain_ready(WakeReason::Capacity, Instant::now()).await;
                 }
-                // Cap the sleep at the override refresh cadence: overrides
-                // are re-read on wake, so a long (possibly overridden) poll
-                // interval must not delay picking up the next change
-                // (ADR-038). An idle extra wake per cadence costs one claim
-                // round-trip — what short-poll queues do constantly anyway.
+                _ = overrides_changed(&mut runtime_overrides) => {
+                    if let Some(overrides) = &mut runtime_overrides {
+                        self.apply_published_overrides(overrides);
+                    }
+                }
                 _ = tokio::time::sleep(sleep_for) => {
                     // After an empty poll, a zero ready signal ends this
                     // fallback poll without claiming.
@@ -633,37 +644,23 @@ impl Dispatcher {
         }
     }
 
-    /// Drain immediately available work after a wake-up until the queue is empty,
-    /// capacity is exhausted, rate limiting stops us, or shutdown is requested.
-    /// ADR-038 hot reload: apply per-queue overrides from `queue_meta` on a
-    /// slow cadence. NULL (or a missing row) reverts each knob to its
+    /// Apply this queue's entry in the runtime's latest override reading.
+    fn apply_published_overrides(&mut self, overrides: &mut watch::Receiver<SharedOverrides>) {
+        let current = overrides
+            .borrow_and_update()
+            .as_ref()
+            .and_then(|by_queue| by_queue.get(&self.queue).cloned())
+            .unwrap_or_default();
+        self.apply_runtime_overrides(current);
+    }
+
+    /// ADR-038 hot reload. An unset override reverts its knob to the
     /// builder-configured baseline. Two guard rails: a rate-limit override
     /// only retunes an existing limiter (enabling limiting on an unlimited
     /// queue live is Tier 2), and a deadline override never crosses the
     /// zero boundary — receipts-vs-legacy claim mode is chosen by
     /// zero/non-zero deadline and must stay stable while running.
-    async fn refresh_runtime_overrides(&mut self) {
-        let due = self
-            .overrides_refreshed_at
-            .is_none_or(|at| at.elapsed() >= override_refresh_interval());
-        if !due {
-            return;
-        }
-        self.overrides_refreshed_at = Some(Instant::now());
-
-        let overrides =
-            match awa_model::admin::queue_runtime_overrides(&self.pool, &self.queue).await {
-                Ok(overrides) => overrides.unwrap_or_default(),
-                Err(err) => {
-                    debug!(
-                        queue = %self.queue,
-                        messaging.destination.name = %self.queue,
-                        error = %err,
-                        "Override refresh failed; keeping current values"
-                    );
-                    return;
-                }
-            };
+    fn apply_runtime_overrides(&mut self, overrides: awa_model::admin::QueueRuntimeOverrides) {
         if overrides == self.applied_overrides {
             return;
         }
@@ -726,9 +723,10 @@ impl Dispatcher {
         self.applied_overrides = overrides;
     }
 
+    /// Drain immediately available work after a wake-up until the queue is empty,
+    /// capacity is exhausted, rate limiting stops us, or shutdown is requested.
     /// Returns whether any job was claimed.
     async fn drain_ready(&mut self, wake_reason: WakeReason, woke_at: Instant) -> bool {
-        self.refresh_runtime_overrides().await;
         self.metrics
             .record_dispatch_wake(&self.queue, wake_reason.as_str());
         let mut first_iteration = true;
