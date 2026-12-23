@@ -9,6 +9,8 @@ use std::future::Future;
 use sqlx::pool::PoolConnection;
 use sqlx::{PgConnection, PgPool, Postgres};
 
+use crate::advisory::SessionAdvisoryLock;
+
 pub(crate) struct BeginGuard {
     // Callers borrow this field directly so the separate flag can be cleared
     // while the resulting transaction retains its connection borrow.
@@ -96,6 +98,65 @@ impl PartitionFingerprint {
     }
 }
 
+/// Advisory key of the gate between long snapshot reads and queue prune in the
+/// schema bound as `$1`.
+///
+/// A statement over a ring parent locks every partition until it ends, so
+/// overlapping dashboard reads can keep a sealed slot locked for as long as
+/// anyone looks, and prune's own request cannot wait them out without stalling
+/// claims. Reads therefore hold this gate shared, and a prune that was blocked
+/// takes it exclusively: PostgreSQL queues new shared requests behind a waiting
+/// exclusive one, so the reads in progress finish, later ones wait, and claims
+/// never touch it.
+const PRUNE_GATE_KEY: &str =
+    "pg_catalog.hashtextextended('awa.queue_prune_read_gate:' || $1::text, 0)";
+
+/// Takes the gate exclusively for queue prune, waiting up to `limit` for the
+/// reads in progress to end. `None` when they outlast it.
+pub(crate) async fn close_prune_gate(
+    pool: &PgPool,
+    schema: &str,
+    limit: std::time::Duration,
+) -> Result<Option<SessionAdvisoryLock>, sqlx::Error> {
+    let key: i64 = sqlx::query_scalar(&format!("SELECT {PRUNE_GATE_KEY}"))
+        .bind(schema)
+        .fetch_one(pool)
+        .await?;
+    SessionAdvisoryLock::acquire_within(pool, key, limit).await
+}
+
+/// Whether a snapshot read waits for queue prune's gate (see [`PRUNE_GATE_KEY`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PruneGate {
+    /// A read that can take long: it holds the gate shared.
+    Shared,
+    /// A point read, which must never wait for a dashboard to finish.
+    Unused,
+}
+
+async fn wait_at_prune_gate(
+    connection: &mut PgConnection,
+    schema: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(&format!(
+        "SELECT pg_catalog.pg_advisory_xact_lock_shared({PRUNE_GATE_KEY})"
+    ))
+    .bind(schema)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
+async fn enter_prune_gate(connection: &mut PgConnection, schema: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(&format!(
+        "SELECT pg_catalog.pg_try_advisory_xact_lock_shared({PRUNE_GATE_KEY})"
+    ))
+    .bind(schema)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
 /// How one run of a snapshot read keeps ring truncations out of its result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TruncationGuard {
@@ -115,6 +176,7 @@ pub(crate) enum TruncationGuard {
 /// snapshot, and [`Self::untruncated`] after `COMMIT`.
 pub(crate) struct GuardedSnapshot {
     fingerprint: Option<PartitionFingerprint>,
+    gate: PruneGate,
 }
 
 impl GuardedSnapshot {
@@ -122,12 +184,19 @@ impl GuardedSnapshot {
         connection: &mut PgConnection,
         schema: &str,
         guard: TruncationGuard,
+        gate: PruneGate,
     ) -> Result<Self, sqlx::Error> {
+        // Wait here for a prune that holds or awaits the gate, in a
+        // transaction of its own: waiting inside the read's transaction would
+        // leave it with a snapshot from before the truncation.
+        if gate == PruneGate::Shared {
+            wait_at_prune_gate(connection, schema).await?;
+        }
         let fingerprint = match guard {
             TruncationGuard::Detect => Some(PartitionFingerprint::read(connection, schema).await?),
             TruncationGuard::Lock => None,
         };
-        Ok(Self { fingerprint })
+        Ok(Self { fingerprint, gate })
     }
 
     pub(crate) async fn after_begin(
@@ -142,8 +211,14 @@ impl GuardedSnapshot {
                 .collect::<Vec<_>>()
                 .join(", ");
             sqlx::query(&format!("LOCK TABLE {parents} IN ACCESS SHARE MODE"))
-                .execute(connection)
+                .execute(&mut *connection)
                 .await?;
+        }
+        // Without waiting. In the rare case that a prune took or queued for
+        // the gate since `before_begin`, the read goes on without it and that
+        // prune may find the partitions locked, as if by any other reader.
+        if self.gate == PruneGate::Shared {
+            enter_prune_gate(connection, schema).await?;
         }
         Ok(())
     }
@@ -194,7 +269,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        read_until_untruncated, GuardedSnapshot, PartitionFingerprint, TruncationGuard,
+        read_until_untruncated, GuardedSnapshot, PartitionFingerprint, PruneGate, TruncationGuard,
         DETECTING_ATTEMPTS, RING_PARENT_TABLES,
     };
     use crate::queue_storage::{QueueStorage, QueueStorageConfig};
@@ -288,9 +363,14 @@ mod tests {
         let schema = store.schema();
 
         let mut reader = pool.acquire().await.unwrap();
-        let snapshot = GuardedSnapshot::before_begin(&mut reader, schema, TruncationGuard::Lock)
-            .await
-            .unwrap();
+        let snapshot = GuardedSnapshot::before_begin(
+            &mut reader,
+            schema,
+            TruncationGuard::Lock,
+            PruneGate::Unused,
+        )
+        .await
+        .unwrap();
         let mut tx = sqlx::Connection::begin_with(
             &mut *reader,
             "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
@@ -319,5 +399,155 @@ mod tests {
 
         tx.commit().await.unwrap();
         assert!(snapshot.untruncated(&mut reader, schema).await.unwrap());
+    }
+
+    /// Snapshot reads that overlap without a pause keep a sealed slot locked,
+    /// so a plain prune is always blocked. Holding them back lets the ones in
+    /// progress end, and prune wins. A point read never waits for that.
+    #[sqlx::test(migrations = false)]
+    async fn prune_wins_against_overlapping_long_reads_once_they_are_held_back(
+        _: sqlx::postgres::PgPoolOptions,
+        options: sqlx::postgres::PgConnectOptions,
+    ) {
+        use crate::queue_storage::{PruneOutcome, RotateOutcome};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        const READ_SECONDS: f64 = 1.5;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(10)
+            .connect_with(options)
+            .await
+            .unwrap();
+        crate::migrations::run(&pool).await.unwrap();
+        let schema = "awa_qs_prune_read_gate";
+        let store = QueueStorage::new(QueueStorageConfig {
+            schema: schema.into(),
+            queue_slot_count: 4,
+            ..Default::default()
+        })
+        .unwrap();
+        store.install(&pool).await.unwrap();
+        store.enqueue_batch(&pool, "gate", 2, 4).await.unwrap();
+        let claimed = store
+            .claim_runtime_batch(&pool, "gate", 4, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 4);
+        store.complete_runtime_batch(&pool, &claimed).await.unwrap();
+        assert!(matches!(
+            store.rotate(&pool).await.unwrap(),
+            RotateOutcome::Rotated { slot: 1, .. }
+        ));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut readers = Vec::new();
+        for reader in 0..3u32 {
+            let (pool, stop, reads) = (pool.clone(), stop.clone(), reads.clone());
+            readers.push(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500) * reader).await;
+                while !stop.load(Ordering::Relaxed) {
+                    let mut connection = pool.acquire().await.unwrap();
+                    let snapshot = GuardedSnapshot::before_begin(
+                        &mut connection,
+                        schema,
+                        TruncationGuard::Detect,
+                        PruneGate::Shared,
+                    )
+                    .await
+                    .unwrap();
+                    let mut tx = sqlx::Connection::begin_with(
+                        &mut *connection,
+                        "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+                    )
+                    .await
+                    .unwrap();
+                    snapshot.after_begin(tx.as_mut(), schema).await.unwrap();
+                    sqlx::query(&format!(
+                        "SELECT (SELECT count(*) FROM {schema}.ready_entries)
+                              + (SELECT count(*) FROM {schema}.done_entries)
+                         FROM pg_sleep({READ_SECONDS})"
+                    ))
+                    .execute(tx.as_mut())
+                    .await
+                    .unwrap();
+                    tx.commit().await.unwrap();
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+
+        let blocked = store.prune_oldest(&pool, Duration::ZERO).await.unwrap();
+        assert!(
+            matches!(blocked, PruneOutcome::Blocked { slot: 0 }),
+            "{blocked:?}"
+        );
+
+        let gate = store
+            .hold_long_reads(&pool, Duration::from_secs(10))
+            .await
+            .unwrap()
+            .expect("the reads in progress end");
+        let held_at = reads.load(Ordering::Relaxed);
+        let point_read = tokio::time::timeout(
+            Duration::from_secs(5),
+            store.load_job(&pool, claimed[0].job.id),
+        )
+        .await
+        .expect("a point read does not wait for the gate")
+        .unwrap();
+        assert!(point_read.is_some());
+        let pruned = store.prune_oldest(&pool, Duration::ZERO).await.unwrap();
+        assert!(
+            matches!(pruned, PruneOutcome::Pruned { slot: 0, .. }),
+            "{pruned:?}"
+        );
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            held_at,
+            "no long read ran while prune held them back"
+        );
+
+        gate.release().await.unwrap();
+        let resumed = tokio::time::timeout(Duration::from_secs(10), async {
+            while reads.load(Ordering::Relaxed) == held_at {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(resumed.is_ok(), "reads resume after the gate is released");
+        stop.store(true, Ordering::Relaxed);
+        for reader in readers {
+            reader.await.unwrap();
+        }
+    }
+
+    /// A read that outlasts the wait keeps its gate, and prune gives up
+    /// without leaving a lock timeout behind on the pooled connection.
+    #[sqlx::test(migrations = false)]
+    async fn holding_reads_back_gives_up_after_the_limit(pool: sqlx::PgPool) {
+        use std::time::Duration;
+
+        let schema = "awa_qs_prune_read_gate_limit";
+        let mut reader = pool.begin().await.unwrap();
+        super::enter_prune_gate(&mut reader, schema).await.unwrap();
+        let gate = super::close_prune_gate(&pool, schema, Duration::from_millis(100))
+            .await
+            .unwrap();
+        assert!(gate.is_none());
+        reader.rollback().await.unwrap();
+        let mut gate = super::close_prune_gate(&pool, schema, Duration::from_millis(100))
+            .await
+            .unwrap()
+            .expect("no read is left");
+        let timeout: String = sqlx::query_scalar("SHOW lock_timeout")
+            .fetch_one(gate.connection())
+            .await
+            .unwrap();
+        assert_eq!(timeout, "0");
+        gate.release().await.unwrap();
     }
 }

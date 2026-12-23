@@ -15487,6 +15487,7 @@ impl QueueStorage {
             &mut begin_guard.connection,
             schema,
             guard,
+            crate::read_transaction::PruneGate::Unused,
         )
         .await
         .map_err(map_sqlx_error)?;
@@ -21128,6 +21129,22 @@ impl QueueStorage {
         .await;
 
         settle_prune_tx(tx, locked, TerminalDeltaSlotRollup::Blocked).await
+    }
+
+    /// Hold back new long snapshot reads (the admin overviews and job lists)
+    /// and wait up to `limit` for those in progress, so that
+    /// [`Self::prune_oldest`] can lock the slot they would keep locked.
+    /// `None` when a read outlasts `limit`. Release the lock after pruning;
+    /// reads wait until then. Claims, completions and heartbeats never wait
+    /// for it.
+    pub async fn hold_long_reads(
+        &self,
+        pool: &PgPool,
+        limit: Duration,
+    ) -> Result<Option<crate::advisory::SessionAdvisoryLock>, AwaError> {
+        crate::read_transaction::close_prune_gate(pool, self.schema(), limit)
+            .await
+            .map_err(map_sqlx_error)
     }
 
     /// Prune the oldest sealed queue ring slot.

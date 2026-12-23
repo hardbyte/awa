@@ -73,6 +73,45 @@ impl SessionAdvisoryLock {
         Ok(lock)
     }
 
+    /// Like [`acquire`](Self::acquire), but gives up after `limit` and returns
+    /// `None`, with the connection back in the pool. Dropping the future
+    /// closes the connection; the server stops waiting by `limit`.
+    pub async fn acquire_within(
+        pool: &PgPool,
+        key: i64,
+        limit: std::time::Duration,
+    ) -> Result<Option<Self>, sqlx::Error> {
+        let mut lock = Self {
+            conn: Some(pool.acquire().await?),
+            key,
+        };
+        let previous: String = sqlx::query_scalar("SELECT current_setting('lock_timeout')")
+            .fetch_one(lock.connection())
+            .await?;
+        const SET: &str = "SELECT set_config('lock_timeout', $1, false)";
+        sqlx::query(SET)
+            .bind(format!("{}ms", limit.as_millis().max(1)))
+            .execute(lock.connection())
+            .await?;
+        let locked = sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(key)
+            .execute(lock.connection())
+            .await;
+        sqlx::query(SET)
+            .bind(previous)
+            .execute(lock.connection())
+            .await?;
+        match locked {
+            Ok(_) => Ok(Some(lock)),
+            Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => {
+                // Not held, so the connection can go back to the pool.
+                drop(lock.conn.take());
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Hands over the connection holding the lock, marked to close rather than
     /// return to the pool when it is dropped, for a holder that keeps the lock
     /// until its connection ends.
