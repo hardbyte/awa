@@ -2,7 +2,17 @@
 
 Notable changes between releases. Detailed migration notes for storage transitions live in [`docs/upgrade-0.5-to-0.6.md`](docs/upgrade-0.5-to-0.6.md).
 
-## [Unreleased]
+## [0.6.21] — 2026-12-23
+
+Recommended for everyone on 0.6.19 or 0.6.20 using queue storage, and most of all on PostgreSQL 15 or 16.
+
+**Check this before you upgrade: a unique key is now released when its job is pruned.** Queue storage used to keep the key for ever, so a job inserted with the default unique options could never be inserted again once it had run. Duplicates that only this refused are now accepted, on a busy queue within seconds of the first job finishing. `by_period` alone does not block them: it puts the period in the key and holds nothing after the prune. If you use `by_period`, or the old behaviour, to stop a job running twice in a period, switch to `InsertOpts::unique_for_period` (Rust) or `unique_opts={"period": ...}` (Python) as you upgrade. The period is held reliably once every worker runs this release.
+
+### Upgrading
+
+- **On PostgreSQL 15 or 16, run `awa migrate`.** It replaces the claim query that 0.6.19 and 0.6.20 installed, which fails on those versions when the job at the head of a lane was cancelled, deleted, moved or reprioritised. Upgrading the package alone does not fix it. The schema version does not change.
+- **Keys that earlier releases left behind clean themselves up.** The maintenance leader deletes them in the background once it runs this release. To do it at once, run `awa storage release-unique-claims`; add `--dry-run` to count them first.
+- **If you plan to move to 0.7, run this release on every worker first.** Earlier 0.6 workers fire cron schedules late once the database has the 0.7 schema.
 
 ### Changed
 
