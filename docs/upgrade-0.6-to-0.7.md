@@ -485,6 +485,18 @@ The old read was wrong for any lane whose unclaimed rows in its target slot were
 
 v065 creates `awa.runtime_attempts`, where each runtime will publish the long-running attempts it holds ([ADR-055](adr/055-attempt-instance.md)), and adds a nullable `attempts_unpublished_since` column to `awa.runtime_instances`. The table is new, with no foreign key and no trigger. The column has no default, so adding it is a catalog change; it takes an `ACCESS EXCLUSIVE` lock on `runtime_instances` for that moment, which waits only for snapshot writes and admin reads of a table with one row per instance. Nothing is scanned or rewritten, and no job, queue-storage or claim function is touched. Binaries before v065 never read or write either, and their snapshot upserts name their columns, so they run before or after the migration and rolling back binaries needs no schema change. Admin reads treat a missing table or column as "not reported". The runtime role needs `SELECT, INSERT, UPDATE, DELETE` on the new table: the [default privileges](security/database-roles.md#runtime-grants) granted to `awa_runtime` cover it; if you granted on `ALL TABLES` once instead, run that grant again after migrating. External migration runners apply `awa migrate --sql --from 64 --to 65`.
 
+## v067: runtime controls
+
+v067 adds the `maintenance.prune` control, so an operator can [halt maintenance pruning](runtime-controls.md) with `awa control halt`, and `awa.runtime_maintenance_eligibility`, where runtimes started with [`maintenance_leader(false)`](configuration.md#leader-election) record it. These are the objects that 0.6.16 and 0.6.17 installed as the `prune_controls` and `runtime_maintenance_eligibility` schema patches. On a database that has them, v067 keeps a current halt, recorded opt-outs and operator grants, and changes nothing else. Without them it creates three tables and three functions. It locks no table that existed before and takes milliseconds.
+
+**Check the runtime role's grants before you roll out.** A runtime that cannot read `awa.runtime_controls` does not prune, so storage grows. The default privileges in [Database roles](security/database-roles.md#runtime-grants) cover it. Without them, run the grants in [Runtime control privileges](security/database-roles.md#runtime-control-privileges) in the same change as the migration. A single-role deployment needs nothing. `awa control status` reports `running` once every live runtime can read the control.
+
+A pruning halt that is in force when you upgrade stays in force. 0.6.16 and later runtimes honour it, so a mixed fleet from those versions does too.
+
+If you grant privileges on all tables or all functions in `awa` after this migration, run the `REVOKE` statements in [Database roles](security/database-roles.md#runtime-grants) again, or runtimes can halt and resume pruning.
+
+Rolling back binaries needs no schema change. Runtimes without `maintenance_leader(false)` contend for leadership again.
+
 ## Tag indexes (ADR-049)
 
 Tags become the indexed way to find jobs on queue storage. There is no

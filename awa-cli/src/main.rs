@@ -1,3 +1,5 @@
+mod control;
+use control::ControlCommands;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -37,6 +39,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Control automatic maintenance pruning across this database.
+    Control {
+        #[command(subcommand)]
+        command: ControlCommands,
+    },
     /// Run database migrations
     Migrate {
         /// Extract migration SQL to a directory instead of applying
@@ -327,6 +334,10 @@ fn access_for(command: &Commands) -> context::Access {
             | QueueCommands::Resume { .. }
             | QueueCommands::Drain { .. }
             | QueueCommands::Overrides { .. } => Mutating,
+        },
+        Commands::Control { command } => match command {
+            ControlCommands::Status => ReadOnly,
+            ControlCommands::Halt { .. } | ControlCommands::Resume { .. } => Mutating,
         },
         Commands::Cron { command } => match command {
             CronCommands::List | CronCommands::Plan { .. } => ReadOnly,
@@ -1520,6 +1531,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 | Commands::Context { .. } => {
                     unreachable!()
                 }
+
+                Commands::Control { command } => control::run(&pool, command).await?,
 
                 Commands::Job { command } => match command {
                     JobCommands::Dump { id } => {

@@ -6,6 +6,11 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Upgrading
 
+- **Schema v067 needs runtime access to `awa.runtime_controls`** (#784). A runtime
+  that cannot read the table does not prune. Installations with one database
+  role, or with the default privileges from the security guide, need nothing;
+  others must grant access together with the migration. See the
+  [upgrade guide](docs/upgrade-0.6-to-0.7.md#v067-runtime-controls).
 - Schema v066 adds [optional compact claim routing](docs/upgrade-0.6-to-0.7.md#optional-compact-claim-routing-v066)
   for receipt-mode queues. The migration leaves routing off. Enable it
   separately after rollout to avoid opening unrelated sealed children
@@ -135,7 +140,7 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Forward-ported from 0.6.20
 
-- Everything [0.6.20](https://github.com/hardbyte/awa/releases/tag/v0.6.20) shipped that applies to this branch; see its release notes for the details. `ClientBuilder::meter_provider`, the OpenTelemetry 0.33 range, the canonical rescue, promotion and duplicate-cancellation fixes and the admin UI fixes are already in this section's Added and Fixed lists. 0.6.20's fix for a deleted `maintenance.prune` row in `awa.runtime_controls` does not apply here, because this branch does not have the prune control; adopting it is #784.
+- Everything [0.6.20](https://github.com/hardbyte/awa/releases/tag/v0.6.20) shipped that applies to this branch; see its release notes for the details. `ClientBuilder::meter_provider`, the OpenTelemetry 0.33 range, the canonical rescue, promotion and duplicate-cancellation fixes and the admin UI fixes are already in this section's Added and Fixed lists. Its fix for a deleted `maintenance.prune` control row is part of schema v067, below.
 - **`awa_maintenance_leader_count` fires when no runtime reports `awa_maintenance_leader`.** The rule summed the metric, so a fleet with no runtime reporting it had no data, and `noDataState: OK` hid it. It now reads `sum(awa_maintenance_leader) or vector(0)`, so a silent fleet counts as 0 leaders.
 - **The due gauges of a queue that drops out fall back to 0.** `awa.queue.due.depth` and `awa.queue.due.lag` were recorded for the queues listed and the queues with due work, so a queue that dropped out of both, such as a canonical queue once a storage transition drained it, kept its last depth and lag. The leader now records 0 once for each key the previous pass recorded and this one leaves out.
 - **A runtime that stops leading zeroes its due and leader gauges.** Only the leader records `awa.queue.due.depth` and `awa.queue.due.lag`, so an ex-leader kept exporting its last values, and the due-lag alert could fire after a new leader had drained the backlog. The ex-leader now records 0 for each due gauge it recorded once the maintenance branches of its leadership term have finished. `awa.maintenance.leader` drops to 0 once the leader check detects the lost connection (every `leader_check_interval`, 30 s by default), without waiting for those branches.
@@ -143,6 +148,10 @@ Notable changes between releases. Detailed migration notes for storage transitio
 - **Rescue proves a sealed claim slot again after the ring has rotated through it.** Rescue keys each claim-slot proof on the slot's generation. It now reads that generation from the cursor of whichever ring authority is current: the rotation ledger once it is authoritative, and the ring-state cursor while 0.6 leaders still rotate, because a 0.6 rotator does not advance `claim_ring_slots.generation`. The cursor is read once at the start of the pass, so a slot the ring rotates into, even while it is being proven, is proven again once sealed, and, within one `QueueStorage` instance, a proof never outlives the ring rotating into its slot and out again.
 
 ### Added
+
+- **`awa control`: halt and resume maintenance pruning** (#784, forward-ported from 0.6.16 and 0.6.20). `awa control halt --reason ..` durably stops every runtime that supports it from starting rotation, prune, rollups, cleanup and metadata refresh, while enqueue, dispatch, cron, promotion and rescue continue. `awa control status` reports whether each live runtime has observed the halt, and `awa control resume --halt <id>` lifts exactly that halt. The leader watches the control on its lock session about once a second, so it now also notices a lost session within seconds, and shutdown gives its maintenance branches up to five seconds to finish. See [runtime controls](docs/runtime-controls.md).
+
+- **`ClientBuilder::maintenance_leader(false)`, Python `maintenance_leader=False`** (#784, forward-ported from 0.6.17). Keeps a runtime out of leader election, so bulk or GPU workers never run maintenance. The runtime still syncs its own periodic job declarations. `awa control status`, the admin API and the admin UI show which runtimes may lead, and `awa.maintenance.leader_eligible` and `awa.maintenance.leader_eligible_runtimes` record it. See [leader election](docs/configuration.md#leader-election).
 
 - **External resources across a parked job: a recipe and its executable cases** (#920). [`docs/external-resources.md`](docs/external-resources.md) shows how a job that holds a sandbox, VM or volume across a callback wait keeps an application ledger fenced by `run_lease`, and who releases the resource: the handler, a `Rescued` hook, and a periodic reaper that never reaps a `waiting_external` job for idleness. `awa/tests/external_resource_recipe_test.rs` runs the five failure modes from the issue, and a crash between a release and its teardown, against queue storage with today's API.
 

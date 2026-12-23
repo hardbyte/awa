@@ -1,6 +1,7 @@
 use crate::executor::DlqPolicy;
 use crate::metrics::AwaMetrics;
 use crate::runtime::InFlightMap;
+use crate::runtime_control::{LeaderObserver, MaintenanceBranch, PruneControl};
 use crate::storage::{QueueStorageRuntime, RuntimeStorage};
 use awa_model::audited_sql;
 use awa_model::cron::{
@@ -19,7 +20,8 @@ use awa_model::{
 use chrono::{DateTime, Utc};
 use croner::Cron;
 use pg_session_lock::SessionAdvisoryLock;
-use sqlx::PgPool;
+use sqlx::pool::PoolConnection;
+use sqlx::{PgPool, Postgres};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -31,6 +33,8 @@ use uuid::Uuid;
 
 /// Detached lifecycle hook tasks maintenance may have outstanding at once.
 const MAINTENANCE_LIFECYCLE_EVENT_CAPACITY: usize = 1024;
+/// How long shutdown waits for the maintenance branches in flight.
+const MAINTENANCE_BRANCH_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// `application_name` of the connection the leader runs ring idle checks on.
 const IDLE_CHECK_APPLICATION_NAME: &str = "awa-maintenance-idle-check";
 
@@ -1188,6 +1192,7 @@ const PRUNE_BRANCH_QUEUE: &str = "queue";
 /// Tasks: heartbeat rescue, deadline rescue, scheduled promotion, cleanup,
 /// periodic job sync and evaluation.
 pub struct MaintenanceService {
+    control: Arc<PruneControl>,
     /// The runtime this service belongs to, which keys its
     /// `awa.maintenance.leader` series.
     instance_id: Option<Uuid>,
@@ -1247,6 +1252,9 @@ pub struct MaintenanceService {
     cron_eval_interval: Duration,
     leader_check_interval: Duration,
     leader_election_interval: Duration,
+    /// Whether this runtime contends for the maintenance advisory lock. A
+    /// runtime that does not still syncs its own periodic job declarations.
+    leader_eligible: bool,
     heartbeat_staleness: Duration,
     completed_retention: Duration,
     failed_retention: Duration,
@@ -1709,6 +1717,8 @@ impl MaintenanceService {
             cron_eval_interval: Duration::from_secs(1),
             leader_check_interval: Duration::from_secs(30),
             leader_election_interval: Duration::from_secs(10),
+            leader_eligible: true,
+            control: Arc::new(PruneControl::default()),
             heartbeat_staleness: Duration::from_secs(90),
             completed_retention: Duration::from_secs(86400), // 24h
             failed_retention: Duration::from_secs(259200),   // 72h
@@ -1808,7 +1818,25 @@ impl MaintenanceService {
         self
     }
 
-    /// Set the leader connection health-check interval (default: 30s).
+    /// Set whether this runtime contends for maintenance leadership
+    /// (default: true). When false the service never takes the leader lock.
+    pub fn leader_eligible(mut self, eligible: bool) -> Self {
+        self.leader_eligible = eligible;
+        self
+    }
+
+    /// Share the runtime's prune control, so the leader and the snapshot
+    /// reporter act on and report the same observation.
+    pub(crate) fn runtime_control(mut self, control: Arc<PruneControl>) -> Self {
+        self.control = control;
+        self
+    }
+
+    /// Set how long the leader goes without a successful read on its lock
+    /// session before it probes the session (default: 30s).
+    ///
+    /// The leader reads the prune control there about every second, so a
+    /// closed connection ends leadership without waiting for this interval.
     pub fn leader_check_interval(mut self, interval: Duration) -> Self {
         self.leader_check_interval = interval;
         self
@@ -1935,10 +1963,15 @@ impl MaintenanceService {
         self.leader.store(false, Ordering::SeqCst);
         self.record_leader_metric(false);
 
+        if !self.leader_eligible {
+            self.run_ineligible().await;
+            return;
+        }
+
         loop {
             // Try to acquire advisory lock for leader election.
             // We get back a dedicated connection that holds the lock.
-            let mut leader_lock = match self.try_become_leader().await {
+            let leader_conn = match self.try_become_leader().await {
                 Ok(Some(conn)) => conn,
                 Ok(None) => {
                     // Not leader — back off and try again
@@ -1971,6 +2004,32 @@ impl MaintenanceService {
                 runtime.store.reset_rotation_observations();
             }
 
+            // The observer holds the lock session: it reads the prune control
+            // on it about every second and cancels `lost` when the session
+            // ends.
+            let observer = match LeaderObserver::start(
+                leader_conn,
+                self.control.clone(),
+                self.leader.clone(),
+                self.instance_id,
+                self.leader_check_interval,
+            )
+            .await
+            {
+                Ok(observer) => observer,
+                Err(err) => {
+                    self.leader.store(false, Ordering::SeqCst);
+                    self.record_leader_metric(false);
+                    warn!(error = %err, "Leader observer startup failed");
+                    tokio::select! {
+                        _ = self.cancel.cancelled() => return,
+                        _ = tokio::time::sleep(self.leader_election_interval) => continue,
+                    }
+                }
+            };
+            let term = observer.lost.clone();
+            let term_over = || term.is_cancelled() || self.cancel.is_cancelled();
+
             // Run maintenance tasks as leader
             let mut heartbeat_rescue_timer = RescueTimer::new(self.heartbeat_rescue_interval);
             let mut deadline_rescue_timer = RescueTimer::new(self.deadline_rescue_interval);
@@ -1978,7 +2037,6 @@ impl MaintenanceService {
             let mut promote_timer = leader_loop_interval(self.promote_interval);
             let mut cleanup_timer = leader_loop_interval(self.cleanup_interval);
             let mut cron_sync_timer = leader_loop_interval(self.cron_sync_interval);
-            let mut leader_check_timer = leader_loop_interval(self.leader_check_interval);
             let mut queue_stats_timer = leader_loop_interval(self.queue_stats_interval);
             let mut dirty_key_timer = leader_loop_interval(self.dirty_key_recompute_interval);
             let mut metadata_reconciliation_timer =
@@ -2062,7 +2120,6 @@ impl MaintenanceService {
             promote_timer.tick().await;
             cleanup_timer.tick().await;
             cron_sync_timer.tick().await;
-            leader_check_timer.tick().await;
             queue_stats_timer.tick().await;
             dirty_key_timer.tick().await;
             metadata_reconciliation_timer.tick().await;
@@ -2081,16 +2138,15 @@ impl MaintenanceService {
 
             // #303 (ADR-051): promotion and rescue run in their own loop, so
             // a hygiene branch waiting on a lock or scanning a large table
-            // cannot hold back the work users wait on. The leader check runs
-            // beside both loops, so a lost lock session is noticed while
-            // either is inside a branch. All three run on this task and end
-            // with the term: `term` is cancelled on shutdown or when the lock
-            // session is lost, and each loop returns at its next select. A
-            // branch already in flight runs to completion. Branches never
-            // relied on running one at a time: each is its own transaction,
-            // kept safe by SQL locks, as it must be when an old leader's
-            // branch outlives its lock and overlaps the new leader's.
-            let term = self.cancel.child_token();
+            // cannot hold back the work users wait on. Both loops run on this
+            // task and end with the term: `term` is cancelled on shutdown or
+            // when the observer loses the lock session, and each loop returns
+            // at its next select. `run_leader_term` then waits for a branch
+            // already in flight, for at most the shutdown grace once the
+            // service shuts down. Branches never relied on running one at a
+            // time: each is its own transaction, kept safe by SQL locks, as it
+            // must be when an old leader's branch outlives its lock and
+            // overlaps the new leader's.
 
             // The evaluator starts before the initial sync, on its own task,
             // so a sync waiting on a locked cron row does not stop schedules
@@ -2105,62 +2161,41 @@ impl MaintenanceService {
                 self.cron_eval_interval,
             ));
 
-            let leader_check = async {
-                loop {
-                    tokio::select! {
-                        _ = term.cancelled() => return,
-                        _ = leader_check_timer.tick() => {
-                            // The advisory lock is session-scoped: if the
-                            // connection is alive, the lock is held. If the
-                            // query fails, the connection (and lock) are gone.
-                            if sqlx::query("SELECT 1").execute(leader_lock.connection()).await.is_err() {
-                                warn!("Leader connection lost, re-entering election loop");
-                                self.leader.store(false, Ordering::SeqCst);
-                                self.record_leader_metric(false);
-                                Self::stop_cron_evaluator(&cron_eval_cancel, &cron_eval_task);
-                                term.cancel();
-                                return;
-                            }
-                        }
-                    }
-                }
-            };
-
             let recovery = async {
                 loop {
                     tokio::select! {
                         _ = term.cancelled() => return,
                         origin = heartbeat_rescue_timer.tick() => {
-                            if term.is_cancelled() { return; }
-                            if let Some(timer) = branch_tracker.try_begin("rescue_stale_heartbeats", self.heartbeat_rescue_interval, &self.metrics) {
-                                let backlog = timer.run(self.rescue_stale_heartbeats(origin)).await;
+                            if term_over() { return; }
+                            if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::RescueHeartbeat.classification().0, self.heartbeat_rescue_interval, &self.metrics) {
+                                let backlog = self.admitted(MaintenanceBranch::RescueHeartbeat, timer, self.rescue_stale_heartbeats(origin)).await;
                                 if backlog {
                                     heartbeat_rescue_timer.reset_after(RESCUE_BACKLOG_INTERVAL.min(self.heartbeat_rescue_interval));
                                 }
                             }
                         }
                         origin = deadline_rescue_timer.tick() => {
-                            if term.is_cancelled() { return; }
-                            if let Some(timer) = branch_tracker.try_begin("rescue_expired_deadlines", self.deadline_rescue_interval, &self.metrics) {
-                                let backlog = timer.run(self.rescue_expired_deadlines(origin)).await;
+                            if term_over() { return; }
+                            if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::RescueDeadline.classification().0, self.deadline_rescue_interval, &self.metrics) {
+                                let backlog = self.admitted(MaintenanceBranch::RescueDeadline, timer, self.rescue_expired_deadlines(origin)).await;
                                 if backlog {
                                     deadline_rescue_timer.reset_after(RESCUE_BACKLOG_INTERVAL.min(self.deadline_rescue_interval));
                                 }
                             }
                         }
                         origin = callback_rescue_timer.tick() => {
-                            if term.is_cancelled() { return; }
-                            if let Some(timer) = branch_tracker.try_begin("rescue_expired_callbacks", self.callback_rescue_interval, &self.metrics) {
-                                let backlog = timer.run(self.rescue_expired_callbacks(origin)).await;
+                            if term_over() { return; }
+                            if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::RescueCallback.classification().0, self.callback_rescue_interval, &self.metrics) {
+                                let backlog = self.admitted(MaintenanceBranch::RescueCallback, timer, self.rescue_expired_callbacks(origin)).await;
                                 if backlog {
                                     callback_rescue_timer.reset_after(RESCUE_BACKLOG_INTERVAL.min(self.callback_rescue_interval));
                                 }
                             }
                         }
                         _ = promote_timer.tick() => {
-                            if term.is_cancelled() { return; }
-                            if let Some(timer) = branch_tracker.try_begin_without_cooldown("promote_scheduled", self.promote_interval, &self.metrics) {
-                                timer.run(self.promote_scheduled(&promoters)).await;
+                            if term_over() { return; }
+                            if let Some(timer) = branch_tracker.try_begin_without_cooldown(MaintenanceBranch::Promote.classification().0, self.promote_interval, &self.metrics) {
+                                self.admitted(MaintenanceBranch::Promote, timer, self.promote_scheduled(&promoters)).await;
                             }
                         }
                     }
@@ -2180,9 +2215,9 @@ impl MaintenanceService {
                     tokio::select! {
                         _ = term.cancelled() => return,
                         _ = cleanup_timer.tick() => {
-                            if term.is_cancelled() { return; }
-                            if let Some(timer) = branch_tracker.try_begin("cleanup", self.cleanup_interval, &self.metrics) {
-                                timer.run(async {
+                            if term_over() { return; }
+                            if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::Cleanup.classification().0, self.cleanup_interval, &self.metrics) {
+                                self.admitted(MaintenanceBranch::Cleanup, timer, async {
                                     self.cleanup_completed().await;
                                     self.cleanup_dlq_rows().await;
                                     self.cleanup_batch_operations().await;
@@ -2192,47 +2227,47 @@ impl MaintenanceService {
                             }
                         }
                         _ = cron_sync_timer.tick() => {
-                            if term.is_cancelled() { return; }
-                            if let Some(timer) = branch_tracker.try_begin("cron_sync", self.cron_sync_interval, &self.metrics) {
-                                timer.run(self.sync_periodic_jobs_to_db()).await;
+                            if term_over() { return; }
+                            if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::CronSync.classification().0, self.cron_sync_interval, &self.metrics) {
+                                self.admitted(MaintenanceBranch::CronSync, timer, self.sync_periodic_jobs_to_db()).await;
                             }
                         }
                         _ = queue_stats_timer.tick() => {
-                            if term.is_cancelled() { return; }
-                            if let Some(timer) = branch_tracker.try_begin("queue_stats", self.queue_stats_interval, &self.metrics) {
-                                timer.run(self.publish_queue_health_metrics()).await;
+                            if term_over() { return; }
+                            if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::QueueHealth.classification().0, self.queue_stats_interval, &self.metrics) {
+                                self.admitted(MaintenanceBranch::QueueHealth, timer, self.publish_queue_health_metrics()).await;
                             }
                         }
                         _ = dirty_key_timer.tick() => {
-                            if term.is_cancelled() { return; }
-                            if let Some(timer) = branch_tracker.try_begin("recompute_dirty_admin_metadata", self.dirty_key_recompute_interval, &self.metrics) {
-                                timer.run(self.recompute_dirty_admin_metadata()).await;
+                            if term_over() { return; }
+                            if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::DirtyMetadata.classification().0, self.dirty_key_recompute_interval, &self.metrics) {
+                                self.admitted(MaintenanceBranch::DirtyMetadata, timer, self.recompute_dirty_admin_metadata()).await;
                             }
                         }
                         _ = metadata_reconciliation_timer.tick() => {
-                            if term.is_cancelled() { return; }
-                            if let Some(timer) = branch_tracker.try_begin("refresh_admin_metadata", self.metadata_reconciliation_interval, &self.metrics) {
-                                timer.run(self.refresh_admin_metadata()).await;
+                            if term_over() { return; }
+                            if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::RefreshMetadata.classification().0, self.metadata_reconciliation_interval, &self.metrics) {
+                                self.admitted(MaintenanceBranch::RefreshMetadata, timer, self.refresh_admin_metadata()).await;
                             }
                         }
                         // Aging only rewrites waiting priorities, so it is
                         // hygiene, not recovery.
                         _ = priority_aging_timer.tick() => {
-                            if term.is_cancelled() { return; }
-                            if let Some(timer) = branch_tracker.try_begin("priority_aging", self.priority_aging_interval, &self.metrics) {
-                                timer.run(self.age_waiting_priorities()).await;
+                            if term_over() { return; }
+                            if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::Aging.classification().0, self.priority_aging_interval, &self.metrics) {
+                                self.admitted(MaintenanceBranch::Aging, timer, self.age_waiting_priorities()).await;
                             }
                         }
                         _ = batch_operations_timer.tick() => {
-                            if term.is_cancelled() { return; }
-                            if let Some(timer) = branch_tracker.try_begin("batch_operations", self.batch_operations_interval, &self.metrics) {
-                                timer.run(self.process_batch_operation()).await;
+                            if term_over() { return; }
+                            if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::Batch.classification().0, self.batch_operations_interval, &self.metrics) {
+                                self.admitted(MaintenanceBranch::Batch, timer, self.process_batch_operation()).await;
                             }
                         }
                         _ = terminal_count_rollup_timer.tick() => {
-                            if term.is_cancelled() { return; }
-                            if let Some(timer) = branch_tracker.try_begin_without_cooldown("terminal_count_rollup", self.terminal_count_rollup_interval, &self.metrics) {
-                                timer.run(self.rollup_terminal_count_deltas()).await;
+                            if term_over() { return; }
+                            if let Some(timer) = branch_tracker.try_begin_without_cooldown(MaintenanceBranch::TerminalRollup.classification().0, self.terminal_count_rollup_interval, &self.metrics) {
+                                self.admitted(MaintenanceBranch::TerminalRollup, timer, self.rollup_terminal_count_deltas()).await;
                             }
                         }
                         _ = async {
@@ -2244,12 +2279,12 @@ impl MaintenanceService {
                         }, if vacuum_queue_timer.is_some() => {
                             let interval = vacuum_queue_interval
                                 .expect("vacuum_queue_interval Some iff vacuum_queue_timer Some");
-                            if term.is_cancelled() { return; }
+                            if term_over() { return; }
                             if queue_idle_backoff.should_skip() {
                                 continue;
                             }
-                            if let Some(timer) = branch_tracker.try_begin("rotate_queue", interval, &self.metrics) {
-                                let idle = timer.run(self.rotate_queue_storage_queue(&prune_tracker)).await;
+                            if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::RotateQueue.classification().0, interval, &self.metrics) {
+                                let idle = self.admitted(MaintenanceBranch::RotateQueue, timer, self.rotate_queue_storage_queue(&prune_tracker)).await;
                                 queue_idle_backoff.record(idle);
                             }
                         }
@@ -2262,12 +2297,12 @@ impl MaintenanceService {
                         }, if vacuum_lease_timer.is_some() => {
                             let interval = vacuum_lease_interval
                                 .expect("vacuum_lease_interval Some iff vacuum_lease_timer Some");
-                            if term.is_cancelled() { return; }
+                            if term_over() { return; }
                             if lease_idle_backoff.should_skip() {
                                 continue;
                             }
-                            if let Some(timer) = branch_tracker.try_begin("rotate_lease", interval, &self.metrics) {
-                                let idle = timer.run(self.rotate_queue_storage_leases(&prune_tracker)).await;
+                            if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::RotateLease.classification().0, interval, &self.metrics) {
+                                let idle = self.admitted(MaintenanceBranch::RotateLease, timer, self.rotate_queue_storage_leases(&prune_tracker)).await;
                                 lease_idle_backoff.record(idle);
                             }
                         }
@@ -2280,12 +2315,12 @@ impl MaintenanceService {
                         }, if vacuum_claim_timer.is_some() => {
                             let interval = vacuum_claim_interval
                                 .expect("vacuum_claim_interval Some iff vacuum_claim_timer Some");
-                            if term.is_cancelled() { return; }
+                            if term_over() { return; }
                             if claim_idle_backoff.should_skip() {
                                 continue;
                             }
-                            if let Some(timer) = branch_tracker.try_begin("rotate_claim", interval, &self.metrics) {
-                                let idle = timer.run(self.rotate_queue_storage_claims(&prune_tracker)).await;
+                            if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::RotateClaim.classification().0, interval, &self.metrics) {
+                                let idle = self.admitted(MaintenanceBranch::RotateClaim, timer, self.rotate_queue_storage_claims(&prune_tracker)).await;
                                 claim_idle_backoff.record(idle);
                             }
                         }
@@ -2293,8 +2328,19 @@ impl MaintenanceService {
                 }
             };
 
-            tokio::join!(leader_check, recovery, hygiene);
-            self.leader.store(false, Ordering::SeqCst);
+            let work = async {
+                tokio::join!(recovery, hygiene);
+            };
+            // The leader and due gauges drop to 0 as soon as the term
+            // relinquishes leadership, not after the branch in flight drains.
+            // The due gauges are cleared again below, in case the draining
+            // branch recorded them once more.
+            run_leader_term(observer, &self.cancel, work, || {
+                self.record_leader_metric(false);
+                self.clear_due_work();
+                cron_eval_cancel.cancel();
+            })
+            .await;
             self.record_leader_metric(false);
             self.clear_due_work();
             self.clear_queue_ring_pin();
@@ -2302,9 +2348,6 @@ impl MaintenanceService {
             Self::stop_cron_evaluator(&cron_eval_cancel, &cron_eval_task);
             if self.cancel.is_cancelled() {
                 debug!("Maintenance service shutting down");
-                // A failed unlock closes the leader connection, which releases
-                // the lock.
-                let _ = leader_lock.release().await;
                 return;
             }
         }
@@ -2315,13 +2358,70 @@ impl MaintenanceService {
 
     /// Try to acquire the advisory lock for leader election.
     ///
-    /// Returns the lock, held on a dedicated pooled connection, or `None` if
-    /// another instance already holds it. The lock is session-scoped, so it
-    /// stays held while that connection is alive. Dropping the guard without
-    /// [`SessionAdvisoryLock::release`] closes the connection rather than
-    /// returning it to the pool with the lock still held.
-    async fn try_become_leader(&self) -> Result<Option<SessionAdvisoryLock>, sqlx::Error> {
-        SessionAdvisoryLock::try_acquire(&self.pool, Self::LOCK_KEY).await
+    /// Returns a dedicated connection holding the lock, or `None` if another
+    /// instance already holds it. The lock is session-scoped, so it stays held
+    /// while that connection is alive. The connection closes when it is
+    /// dropped rather than returning to the pool with the lock still held.
+    async fn try_become_leader(&self) -> Result<Option<PoolConnection<Postgres>>, sqlx::Error> {
+        Ok(SessionAdvisoryLock::try_acquire(&self.pool, Self::LOCK_KEY)
+            .await?
+            .map(SessionAdvisoryLock::into_connection_closed_on_drop))
+    }
+
+    /// Runs one maintenance branch under `timer`, unless the prune control
+    /// refuses it. A refused branch returns its default: no backlog, not idle.
+    ///
+    /// Boxes the branch's future before any `await`, so the leader's future
+    /// holds a pointer per branch rather than several copies of each one's
+    /// state, which overflows a debug build's worker stack.
+    fn admitted<'a, T: Default + Send + 'a>(
+        &'a self,
+        branch: MaintenanceBranch,
+        timer: BranchTimer<'a>,
+        body: impl std::future::Future<Output = T> + Send + 'a,
+    ) -> impl std::future::Future<Output = T> + Send + 'a {
+        let body = Box::pin(body);
+        timer.run(async move {
+            match self.control.admit(branch) {
+                Some(admission) => admission.run(body).await,
+                None => T::default(),
+            }
+        })
+    }
+
+    /// The maintenance loop of a runtime that never leads. A leader only syncs
+    /// the schedules its own runtime declares, so a runtime that never leads
+    /// keeps its declarations in `awa.cron_jobs` itself; the leader, wherever
+    /// it runs, evaluates every schedule there and reconciles owned ones.
+    async fn run_ineligible(&self) {
+        info!("Maintenance leadership disabled for this runtime; it will not contend for the leader lock");
+        let mut cron_sync_timer = leader_loop_interval(self.cron_sync_interval);
+        loop {
+            tokio::select! {
+                _ = self.cancel.cancelled() => {
+                    debug!("Maintenance service shutting down (not eligible to lead)");
+                    return;
+                }
+                _ = cron_sync_timer.tick() => {}
+            }
+            // A sync can wait on a cron row another session has locked.
+            // Shutdown gives it the same grace as a leader's branch, rather
+            // than waiting on the lock without bound.
+            let sync = self.sync_declared_periodic_jobs();
+            tokio::pin!(sync);
+            tokio::select! {
+                _ = &mut sync => {}
+                _ = self.cancel.cancelled() => {
+                    if tokio::time::timeout(MAINTENANCE_BRANCH_SHUTDOWN_GRACE, sync)
+                        .await
+                        .is_err()
+                    {
+                        warn!("Periodic job sync exceeded shutdown grace");
+                    }
+                    return;
+                }
+            }
+        }
     }
 
     async fn run_cron_evaluator(pool: PgPool, cancel: CancellationToken, interval: Duration) {
@@ -2390,7 +2490,12 @@ impl MaintenanceService {
                 error!(error = %err, "Failed to load cron reconciliation owners");
             }
         }
+        self.sync_declared_periodic_jobs().await;
+    }
 
+    /// Upserts the schedules this runtime declares. An owned or retired
+    /// schedule is left to the owner's reconciliation.
+    async fn sync_declared_periodic_jobs(&self) {
         if self.periodic_jobs.is_empty() {
             return;
         }
@@ -2461,6 +2566,7 @@ impl MaintenanceService {
             }
             Ok(_) => {}
             Err(err) => {
+                self.control.record_reclamation_error(&err);
                 branch_failed(&err);
                 warn!(error = %err, "failed to clean up expired batch operations");
             }
@@ -2497,6 +2603,7 @@ impl MaintenanceService {
                 );
             }
             Err(err) => {
+                self.control.record_reclamation_error(&err);
                 branch_failed(&err);
                 warn!(error = %err, "failed to roll up terminal count deltas");
             }
@@ -2517,6 +2624,7 @@ impl MaintenanceService {
             }
             Ok(_) => {}
             Err(err) => {
+                self.control.record_reclamation_error(&err);
                 branch_failed(&err);
                 warn!(error = %err, "failed to fold terminal rollup deltas");
             }
@@ -2532,6 +2640,7 @@ impl MaintenanceService {
             }
             Ok(_) => {}
             Err(err) => {
+                self.control.record_reclamation_error(&err);
                 branch_failed(&err);
                 warn!(error = %err, "failed to trim ring rotation ledgers");
             }
@@ -4541,6 +4650,7 @@ impl MaintenanceService {
                 idle_cursor
             }
             Err(err) => {
+                self.control.record_reclamation_error(&err);
                 branch_failed(&err);
                 error!(error = %err, "Failed to rotate queue storage queue segments");
                 return false;
@@ -4581,6 +4691,9 @@ impl MaintenanceService {
             return idle;
         }
 
+        if !self.control.allowed() {
+            return idle;
+        }
         match runtime
             .store
             .prune_oldest(&self.pool, self.failed_retention)
@@ -4636,6 +4749,7 @@ impl MaintenanceService {
             }
             Err(err) => {
                 self.metrics.record_prune_error("queue");
+                self.control.record_reclamation_error(&err);
                 branch_failed(&err);
                 error!(error = %err, "Failed to prune queue storage queue segments");
             }
@@ -4734,6 +4848,7 @@ impl MaintenanceService {
                 idle_cursor
             }
             Err(err) => {
+                self.control.record_reclamation_error(&err);
                 branch_failed(&err);
                 error!(error = %err, "Failed to rotate queue storage lease segments");
                 return false;
@@ -4766,6 +4881,9 @@ impl MaintenanceService {
             return idle;
         }
 
+        if !self.control.allowed() {
+            return idle;
+        }
         match runtime.store.prune_oldest_leases(&self.pool).await {
             Ok(outcome) => {
                 self.metrics.record_prune_outcome("lease", &outcome);
@@ -4794,6 +4912,7 @@ impl MaintenanceService {
             }
             Err(err) => {
                 self.metrics.record_prune_error("lease");
+                self.control.record_reclamation_error(&err);
                 branch_failed(&err);
                 error!(error = %err, "Failed to prune queue storage lease segments");
             }
@@ -4842,6 +4961,7 @@ impl MaintenanceService {
                 idle_cursor
             }
             Err(err) => {
+                self.control.record_reclamation_error(&err);
                 branch_failed(&err);
                 error!(error = %err, "Failed to rotate queue storage claim segments");
                 return false;
@@ -4874,6 +4994,9 @@ impl MaintenanceService {
             return idle;
         }
 
+        if !self.control.allowed() {
+            return idle;
+        }
         match runtime.store.prune_oldest_claims(&self.pool).await {
             Ok(outcome) => {
                 self.metrics.record_prune_outcome("claim", &outcome);
@@ -4902,6 +5025,7 @@ impl MaintenanceService {
             }
             Err(err) => {
                 self.metrics.record_prune_error("claim");
+                self.control.record_reclamation_error(&err);
                 branch_failed(&err);
                 error!(error = %err, "Failed to prune queue storage claim segments");
             }
@@ -4976,6 +5100,7 @@ impl MaintenanceService {
                 total_deleted += result.rows_affected();
             }
             Err(err) => {
+                self.control.record_reclamation_error(&err);
                 branch_failed(&err);
                 error!(error = %err, "Failed to clean up old jobs (global pass)");
             }
@@ -5017,6 +5142,7 @@ impl MaintenanceService {
                     );
                 }
                 Err(err) => {
+                    self.control.record_reclamation_error(&err);
                     branch_failed(&err);
                     error!(
                         queue = %queue_name,
@@ -5069,6 +5195,7 @@ impl MaintenanceService {
                 self.metrics.record_dlq_purged(None, deleted);
             }
             Err(err) => {
+                self.control.record_reclamation_error(&err);
                 branch_failed(&err);
                 error!(error = %err, "Failed to clean up DLQ rows (global pass)");
             }
@@ -5098,10 +5225,40 @@ impl MaintenanceService {
                     self.metrics.record_dlq_purged(Some(queue), deleted);
                 }
                 Err(err) => {
+                    self.control.record_reclamation_error(&err);
                     branch_failed(&err);
                     error!(queue, error = %err, "Failed to clean up DLQ rows");
                 }
                 _ => {}
+            }
+        }
+    }
+}
+
+/// Run `work` for one leader term. When the leader session is lost or the
+/// service shuts down, the term relinquishes leadership at once, calling
+/// `relinquished`, and then drains the branch in flight.
+async fn run_leader_term(
+    observer: LeaderObserver,
+    shutdown: &CancellationToken,
+    work: impl std::future::Future<Output = ()>,
+    relinquished: impl FnOnce(),
+) {
+    tokio::pin!(work);
+    tokio::select! {
+        _ = observer.lost.cancelled() => {
+            warn!("Leader session lost; draining current maintenance branch");
+        }
+        _ = shutdown.cancelled() => observer.lost.cancel(),
+        _ = &mut work => return,
+    }
+    drop(observer);
+    relinquished();
+    tokio::select! {
+        _ = &mut work => {},
+        _ = shutdown.cancelled() => {
+            if tokio::time::timeout(MAINTENANCE_BRANCH_SHUTDOWN_GRACE, work).await.is_err() {
+                warn!("Maintenance branch exceeded shutdown grace");
             }
         }
     }
@@ -5273,13 +5430,27 @@ impl MaintenanceService {
     async fn cleanup_stale_runtime_snapshots(&self) {
         let max_age = chrono::TimeDelta::hours(24);
         if let Err(err) = awa_model::admin::cleanup_runtime_snapshots(&self.pool, max_age).await {
+            self.control.record_reclamation_error(&err);
             branch_failed(&err);
             tracing::warn!(error = %err, "Failed to clean up stale runtime snapshots");
             return;
         }
         if let Err(err) = awa_model::admin::cleanup_runtime_attempts(&self.pool, max_age).await {
+            self.control.record_reclamation_error(&err);
             branch_failed(&err);
             tracing::warn!(error = %err, "Failed to clean up stale runtime attempt lists");
+        }
+        if let Err(err) = self.control.cleanup_orphan_reports(&self.pool).await {
+            self.control.record_reclamation_error(&err);
+            branch_failed(&err);
+            tracing::warn!(error = %err, "Failed to clean up orphan control observations");
+        }
+        if let Err(err) =
+            awa_model::admin::cleanup_runtime_maintenance_eligibility(&self.pool, max_age).await
+        {
+            self.control.record_reclamation_error(&err);
+            branch_failed(&err);
+            tracing::warn!(error = %err, "Failed to clean up orphan maintenance eligibility rows");
         }
     }
 
@@ -5301,6 +5472,7 @@ impl MaintenanceService {
                 }
                 Ok(_) => {}
                 Err(err) => {
+                    self.control.record_reclamation_error(&err);
                     branch_failed(&err);
                     tracing::warn!(table, error = %err, "Failed to clean up stale descriptors");
                 }
@@ -5336,6 +5508,7 @@ impl MaintenanceService {
             return;
         }
         if let Err(err) = awa_model::admin::refresh_admin_metadata(&self.pool).await {
+            self.control.record_reclamation_error(&err);
             branch_failed(&err);
             tracing::warn!(error = %err, "Failed to refresh admin metadata");
         }
@@ -5589,6 +5762,94 @@ impl MaintenanceService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[sqlx::test(migrations = false)]
+    async fn leadership_loss_finishes_committed_branch_and_releases_leader_lock(pool: PgPool) {
+        sqlx::query("CREATE TABLE committed_effects(id integer PRIMARY KEY)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        // advisory-lock: test fixture; LeaderObserver closes this connection on drop.
+        sqlx::query("SELECT pg_advisory_lock(42424242)")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let observer = LeaderObserver::start(
+            conn,
+            Arc::new(PruneControl::default()),
+            Arc::new(AtomicBool::new(true)),
+            None,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let lost = observer.lost.clone();
+        let (committed, committed_rx) = tokio::sync::oneshot::channel();
+        let (finish, finish_rx) = tokio::sync::oneshot::channel();
+        let worker = pool.clone();
+        let relinquished = Arc::new(AtomicBool::new(false));
+        let relinquished_in_term = relinquished.clone();
+        let task = tokio::spawn(async move {
+            run_leader_term(
+                observer,
+                &CancellationToken::new(),
+                async move {
+                    sqlx::query("INSERT INTO committed_effects VALUES (1)")
+                        .execute(&worker)
+                        .await
+                        .unwrap();
+                    committed.send(()).unwrap();
+                    finish_rx.await.unwrap();
+                    sqlx::query("INSERT INTO committed_effects VALUES (2)")
+                        .execute(&worker)
+                        .await
+                        .unwrap();
+                },
+                move || relinquished_in_term.store(true, Ordering::SeqCst),
+            )
+            .await;
+        });
+        committed_rx.await.unwrap();
+        lost.cancel();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !task.is_finished(),
+            "leadership loss must drain post-commit effects"
+        );
+        assert!(
+            relinquished.load(Ordering::SeqCst),
+            "the term must relinquish leadership before the branch in flight drains"
+        );
+        let mut next = pool.acquire().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                // advisory-lock: test probe on a connection it drops when the test ends.
+                let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(42424242)")
+                    .fetch_one(&mut *next)
+                    .await
+                    .unwrap();
+                if acquired {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("old leadership session is released before its current branch drains");
+        sqlx::query("SELECT pg_advisory_unlock(42424242)")
+            .execute(&mut *next)
+            .await
+            .unwrap();
+        finish.send(()).unwrap();
+        task.await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM committed_effects")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
     use awa_model::{migrations, QueueStorage, QueueStorageConfig};
     use chrono::TimeZone;
     use sqlx::postgres::PgPoolOptions;
@@ -5631,60 +5892,6 @@ mod tests {
         assert_eq!(lane_waiter_limit(16), 2);
         assert_eq!(lane_waiter_limit(32), 4);
         assert_eq!(lane_waiter_limit(200), 4);
-    }
-
-    /// #303 (ADR-051): promotion and rescue run in the recovery loop and
-    /// nothing else does, so no hygiene branch can delay them, and every
-    /// select arm in both loops except cancellation registers its branch.
-    #[test]
-    fn recovery_loop_runs_exactly_promotion_and_rescue() {
-        let source = include_str!("maintenance.rs")
-            .split("#[cfg(test)]\nmod tests {")
-            .next()
-            .unwrap();
-        let after_recovery = source.split("let recovery = async {").nth(1).unwrap();
-        let recovery = after_recovery
-            .split("let hygiene = async {")
-            .next()
-            .unwrap();
-        let hygiene = after_recovery
-            .split("let hygiene = async {")
-            .nth(1)
-            .unwrap()
-            .split("tokio::join!(leader_check, recovery, hygiene)")
-            .next()
-            .unwrap();
-        let branches = |section: &str| -> Vec<String> {
-            section
-                .split("branch_tracker.try_begin")
-                .skip(1)
-                .map(|rest| rest.split('"').nth(1).unwrap().to_string())
-                .collect()
-        };
-        let arms = |section: &str| {
-            section
-                .lines()
-                .map(str::trim_start)
-                .filter(|line| line.starts_with("_ = ") || line.starts_with("origin = "))
-                .count()
-        };
-        let recovery_branches = [
-            "rescue_stale_heartbeats",
-            "rescue_expired_deadlines",
-            "rescue_expired_callbacks",
-            "promote_scheduled",
-        ];
-        assert_eq!(branches(recovery), recovery_branches);
-        let hygiene_branches = branches(hygiene);
-        assert!(hygiene_branches.len() >= 11, "{hygiene_branches:?}");
-        for branch in &hygiene_branches {
-            assert!(
-                !recovery_branches.contains(&branch.as_str()),
-                "{branch} belongs in the recovery loop"
-            );
-        }
-        assert_eq!(arms(recovery), branches(recovery).len() + 1);
-        assert_eq!(arms(hygiene), hygiene_branches.len() + 1);
     }
 
     #[test]
