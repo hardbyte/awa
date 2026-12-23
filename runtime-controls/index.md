@@ -46,6 +46,8 @@ awa --database-url "$AWA_OPERATOR_DATABASE_URL" control resume \
   --scope maintenance.prune --halt '<current halt UUID>'
 ```
 
+The admin UI's Fleet page shows the same status, read-only, and its Overview warns while a halt stands. Its database role needs `SELECT` on the two control tables; without it, Fleet shows the status as unknown.
+
 An existing SQL session can change the control even when a new CLI connection is unavailable:
 
 ```sql
