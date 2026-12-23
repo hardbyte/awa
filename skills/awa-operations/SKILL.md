@@ -571,6 +571,16 @@ on `/api/queues`). Failed counts differ by view: a queue's `failed` includes
 its dead letters, so the UI subtracts the DLQ depth and shows "—" while that
 depth is unknown; a kind's `failed` on `/api/kinds` already excludes them and
 `dead_lettered` is reported beside it.
+
+Available counts are exact up to 5,000 unclaimed jobs per lane (queue, priority
+and enqueue shard). A deeper lane reports its head-sequence depth, which also
+counts jobs cancelled or moved out of it. `available_is_estimate` is then true
+on `/api/queues`, the UI shows `≈N` and `awa queue stats` shows `~N`;
+`total_queued` includes the estimate, and `lag_seconds` is a lower bound.
+`GET /api/stats` returns `{"counts": {<state>: n}, "available_is_estimate":
+bool}`; 0.6.16 and earlier, and 0.7.0-alpha.2, return the bare state map, so
+scripts must read `.counts`. Don't alert on small changes in an estimated count.
+
 See [admin observation](../../docs/admin-observation.md) for cache metadata and
 the remaining strict-read/server-deadline validation requirements.
 

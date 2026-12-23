@@ -210,6 +210,16 @@ attempt past the queue's `deadline_duration`. A crash also ends every other
 attempt in that process, so keep `max_attempts` above one for work that must
 survive a node loss.
 
+**Stopping a running handler.** Admin cancel, shutdown and deadline rescue first
+set a flag: poll `ctx.is_cancelled()` (Rust) or `job.is_cancelled()` (Python) in
+long loops and return. If a Python handler is still running after the deadline
+grace, or when `shutdown(timeout_ms=)` expires, its task also gets one
+`asyncio.CancelledError`. Release resources in `finally` and let the error
+propagate: a handler that swallows it keeps running and can overlap the job's
+next attempt. Shutdown then waits up to one more second for that cleanup, and
+warns if handlers remain. Cancellation cannot stop blocking code, threads or
+separately spawned tasks, so keep side effects idempotent.
+
 ## Cron / Periodic Jobs
 
 Declare the schedule in code. It is UPSERT-synced to the database and evaluated
