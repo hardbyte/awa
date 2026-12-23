@@ -1832,6 +1832,44 @@ pub async fn queue_runtime_overrides(
     ))
 }
 
+/// The overrides set on any of `queues`, by queue. A queue with no override
+/// has no entry.
+pub async fn queue_runtime_overrides_for(
+    pool: &PgPool,
+    queues: &[String],
+) -> Result<HashMap<String, QueueRuntimeOverrides>, AwaError> {
+    type OverrideRow = (String, Option<i32>, Option<i32>, Option<f64>, Option<i64>);
+    let rows: Vec<OverrideRow> = sqlx::query_as(
+        r#"
+        SELECT queue, override_poll_interval_ms, override_claim_batch_size,
+               override_rate_limit, override_deadline_ms
+        FROM awa.queue_meta
+        WHERE queue = ANY($1)
+          AND num_nonnulls(override_poll_interval_ms, override_claim_batch_size,
+                           override_rate_limit, override_deadline_ms) > 0
+        "#,
+    )
+    .bind(queues)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(queue, poll_interval_ms, claim_batch_size, rate_limit, deadline_ms)| {
+                (
+                    queue,
+                    QueueRuntimeOverrides {
+                        poll_interval_ms,
+                        claim_batch_size,
+                        rate_limit,
+                        deadline_ms,
+                    },
+                )
+            },
+        )
+        .collect())
+}
+
 /// Resume a paused queue.
 pub async fn resume_queue<'e, E>(executor: E, queue: &str) -> Result<(), AwaError>
 where
@@ -7180,6 +7218,43 @@ mod available_count_tests {
         assert!(
             scanned.is_empty(),
             "tombstones are read by sequential scans: {scanned:?}\n{explained:#}"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod runtime_override_tests {
+    use super::*;
+
+    #[sqlx::test(migrations = false)]
+    async fn overrides_for_several_queues_omit_unset_and_unrequested_ones(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        crate::migrations::run(&pool).await?;
+        let overrides = QueueRuntimeOverrides {
+            poll_interval_ms: Some(250),
+            claim_batch_size: Some(3),
+            rate_limit: Some(1.5),
+            deadline_ms: Some(9_000),
+        };
+        let deadline_only = QueueRuntimeOverrides {
+            deadline_ms: Some(0),
+            ..Default::default()
+        };
+        set_queue_runtime_overrides(&pool, "all", &overrides).await?;
+        set_queue_runtime_overrides(&pool, "deadline", &deadline_only).await?;
+        set_queue_runtime_overrides(&pool, "unrequested", &overrides).await?;
+        set_queue_runtime_overrides(&pool, "cleared", &overrides).await?;
+        clear_queue_runtime_overrides(&pool, "cleared").await?;
+
+        let requested = ["all", "deadline", "cleared", "no_row"].map(str::to_owned);
+        assert_eq!(
+            queue_runtime_overrides_for(&pool, &requested).await?,
+            HashMap::from([
+                ("all".to_owned(), overrides),
+                ("deadline".to_owned(), deadline_only),
+            ])
         );
         Ok(())
     }

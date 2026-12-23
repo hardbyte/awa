@@ -2296,6 +2296,15 @@ impl Client {
             }
             None => false,
         };
+        let (overrides_tx, overrides) = tokio::sync::watch::channel(None);
+        if !self.queues.is_empty() {
+            dispatcher_handles.push(tokio::spawn(crate::runtime_overrides::run_refresher(
+                self.pool.clone(),
+                self.queues.iter().map(|(queue, _)| queue.clone()).collect(),
+                overrides_tx,
+                self.dispatch_cancel.clone(),
+            )));
+        }
         for (queue_name, config) in &self.queues {
             let notify_wake = notify_available
                 .then(|| notify_wakes.get(queue_name).cloned())
@@ -2367,7 +2376,8 @@ impl Client {
                     2 * self
                         .deadline_rescue_interval
                         .unwrap_or(crate::maintenance::DEFAULT_DEADLINE_RESCUE_INTERVAL),
-                );
+                )
+                .runtime_overrides(overrides.clone());
                 if self.ring_pin_aging_escalation_enabled(queue_name) {
                     dispatcher = dispatcher.ring_pin_watch(self.ring_pin_watch.clone());
                 }
