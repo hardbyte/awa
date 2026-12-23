@@ -2111,6 +2111,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#v076-compact-claim-routing-with-parked-slots" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v076: compact claim routing with parked slots
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#queue-stripes-are-deprecated" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3366,6 +3377,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#v076-compact-claim-routing-with-parked-slots" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v076: compact claim routing with parked slots
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#queue-stripes-are-deprecated" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3622,8 +3644,9 @@ storage schema in place of <code>awa</code>:</p>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="k">COMMIT</span><span class="p">;</span>
 </span></code></pre></div>
 <p>It refuses while a runtime seen in the last 90 seconds is older than 0.7.0, a
-prerelease, or of unknown version, and while compact claim routing is on. It
-adds two partitions to each queue-ring table and one to <code>leases</code> while claims and enqueues go on,
+prerelease, or of unknown version. It works with
+<a href="#optional-compact-claim-routing-v066">compact claim routing</a> on or off (v076).
+It adds two partitions to each queue-ring table and one to <code>leases</code> while claims and enqueues go on,
 and copies the grants of the existing ones. A role you grant access to later
 needs it on the <code>_1000</code> and <code>_1001</code> partitions (<code>leases</code> has only <code>_1000</code>),
 <code>parked_slots</code> and
@@ -3706,6 +3729,11 @@ allocated size stays high.</p>
 <code>SELECT awa.configure_claim_routes('awa', false)</code>. Maintenance and late
 write capture continue for in-flight claims. Keep the grants in place.
 Re-enabling uses the same directory.</p>
+<p>Compact routing and <a href="#optional-parked-slots-v071">parked slots</a> work together
+from v076, enabled in either order. Routing keeps claims from locking the slots
+that prune wants, and parking empties the slots that stalled jobs and long
+attempts hold. With both on, the directory lists slots 1000 and 1001 too, and
+they stay guarded and covered.</p>
 <p>The <a href="https://github.com/hardbyte/awa/blob/main/awa/tests/rolling_upgrade_rehearsal_test.rs">released-artifact rehearsal</a>
 covers the mixed fleet on the default read path. Its separate producer
 case uses the released Python client before activation, after rotation
@@ -4049,6 +4077,8 @@ workers report not ready until the migration runs, as for any version bump.</p>
 <h2 id="v075-new-databases-start-on-queue-storage">v075: new databases start on queue storage<a class="headerlink" href="#v075-new-databases-start-on-queue-storage" title="Permanent link">&para;</a></h2>
 <p><code>awa migrate</code> now puts a database with no jobs and no live runtime on queue storage. Before, the first worker did that, and an application that enqueued before its first worker started left the database on the deprecated engine. A database with jobs on the old engine is not changed, and neither is one already on queue storage.</p>
 <p>If you use a custom storage schema in a new database, start a worker configured for it before anything enqueues: it takes over while the default schema is unused. <code>awa storage prepare</code> now answers that queue storage is already active on a new database.</p>
+<h2 id="v076-compact-claim-routing-with-parked-slots">v076: compact claim routing with parked slots<a class="headerlink" href="#v076-compact-claim-routing-with-parked-slots" title="Permanent link">&para;</a></h2>
+<p><a href="#optional-compact-claim-routing-v066">Compact claim routing</a> and <a href="#optional-parked-slots-v071">parked slots</a> refused to be enabled in the same schema. v076 removes that limit. It replaces functions only, and both stay off until you enable them. If you turned one on before v076, enabling the other updates what the first installed.</p>
 <h2 id="queue-stripes-are-deprecated">Queue stripes are deprecated<a class="headerlink" href="#queue-stripes-are-deprecated" title="Permanent link">&para;</a></h2>
 <p><code>queue_stripe_count</code> (Python <code>queue_storage_queue_stripe_count</code>) is deprecated and will be removed in 0.8 (<a href="https://github.com/hardbyte/awa/issues/752">#752</a>). A value above 1 logs a warning, and Python also raises a <code>DeprecationWarning</code>. Use <code>enqueue_shards</code> for more throughput on one queue, or <code>PartitionedQueue</code> where partitions need their own policies; see <a href="../concepts/scaling-a-hot-queue/">Scaling a hot queue</a>.</p>
 <p>Striped jobs sit in physical queues named <code>&lt;queue&gt;#0</code>, <code>&lt;queue&gt;#1</code> and so on, and only a worker with stripes reads them. Drain them before removing the setting:</p>

@@ -4,7 +4,7 @@
 
 ## Status
 
-Accepted. Ships in migration v071, off until an owner enables it. Tracked in [#779](https://github.com/hardbyte/awa/issues/779). Builds on [ADR-054](../054-claim-target-bound/index.md).
+Accepted. Ships in migration v071 (v076 for use with compact claim routing), off until an owner enables it. Tracked in [#779](https://github.com/hardbyte/awa/issues/779). Builds on [ADR-054](../054-claim-target-bound/index.md).
 
 ## Context
 
@@ -50,12 +50,22 @@ The migration installs functions only. A schema that does not enable parking kee
 
 A binary before 0.7.0 claims, completes and cancels parked rows correctly, but as maintenance leader it never empties a parked slot, so enabling is refused while one is live, by the fleet check v066 uses. That check covers only the moment of enabling. Its completion also cannot end an attempt whose row has moved, so attempts stay where they are while an older runtime that joined later is live, and move again once it is gone. The check reads runtime snapshots, so it misses an older runtime that has not reported for 90 seconds but still works. If an attempt of such a runtime moves, its completion and heartbeats no longer find it, and the job is rescued and runs again. `test_released_worker_beside_parked_slots` runs a released 0.6 worker through these cases. Turning parking off stops new moves; rows already parked are still claimed and their slots still emptied.
 
-Parking is not available together with [compact claim routing](../../upgrade-0.6-to-0.7/index.md#optional-compact-claim-routing-v066), whose directory describes ring slots only. Enabling either refuses while the other is on. It needs receipt mode.
+Parking needs receipt mode.
+
+### With compact claim routing
+
+[Compact claim routing](../../upgrade-0.6-to-0.7/index.md#optional-compact-claim-routing-v066) keeps claims from locking every slot, which holds up prune ([#721](https://github.com/hardbyte/awa/issues/721)). Parking frees a slot that nothing else will. A busy schema can need both, and from v076 they work together, enabled in either order.
+
+The directory covers the parked slots as it does a sealed ring slot: the insert trigger on their segments records a bound for each segment a move writes, and a refresh summarises them. They are never opened, so the trigger stays. A slot that is not summarised yet is probed by every claim, as in the ring, so enabling either feature on a live schema hides no row.
+
+- A move rewrites its lane's bounds in both slots, in its own transaction. Otherwise the lane's claims would go on locking the slot that the move is meant to free, and a large backlog would leave one bound for every 256 positions. It gives up while either slot is being summarised, because that scan could restore the old bound, and tries again on the next tick.
+- Emptying a parked slot withdraws its summary, and the next refresh clears its bounds. A ring slot's are cleared when it is reopened.
+- Before it empties a parked slot, maintenance checks that the slot is summarised, and refreshes it first if not, as prune does in the ring.
 
 ## Consequences
 
 - A stalled backlog costs its own size, copied once, instead of the write rate of every queue for as long as it stalls. Copying writes WAL for each moved row and leaves dead rows in a slot that is about to be truncated.
-- A claim on a schema with parking plans against two more partitions, and reads that visit every slot visit two more.
+- Without compact routing, a claim on a schema with parking plans against two more partitions. Reads that visit every slot visit two more.
 - A migration that adds a per-slot object to a queue-ring table must also add it to slots 1000 and 1001 where `parked_slots` exists. A loop over `queue_ring_state.slot_count` misses them.
 - While up to 200 attempts move, completions, callbacks and progress writes of attempts that have a lease wait. Short jobs complete through their claim and do not.
 - A steady flow of attempts longer than a minute is written once more each, and only while a ring is full.
