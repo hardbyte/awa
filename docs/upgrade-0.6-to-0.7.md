@@ -25,8 +25,9 @@ COMMIT;
 ```
 
 It refuses while a runtime seen in the last 90 seconds is older than 0.7.0, a
-prerelease, or of unknown version, and while compact claim routing is on. It
-adds two partitions to each queue-ring table and one to `leases` while claims and enqueues go on,
+prerelease, or of unknown version. It works with
+[compact claim routing](#optional-compact-claim-routing-v066) on or off (v076).
+It adds two partitions to each queue-ring table and one to `leases` while claims and enqueues go on,
 and copies the grants of the existing ones. A role you grant access to later
 needs it on the `_1000` and `_1001` partitions (`leases` has only `_1000`),
 `parked_slots` and
@@ -131,6 +132,12 @@ To switch readers back as owner, run
 `SELECT awa.configure_claim_routes('awa', false)`. Maintenance and late
 write capture continue for in-flight claims. Keep the grants in place.
 Re-enabling uses the same directory.
+
+Compact routing and [parked slots](#optional-parked-slots-v071) work together
+from v076, enabled in either order. Routing keeps claims from locking the slots
+that prune wants, and parking empties the slots that stalled jobs and long
+attempts hold. With both on, the directory lists slots 1000 and 1001 too, and
+they stay guarded and covered.
 
 The [released-artifact rehearsal](https://github.com/hardbyte/awa/blob/main/awa/tests/rolling_upgrade_rehearsal_test.rs)
 covers the mixed fleet on the default read path. Its separate producer
@@ -582,6 +589,10 @@ Inserting into a queue whose name is longer than 59 bytes failed on queue storag
 `awa migrate` now puts a database with no jobs and no live runtime on queue storage. Before, the first worker did that, and an application that enqueued before its first worker started left the database on the deprecated engine. A database with jobs on the old engine is not changed, and neither is one already on queue storage.
 
 If you use a custom storage schema in a new database, start a worker configured for it before anything enqueues: it takes over while the default schema is unused. `awa storage prepare` now answers that queue storage is already active on a new database.
+
+## v076: compact claim routing with parked slots
+
+[Compact claim routing](#optional-compact-claim-routing-v066) and [parked slots](#optional-parked-slots-v071) refused to be enabled in the same schema. v076 removes that limit. It replaces functions only, and both stay off until you enable them. If you turned one on before v076, enabling the other updates what the first installed.
 
 ## Queue stripes are deprecated
 

@@ -6997,6 +6997,24 @@ impl QueueStorage {
         tx.commit().await.map_err(map_sqlx_error)
     }
 
+    /// Whether claims pass over `slot` unless its bounds name their lane.
+    /// Until they do, every claim locks the slot's segments and holds up its
+    /// prune.
+    async fn claim_route_covers_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        slot: i32,
+    ) -> Result<bool, AwaError> {
+        let schema = self.schema();
+        sqlx::query_scalar(audited_sql(format!(
+            "SELECT covered FROM {schema}.route_slots WHERE slot = $1"
+        )))
+        .bind(slot)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)
+    }
+
     /// Wait for the per-ring rotation advisory locks, in a fixed ring order.
     /// Whole-schema operations (reset, counter rebuild) take these before any
     /// row or table lock, so in ledger authority, where rotate, prune and the
@@ -24665,19 +24683,10 @@ impl QueueStorage {
         tracing::Span::current().record("slot", slot);
         tracing::Span::current().record("generation", generation);
 
-        if has_routes {
-            let covered: bool = sqlx::query_scalar(audited_sql(format!(
-                "SELECT covered FROM {schema}.route_slots WHERE slot = $1"
-            )))
-            .bind(slot)
-            .fetch_one(tx.as_mut())
-            .await
-            .map_err(map_sqlx_error)?;
-            if !covered {
-                tx.commit().await.map_err(map_sqlx_error)?;
-                self.refresh_claim_routes(pool).await?;
-                return Ok(PruneOutcome::Blocked { slot });
-            }
+        if has_routes && !self.claim_route_covers_tx(&mut tx, slot).await? {
+            tx.commit().await.map_err(map_sqlx_error)?;
+            self.refresh_claim_routes(pool).await?;
+            return Ok(PruneOutcome::Blocked { slot });
         }
 
         // Slot row lock: second resource in the queue-ring lock order

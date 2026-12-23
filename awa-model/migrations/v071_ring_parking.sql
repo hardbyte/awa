@@ -86,9 +86,6 @@ BEGIN
     END IF;
     IF to_regclass(format('%I.claim_route_state', p_schema)) IS NOT NULL THEN
         EXECUTE format('SELECT enabled FROM %I.claim_route_state', p_schema) INTO v_routes_enabled;
-        IF v_routes_enabled THEN
-            RAISE EXCEPTION 'parked slots cannot be used with compact claim routing';
-        END IF;
     END IF;
     EXECUTE format('SELECT slot_count FROM %I.queue_ring_state WHERE singleton', p_schema)
         INTO STRICT v_slots;
@@ -209,7 +206,12 @@ BEGIN
                        (SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = v_template));
     END LOOP;
 
-    PERFORM awa.install_claim_functions(p_schema, v_slots, true, false);
+    -- Routing that is turned off keeps its directory, and may be turned on
+    -- again after rows have been parked.
+    IF to_regclass(format('%I.claim_route_state', p_schema)) IS NOT NULL THEN
+        PERFORM awa.install_claim_routes(p_schema);
+    END IF;
+    PERFORM awa.install_claim_functions(p_schema, v_slots, true, v_routes_enabled);
     FOR v_item IN
         SELECT acl.grantee, parked.slot
         FROM pg_proc AS template

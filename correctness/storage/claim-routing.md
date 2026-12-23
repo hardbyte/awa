@@ -152,6 +152,13 @@ claims read the same physical rows throughout.
    and on queue ticks that skip rotation. The reset path clears the old
    bounds and reconciles the new current slot.
 
+[Parked slots](../../docs/adr/058-parked-slots.md) are in the directory as
+sealed slots that never reopen (v076). Only a move writes to them. A move
+also deletes and rescans the bounds of its lane in both slots, with the
+same order of statements as step 2 and under the same guard row lock, so a
+claim stops probing the slot its rows left. Emptying a parked slot
+withdraws coverage, and the next refresh drops its bounds.
+
 Rollback switches readers to the stock dispatcher. Maintenance and the
 late-write triggers continue so a claim already using the new dispatcher
 cannot miss a subsequent commit.
