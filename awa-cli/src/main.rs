@@ -565,6 +565,73 @@ fn parse_batch_operation_state(
     }
 }
 
+/// `submitted_by` of the batch operations `awa dlq retry-bulk` and `purge` submit.
+const DLQ_SUBMITTED_BY: &str = "cli";
+
+/// How often `--wait` reads the operation back.
+const BATCH_OPERATION_WAIT_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Submits a DLQ batch operation for the maintenance leader to apply and,
+/// with `wait`, polls it until it is finalized.
+async fn submit_dlq_batch_operation(
+    pool: &sqlx::PgPool,
+    spec: awa_model::batch_operations::BatchOperationSpec,
+    filter: awa_model::JobFilter,
+    all: bool,
+    wait: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use awa_model::batch_operations::{self, BatchOperationState, SubmitBatchOperation};
+
+    let operation = batch_operations::submit_batch_operation(
+        pool,
+        SubmitBatchOperation {
+            spec,
+            filter,
+            submitted_by: Some(DLQ_SUBMITTED_BY.to_string()),
+            allow_all: all,
+        },
+    )
+    .await?;
+    let id = operation.id;
+    println!(
+        "Submitted {} batch operation {id} ({}).",
+        operation.op_kind.as_str(),
+        operation.state.as_str()
+    );
+    if !wait {
+        println!(
+            "The maintenance leader applies it while a worker runs; follow it with `awa batch-ops get {id}`."
+        );
+        return Ok(());
+    }
+    let operation = loop {
+        let operation = batch_operations::get_batch_operation(pool, id).await?;
+        if matches!(
+            operation.state,
+            BatchOperationState::Completed
+                | BatchOperationState::Cancelled
+                | BatchOperationState::Failed
+        ) {
+            break operation;
+        }
+        tokio::time::sleep(BATCH_OPERATION_WAIT_POLL).await;
+    };
+    println!(
+        "Batch operation {id} {}: {} processed, {} skipped, {} errored.",
+        operation.state.as_str(),
+        operation.processed,
+        operation.skipped,
+        operation.errored
+    );
+    if let Some(last_error) = operation.last_error.as_deref() {
+        println!("Last error: {last_error}");
+    }
+    if operation.state == BatchOperationState::Failed {
+        return Err(format!("batch operation {id} failed").into());
+    }
+    Ok(())
+}
+
 fn parse_batch_operation_spec(
     op_kind: &str,
     spec: &str,
@@ -637,6 +704,12 @@ struct FilterArgs {
     /// RFC 3339 time; jobs created before it.
     #[arg(long)]
     created_at_lt: Option<DateTime<Utc>>,
+    /// Jobs enqueued by this cron schedule.
+    #[arg(long = "cron")]
+    cron_name: Option<String>,
+    /// Dead-lettered jobs with this DLQ reason; implies dead-lettered.
+    #[arg(long = "reason")]
+    dlq_reason: Option<String>,
 }
 
 impl FilterArgs {
@@ -651,6 +724,8 @@ impl FilterArgs {
             ids: (!self.ids.is_empty()).then(|| self.ids.clone()),
             created_at_gte: self.created_at_gte,
             created_at_lt: self.created_at_lt,
+            cron_name: self.cron_name.clone(),
+            dlq_reason: self.dlq_reason.clone(),
             ..Default::default()
         }
         .tags(self.tags.clone())
@@ -678,7 +753,7 @@ enum DlqCommands {
     },
     /// Retry a single DLQ'd job by id
     Retry { id: i64 },
-    /// Retry DLQ rows in bulk matching the filter
+    /// Submit a batch operation retrying the DLQ rows matching the filter
     RetryBulk {
         #[command(flatten)]
         filter: FilterArgs,
@@ -687,6 +762,9 @@ enum DlqCommands {
         /// the entire DLQ.
         #[arg(long)]
         all: bool,
+        /// Wait for the batch operation to finish and print its counters
+        #[arg(long)]
+        wait: bool,
     },
     /// Move existing failed terminal rows into the DLQ
     Move {
@@ -700,7 +778,7 @@ enum DlqCommands {
         #[arg(long)]
         all: bool,
     },
-    /// Purge (delete) DLQ rows matching the filter
+    /// Submit a batch operation purging (deleting) the DLQ rows matching the filter
     Purge {
         #[command(flatten)]
         filter: FilterArgs,
@@ -709,6 +787,9 @@ enum DlqCommands {
         /// the DLQ.
         #[arg(long)]
         all: bool,
+        /// Wait for the batch operation to finish and print its counters
+        #[arg(long)]
+        wait: bool,
     },
 }
 
@@ -977,42 +1058,17 @@ enum OverrideCommands {
         /// Override the claim batch size
         #[arg(long)]
         claim_batch_size: Option<i32>,
-        /// Override the rate limit each runtime enforces on its own
-        /// (jobs/second). Enables one on a queue built without it.
+        /// Override the sustained rate limit (jobs/second; only retunes a
+        /// queue built with a rate limit)
         #[arg(long)]
         rate_limit: Option<f64>,
-        /// Override the burst for the per-runtime rate limit (default
-        /// ceil(rate))
-        #[arg(long)]
-        rate_burst: Option<i32>,
-        /// Override the rate limit across every live runtime serving the
-        /// queue (jobs/second). Each runtime enforces its share.
-        #[arg(long)]
-        fleet_rate_limit: Option<f64>,
-        /// Override the burst for the fleet rate limit (default ceil(rate))
-        #[arg(long)]
-        fleet_rate_burst: Option<i32>,
         /// Override the per-attempt deadline, in milliseconds (cannot cross
         /// the zero boundary — claim mode is fixed at startup)
         #[arg(long)]
         deadline_ms: Option<i64>,
-        /// Why the overrides changed, recorded with them
-        #[arg(long)]
-        reason: Option<String>,
-        /// Who changed them, recorded with them (default "cli")
-        #[arg(long)]
-        by: Option<String>,
     },
     /// Clear every override — workers revert to builder-configured values
-    Clear {
-        queue: String,
-        /// Why the overrides were cleared, recorded with the change
-        #[arg(long)]
-        reason: Option<String>,
-        /// Who cleared them (default "cli")
-        #[arg(long)]
-        by: Option<String>,
-    },
+    Clear { queue: String },
     /// Show the current override state
     Show {
         queue: String,
@@ -1640,17 +1696,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 None => println!("No DLQ row with id {id}"),
                             }
                         }
-                        DlqCommands::RetryBulk { filter, all } => {
-                            let count = awa_model::dlq::bulk_retry_from_dlq_matching(
+                        DlqCommands::RetryBulk { filter, all, wait } => {
+                            submit_dlq_batch_operation(
                                 &pool,
-                                &filter.job_filter()?,
+                                awa_model::batch_operations::BatchOperationSpec::RetryFromDlq,
+                                filter.job_filter()?,
                                 all,
+                                wait,
                             )
                             .await?;
-                            if count > 0 {
-                                metrics.record_dlq_retried(filter.queue.as_deref(), count);
-                            }
-                            println!("Retried {count} DLQ rows.");
                         }
                         DlqCommands::Move {
                             kind,
@@ -1677,17 +1731,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             );
                             println!("Moved {count} failed jobs into the DLQ.");
                         }
-                        DlqCommands::Purge { filter, all } => {
-                            let count = awa_model::dlq::purge_dlq_matching(
+                        DlqCommands::Purge { filter, all, wait } => {
+                            submit_dlq_batch_operation(
                                 &pool,
-                                &filter.job_filter()?,
+                                awa_model::batch_operations::BatchOperationSpec::PurgeDlq,
+                                filter.job_filter()?,
                                 all,
+                                wait,
                             )
                             .await?;
-                            if count > 0 {
-                                metrics.record_dlq_purged(filter.queue.as_deref(), count);
-                            }
-                            println!("Purged {count} DLQ rows.");
                         }
                     }
                 }
@@ -1703,6 +1755,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             &awa_model::batch_operations::ListBatchOperationsFilter {
                                 state,
                                 limit: Some(limit),
+                                ..Default::default()
                             },
                         )
                         .await?;
@@ -2247,74 +2300,52 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             poll_interval_ms,
                             claim_batch_size,
                             rate_limit,
-                            rate_burst,
-                            fleet_rate_limit,
-                            fleet_rate_burst,
                             deadline_ms,
-                            reason,
-                            by,
                         } => {
                             let overrides = awa_model::admin::QueueRuntimeOverrides {
                                 poll_interval_ms,
                                 claim_batch_size,
                                 rate_limit,
                                 deadline_ms,
-                                rate_burst,
-                                fleet_rate_limit,
-                                fleet_rate_burst,
                             };
-                            let audit = awa_model::admin::QueueRuntimeOverrideAudit {
-                                updated_by: Some(by.unwrap_or_else(|| "cli".to_string())),
-                                reason,
-                            };
-                            let revision = awa_model::admin::set_queue_runtime_overrides_audited(
-                                &pool, &queue, &overrides, &audit,
+                            awa_model::admin::set_queue_runtime_overrides(
+                                &pool, &queue, &overrides,
                             )
                             .await?;
                             println!(
-                                "Overrides set for queue '{queue}' (revision {revision}): {}",
+                                "Overrides set for queue '{queue}': {}",
                                 serde_json::to_string(&overrides)?
                             );
-                            println!(
-                                "Workers apply them within their refresh cadence (~10s); \
-                                 `awa queue overrides show {queue}` reports which have."
-                            );
+                            println!("Workers apply them within their refresh cadence (~10s).");
                         }
-                        OverrideCommands::Clear { queue, reason, by } => {
-                            let audit = awa_model::admin::QueueRuntimeOverrideAudit {
-                                updated_by: Some(by.unwrap_or_else(|| "cli".to_string())),
-                                reason,
-                            };
-                            let revision =
-                                awa_model::admin::clear_queue_runtime_overrides_audited(
-                                    &pool, &queue, &audit,
-                                )
-                                .await?;
-                            println!(
-                                "Overrides cleared for queue '{queue}' (revision {revision}) \
-                                 — workers revert to builder values."
-                            );
+                        OverrideCommands::Clear { queue } => {
+                            awa_model::admin::clear_queue_runtime_overrides(&pool, &queue).await?;
+                            println!("Overrides cleared for queue '{queue}' — workers revert to builder values.");
                         }
                         OverrideCommands::Show { queue, json } => {
-                            let state =
-                                awa_model::admin::queue_runtime_override_state(&pool, &queue)
-                                    .await?;
-                            let application = awa_model::admin::queue_override_application(
-                                &pool,
-                                &queue,
-                                state.as_ref().map_or(0, |state| state.revision),
-                            )
-                            .await?;
-                            if json {
-                                println!(
-                                    "{}",
-                                    serde_json::to_string_pretty(&serde_json::json!({
-                                        "state": state,
-                                        "application": application,
-                                    }))?
-                                );
-                            } else {
-                                print_queue_overrides(&queue, state.as_ref(), &application);
+                            let overrides =
+                                awa_model::admin::queue_runtime_overrides(&pool, &queue).await?;
+                            match overrides {
+                                Some(overrides) if json => {
+                                    println!("{}", serde_json::to_string_pretty(&overrides)?)
+                                }
+                                Some(overrides) => {
+                                    println!("queue '{queue}' overrides:");
+                                    println!(
+                                        "  poll_interval_ms:  {:?}",
+                                        overrides.poll_interval_ms
+                                    );
+                                    println!(
+                                        "  claim_batch_size:  {:?}",
+                                        overrides.claim_batch_size
+                                    );
+                                    println!("  rate_limit:        {:?}", overrides.rate_limit);
+                                    println!("  deadline_ms:       {:?}", overrides.deadline_ms);
+                                }
+                                None if json => println!("null"),
+                                None => println!(
+                                    "queue '{queue}' has no control-plane row (no overrides)."
+                                ),
                             }
                         }
                     },
@@ -2366,60 +2397,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn print_queue_overrides(
-    queue: &str,
-    state: Option<&awa_model::admin::QueueRuntimeOverrideState>,
-    application: &awa_model::admin::QueueOverrideApplication,
-) {
-    match state {
-        None => println!("queue '{queue}' has no control-plane row (no overrides)."),
-        Some(state) => {
-            let overrides = &state.overrides;
-            println!("queue '{queue}' overrides (revision {}):", state.revision);
-            println!("  poll_interval_ms:  {:?}", overrides.poll_interval_ms);
-            println!("  claim_batch_size:  {:?}", overrides.claim_batch_size);
-            println!("  rate_limit:        {:?}", overrides.rate_limit);
-            println!("  rate_burst:        {:?}", overrides.rate_burst);
-            println!("  fleet_rate_limit:  {:?}", overrides.fleet_rate_limit);
-            println!("  fleet_rate_burst:  {:?}", overrides.fleet_rate_burst);
-            println!("  deadline_ms:       {:?}", overrides.deadline_ms);
-            if let Some(updated_at) = state.updated_at {
-                println!(
-                    "  updated:           {updated_at} by {} ({})",
-                    state.updated_by.as_deref().unwrap_or("unknown"),
-                    state.reason.as_deref().unwrap_or("no reason given"),
-                );
-            }
-        }
-    }
-    println!(
-        "applied by {} of {} live runtimes",
-        application.applied_current, application.live_runtimes
-    );
-    for runtime in &application.runtimes {
-        let host = runtime.hostname.as_deref().unwrap_or("?");
-        match &runtime.rate_control {
-            None => println!(
-                "  {} ({host}): reports no rate control (older version)",
-                runtime.instance_id
-            ),
-            Some(control) => {
-                let effective = control.effective_rate_limit.as_ref().map_or_else(
-                    || "unlimited".to_string(),
-                    |limit| format!("{:.3}/s burst {}", limit.max_rate, limit.burst),
-                );
-                let share = control
-                    .fleet_share
-                    .map_or_else(|| "-".to_string(), |share| format!("{:.1}%", share * 100.0));
-                println!(
-                    "  {} ({host}): revision {}, weight {}, fleet share {share}, enforces {effective}",
-                    runtime.instance_id, control.applied_overrides_revision, control.weight
-                );
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2451,6 +2428,52 @@ mod tests {
             ])
             .is_err(),
             "retry-failed must reject ambiguous filters"
+        );
+    }
+
+    #[test]
+    fn filter_flags_take_a_cron_schedule_and_a_dlq_reason() {
+        let cli = Cli::try_parse_from([
+            "awa", "job", "list", "--kind", "report", "--cron", "nightly",
+        ])
+        .expect("job list should take --cron");
+        let Commands::Job {
+            command: JobCommands::List { filter, .. },
+        } = cli.command
+        else {
+            panic!("expected job list");
+        };
+        assert_eq!(
+            filter.job_filter().unwrap(),
+            awa_model::JobFilter::new()
+                .kind("report")
+                .cron_name("nightly")
+        );
+        let cli = Cli::try_parse_from([
+            "awa",
+            "dlq",
+            "purge",
+            "--queue",
+            "billing",
+            "--reason",
+            "bad input",
+        ])
+        .expect("dlq purge should take --reason");
+        let Commands::Dlq {
+            command: DlqCommands::Purge { filter, .. },
+        } = cli.command
+        else {
+            panic!("expected dlq purge");
+        };
+        assert_eq!(
+            filter.job_filter().unwrap(),
+            awa_model::JobFilter::new()
+                .queue("billing")
+                .dlq_reason("bad input")
+        );
+        assert!(
+            Cli::try_parse_from(["awa", "dlq", "move", "--reason", "triage", "--all"]).is_ok(),
+            "dlq move keeps --reason for the reason it records"
         );
     }
 

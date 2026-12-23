@@ -73,8 +73,7 @@ client.start().await?;
 `QueueConfig` defaults worth knowing: `max_workers` 50, `poll_interval` 200ms,
 `deadline_duration` 300s, `claimers` 1, `claim_batch_size` 512. The trait form
 (`impl Worker` + `.register_worker(w)`) is equivalent to the typed closure.
-`max_workers` and `rate_limit` apply per worker process, not across the fleet;
-`fleet_rate_limit` caps the whole fleet, each process enforcing its share.
+`max_workers` and `rate_limit` apply per worker process, not across the fleet.
 To choose between separate queues, priority, claimers, enqueue shards and
 `PartitionedQueue`, see
 [queues, lanes and splitting work](../../docs/concepts/queues-lanes-and-splitting-work.md).
@@ -91,15 +90,11 @@ Concurrency has two modes. **Hard-reserved** (the default) gives each queue its
 own fixed `max_workers`. **Weighted** shares one pool: call `.global_max_workers(N)`
 (Rust) or pass `global_max_workers=N` with dict-form queues (Python), then use
 `min_workers` as a floor and `weight` to split overflow. Per-queue rate limiting
-is a token bucket (`RateLimit { max_rate, burst }` / `rate_limit=(rate, burst)`),
-per process for `rate_limit` and fleet-wide for `fleet_rate_limit` (Rust only so far).
+is a token bucket (`RateLimit { max_rate, burst }` / `rate_limit=(rate, burst)`).
 A runtime shares one LISTEN connection across queues. Empty notification-backed queues poll with backoff up to 2s; poll-only runtimes retain `poll_interval`. `ClientBuilder::max_concurrent_claims` bounds concurrent claim round trips across queues, on queue and canonical storage (default pool size / 4, clamped to 4..=64). `ClientBuilder::max_concurrent_finalizes` bounds concurrent direct finalize transactions on queue storage (retries, snoozes, cancels, failures, DLQ moves, completions with follow-ups; same default), so a retry storm cannot take the pool. This controls database pressure separately from worker capacity; increase it only with measured pool headroom. Extra `claimers` share each queue's worker permits.
 
-`awa queue overrides set <queue> --fleet-rate-limit N --reason ...` enables,
-retunes or (with `clear`) removes a limit on a running fleet, including on a queue
-built without one; `awa queue overrides show <queue>` reports how many runtimes
-applied it. A handler that meets an upstream 429 should return
-`JobResult::Snooze`, which does not spend an attempt.
+Enabling a rate limit live is not supported — you can only retune a queue that
+was built with one.
 
 ## Enqueue
 
@@ -233,7 +228,9 @@ admin operations (the web UI and admin API, and the Python client), not part of
 the code-defined builder; a paused schedule leaves `last_enqueued_at` untouched,
 so `missed_fire_policy` governs catch-up on resume. Cron pause and queue pause
 are independent. To purge in-flight cron work, pause the schedule, then
-bulk-cancel jobs filtered by `metadata.cron_name`.
+bulk-cancel its jobs by schedule name: the `cron_name` filter field
+(`awa batch-ops submit --op-kind cancel --filter '{"cron_name":"nightly-report"}'`,
+or `cron:nightly-report` in the admin UI's search).
 
 ### Complete owned schedule sets (v045+)
 
@@ -273,6 +270,11 @@ handler when it arrives.
   `resolve_callback(id, payload, default_action)`, or `complete_external` /
   `fail_external` / `retry_external` / `resume_external`. Resolving through the
   bare admin/CLI path transitions the job correctly but fires no hooks.
+- If the job holds an external resource (sandbox, VM, volume) while parked,
+  follow `docs/external-resources.md`: record the holder's `run_lease` in an
+  application ledger, compare-and-set every write on it, release from the
+  handler, a `Rescued` hook and a periodic reaper, and never reap a
+  `waiting_external` job for idleness.
 
 **Webhook callbacks** (Rust `http-worker` feature) dispatch a job to a serverless
 function over HTTP and park it for an async callback. The receiver exposes

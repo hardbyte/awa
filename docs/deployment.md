@@ -94,7 +94,7 @@ sqlx's default lifetime is 30 minutes. Shorter lifetimes reconnect more often; a
 client = awa.AsyncClient(database_url, max_connections=20, max_lifetime_seconds=300)
 ```
 
-Do not disable the statement cache with `PgConnectOptions::statement_cache_capacity(0)` to save memory. In sqlx 0.9 every query then leaves a named prepared statement on the server that is never closed, and backend memory grows without bound.
+Do not disable the statement cache with `PgConnectOptions::statement_cache_capacity(0)` to save memory. Every query is then parsed and planned again on each execution. In sqlx 0.9.0 it also leaves a named prepared statement on the server that is never closed, so backend memory grows without bound; 0.9.1, the oldest version awa 0.7 accepts, fixes that leak.
 
 ## Primary Database Hygiene
 
@@ -338,7 +338,7 @@ For a UI pinned to a less-trusted network or shared with stakeholders who should
 awa --database-url "$DATABASE_URL" serve --read-only
 ```
 
-This forces read-only even when the Postgres connection is fully writable — the UI hides mutation buttons and every mutation endpoint returns 503. See [Read-only mode](configuration.md#read-only-mode) for the tradeoff versus pointing at a read replica.
+This forces read-only even when the Postgres connection is fully writable — the UI disables admin actions and says why, and every mutation endpoint returns 503. See [Read-only mode](configuration.md#read-only-mode) for the tradeoff versus pointing at a read replica.
 
 If you expose the callback receiver endpoints for `HttpWorker`, also configure `AWA_CALLBACK_HMAC_SECRET` (or `--callback-hmac-secret`) so `awa-ui` verifies `X-Awa-Signature` on callback requests. See [HTTP workers and callback signatures](http-callbacks.md) for the worker, function, and receiver contract.
 

@@ -43,7 +43,7 @@ A dropped guard's lock is released once sqlx has closed its connection, which it
 |---|---|
 | 0.1 | 0.9.0 and later 0.9.x |
 
-Each release is tested against sqlx 0.9.0 and the newest 0.9.x.
+Each release is tested against the sqlx version in this repository's `Cargo.lock` and the newest 0.9.x.
 
 It enables only sqlx's `postgres` feature. The runtime and TLS features come from your own sqlx dependency.
 

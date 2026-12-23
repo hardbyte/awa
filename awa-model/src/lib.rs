@@ -32,9 +32,10 @@ pub use wakeup::flush_wakeups;
 // Re-exports for ergonomics
 pub use adapter::postgres::{prepare_job_insert, prepare_raw_job_insert, PreparedJobInsert};
 pub use admin::{
-    CallbackConfig, DefaultAction, ExternalCompletion, JobKindDescriptor, JobKindOverview,
-    ListJobsFilter, QueueDescriptor, QueueOverview, QueueRuntimeConfigSnapshot, QueueRuntimeMode,
-    QueueRuntimeSnapshot, QueueRuntimeSummary, RateLimitSnapshot, ResolveOutcome,
+    AttentionCount, AttentionCounts, AttentionQuery, CallbackConfig, DefaultAction,
+    ExternalCompletion, JobKindDescriptor, JobKindOverview, JobOutcomes, ListJobsFilter,
+    OutcomeBucket, OutcomeQuery, QueueDescriptor, QueueOverview, QueueRuntimeConfigSnapshot,
+    QueueRuntimeMode, QueueRuntimeSnapshot, QueueRuntimeSummary, RateLimitSnapshot, ResolveOutcome,
     RetryFailedOutcome, RuntimeInstance, RuntimeOverview, RuntimeSnapshotInput,
     StateTimeseriesBucket, StorageCapability,
 };

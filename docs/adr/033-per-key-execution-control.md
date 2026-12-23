@@ -3,8 +3,8 @@
 ## Status
 
 Accepted. Tracked in [#340](https://github.com/hardbyte/awa/issues/340), targeted at 0.8. The
-worker-local baseline and the fleet-exact protocol remain experiment-gated by E5 in
-[the 0.7 roadmap](../0.7-roadmap.md); acceptance fixes the contract and candidate constraints,
+fleet-exact protocol (Tier 2) remains experiment-gated by E5 in
+[the 0.7 roadmap](../0.7-roadmap.md); the worker-local Tier 1 does not wait for it. Acceptance fixes the contract and candidate constraints,
 not evidence that either tier has shipped. Deferred and DLQ rows keep the
 enqueue shard their job was routed to, which both tiers build on; the concurrency key and its digest
 do not exist yet.
@@ -336,15 +336,17 @@ changes bear on it.
 | Indexed compact claim batches (v054, v056) | `lease_claim_batches` carries a GIN index on `job_ids`, built on each claim partition after truncation. The same technique could index a parallel array of key digests, which weakens the reason [key arrays on compact claim batches](#put-key-arrays-on-compact-claim-batches) was rejected. It is now E5 candidate (b3). |
 | Coordination off the commit path (ADR-053) | Grant-close wakeups go through the post-commit coalescer, so post-closure pickup in session mode includes its per-queue window. E5 measures pickup with the coalescer in place. |
 | Stripes (#749, #752) | A striped queue picks a stripe from the ordering key, else the unique key. The policy id spans stripes, so exactness holds, but a key without an ordering key can land on several stripes. Stripes are deprecated in favour of enqueue shards, so Tier 2 does not add stripe routing by concurrency key; on a striped queue, only an explicit ordering key gives locality. |
-| Retained enqueue shard (v064) | Deferred and DLQ rows keep the shard their job was claimed from, and a scheduled job with an ordering key keeps the shard its key selects. A job returns to that shard when it becomes ready again, taken modulo the destination queue's current width. Rows written by older binaries or the SQL compat insert functions carry no retained shard and are routed through the rotor. Tier 2 adds the concurrency-key digest beside the shard. |
+| Claim target bound (v064, [ADR-054](054-claim-target-bound.md)) | A claim re-resolves its target slot after taking the lane's head lock and reads only below the first segment of another slot, so it can return nothing after meeting a stale target. That empty result is neither `idle` nor `key_gated`, and the result contract has to tell it apart. Key gating keeps the bound, and a candidate that moves rows between slots, such as parking (d), builds on it (#779). |
+| Retained enqueue shard (v070) | Deferred and DLQ rows keep the shard their job was claimed from, and a scheduled job with an ordering key keeps the shard its key selects. A job returns to that shard when it becomes ready again, taken modulo the destination queue's current width. Rows written by older binaries or the SQL compat insert functions carry no retained shard and are routed through the rotor. Tier 2 adds the concurrency-key digest beside the shard. |
 
 ### Head-of-line blocking across keys that share a lane
 
 With concurrency-key shard locality, the keys a saturated key blocks are predictable: every key
 whose jobs sit behind it in the same `(priority, enqueue_shard)` lane. At `max_in_flight = 1`, a
 long-running job for one hot key holds back roughly `1/enqueue_shards` of the queue's other keys for
-as long as it runs. The queue does not look idle while this happens, because other lanes keep
-claiming, but those keys make no progress.
+as long as it runs. Other lanes keep claiming, so the queue looks busy while those keys make no
+progress. A queue with a single lane has nothing else to claim, so there the gated head must report
+`key_gated` rather than `idle`.
 
 That is the motivating workload for limit 1: one runner per entity, for example change events for
 one row, during a rolling deploy in which an old and a new runtime both claim. It turns the choice
@@ -389,8 +391,10 @@ and the value each runtime applied are kept in the database. Tier 1 reuses that 
 adding its own configuration channel:
 
 - A per-key rate is configured as a fleet rate per key and enforced at each runtime's share, like
-  the queue limit. The fleet then never exceeds the configured rate, replacing the
-  `per-runtime limit x runtimes` bound for rates. It can under-admit when one runtime claims most of
+  the queue limit. With a stable set of runtimes the fleet does not exceed the configured rate,
+  which replaces the `per-runtime limit x runtimes` bound for rates. While a runtime joins or
+  leaves, some runtimes apply the old share and some the new, so the fleet can go over or under the
+  rate until each has refreshed. It can under-admit when one runtime claims most of
   a key's jobs; shard locality spreads a key's jobs across the runtimes that claim its lane, which
   keeps that gap roughly proportional to permits. Metrics report per-key admission against the
   configured rate so the gap is visible.

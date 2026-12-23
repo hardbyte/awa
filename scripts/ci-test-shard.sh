@@ -7,7 +7,8 @@
 # advisory locks already serialize schema access across processes). The
 # other named awa binaries form the `heavy` shard; EVERY OTHER awa test
 # binary is the `rest` shard, computed by subtraction — a new test file
-# lands in `rest` automatically and can never be forgotten. The remaining
+# lands in `rest` automatically and can never be forgotten. awa-worker's
+# tests form the `worker` shard, and the remaining
 # workspace crates and the doctests form the `workspace` shard.
 #
 # `check` mode (run by the lint job) fails when a named binary disappears,
@@ -66,7 +67,7 @@ check() {
     "${#ASSIGNED_ELSEWHERE[@]} explicitly assigned, rest-shard covers the remainder"
 }
 
-shard="${1:?usage: ci-test-shard.sh <check|migrations-K|heavy|rest|workspace>}"
+shard="${1:?usage: ci-test-shard.sh <check|migrations-K|heavy|rest|worker|workspace>}"
 
 case "$shard" in
   check)
@@ -87,10 +88,13 @@ case "$shard" in
     # shellcheck disable=SC2046
     cargo test -p awa --lib --bins $(rest_test_args)
     ;;
+  worker)
+    cargo test -p awa-worker
+    ;;
   workspace)
     # The rest of the workspace (tests + doctests), then awa's own doctests.
     # Together with the other shards this mirrors `cargo test --workspace`.
-    cargo test --workspace --exclude awa
+    cargo test --workspace --exclude awa --exclude awa-worker
     cargo test -p awa --doc
     ;;
   *)

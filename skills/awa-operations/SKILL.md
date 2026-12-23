@@ -87,6 +87,13 @@ already exists. The Rust migrator does this automatically. Cron evaluation
 pauses until commit; the lock prevents a released enqueue from deadlocking with
 earlier storage DDL. See the 0.6→0.7 upgrade guide for the rollout boundary.
 
+Leave v066 compact claim routing off during rolling upgrades. Activation
+is a separate owner operation for receipt-mode schemas. Check the fleet
+gate and grants in the 0.6→0.7 upgrade guide. Run guard installation and
+summary refresh in separate transactions after activation. Watch uncovered
+slots, rotation latency and vacuum progress on `route_ends`. Switching
+readers back leaves maintenance active for in-flight claims.
+
 Do not skip a major version. 0.5 → 0.7 is unsupported; step through 0.6.
 
 ## Restricted Database Roles
@@ -106,9 +113,10 @@ Awa runs mixed-version fleets during a rollout; the constraints are version
 specific, so follow the matching upgrade doc. The 0.6 → 0.7 upgrade is the
 current worked example and its shape generalizes:
 
-1. **Stepping stone first.** Roll the entire fleet to 0.6.2+ before applying the
-   0.7 (v043) ring-rotation migration. 0.6.0/0.6.1 misclassify a newer schema
-   destructively (#392).
+1. **Stepping stone first.** Roll the entire fleet to 0.6.2 or later before
+   applying the 0.7 (v043) ring-rotation migration; 0.6.19 is recommended, as
+   the release gate rehearses the upgrade from it. 0.6.0/0.6.1 misclassify a
+   newer schema destructively (#392).
 2. **Finalize storage.** A 0.7 binary refuses `awa migrate` unless the storage
    transition is finalized (`storage status` shows `state=active`,
    `current_engine=queue_storage`) or the install is fresh.
@@ -124,9 +132,10 @@ Crash-safety facts to respect:
 - After the flip, roll back only to another 0.7 build. The flip poisons the
   compatibility cursor fields and a database trigger rejects old-style cursor
   advances, so a returning pre-flip binary fails loudly.
-- While a v043 fleet is still all-0.6.2, deadline-based rescue resumes only once
-  a 0.7 runtime takes maintenance leadership. Roll the maintenance leader
-  promptly.
+- While a v043 fleet is still all-0.6 on 0.6.12 or older, deadline-based
+  rescue resumes only once a 0.7 runtime takes maintenance leadership. From
+  0.6.13 the released fleet drops the overdue handler and its heartbeat rescue
+  retries the job. Roll the maintenance leader promptly.
 
 The `flip-ring-authority` step itself has a hard guard — see Storage
 Transitions below.
@@ -230,14 +239,25 @@ the fix, then `awa dlq retry-bulk --queue <q> --kind <kind>`.
 ```bash
 awa dlq depth --queue emails
 awa dlq list --queue emails --limit 20
+awa dlq list --queue emails --reason heartbeat_stale   # exact dlq_reason
 awa dlq retry <id>                       # resets attempt/lease, re-runs
 awa dlq retry-bulk --queue emails        # bulk; --all required with no filter
 awa dlq purge --kind SendEmail           # destructive; --all required if unfiltered
+awa dlq purge --kind SendEmail --wait    # wait for the batch operation to finish
 ```
 
 - Retry resets the job to `attempt=0`, `run_lease=0` on the runnable path with
   its stored queue/priority and immediate `run_at`. Use the programmatic retry
   APIs to override those.
+- `retry-bulk` and `purge` submit a `retry_from_dlq` / `purge_dlq` batch
+  operation (`submitted_by: "cli"`) and print its id; nothing changes until a
+  worker's maintenance leader applies it. Follow it with
+  `awa batch-ops get <id>`, or pass `--wait` to poll until it finishes and
+  print processed/skipped/errored (non-zero exit if it fails).
+- Python's `bulk_retry_from_dlq` and `purge_dlq` submit the same operations
+  (`submitted_by: "python"`) and return them. `purge_dlq_before` purges in one
+  transaction up to a `before_id` / `before_dlq_at` cursor (one is required)
+  and returns a count.
 - `retry-bulk`, `purge`, and `move` require `--all` when no filter is given —
   the guard against reviving or wiping the whole DLQ. Purge is unrecoverable;
   prefer `retry-bulk` if you might want the data back.
@@ -248,6 +268,13 @@ awa dlq purge --kind SendEmail           # destructive; --all required if unfilt
   claimed after a purge.
 - Enabling `dlq_enabled` does not retroactively move existing `failed` rows.
   Move them explicitly with `awa dlq move --reason ... [--all]`.
+- `awa dlq list`, `retry-bulk` and `purge` take `--reason` (exact `dlq_reason`)
+  and `--cron` (the schedule that enqueued the job) beside the other filter
+  flags; either alone scopes a bulk action without `--all`. In JSON filters
+  they are `dlq_reason` and `cron_name`; over HTTP, `reason=` and `cron=`.
+- `GET /api/dlq/reasons?queue=&kind=&limit=` groups the DLQ by reason, queue
+  and kind (`count`, `oldest`, `newest`), largest first, to triage which
+  failure to retry or purge.
 
 For large sets, run bulk actions as durable batch operations, which the
 maintenance leader applies a chunk per transaction with progress, cancellation
@@ -265,17 +292,30 @@ awa batch-ops cancel <id>
   `retry_from_dlq`, `purge_dlq`, plus `set_priority` and `move_queue`. Each
   accepts only the states it can act on; `retry_from_dlq` and `purge_dlq` act
   on DLQ rows only.
-- The admin UI's DLQ "retry/purge all matching" buttons and
+- The admin UI's Dead letters "retry/purge all matching" buttons and
   `POST /api/dlq/retry-matching` / `/purge-matching` submit a `retry_from_dlq`
-  / `purge_dlq` operation and answer `202` with it; follow it on the Batch
-  Operations page or with `awa batch-ops get`. Nothing changes until a worker's
-  maintenance leader runs it. `awa dlq retry-bulk` and `purge` still act in one
-  transaction and print a count.
+  / `purge_dlq` operation and answer `202` with it; follow it on its operation
+  page (`/batch-ops/<id>`) or with `awa batch-ops get`. Nothing changes until a worker's
+  maintenance leader runs it. `awa dlq retry-bulk` and `purge` submit the same
+  operations.
+- A `dlq_reason` filter is refused by every kind but `retry_from_dlq` and
+  `purge_dlq`, since the others act on no dead-lettered job. A filter with
+  several tags or states, `dead_lettered`, `cron_name` or `dlq_reason` is
+  refused while a live runtime is older than 0.7.0-alpha.2, which would ignore
+  them and act on more jobs.
+- `GET /api/batch-ops` returns the newest 50; page back with the last row's
+  `before_submitted_at` and `before_id`. `GET /api/batch-ops/<id>` answers 404
+  for an unknown or malformed id.
 - An item whose row another transaction holds stays pending and is retried on
   a later chunk; one whose retry hits a unique key held by a newer job is
   recorded `errored` and the rest proceed.
-- Submit the new kinds only once every runtime runs 0.7 or later; an older
-  maintenance leader marks an operation of a kind it doesn't know as failed.
+- An older maintenance leader marks an operation of a kind it doesn't know as
+  failed, so submitting `retry`, `cancel`, `discard`, `move_to_dlq`,
+  `retry_from_dlq` or `purge_dlq` is refused, naming the runtimes, while a live
+  runtime reports a version older than 0.7.0-alpha.2. Finish the rollout and
+  submit again once stopped runtimes are no longer live: their `last_seen_at`
+  is older than three snapshot intervals (at least 30 seconds). Their rows stay
+  in `awa.runtime_instances` for a day, so don't wait for them to disappear.
 
 ## Cron
 
@@ -366,33 +406,28 @@ A lane nobody claims also pins the queue ring: queue prune skips the oldest seal
 
 ## Prune Lock Timeout
 
-Ring prune installs its `lock_timeout` after the initial slot-row locks and
-pre-lock checks. From then on, each lock acquisition has its own timeout of
-10 ms by default; this does not bound the whole prune. A lock timeout rolls it
-back and counts `blocked` in
-`awa_maintenance_prune_attempts_total{awa_ring,awa_ring_outcome}`. Sustained
-`increase()` of `blocked` (or `error`) warrants checking `pruned` outcomes,
-ring generations and accumulating rows; successful prunes can occur between
-blocked attempts. Raise
-`ClientBuilder::prune_lock_timeout` (Python
-`queue_storage_prune_lock_timeout_ms`) in small steps (`50ms`, `100ms`, `250ms`) when short readers of the ring
-partitions are the cause, and keep it well below `deadlock_timeout` (default 1 s)
-and any enabled `statement_timeout`. Startup warns when it is at or above either
-enabled limit. Of its initial partition locks, queue-ring prune waits under the
-timeout only on `ready_segments` and takes its other partitions with `NOWAIT`.
-`backed_off` means prune was skipped for a few ticks
-after repeated `skipped_active`.
+Compare `awa_maintenance_prune_attempts_total` by ring and outcome with
+`awa.ring.generation`. A `blocked` prune rolls back and retries on a later
+tick. If `pruned` and generation stop advancing, [sample lock holders](../../docs/troubleshooting.md#ring-prune-stays-blocked-under-claim-load).
+Check long transactions and overlapping claimers. Bound or move reporting
+queries and check claim p99 before adjusting the timeout. Lengthening the
+rotation interval does not resolve lock contention. The pinned-ready gauge
+can be stale while prune is blocked. Repeated `skipped_active` outcomes can
+cause `backed_off`.
 
-Prune that stays `blocked` (reason `none`) while `awa.ring.generation` stays
-flat, whatever `pinned_ready_age` shows (the leader leaves it unchanged on
-`blocked`), has two known causes, neither fixed on this
-release: overlapping claims from several runtimes that always hold the oldest
-sealed slot's partitions (#721), and long readers such as monitoring counts
-over `leases`, `lease_claims` or `done_entries` through the parent table, which
-lock every partition for as long as they run. Find the holders with the lock
-queries in [ring prune stays blocked under claim load](../../docs/troubleshooting.md#ring-prune-stays-blocked-under-claim-load).
-Bound or move long readers; serve queues from fewer runtimes; raise
-`prune_lock_timeout` modestly; do not lengthen the rotation interval for it.
+`ClientBuilder::prune_lock_timeout` (Python `queue_storage_prune_lock_timeout_ms`)
+sets the first wait (10 ms by default). Queue prune doubles the exclusive
+wait up to 310 ms and claim prune up to 320 ms. A longer base takes
+precedence. If the base is below 310 ms, queue prune can retry twice at
+the ceiling with reader gaps of 310 and 450 ms. Queue prune waits on
+`ready_segments` and takes the other partitions with `NOWAIT`. A busy
+child during the writer freeze ends the prune. During the exclusive
+upgrade a segment timeout or busy child releases all exclusive locks
+before retrying from the segment. The writer freeze stays in place.
+Keep the longest wait below `deadlock_timeout`. Allow for four waits in a
+claim prune statement (1,280 ms by default) under any enabled
+`statement_timeout`. Startup warns if either budget reaches its limit.
+Neither bounds the whole prune.
 
 Every queue in a database shares one queue ring, one claim ring and one
 maintenance leader, so one stuck lane or a claim-heavy workload stalls
@@ -451,7 +486,8 @@ over from 18; migrations across many queue-storage schemas need the room.
   `min_connections`, and ongoing queries open replacements. In Python pass
   `max_lifetime_seconds=300` to `awa.Client` or `awa.AsyncClient` (default
   1800; `None` disables it). Never set
-  `statement_cache_capacity(0)`, which leaks prepared statements in sqlx 0.9.
+  `statement_cache_capacity(0)`: every query is then parsed again, and sqlx
+  0.9.0 also leaks a prepared statement per query.
 - **DDL creds.** Migrations and custom-schema prep need DDL-capable credentials.
   Cloud SQL IAM service accounts need a one-shot manual `cloudsqlsuperuser`
   grant; AlloyDB grants `alloydbsuperuser` automatically.
@@ -491,18 +527,27 @@ access with ingress policy, firewall, or private networking. It binds
 Run one `awa serve` per database (single-backend by design; `--peer` links are
 navigation only, no shared data plane). Use `--read-only` / `AWA_READ_ONLY=1`
 for incident read-outs or against a replica — mutation endpoints return 503 and
-the UI hides its buttons; read-only is auto-detected against a read-only
-connection. Set `--callback-hmac-secret` to verify callback signatures; for
-externally reachable callbacks with a private admin surface, run
-`awa callbacks serve` instead, whose router has no admin routes.
+the UI disables admin actions and says why; read-only is auto-detected against
+a read-only connection. Set `--callback-hmac-secret` to verify callback
+signatures; for externally reachable callbacks with a private admin surface,
+run `awa callbacks serve` instead, whose router has no admin routes.
 
 Managed dashboard views share a per-tab polling scheduler: at most 16 exact
 queries and two reads at once. The UI shows retained data as stale on read
 failure; authentication failures stop retries until an explicit refresh. Hidden
 tabs pause reads and resume with one paced refresh. Selecting jobs pauses that
 list; filtered counts refresh on filter change or explicit refresh, not every
-poll. The displayed reconciliation bound is a scheduling policy, not a data-age
-SLO. Other processes and workers are observed through ordinary timed reads.
+poll. The search bar takes `cron:<schedule>` and, on dead-letter views,
+`reason:<dlq_reason>` (quote a value with spaces); a schedule's page links to
+its jobs, and the Dead letters page lists the commonest reasons, each linking
+to its filter, when the server has `/api/dlq/reasons`. A pill in the header says how old the page's data is and turns amber
+while some reads fail and red when every read does; the reconciliation interval
+is a scheduling policy, not a data-age SLO. Other processes and workers are observed through ordinary timed reads.
+A paused queue shows when and by whom it was paused (`paused_at`, `paused_by`
+on `/api/queues`). Failed counts differ by view: a queue's `failed` includes
+its dead letters, so the UI subtracts the DLQ depth and shows "—" while that
+depth is unknown; a kind's `failed` on `/api/kinds` already excludes them and
+`dead_lettered` is reported beside it.
 See [admin observation](../../docs/admin-observation.md) for cache metadata and
 the remaining strict-read/server-deadline validation requirements.
 
@@ -515,6 +560,10 @@ stops repeated dashboard polls from piling up slow queries. When embedding
 `connect_with(awa_ui::admin_connect_options(url.parse()?, Some(timeout)))`.
 The release hook recovers connections whose request was dropped mid-query;
 without it, a cancelled query can leak the pool slot over TLS.
+
+`GET /api/stats/outcomes?minutes=&bucket=[&queue=][&kind=]` counts the dead letters still in the DLQ per bucket of their `dlq_at`, from the window start (`dead_lettered_covered_since`); retrying or purging a dead letter deletes its row, so past buckets go down and the series is not an arrival count. It assumes DLQ retention (30 days by default, configurable per queue, not recorded in the database) is longer than the window, at most 24 hours. Its completed, failed and cancelled series and `covered_since` are reserved and null on both engines: queue-ring prune and canonical cleanup record no time at which terminal rows leave, so no retained count can be told complete. `GET /api/stats/timeseries` is deprecated; the UI no longer reads it.
+
+`GET /api/stats/attention[?callback_minutes=]` counts running jobs past their deadline (`past_deadline`), running jobs whose last heartbeat, or claim before the first heartbeat, is older than three heartbeat intervals (`stale_heartbeat`, threshold in `stale_after_ms`), both as `stuck`, and jobs waiting for a callback whose timeout falls within `callback_minutes` (default 10) or has passed (`callback_timeouts`, with `callbacks_overdue`), each with up to five example job ids, on both engines. The interval is the longest a live runtime reports (`heartbeat_interval_source: "runtime"`), else the 30-second default. A lasting `past_deadline`, `stale_heartbeat` or `callbacks_overdue` count means rescue is not reaching those jobs: check the maintenance leader. Per-schedule last-fire outcomes are not reported. The Overview's Stuck running tile and its callback item read it and link to the example jobs.
 
 ## Before You Finish A Change
 

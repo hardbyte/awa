@@ -50,7 +50,17 @@ enum DlqScope {
     Only,
 }
 
+/// The first version whose maintenance leader runs the kinds v063 added. An
+/// older leader cannot read an operation of one of them and marks it failed.
+pub const BULK_ACTION_KINDS_MIN_RUNTIME: &str = "0.7.0-alpha.2";
+
 impl BatchOperationKind {
+    /// Whether this kind arrived with v063, so only a leader at
+    /// [`BULK_ACTION_KINDS_MIN_RUNTIME`] or later can run it.
+    pub fn is_bulk_action(self) -> bool {
+        !matches!(self, Self::SetPriority | Self::MoveQueue)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::SetPriority => "set_priority",
@@ -148,7 +158,7 @@ impl TryFrom<&str> for BatchOperationState {
 }
 
 impl BatchOperationState {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::Scanning => "scanning",
@@ -346,6 +356,9 @@ pub struct BatchOperationRunOutcome {
 pub struct ListBatchOperationsFilter {
     pub state: Option<BatchOperationState>,
     pub limit: Option<i64>,
+    /// Keyset cursor: list only operations strictly older than this
+    /// `(submitted_at, id)` pair in the newest-first order.
+    pub before: Option<(DateTime<Utc>, Uuid)>,
 }
 
 pub async fn submit_batch_operation(
@@ -365,16 +378,24 @@ pub async fn submit_batch_operation(
     if request.filter.uses_extended_fields() {
         crate::filter::require_fleet_for_extended_filters(pool).await?;
     }
+    let op_kind = request.spec.kind();
+    if op_kind.is_bulk_action() {
+        crate::filter::require_live_runtimes_at_least(
+            pool,
+            BULK_ACTION_KINDS_MIN_RUNTIME,
+            &format!("a {} batch operation", op_kind.as_str()),
+        )
+        .await?;
+    }
     // A state alone still names every job in it, so it needs `allow_all`
     // as an empty filter does.
     if !request.filter.is_scoped() && !request.allow_all {
         return Err(AwaError::Validation(
-            "batch operation needs a kind, queue, tag, ids or created_at bound \
-             (or allow_all=true)"
+            "batch operation needs a kind, queue, tag, cron_name, dlq_reason, ids or \
+             created_at bound (or allow_all=true)"
                 .to_string(),
         ));
     }
-    let op_kind = request.spec.kind();
     let id = Uuid::new_v4();
     sqlx::query_as::<_, BatchOperation>(
         r#"
@@ -398,28 +419,43 @@ pub async fn list_batch_operations(
     filter: &ListBatchOperationsFilter,
 ) -> Result<Vec<BatchOperation>, AwaError> {
     let limit = filter.limit.unwrap_or(100).clamp(1, 1000);
+    let (before_at, before_id) = filter.before.unzip();
     sqlx::query_as::<_, BatchOperation>(
         r#"
         SELECT *
         FROM awa.batch_operations
         WHERE ($1::text IS NULL OR state = $1)
-        ORDER BY submitted_at DESC
+          AND ($3::timestamptz IS NULL OR (submitted_at, id) < ($3, $4::uuid))
+        ORDER BY submitted_at DESC, id DESC
         LIMIT $2
         "#,
     )
     .bind(filter.state.map(BatchOperationState::as_str))
     .bind(limit)
+    .bind(before_at)
+    .bind(before_id)
     .fetch_all(pool)
     .await
     .map_err(map_sqlx_error)
 }
 
-pub async fn get_batch_operation(pool: &PgPool, id: Uuid) -> Result<BatchOperation, AwaError> {
+/// The operation with this id, or `None` when there is none (never
+/// submitted, or removed by retention).
+pub async fn find_batch_operation(
+    pool: &PgPool,
+    id: Uuid,
+) -> Result<Option<BatchOperation>, AwaError> {
     sqlx::query_as::<_, BatchOperation>("SELECT * FROM awa.batch_operations WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
-        .map_err(map_sqlx_error)?
+        .map_err(map_sqlx_error)
+}
+
+/// As [`find_batch_operation`], with a missing operation as a validation error.
+pub async fn get_batch_operation(pool: &PgPool, id: Uuid) -> Result<BatchOperation, AwaError> {
+    find_batch_operation(pool, id)
+        .await?
         .ok_or_else(|| AwaError::Validation(format!("batch operation not found: {id}")))
 }
 
@@ -958,6 +994,13 @@ fn validate_filter_for_spec(
             "{} only supports {} state filters",
             kind.as_str(),
             state_list(eligible)
+        )));
+    }
+    if filter.dlq_reason.is_some() && kind.dlq_scope() == DlqScope::Excluded {
+        return Err(AwaError::Validation(format!(
+            "{} does not act on dead-lettered jobs, so a dlq_reason filter cannot match; \
+             use retry_from_dlq or purge_dlq",
+            kind.as_str()
         )));
     }
     if !dlq_ok {

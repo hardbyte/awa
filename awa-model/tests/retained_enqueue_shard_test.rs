@@ -1,5 +1,5 @@
 //! A job keeps its enqueue shard through deferred and DLQ storage (#340,
-//! migration v064).
+//! migration v070).
 //!
 //! Each test routes jobs with ordering keys that select different shards,
 //! moves them through retry, the DLQ or a schedule, and checks the shard the
@@ -55,12 +55,16 @@ async fn set_enqueue_shards(pool: &PgPool, shards: i16) -> Result<(), sqlx::Erro
     Ok(())
 }
 
-/// Ordering keys that select four different shards at [`SHARDS`].
+/// Ordering keys that select four different shards at [`SHARDS`], shard 0 among
+/// them.
 fn keys_on_distinct_shards() -> Vec<(Vec<u8>, i16)> {
     let mut by_shard = BTreeMap::new();
     for n in 0.. {
         let key = format!("customer-{n}").into_bytes();
         let shard = awa_model::queue_storage::shard_for_ordering_key(&key, SHARDS);
+        if shard != 0 && by_shard.len() == 3 && !by_shard.contains_key(&0) {
+            continue;
+        }
         by_shard.entry(shard).or_insert(key);
         if by_shard.len() == 4 {
             break;
@@ -252,12 +256,54 @@ async fn scheduled_keyed_jobs_keep_their_key_shard(pool: PgPool) -> TestResult {
     Ok(())
 }
 
-/// A binary that retains shards runs against a schema without v064's
+/// A scheduled job cancelled before it is due never held a lane position, but
+/// a manual retry still returns it to its key's shard, whether it was cancelled
+/// alone or with the rest of its queue.
+#[sqlx::test(migrations = false)]
+async fn cancelled_scheduled_jobs_retry_on_their_key_shard(pool: PgPool) -> TestResult {
+    let schema = "retained_shard_cancelled";
+    let store = installed_store(&pool, schema).await?;
+    store.activate_backend(&pool).await?;
+    let keys = keys_on_distinct_shards();
+    assert_eq!(keys[0].1, 0, "shard 0 is covered");
+    let run_at = Utc::now() + chrono::Duration::hours(1);
+    let params: Vec<_> = keys
+        .iter()
+        .map(|(key, _)| keyed_params(key, Some(run_at)))
+        .collect();
+    store.enqueue_params_batch(&pool, &params).await?;
+    let scheduled: BTreeMap<i64, i16> = retained_shards(&pool, schema, "deferred_jobs")
+        .await?
+        .into_iter()
+        .map(|(id, shard)| (id, shard.expect("a keyed job retains its shard")))
+        .collect();
+
+    let ids: Vec<i64> = scheduled.keys().copied().collect();
+    for id in &ids[..2] {
+        store
+            .cancel_job(&pool, *id)
+            .await?
+            .expect("the scheduled job is cancelled");
+    }
+    assert_eq!(awa_model::admin::drain_queue(&pool, QUEUE).await?, 2);
+
+    for id in &ids {
+        store
+            .retry_job(&pool, *id)
+            .await?
+            .expect("the cancelled job is retried");
+    }
+    let (_, retried) = claim_all(&pool, &store, ids.len()).await?;
+    assert_eq!(retried, scheduled, "a retry goes to the key's shard");
+    Ok(())
+}
+
+/// A binary that retains shards runs against a schema without v070's
 /// column, and starts retaining shards once the column appears without
 /// being restarted.
 #[sqlx::test(migrations = false)]
 async fn runs_before_the_migration_and_retains_after_it(pool: PgPool) -> TestResult {
-    let schema = "retained_shard_pre_v064";
+    let schema = "retained_shard_pre_v070";
     migrations::run(&pool).await?;
     let installer = QueueStorage::new(config(schema))?;
     installer.install(&pool).await?;
@@ -295,7 +341,7 @@ async fn runs_before_the_migration_and_retains_after_it(pool: PgPool) -> TestRes
     }
     let (claimed, _) = claim_all(&pool, &store, original.len()).await?;
 
-    // What v064 runs for each queue-storage schema.
+    // What v070 runs for each queue-storage schema.
     sqlx::query("SELECT awa.install_queue_storage_retained_shard($1)")
         .bind(schema)
         .execute(&pool)
@@ -312,7 +358,7 @@ async fn runs_before_the_migration_and_retains_after_it(pool: PgPool) -> TestRes
         .collect();
     assert_eq!(
         deferred, expected,
-        "the same store retains shards after v064"
+        "the same store retains shards after v070"
     );
     store.promote_due(&pool, JobState::Retryable, 100).await?;
     let (_, retried) = claim_all(&pool, &store, original.len()).await?;
