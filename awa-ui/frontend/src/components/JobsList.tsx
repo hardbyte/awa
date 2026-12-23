@@ -411,7 +411,7 @@ export function JobsList({ lockedFilter, stateCounts }: JobsListProps) {
               Dead letters left out ·{" "}
               <button
                 type="button"
-                className="text-primary hover:underline"
+                className="text-link hover:underline"
                 onClick={() => {
                   setSelected(new Set());
                   setUrlParams({ dead_lettered: undefined, before_id: undefined });
@@ -454,7 +454,7 @@ export function JobsList({ lockedFilter, stateCounts }: JobsListProps) {
                 <AdminButton
                   intent="outline"
                   size="sm"
-                  className="text-danger"
+                  className="text-danger-subtle-fg"
                   onPress={() => confirm("cancel")}
                   isDisabled={cancelMutation.isPending || cancellableIds.length === 0}
                   disabledReason="All the selected jobs have already finished"

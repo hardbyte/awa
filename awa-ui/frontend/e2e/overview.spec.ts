@@ -174,6 +174,8 @@ async function mockOverview(page: Page, fixture: Fixture) {
         return route.fulfill(json([]));
       case "/api/runtime":
         return route.fulfill(json(HEALTHY_RUNTIME));
+      case "/api/runtime/controls":
+        return route.fulfill({ status: 404, contentType: "text/plain", body: "Not Found" });
       case "/api/dlq/depth":
         return route.fulfill(json(fixture.dlq));
       case "/api/batch-ops":
@@ -442,6 +444,19 @@ test.describe("Overview", () => {
     await expect(billing.getByRole("gridcell")).toHaveText(["4", "2s", "7", "—", "—"]);
     await expect(billing.getByTestId("queue-failed-unknown")).toHaveAttribute("title", /depth unavailable/);
     await expect(page.getByTestId("queues-attention-dlq-error")).toContainText("Failed to load dead letters: depth unavailable");
+  });
+
+  test("the same problem on many queues is one item that opens the list of them", async ({ page }) => {
+    const queues = Array.from({ length: 300 }, (_, i) => queue({ queue: `busy${i}`, available: 1, lag_seconds: 100 + i }));
+    await mockOverview(page, { ...BUSY, queues });
+    await page.goto("/");
+    const lag = page.locator("[data-testid='attention-item'][data-id^='queue:lag']");
+    await expect(lag).toHaveCount(1);
+    await expect(lag).toContainText("300 queues have jobs waiting over 1m");
+    await expect(lag).toContainText("busy299, busy298, busy297 and 297 more");
+    await lag.getByRole("link").click();
+    await expect(page).toHaveURL(/\/queues\?view=attention&sort=-oldest$/);
+    await expect(page.getByRole("grid", { name: "Queues" }).getByRole("rowheader").first()).toContainText("busy299");
   });
 
   test("queues needing attention leave quiet queues out", async ({ page }) => {

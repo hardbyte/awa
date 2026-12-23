@@ -54,7 +54,7 @@ The header's freshness pill reads the scheduler's view of the managed keys on th
 
 ## Aggregate cache behavior
 
-The stats, queue list, runtime, queue-runtime and storage caches use monotonic
+The stats, queue list, runtime, runtime-controls, queue-runtime and storage caches use monotonic
 local generations. After a successful local admin mutation, the shared helper
 advances generations and invalidates old entries. DLQ retry/purge/move and batch
 cancellation use the same helper. Errors/rolled-back operations do not invalidate.

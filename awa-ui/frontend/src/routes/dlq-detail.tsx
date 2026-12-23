@@ -114,7 +114,7 @@ export function DlqDetailPage() {
             <AdminButton
               intent="outline"
               size="sm"
-              className="text-danger"
+              className="text-danger-subtle-fg"
               onPress={() => confirm("purge")}
               isDisabled={purgeMutation.isPending}
             >

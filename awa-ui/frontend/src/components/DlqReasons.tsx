@@ -28,7 +28,7 @@ export function DlqReasons({ filters }: { filters: SearchFilters }) {
   const groups = reasonsQuery.data;
   if (!groups || groups.length === 0) return null;
   return (
-    <section aria-label="Top reasons" className="rounded-lg border px-3 py-2" data-testid="dlq-reasons">
+    <section aria-label="Top reasons" className="rounded-lg border bg-bg px-3 py-2" data-testid="dlq-reasons">
       <h2 className="text-sm font-medium">Top reasons</h2>
       <ul className="mt-1 divide-y text-sm">
         {groups.map((group) => {
@@ -41,7 +41,7 @@ export function DlqReasons({ filters }: { filters: SearchFilters }) {
               <Link
                 to="/dlq"
                 search={{ q: reasonSearch(filters, group) }}
-                className="min-w-0 max-w-full truncate font-medium text-primary no-underline hover:underline sm:max-w-[24rem]"
+                className="min-w-0 max-w-full truncate font-medium text-link no-underline hover:underline sm:max-w-[24rem]"
                 title={group.reason}
                 data-testid="dlq-reason-link"
               >

@@ -26,7 +26,7 @@ export function ResourceNotFound({ title, reason, backTo, backLabel }: ResourceN
           breadcrumbs={[{ label: SECTION_LABELS[backTo], href: backTo }]}
         />
         <p className="text-sm text-muted-fg">{reason}</p>
-        <Link to={backTo} className="text-sm text-primary no-underline hover:underline">
+        <Link to={backTo} className="text-sm text-link no-underline hover:underline">
           &larr; {backLabel}
         </Link>
       </div>
@@ -60,7 +60,7 @@ export function ResourceLoadError({ noun, error, onRetry, backTo, backLabel }: R
           Try again
         </Button>
       </div>
-      <Link to={backTo} className="text-sm text-primary no-underline hover:underline">
+      <Link to={backTo} className="text-sm text-link no-underline hover:underline">
         &larr; {backLabel}
       </Link>
     </Page>

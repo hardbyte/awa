@@ -91,7 +91,7 @@ export function CronPage() {
     <Page className="space-y-4">
       <PageHeader title="Schedules" description="Cron schedules and the jobs they enqueue." />
       {(reconciliation.data ?? []).map((plan) => (
-        <details key={plan.owner_id} className="rounded-lg border p-3">
+        <details key={plan.owner_id} className="rounded-lg border bg-bg p-3">
           <summary className="cursor-pointer font-medium">
             {plan.owner_id}: {plan.blockers.length ? plan.blockers.join(", ").replace(/_/g, " ") : "converged"}
             {plan.retirements.length > 0 && ` · ${plan.retirements.length} schedules to retire`}
@@ -110,7 +110,7 @@ export function CronPage() {
         </details>
       ))}
       {reconciliation.isError && <p className="text-sm text-danger-subtle-fg" role="alert">Unable to load reconciliation status.</p>}
-      <details className="rounded-lg border p-3">
+      <details className="rounded-lg border bg-bg p-3">
         <summary className="cursor-pointer">Adopt or transfer a schedule</summary>
         <div className="mt-2 flex flex-wrap gap-2">
           <input aria-label="Schedule name" placeholder="Schedule name" className="rounded border p-2" value={adoptName} onChange={(e) => setAdoptName(e.target.value)} />

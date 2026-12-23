@@ -10,6 +10,7 @@ import {
   queuesNeedingAttention,
   type AttentionInput,
 } from "@/lib/attention";
+import { pruneSummary } from "@/lib/controls";
 import { FAILURE_RATE_ATTENTION, OVERVIEW_FAILED_SAMPLE, OVERVIEW_RUNNING_SAMPLE } from "@/lib/constants";
 import { formatPercent } from "@/lib/number";
 import type {
@@ -19,6 +20,8 @@ import type {
   JobOutcomes,
   JobRow,
   QueueOverview,
+  PruneControlStatus,
+  RuntimeControls,
   RuntimeInstance,
   RuntimeOverview,
 } from "@/lib/api";
@@ -369,6 +372,86 @@ describe("attentionItems", () => {
         cron: [schedule({ paused_at: ago(0) })],
       })
     ).toEqual(["failures:send_email:Boom", "queue:paused:p", "dlq:b", "dlq:a", "cron:paused:nightly"]);
+  });
+});
+
+describe("families of attention items", () => {
+  const lagging = (count: number) =>
+    Array.from({ length: count }, (_, i) => queue({ queue: `q${i}`, available: 1, lag_seconds: 100 + i }));
+
+  it("lists three queues one by one and rolls up four", () => {
+    expect(attentionItems({ now: NOW, queues: lagging(3) }).map((i) => i.id)).toEqual([
+      "queue:lag:q2",
+      "queue:lag:q1",
+      "queue:lag:q0",
+    ]);
+    expect(attentionItems({ now: NOW, queues: lagging(4) })).toEqual([
+      {
+        id: "queue:lag",
+        severity: "warning",
+        title: "4 queues have jobs waiting over 1m",
+        detail: "q3, q2, q1 and 1 more",
+        target: { to: "/queues", search: { view: "attention", sort: "-oldest" } },
+      },
+    ]);
+  });
+
+  it("adds up the jobs of a family and leaves small families alone", () => {
+    const by_queue = Array.from({ length: 300 }, (_, i) => ({ queue: `d${i}`, count: 10 }));
+    const items = attentionItems({
+      now: NOW,
+      queues: [queue({ queue: "held", paused: true, available: 5 })],
+      dlqDepth: { total: 3000, by_queue },
+    });
+    expect(items.map((i) => i.title)).toEqual([
+      "held is paused with 5 ready jobs",
+      "3,000 dead letters across 300 queues",
+    ]);
+  });
+});
+
+describe("the prune control", () => {
+  const status = (overrides: Partial<PruneControlStatus>, halt_id: string | null = "h-1"): RuntimeControls => ({
+    prune: {
+      requested: { halt_id, reason: "lock pressure", actor: "ops", updated_at: ago(2 * 3600_000) },
+      state: "halted",
+      runtimes: [],
+      unobserving_runtimes: [],
+      leader_eligible_runtimes: 1,
+      ...overrides,
+    },
+    unavailable: null,
+  });
+  const items = (controls: RuntimeControls | null) => attentionItems({ now: NOW, controls });
+
+  it("warns while a halt stands, with who, why and since when", () => {
+    expect(items(status({}))).toEqual([
+      {
+        id: "control:prune",
+        severity: "warning",
+        title: "Pruning is halted, so storage keeps growing",
+        detail: "lock pressure · halted 2h ago by ops",
+        target: { to: "/runtime" },
+      },
+    ]);
+  });
+
+  it("says when workers haven't confirmed the halt", () => {
+    const worker = { instance_id: "i", hostname: "old", pid: 1, version: "0.6.1", live: true, observation_status: "missing" };
+    const controls = status({ state: "unconfirmed", runtimes: [worker], unobserving_runtimes: [worker] });
+    expect(items(controls)[0]!.detail).toContain("halt unconfirmed: 1 worker can't confirm it");
+    expect(pruneSummary(status({ state: "unconfirmed" }))!.note).toBe("no live workers");
+  });
+
+  it("is quiet when pruning runs, when its status can't be read and on an older server", () => {
+    expect(items(status({ state: "running" }, null))).toEqual([]);
+    expect(items(status({ state: "degraded" }, null))).toEqual([]);
+    expect(items({ prune: null, unavailable: "not_permitted" })).toEqual([]);
+    expect(items(null)).toEqual([]);
+  });
+
+  it("warns when the control row is missing, which stops pruning", () => {
+    expect(items({ prune: null, unavailable: "row_missing" }).map((i) => i.id)).toEqual(["control:prune"]);
   });
 });
 

@@ -68,12 +68,14 @@ const Table = ({
       <div className="flow-root">
         <div
           className={twMerge(
-            "relative -mx-(--gutter) overflow-x-auto whitespace-nowrap [--gutter-y:--spacing(2)] has-data-[slot=table-resizable-container]:overflow-auto",
+            "relative overflow-x-auto whitespace-nowrap [--gutter-y:--spacing(1.5)] has-data-[slot=table-resizable-container]:overflow-auto",
+            "**:data-[slot=table-header]:bg-muted/50 [&_tr:last-child>[data-slot=table-cell]]:border-b-0",
+            bleed ? "-mx-(--gutter)" : "rounded-lg border bg-bg shadow-xs [--gutter:--spacing(4)]",
             className,
           )}
         >
           <div
-            className={twJoin("inline-block min-w-full align-middle", !bleed && "sm:px-(--gutter)")}
+            className="inline-block min-w-full align-middle"
           >
             {allowResize ? (
               <ResizableTableContainer data-slot="table-resizable-container">
@@ -287,7 +289,7 @@ interface TableColumnProps extends ColumnProps {
 }
 
 const TableColumn = ({ isResizable = false, className, ...props }: TableColumnProps) => {
-  const { bleed, grid } = useTableContext()
+  const { grid } = useTableContext()
   return (
     <Column
       data-slot="table-column"
@@ -295,10 +297,9 @@ const TableColumn = ({ isResizable = false, className, ...props }: TableColumnPr
       className={cx(
         [
           "text-start font-medium text-muted-fg",
-          "relative allows-sorting:cursor-default dragging:cursor-grabbing outline-hidden",
-          "px-4 py-(--gutter-y)",
+          "relative allows-sorting:cursor-pointer allows-sorting:hover:text-fg dragging:cursor-grabbing outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+          "px-3 py-(--gutter-y) text-xs/6",
           "first:ps-(--gutter,--spacing(2)) last:pe-(--gutter,--spacing(2))",
-          !bleed && "sm:last:pe-1 sm:first:ps-1",
           grid && "border-l first:border-l-0",
           isResizable && "overflow-hidden truncate",
         ],
@@ -309,16 +310,13 @@ const TableColumn = ({ isResizable = false, className, ...props }: TableColumnPr
         <div className={twJoin(["inline-flex items-center gap-2 **:data-[slot=icon]:shrink-0"])}>
           {typeof props.children === "function" ? props.children(values) : props.children}
           {values.allowsSorting && (
-            <span
+            <ChevronDownIcon
               className={twJoin(
-                "grid size-[1.15rem] flex-none shrink-0 place-content-center rounded bg-secondary text-fg *:data-[slot=icon]:size-3.5 *:data-[slot=icon]:shrink-0 *:data-[slot=icon]:transition-transform *:data-[slot=icon]:duration-200",
-                values.isHovered ? "bg-secondary-fg/10" : "",
+                "-ms-1 size-3.5",
+                values.sortDirection === undefined && "hidden",
+                values.sortDirection === "ascending" && "rotate-180",
               )}
-            >
-              <ChevronDownIcon
-                className={values.sortDirection === "ascending" ? "rotate-180" : ""}
-              />
-            </span>
+            />
           )}
           {isResizable && <ColumnResizer />}
         </div>
@@ -338,7 +336,6 @@ const TableHeader = <T extends object>({
   className,
   ...props
 }: TableHeaderProps<T>) => {
-  const { bleed } = useTableContext()
   const { selectionBehavior, selectionMode, allowsDragging } = useTableOptions()
   return (
     <TableHeaderPrimitive
@@ -352,8 +349,7 @@ const TableHeader = <T extends object>({
           data-slot="table-column"
           className={twMerge(
             "first:ps-(--gutter,--spacing(2))",
-            !bleed && "sm:last:pe-1 sm:first:ps-1",
-          )}
+            )}
         />
       )}
       {selectionBehavior === "toggle" && (
@@ -361,8 +357,7 @@ const TableHeader = <T extends object>({
           data-slot="table-column"
           className={twMerge(
             "first:ps-(--gutter,--spacing(2))",
-            !bleed && "sm:last:pe-1 sm:first:ps-1",
-          )}
+            )}
         >
           {selectionMode === "multiple" && <Checkbox slot="selection" />}
         </Column>
@@ -466,7 +461,7 @@ interface TableCellProps extends CellProps {
   ref?: React.Ref<HTMLTableCellElement>
 }
 const TableCell = ({ className, ref, ...props }: TableCellProps) => {
-  const { allowResize, bleed, grid, striped } = useTableContext()
+  const { allowResize, grid, striped } = useTableContext()
   return (
     <Cell
       ref={ref}
@@ -474,10 +469,9 @@ const TableCell = ({ className, ref, ...props }: TableCellProps) => {
       {...props}
       className={cx(
         twJoin(
-          "group px-4 py-(--gutter-y) align-middle outline-hidden first:ps-(--gutter,--spacing(2)) last:pe-(--gutter,--spacing(2)) group-has-data-focus-visible-within:text-fg",
+          "group px-3 py-(--gutter-y) align-middle outline-hidden first:ps-(--gutter,--spacing(2)) last:pe-(--gutter,--spacing(2)) group-has-data-focus-visible-within:text-fg",
           !striped && "border-b",
           grid && "border-l first:border-l-0",
-          !bleed && "sm:last:pe-1 sm:first:ps-1",
           allowResize && "overflow-hidden truncate",
         ),
         className,

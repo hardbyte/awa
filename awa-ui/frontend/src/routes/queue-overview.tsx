@@ -34,7 +34,7 @@ function Stat({
 }) {
   const content = <span className="text-2xl font-semibold tabular-nums">{value}</span>;
   return (
-    <div className="rounded-lg border p-3" data-testid={testId}>
+    <div className="rounded-lg border bg-bg p-3" data-testid={testId}>
       <div className="text-xs text-muted-fg">{label}</div>
       <div className="mt-1">
         {to ? (
@@ -138,7 +138,7 @@ export function QueueOverviewTab() {
 
       {dlqRows !== null && dlqRows > 0 && (
         <p className="text-sm" data-testid="queue-dlq-rows">
-          <Link to="/queues/$name/dlq" params={{ name }} className="text-primary no-underline hover:underline">
+          <Link to="/queues/$name/dlq" params={{ name }} className="text-link no-underline hover:underline">
             {formatNumber(dlqRows)} dead-lettered job(s)
           </Link>{" "}
           from this queue.

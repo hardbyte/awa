@@ -393,7 +393,7 @@ const SidebarSection = ({ className, ...props }: SidebarSectionProps) => {
       data-slot="sidebar-section"
       className={twMerge(
         "col-span-full flex min-w-0 flex-col gap-y-0.5 **:data-[slot=sidebar-section]:**:gap-y-0",
-        "in-data-[state=collapsed]:p-2 p-4",
+        "in-data-[state=collapsed]:p-2 px-3 py-2",
         className,
       )}
       {...props}
@@ -444,7 +444,7 @@ const SidebarItem = ({
         className,
         (className, { isFocusVisible, isPressed, isHovered, isDisabled }) =>
           twMerge(
-            "w-full min-w-0 items-center rounded-lg p-2 text-start font-medium text-base/6 text-sidebar-fg has-[a]:p-0",
+            "w-full min-w-0 items-center rounded-md px-2 py-2 text-start font-medium text-base/6 text-sidebar-fg has-[a]:p-0 sm:py-1.5",
             "group/sidebar-item relative col-span-full overflow-hidden focus-visible:outline-hidden",
             "grid grid-cols-[auto_1fr_1.5rem_0.5rem_auto] **:last:data-[slot=icon]:ms-auto supports-[grid-template-columns:subgrid]:grid-cols-subgrid sm:text-sm/5",
             // icon
@@ -455,9 +455,9 @@ const SidebarItem = ({
             // avatar
             "**:data-[slot=avatar]:[--avatar-size:--spacing(5)]",
             "[&:has([data-slot=avatar]+[data-slot=sidebar-label])_[data-slot=avatar]:has(+[data-slot=sidebar-label])]:me-2",
-            "[--sidebar-current-bg:var(--color-sidebar-primary)] [--sidebar-current-fg:var(--color-sidebar-primary-fg)]",
+            "[--sidebar-current-bg:var(--sidebar-primary)] [--sidebar-current-fg:var(--sidebar-primary-fg)]",
             isCurrent &&
-              "font-medium text-(--sidebar-current-fg) hover:bg-(--sidebar-current-bg) hover:text-(--sidebar-current-fg) [&_.text-muted-fg]:text-fg/80 [&_[data-slot='icon']:not([class*='text-'])]:text-(--sidebar-current-fg) hover:[&_[data-slot='icon']:not([class*='text-'])]:text-(--sidebar-current-fg)",
+              "bg-(--sidebar-current-bg) font-medium text-(--sidebar-current-fg) hover:bg-(--sidebar-current-bg) hover:text-(--sidebar-current-fg) [&_.text-muted-fg]:text-fg/80 [&_[data-slot='icon']:not([class*='text-'])]:text-(--sidebar-current-fg) hover:[&_[data-slot='icon']:not([class*='text-'])]:text-(--sidebar-current-fg)",
             isFocusVisible && "inset-ring inset-ring-sidebar-ring outline-hidden",
             isPressed &&
               "bg-sidebar-accent text-sidebar-accent-fg [&_[data-slot='icon']:not([class*='text-'])]:text-sidebar-accent-fg",
@@ -533,7 +533,7 @@ const SidebarInset = ({ className, ref, ...props }: React.ComponentProps<"div">)
       data-slot="sidebar-inset"
       ref={ref}
       className={twMerge(
-        "relative flex w-full flex-1 flex-col bg-bg lg:min-w-0",
+        "relative flex w-full min-w-0 flex-1 flex-col bg-canvas",
         "group-has-data-[intent=inset]/sidebar-root:border group-has-data-[intent=inset]/sidebar-root:border-sidebar-border group-has-data-[intent=inset]/sidebar-root:bg-muted",
         "md:group-has-data-[intent=inset]/sidebar-root:m-2",
         "md:group-has-data-[side=left]:group-has-data-[intent=inset]/sidebar-root:ms-0",
@@ -849,7 +849,7 @@ const SidebarTreeContent = ({
               "group/tree-item flex min-w-0 flex-1 items-center gap-x-2 rounded-lg p-2 font-medium text-base/6 text-sidebar-fg sm:text-sm/5",
               "**:data-[slot=icon]:-mx-0.5 **:data-[slot=icon]:shrink-0 [&_[data-slot='icon']:not([class*='size-'])]:size-5 sm:[&_[data-slot='icon']:not([class*='size-'])]:size-4 [&_[data-slot='icon']:not([class*='text-'])]:text-muted-fg",
               "hover:bg-sidebar-accent hover:text-sidebar-accent-fg hover:[&_[data-slot='icon']:not([class*='text-'])]:text-sidebar-accent-fg",
-              "[--sidebar-current-bg:var(--color-sidebar-primary)] [--sidebar-current-fg:var(--color-sidebar-primary-fg)]",
+              "[--sidebar-current-bg:var(--sidebar-primary)] [--sidebar-current-fg:var(--sidebar-primary-fg)]",
               values.isFocusVisible && "inset-ring inset-ring-sidebar-ring",
               values.isPressed &&
                 "bg-sidebar-accent text-sidebar-accent-fg [&_[data-slot='icon']:not([class*='text-'])]:text-sidebar-accent-fg",

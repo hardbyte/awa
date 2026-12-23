@@ -15,6 +15,7 @@ import {
   fetchQueueRuntime,
   fetchQueues,
   fetchRuntime,
+  fetchRuntimeControls,
   fetchStats,
   type AttentionCounts,
   type CronJobRow,
@@ -22,6 +23,7 @@ import {
   type JobRow,
   type QueueOverview,
   type QueueRuntimeSummary,
+  type RuntimeControls,
   type RuntimeOverview,
   type StateCounts,
 } from "@/lib/api";
@@ -106,7 +108,7 @@ function HealthTile({ label, value, error, tone = "neutral", link, testId, child
         )}
       </div>
       <div className="mt-1 min-h-5 text-xs text-muted-fg">
-        {error ? <span role="alert">Failed to load: {error.message}</span> : children}
+        {error ? <span role="alert">Failed to load: {error.message}</span> : value !== undefined && children}
       </div>
     </Link>
   );
@@ -134,7 +136,7 @@ const SEVERITY_ICON: Record<AttentionSeverity, { Icon: typeof XCircleIcon; class
 function AttentionRow({ item }: { item: AttentionItem }) {
   const { Icon, className, label } = SEVERITY_ICON[item.severity];
   return (
-    <li className="flex gap-3 px-(--gutter) py-3" data-testid="attention-item" data-severity={item.severity} data-id={item.id}>
+    <li className="flex gap-3 px-(--gutter) py-2" data-testid="attention-item" data-severity={item.severity} data-id={item.id}>
       <Icon className={`mt-1 size-4 shrink-0 ${className}`} aria-label={label} role="img" />
       <div className="min-w-0">
         <Link {...(item.target as LinkProps)} className={`${entityLinkClass} font-medium`}>
@@ -159,6 +161,10 @@ export function DashboardPage() {
     queryFn: fetchQueueRuntime,
   });
   const runtimeQuery = useManagedQuery<RuntimeOverview>({ queryKey: ["runtime"], queryFn: fetchRuntime });
+  const controlsQuery = useManagedQuery<RuntimeControls | null>({
+    queryKey: ["runtime-controls"],
+    queryFn: fetchRuntimeControls,
+  });
   const dlqQuery = useManagedQuery(dlqDepthQuery);
   const batchQuery = useManagedQuery(batchOpsQuery);
   const cronQuery = useManagedQuery<CronJobRow[]>({ queryKey: ["cron"], queryFn: fetchCronJobs });
@@ -188,6 +194,7 @@ export function DashboardPage() {
     queues: queuesQuery.data,
     queueRuntime: queueRuntimeQuery.data,
     runtime: runtimeQuery.data,
+    controls: controlsQuery.data,
     dlqDepth: dlqQuery.data,
     batchOps: batchQuery.data,
     cron: cronQuery.data,
@@ -203,6 +210,7 @@ export function DashboardPage() {
     ["queues", queuesQuery],
     ["queue configs", queueRuntimeQuery],
     ["fleet", runtimeQuery],
+    ["pruning", controlsQuery],
     ["dead letters", dlqQuery],
     ["bulk operations", batchQuery],
     ["schedules", cronQuery],
@@ -236,7 +244,7 @@ export function DashboardPage() {
     stats && dlqQuery.data ? liveFailedCount(stats.failed ?? 0, dlqQuery.data.total) : undefined;
 
   return (
-    <Page>
+    <Page className="space-y-4">
       <PageHeader title="Overview" />
 
       <section aria-label="Health" className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
@@ -371,8 +379,12 @@ export function DashboardPage() {
         </p>
       </div>
 
-      <Card className="[--gutter:--spacing(4)] sm:[--gutter:--spacing(6)]">
-        <CardHeader title="Needs attention" description={items.length > 0 ? plural(items.length, "item") : undefined} />
+      <div className="grid items-start gap-4 min-[1800px]:grid-cols-2">
+      <Card className="min-w-0">
+        <CardHeader title="Needs attention" description={
+            items.length > 0 ? `${plural(items.length, "item")}${loadingChecks ? ", still checking" : ""}` : undefined
+          }
+        />
         <CardContent className="px-0">
           {items.length > 0 ? (
             <ul className="divide-y border-t" aria-label="Needs attention">
@@ -412,7 +424,7 @@ export function DashboardPage() {
         </CardContent>
       </Card>
 
-      <Card className="[--gutter:--spacing(4)] sm:[--gutter:--spacing(6)]">
+      <Card className="min-w-0">
         <CardHeader title="Queues needing attention">
           <CardAction>
             <Link to="/queues" className={`${entityLinkClass} text-sm`}>
@@ -503,6 +515,7 @@ export function DashboardPage() {
           )}
         </CardContent>
       </Card>
+      </div>
     </Page>
   );
 }
