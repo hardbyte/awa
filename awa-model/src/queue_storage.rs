@@ -74,6 +74,11 @@ const RESCUE_TRANSACTION_BEGIN: &str =
 const RECEIPT_RESCUE_CURSOR_SCAN_LIMIT: i64 = 10_000;
 const RECEIPT_DEADLINE_RESCUE_CURSOR_SCAN_LIMIT: i64 = 10_000;
 const DEFAULT_PRUNE_LOCK_TIMEOUT: Duration = Duration::from_millis(10);
+const QUEUE_PRUNE_UPGRADE_CEILING: Duration = Duration::from_millis(310);
+const QUEUE_PRUNE_RETRY_GAPS: [Duration; 2] =
+    [QUEUE_PRUNE_UPGRADE_CEILING, Duration::from_millis(450)];
+const PRUNE_UPGRADE_CEILING: Duration = Duration::from_millis(320);
+const CLAIM_PRUNE_PARTITIONS: u32 = 4;
 
 // Physical bytes above empty-index overhead on PostgreSQL 17 to 19. Installed
 // btree/GiST main forks retain one page; GIN (tag and claim-batch job indexes) retains its
@@ -181,9 +186,37 @@ fn retained_shard_in_width(retained: i16, shards: i16) -> i16 {
     retained.rem_euclid(shards)
 }
 
+/// Bits of a synthetic `lane_seq` that hold the job id; the retained shard is
+/// above them.
+const UNCLAIMED_JOB_ID_BITS: u32 = 48;
+
+/// The `lane_seq` of a terminal row that holds no lane position: a cancelled
+/// deferred job, or a body recovered without its ready row. It is negative and
+/// distinct for each job, which keeps the `done_entries` key unique, and
+/// carries the job's retained shard so that a retry returns there. A retained
+/// shard 0 differs from no shard.
+fn unclaimed_lane_seq(job_id: i64, retained: Option<i16>) -> i64 {
+    let tag = match retained {
+        Some(shard)
+            if (0..i16::MAX).contains(&shard)
+                && (0..1_i64 << UNCLAIMED_JOB_ID_BITS).contains(&job_id) =>
+        {
+            (i64::from(shard) + 1) << UNCLAIMED_JOB_ID_BITS
+        }
+        _ => 0,
+    };
+    -(job_id + tag)
+}
+
+/// The shard [`unclaimed_lane_seq`] stored in a negative `lane_seq`.
+fn unclaimed_retained_shard(lane_seq: i64) -> Option<i16> {
+    let tag = lane_seq.unsigned_abs() >> UNCLAIMED_JOB_ID_BITS;
+    i16::try_from(tag.checked_sub(1)?).ok()
+}
+
 /// The `enqueue_shard` column and parameter a `deferred_jobs` or
 /// `dlq_entries` insert adds when the schema retains shards (migration
-/// v065), or nothing when it does not.
+/// v070), or nothing when it does not.
 struct RetainedShardInsert {
     retained: bool,
     column: &'static str,
@@ -1012,15 +1045,96 @@ async fn set_lock_timeout_tx(
     Ok(())
 }
 
+fn is_prune_contention(err: &sqlx::Error) -> bool {
+    is_lock_contention_error(err) || pg_session_lock::is_deadlock(err)
+}
+
+enum PruneUpgrade<'a> {
+    Queue {
+        segment: &'a str,
+        remaining: &'a str,
+    },
+    Claim {
+        partitions: &'a str,
+    },
+}
+
+// A queued ACCESS EXCLUSIVE request blocks new readers. Roll back the
+// whole request (including any earlier partitions it locked) and let
+// readers run between attempts, retaining the outer transaction's locks.
+async fn acquire_prune_exclusive_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    upgrade: PruneUpgrade<'_>,
+    base: Duration,
+) -> Result<(), AwaError> {
+    let (tables, nowait, ceiling) = match upgrade {
+        PruneUpgrade::Queue { segment, remaining } => (
+            segment,
+            Some(format!(
+                "LOCK TABLE {remaining} IN ACCESS EXCLUSIVE MODE NOWAIT"
+            )),
+            QUEUE_PRUNE_UPGRADE_CEILING,
+        ),
+        PruneUpgrade::Claim { partitions } => (partitions, None, PRUNE_UPGRADE_CEILING),
+    };
+    let mut retry_gaps = if nowait.is_some() && base < ceiling {
+        QUEUE_PRUNE_RETRY_GAPS.as_slice()
+    } else {
+        &[]
+    }
+    .iter();
+    let mut wait = base.max(Duration::from_millis(1));
+    let sql = format!("LOCK TABLE {tables} IN ACCESS EXCLUSIVE MODE");
+    loop {
+        let mut attempt = tx.begin().await.map_err(map_sqlx_error)?;
+        if wait > base {
+            set_lock_timeout_tx(&mut attempt, wait).await?;
+        }
+        let mut result = sqlx::query(audited_sql(&sql))
+            .persistent(false)
+            .execute(attempt.as_mut())
+            .await;
+        if let (Ok(_), Some(remaining)) = (&result, &nowait) {
+            result = sqlx::query(audited_sql(remaining))
+                .persistent(false)
+                .execute(attempt.as_mut())
+                .await;
+        }
+        match result {
+            Ok(_) => {
+                attempt.commit().await.map_err(map_sqlx_error)?;
+                if wait > base {
+                    set_lock_timeout_tx(tx, base).await?;
+                }
+                return Ok(());
+            }
+            Err(err) if is_prune_contention(&err) && wait < ceiling => {
+                attempt.rollback().await.map_err(map_sqlx_error)?;
+                tokio::time::sleep(base.max(wait / 4)).await;
+                wait = (wait * 2).min(ceiling);
+            }
+            Err(err) if is_lock_contention_error(&err) => {
+                // A timeout restarts queued readers together. Vary the gap
+                // so the next request sees a different phase of their cycle.
+                let Some(&gap) = retry_gaps.next() else {
+                    return Err(map_sqlx_error(err));
+                };
+                attempt.rollback().await.map_err(map_sqlx_error)?;
+                tokio::time::sleep(gap).await;
+            }
+            Err(err) => return Err(map_sqlx_error(err)),
+        }
+    }
+}
+
 /// Commit or roll back a maintenance transaction that has set the prune
 /// `lock_timeout`.
 ///
 /// The timeout applies to every later statement in the transaction, not only
 /// the explicit `LOCK TABLE`: an insert, update or read of another relation can
 /// also queue behind a conflicting lock (autovacuum's heap truncation takes
-/// `ACCESS EXCLUSIVE`, for example). A lock timeout anywhere therefore rolls the
-/// whole transaction back and reports `blocked`, so the caller backs off and
-/// retries instead of surfacing an error.
+/// `ACCESS EXCLUSIVE`, for example). A lock timeout or deadlock that reaches
+/// this point rolls back the transaction and reports `blocked`.
 async fn settle_prune_tx<T>(
     tx: sqlx::Transaction<'_, Postgres>,
     result: Result<T, AwaError>,
@@ -1034,7 +1148,7 @@ async fn settle_prune_tx<T>(
         Err(err) => {
             let _ = tx.rollback().await;
             match err {
-                AwaError::Database(ref db_err) if is_lock_contention_error(db_err) => Ok(blocked),
+                AwaError::Database(ref db_err) if is_prune_contention(db_err) => Ok(blocked),
                 err => Err(err),
             }
         }
@@ -2205,8 +2319,11 @@ impl RingFamily {
         }
     }
 
-    /// Per-slot table holding the row-lock targets and (in compat mode) the
-    /// per-slot `generation` a 0.6 rotator stamps on each advance.
+    /// Per-slot table holding the row-lock targets and a per-slot
+    /// `generation`. A 0.6 rotator stamps that column only for the queue
+    /// ring; for the lease and claim rings it keeps its install value (0 for
+    /// slot 0, -1 for the rest), so under compat authority derive those
+    /// rings' slot generations from the cursor instead.
     fn slots_relname(self) -> &'static str {
         match self {
             RingFamily::Queue => "queue_ring_slots",
@@ -4195,11 +4312,15 @@ impl DoneJobRow {
         }
     }
 
-    /// The shard of the lane this terminal row was claimed from. A row with a
-    /// negative `lane_seq` never had a lane position (a cancelled deferred
-    /// job, or a body recovered without one), so its shard means nothing.
+    /// The shard this terminal row's job returns to when it is retried: that of
+    /// the lane it was claimed from or, for a row without a lane position, the
+    /// one its [`unclaimed_lane_seq`] carries.
     fn retained_enqueue_shard(&self) -> Option<i16> {
-        (self.lane_seq >= 0).then_some(self.enqueue_shard)
+        if self.lane_seq >= 0 {
+            Some(self.enqueue_shard)
+        } else {
+            unclaimed_retained_shard(self.lane_seq)
+        }
     }
 }
 
@@ -4274,7 +4395,7 @@ struct DlqJobRow {
     dlq_at: DateTime<Utc>,
     original_run_lease: i64,
     /// The job's retained enqueue shard. `None` on rows written before
-    /// migration v065 or by a binary that does not retain it, and in
+    /// migration v070 or by a binary that does not retain it, and in
     /// projections that leave the column out.
     #[sqlx(default)]
     enqueue_shard: Option<i16>,
@@ -4552,7 +4673,7 @@ impl LeaseTransitionRow {
             // A competing live copy must not replace this recovered body
             // when later terminal reads resolve retained ready rows.
             lane_seq: if self.self_contained_terminal {
-                -self.job_id
+                unclaimed_lane_seq(self.job_id, Some(self.enqueue_shard))
             } else {
                 self.lane_seq
             },
@@ -4736,7 +4857,7 @@ struct DeferredJobRow {
     unique_states: Option<String>,
     payload: serde_json::Value,
     /// The job's retained enqueue shard. `None` on rows written before
-    /// migration v065 or by a binary that does not retain it, and in
+    /// migration v070 or by a binary that does not retain it, and in
     /// projections that leave the column out.
     #[sqlx(default)]
     enqueue_shard: Option<i16>,
@@ -4820,8 +4941,8 @@ pub struct QueueStorage {
     /// first enqueue after v062 commits rather than some time later.
     enqueue_ring_cursor_present: AtomicBool,
     /// Set once `deferred_jobs` and `dlq_entries` were found to have
-    /// migration v065's `enqueue_shard` column. A negative answer is not
-    /// kept, so the first write after v065 commits starts retaining shards.
+    /// migration v070's `enqueue_shard` column. A negative answer is not
+    /// kept, so the first write after v070 commits starts retaining shards.
     retained_shard_columns_present: AtomicBool,
     slot_fill_observations: Mutex<HashMap<RingFamily, SlotFillObservation>>,
     prune_lock_timeout: Duration,
@@ -5062,26 +5183,19 @@ impl QueueStorage {
         }
     }
 
-    /// Set the PostgreSQL `lock_timeout` applied to the lock acquisitions of
-    /// ring prune (queue, lease and claim rings) and terminal-delta rollup.
+    /// Set the base PostgreSQL `lock_timeout` for ring prune and terminal
+    /// delta rollup. Queue prune doubles the exclusive wait up to 310 ms
+    /// and claim prune up to 320 ms. A longer base takes precedence. If the
+    /// base is below 310 ms, queue prune can retry twice at the ceiling
+    /// with reader gaps of 310 and 450 ms. Queue prune waits only on the
+    /// segment and takes the remaining partitions with `NOWAIT`. A segment
+    /// timeout or busy child during the upgrade releases the exclusive
+    /// locks before retrying from the segment.
     ///
-    /// Among its initial partition locks, queue ring prune waits only on
-    /// `ready_segments`; the others use `NOWAIT`. Later reads and writes also
-    /// run under the timeout. A reader holding a `NOWAIT` partition makes the
-    /// prune `Blocked` immediately whatever the timeout.
-    ///
-    /// Each lock acquisition gets its own timeout; this does not bound the
-    /// whole prune. A lock timeout rolls back the prune and reports
-    /// [`PruneOutcome::Blocked`]; the maintenance loop retries on a later
-    /// tick. The default is 10 ms, which keeps prune from queueing behind
-    /// readers and so from stalling claims and enqueues behind its pending
-    /// `ACCESS EXCLUSIVE` request. Raise it
-    /// when prune is persistently `Blocked` by short-lived readers of the
-    /// ring partitions. Keep it well below `deadlock_timeout` (default 1 s)
-    /// and any `statement_timeout`: a prune that waits as long as
-    /// `deadlock_timeout` triggers deadlock detection, which may cancel a
-    /// concurrent claim instead of the prune. The timeout is applied at
-    /// millisecond granularity, with a minimum of 1 ms.
+    /// Each acquisition gets its own timeout, with a minimum of 1 ms.
+    /// After the final attempt, contention rolls back the prune and reports
+    /// [`PruneOutcome::Blocked`]. Keep the longest wait below
+    /// `deadlock_timeout` and the statement budget below `statement_timeout`.
     ///
     /// Returns a validation error for a zero timeout or one above PostgreSQL's
     /// `lock_timeout` maximum (`i32::MAX` milliseconds, about 24.8 days).
@@ -5107,9 +5221,21 @@ impl QueueStorage {
         Ok(())
     }
 
-    /// The `lock_timeout` applied to prune's lock acquisitions.
+    /// The base `lock_timeout` for prune (default 10 ms).
     pub fn prune_lock_timeout(&self) -> Duration {
         self.prune_lock_timeout
+    }
+
+    /// Longest single lock wait during prune, including exclusive retries.
+    pub fn prune_lock_wait_ceiling(&self) -> Duration {
+        self.prune_lock_timeout.max(PRUNE_UPGRADE_CEILING)
+    }
+
+    /// Claim prune locks four partitions in one statement. PostgreSQL
+    /// applies `lock_timeout` separately to each partition.
+    pub fn prune_lock_statement_wait_ceiling(&self) -> Duration {
+        self.prune_lock_wait_ceiling()
+            .saturating_mul(CLAIM_PRUNE_PARTITIONS)
     }
 
     pub fn from_existing_schema(schema: impl Into<String>) -> Result<Self, AwaError> {
@@ -6035,6 +6161,13 @@ impl QueueStorage {
         }
         let authority = self.ring_authority_tx(&mut tx).await?;
 
+        let (slots, has_routes) = self.queue_ring_layout_tx(&mut tx).await?;
+        if has_routes && slots != self.queue_slot_count() as i32 {
+            return Err(AwaError::Validation(format!(
+                "compact claim routing fixes the queue slot count at {slots}"
+            )));
+        }
+
         // Drop any partial-migration leftover tables before the main
         // TRUNCATE. If `prepare_schema` crashed mid-migration, the
         // schema may contain `lease_claims_legacy` /
@@ -6173,6 +6306,17 @@ impl QueueStorage {
                 .await
                 .map_err(map_sqlx_error)?;
             }
+        }
+
+        if has_routes {
+            sqlx::query(audited_sql(format!("DELETE FROM {schema}.route_ends")))
+                .execute(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
+            sqlx::query(audited_sql(format!("SELECT {schema}.sync_route_guards()")))
+                .execute(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
         }
 
         tx.commit().await.map_err(map_sqlx_error)?;
@@ -6640,6 +6784,62 @@ impl QueueStorage {
         .map_err(map_sqlx_error)
     }
 
+    async fn queue_ring_layout_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<(i32, bool), AwaError> {
+        let schema = self.schema();
+        sqlx::query_as(audited_sql(format!(
+            "SELECT slot_count, to_regclass('{schema}.claim_route_state') IS NOT NULL
+             FROM {schema}.queue_ring_state WHERE singleton"
+        )))
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)
+    }
+
+    async fn commit_queue_tick(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        has_routes: bool,
+    ) -> Result<(), AwaError> {
+        // A guarded current slot is a pending reopen, even on ticks
+        // that leave the cursor in place. Take DDL locks last.
+        let schema = self.schema();
+        if has_routes {
+            sqlx::query(audited_sql(format!(
+                "SELECT {schema}.sync_route_guards(true)"
+            )))
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        }
+        tx.commit().await.map_err(map_sqlx_error)
+    }
+
+    async fn refresh_claim_routes(&self, pool: &PgPool) -> Result<(), AwaError> {
+        let schema = self.schema();
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let (_, acquired) = self
+            .acquire_ring_serializer_tx(&mut tx, RingFamily::Queue)
+            .await?;
+        if acquired {
+            sqlx::query(audited_sql(format!("SELECT {schema}.sync_route_guards()")))
+                .execute(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
+        }
+        tx.commit().await.map_err(map_sqlx_error)?;
+
+        // Release the DDL locks and ring serializer before scanning any child.
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        sqlx::query(audited_sql(format!("SELECT {schema}.summarize_routes()")))
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)
+    }
+
     /// Wait for the per-ring rotation advisory locks, in a fixed ring order.
     /// Whole-schema operations (reset, counter rebuild) take these before any
     /// row or table lock, so in ledger authority, where rotate, prune and the
@@ -6775,9 +6975,11 @@ impl QueueStorage {
                     // Lost the CAS to an interleaved rotator (0.6 or 0.7).
                     return Ok(false);
                 }
-                // Stamp the incoming slot's per-slot generation, as 0.6 did,
-                // so a mixed-fleet 0.6 binary's sealed-slot logic stays
-                // consistent.
+                // Stamp the incoming slot's per-slot generation, as 0.6 does
+                // for the queue ring, so a mixed-fleet 0.6 binary's
+                // sealed-slot logic stays consistent. 0.6 does not stamp the
+                // lease and claim rings' column; stamping them here is
+                // harmless.
                 sqlx::query(audited_sql(format!(
                     "UPDATE {schema}.{slots} SET generation = $1 WHERE slot = $2"
                 )))
@@ -6850,7 +7052,7 @@ impl QueueStorage {
     }
 
     /// Whether `deferred_jobs` and `dlq_entries` have the `enqueue_shard`
-    /// column migration v065 adds. Before it, writers and readers leave the
+    /// column migration v070 adds. Before it, writers and readers leave the
     /// column out, so a job routes through the rotor when it returns to
     /// ready, as it did before shards were retained.
     async fn retains_enqueue_shard<'e, E>(&self, executor: E) -> Result<bool, AwaError>
@@ -9828,14 +10030,10 @@ impl QueueStorage {
             }
         }
         for (claim_slot_index, group) in groups {
-            let claim_rel = claim_child_name(schema, claim_slot_index);
             let claim_batch_rel = claim_batch_child_name(schema, claim_slot_index);
             let closure_rel = closure_child_name(schema, claim_slot_index);
             let closure_batch_rel = claim_closure_batch_child_name(schema, claim_slot_index);
             let receipt_batch_rel = format!("{schema}.receipt_completion_batches");
-            let closed_evidence =
-                receipt_closed_evidence_sql(schema, &closure_rel, &closure_batch_rel, "claims");
-
             let claim_slots: Vec<i32> = group.iter().map(|entry| entry.claim.claim_slot).collect();
             let ready_slots: Vec<i32> = group.iter().map(|entry| entry.claim.ready_slot).collect();
             let ready_generations: Vec<i64> = group
@@ -9897,6 +10095,35 @@ impl QueueStorage {
                 ("", "", "", "")
             };
 
+            // Planning the row-receipt branch locks every done partition
+            // even when the input contains only batch receipts.
+            let row_claim_refs = if claim_batch_ids.iter().any(Option::is_none) {
+                let claim_rel = claim_child_name(schema, claim_slot_index);
+                let closed_evidence =
+                    receipt_closed_evidence_sql(schema, &closure_rel, &closure_batch_rel, "claims");
+                format!(
+                    r#"
+                    SELECT claims.claim_slot, claims.job_id, claims.run_lease, claims.receipt_id
+                    FROM {claim_rel} AS claims
+                    JOIN completed
+                      ON completed.claim_slot = claims.claim_slot
+                     AND completed.job_id = claims.job_id
+                     AND completed.run_lease = claims.run_lease
+                     AND completed.receipt_id = claims.receipt_id
+                     AND completed.claim_batch_id IS NULL
+                    WHERE NOT {closed_evidence}
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM {schema}.leases AS lease
+                          WHERE lease.job_id = claims.job_id
+                            AND lease.run_lease = claims.run_lease
+                      )
+                    UNION ALL"#
+                )
+            } else {
+                String::new()
+            };
+
             let query = sqlx::query_as(audited_sql(format!(
                 r#"
                 WITH completed(
@@ -9934,23 +10161,6 @@ impl QueueStorage {
                         $14::timestamptz[],
                         $15::timestamptz[]{output_unnest}
                     )
-                ),
-                row_claim_refs AS (
-                    SELECT claims.claim_slot, claims.job_id, claims.run_lease, claims.receipt_id
-                    FROM {claim_rel} AS claims
-                    JOIN completed
-                      ON completed.claim_slot = claims.claim_slot
-                     AND completed.job_id = claims.job_id
-                     AND completed.run_lease = claims.run_lease
-                     AND completed.receipt_id = claims.receipt_id
-                     AND completed.claim_batch_id IS NULL
-                    WHERE NOT {closed_evidence}
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM {schema}.leases AS lease
-                        WHERE lease.job_id = claims.job_id
-                            AND lease.run_lease = claims.run_lease
-                      )
                 ),
                 batch_claim_refs AS (
                     SELECT
@@ -9999,8 +10209,7 @@ impl QueueStorage {
                       )
                 ),
                 claim_refs AS (
-                    SELECT claim_slot, job_id, run_lease, receipt_id FROM row_claim_refs
-                    UNION ALL
+                    {row_claim_refs}
                     SELECT claim_slot, job_id, run_lease, receipt_id FROM batch_claim_refs
                 ),
                 deleted_attempts AS (
@@ -12364,6 +12573,7 @@ impl QueueStorage {
             }));
         }
 
+        let shard_column = retained_shard_column(self.retains_enqueue_shard(tx.as_mut()).await?);
         let deferred: Option<DeferredJobRow> = sqlx::query_as(audited_sql(format!(
             r#"
             DELETE FROM {schema}.deferred_jobs
@@ -12385,7 +12595,7 @@ impl QueueStorage {
                 created_at,
                 unique_key,
                 unique_states,
-                COALESCE(payload, '{{}}'::jsonb) AS payload
+                COALESCE(payload, '{{}}'::jsonb) AS payload{shard_column}
             "#
         )))
         .bind(job_id)
@@ -12395,12 +12605,10 @@ impl QueueStorage {
 
         if let Some(deferred) = deferred {
             let (ready_slot, ready_generation) = self.current_queue_ring(tx).await?;
-            // A deferred-cancel never observed a claim, so it has no
-            // shard assignment to inherit. The synthesized terminal row
-            // is parked on shard 0 with a synthetic negative `lane_seq`
-            // that keeps the `done_entries` PK
+            // The row holds no lane position, so it is parked on shard 0 with
+            // a synthetic negative `lane_seq` that keeps the `done_entries` PK
             // `(ready_slot, queue, priority, enqueue_shard, lane_seq)`
-            // unique. The caller ensures shard 0 of the lane so the lane
+            // unique and carries the retained shard. The caller ensures shard 0 of the lane so the lane
             // row exists regardless of producer activity, after the
             // transaction's unique claims change.
             let lane = (deferred.queue.clone(), deferred.priority);
@@ -12416,7 +12624,7 @@ impl QueueStorage {
                 attempt: deferred.attempt,
                 run_lease: deferred.run_lease,
                 max_attempts: deferred.max_attempts,
-                lane_seq: -deferred.job_id,
+                lane_seq: unclaimed_lane_seq(deferred.job_id, deferred.enqueue_shard),
                 enqueue_shard: 0,
                 run_at: deferred.run_at,
                 attempted_at: deferred.attempted_at,
@@ -12673,6 +12881,7 @@ impl QueueStorage {
         job_id_bound: i64,
     ) -> Result<(usize, i64), AwaError> {
         let schema = self.schema();
+        let shard_column = retained_shard_column(self.retains_enqueue_shard(tx.as_mut()).await?);
         let deferred: Vec<DeferredJobRow> = sqlx::query_as(audited_sql(format!(
             r#"
             DELETE FROM {schema}.deferred_jobs
@@ -12703,7 +12912,7 @@ impl QueueStorage {
                 created_at,
                 unique_key,
                 unique_states,
-                COALESCE(payload, '{{}}'::jsonb) AS payload
+                COALESCE(payload, '{{}}'::jsonb) AS payload{shard_column}
             "#,
             queues = queue_and_stripes_sql("queue", "$1"),
         )))
@@ -12743,7 +12952,7 @@ impl QueueStorage {
                 attempt: deferred.attempt,
                 run_lease: deferred.run_lease,
                 max_attempts: deferred.max_attempts,
-                lane_seq: -deferred.job_id,
+                lane_seq: unclaimed_lane_seq(deferred.job_id, deferred.enqueue_shard),
                 enqueue_shard: 0,
                 run_at: deferred.run_at,
                 attempted_at: deferred.attempted_at,
@@ -15673,6 +15882,24 @@ impl QueueStorage {
         Ok(moved.into_iter().next())
     }
 
+    // Both rescue walks read compact batches first. Claim prune takes
+    // the row-local partition first, before it locks batches or the cursor.
+    async fn lock_rescue_claim_child_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        slot: i32,
+    ) -> Result<(), AwaError> {
+        let claims = claim_child_name(self.schema(), ring_slot_number(slot, "claim")?);
+        sqlx::query(audited_sql(format!(
+            "LOCK TABLE {claims} IN ACCESS SHARE MODE"
+        )))
+        .persistent(false)
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(())
+    }
+
     async fn rescue_stale_receipt_claims_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
@@ -15684,6 +15911,7 @@ impl QueueStorage {
     ) -> Result<(), AwaError> {
         let mut remaining = RECEIPT_RESCUE_BATCH_LIMIT;
         for slot in self.rescue_slot_order_tx(tx, options).await? {
+            self.lock_rescue_claim_child_tx(tx, slot).await?;
             let (slot_rescued, scan_full, cursor) = self
                 .rescue_stale_receipt_claims_for_slot_tx(
                     tx,
@@ -15777,27 +16005,38 @@ impl QueueStorage {
         // during this call, so it is never proven. Under ledger authority a
         // slot with no ledger row has never been current and takes
         // generation -1 until the ring first rotates into it.
+        //
+        // Under compat authority each slot's generation is derived from the
+        // column cursor read here. A 0.6 rotator advances only
+        // `claim_ring_state`, never `claim_ring_slots.generation`, so that
+        // column would keep a proof's key unchanged while the ring rotated
+        // into the slot and out again.
         let authority = self.ring_authority_tx(tx).await?;
         let (current_slot, current_generation) = self
             .ring_cursor_tx(tx, RingFamily::Claim, authority)
             .await?;
-        let generations_sql = match authority {
-            RingAuthority::Ledger => format!(
+        let generations: HashMap<i32, i64> = match authority {
+            RingAuthority::Ledger => sqlx::query_as::<_, (i32, i64)>(audited_sql(format!(
                 "SELECT slot, max(generation) FROM {schema}.claim_ring_rotations \
                  WHERE slot = ANY($1) GROUP BY slot"
-            ),
-            RingAuthority::Columns => format!(
-                "SELECT slot, generation FROM {schema}.claim_ring_slots WHERE slot = ANY($1)"
-            ),
+            )))
+            .bind(slots)
+            .fetch_all(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?
+            .into_iter()
+            .collect(),
+            RingAuthority::Columns => {
+                let slot_count = self.ring_slot_count_tx(tx, RingFamily::Claim).await?;
+                slots
+                    .iter()
+                    .filter_map(|&slot| {
+                        ring_slot_generation(current_slot, current_generation, slot_count, slot)
+                            .map(|generation| (slot, generation))
+                    })
+                    .collect()
+            }
         };
-        let generations: HashMap<i32, i64> =
-            sqlx::query_as::<_, (i32, i64)>(audited_sql(generations_sql))
-                .bind(slots)
-                .fetch_all(tx.as_mut())
-                .await
-                .map_err(map_sqlx_error)?
-                .into_iter()
-                .collect();
 
         let mut closed = HashSet::new();
         for &slot in slots {
@@ -16529,6 +16768,7 @@ impl QueueStorage {
     ) -> Result<(), AwaError> {
         let mut remaining = RECEIPT_RESCUE_BATCH_LIMIT;
         for slot in self.rescue_slot_order_tx(tx, options).await? {
+            self.lock_rescue_claim_child_tx(tx, slot).await?;
             let scan_limit = options
                 .cursor_scan_limit
                 .map_or(RECEIPT_DEADLINE_RESCUE_CURSOR_SCAN_LIMIT, |limit| {
@@ -19666,7 +19906,7 @@ impl QueueStorage {
             max_attempts: deferred.max_attempts,
             // The successor never entered a ready lane. Mirror deferred-job
             // cancellation with a synthetic negative sequence on shard 0.
-            lane_seq: -deferred.job_id,
+            lane_seq: unclaimed_lane_seq(deferred.job_id, deferred.enqueue_shard),
             enqueue_shard: 0,
             run_at: deferred.run_at,
             attempted_at: deferred.attempted_at,
@@ -22190,7 +22430,7 @@ impl QueueStorage {
                     attempt: row.attempt,
                     run_lease: row.run_lease,
                     max_attempts: row.max_attempts,
-                    lane_seq: -row.job_id,
+                    lane_seq: unclaimed_lane_seq(row.job_id, row.enqueue_shard),
                     enqueue_shard: 0,
                     run_at: due_run_at,
                     attempted_at: row.attempted_at,
@@ -22471,7 +22711,7 @@ impl QueueStorage {
         let (current_slot, generation) = self
             .ring_cursor_tx(&mut tx, RingFamily::Queue, authority)
             .await?;
-        let slot_count = self.ring_slot_count_tx(&mut tx, RingFamily::Queue).await?;
+        let (slot_count, has_routes) = self.queue_ring_layout_tx(&mut tx).await?;
         let state = (current_slot, generation, slot_count);
 
         let current_children = [
@@ -22494,7 +22734,7 @@ impl QueueStorage {
             )
             .await?
         {
-            tx.commit().await.map_err(map_sqlx_error)?;
+            self.commit_queue_tick(tx, has_routes).await?;
             return Ok(RotateOutcome::SkippedFilling {
                 slot: state.0,
                 generation: state.1,
@@ -22548,7 +22788,7 @@ impl QueueStorage {
             || receipt_tombstone_busy
             || terminal_delta_busy
         {
-            tx.commit().await.map_err(map_sqlx_error)?;
+            self.commit_queue_tick(tx, has_routes).await?;
             return Ok(RotateOutcome::SkippedBusy {
                 slot: next_slot,
                 busy: BusyCounts {
@@ -22599,7 +22839,7 @@ impl QueueStorage {
             RingIdleProbe::Observed(idle) => idle,
         };
         if ring_idle {
-            tx.commit().await.map_err(map_sqlx_error)?;
+            self.commit_queue_tick(tx, has_routes).await?;
             return Ok(RotateOutcome::SkippedIdle {
                 slot: state.0,
                 generation: state.1,
@@ -22621,14 +22861,14 @@ impl QueueStorage {
             )
             .await?
         {
-            tx.commit().await.map_err(map_sqlx_error)?;
+            self.commit_queue_tick(tx, has_routes).await?;
             return Ok(RotateOutcome::SkippedBusy {
                 slot: next_slot,
                 busy: BusyCounts::default(),
             });
         }
 
-        tx.commit().await.map_err(map_sqlx_error)?;
+        self.commit_queue_tick(tx, has_routes).await?;
         // Raise the generation floor to the generation just committed, so a
         // producer whose snapshot predates this rotation (or many) writes
         // into it rather than into a slot the ring may since have reused
@@ -22657,6 +22897,11 @@ impl QueueStorage {
                 error = %err,
                 "Failed to check for the queue-ring generation floor after rotation"
             ),
+        }
+        if has_routes {
+            if let Err(error) = self.refresh_claim_routes(pool).await {
+                tracing::warn!(schema, generation, %error, "Deferring claim route refresh until the next rotation or prune");
+            }
         }
         Ok(RotateOutcome::Rotated {
             slot: next_slot,
@@ -23575,7 +23820,7 @@ impl QueueStorage {
         let (current_slot, current_generation) = self
             .ring_cursor_tx(&mut tx, RingFamily::Queue, authority)
             .await?;
-        let slot_count = self.ring_slot_count_tx(&mut tx, RingFamily::Queue).await?;
+        let (slot_count, has_routes) = self.queue_ring_layout_tx(&mut tx).await?;
         let state = (current_slot,);
 
         let Some((slot, generation)) =
@@ -23587,6 +23832,21 @@ impl QueueStorage {
 
         tracing::Span::current().record("slot", slot);
         tracing::Span::current().record("generation", generation);
+
+        if has_routes {
+            let covered: bool = sqlx::query_scalar(audited_sql(format!(
+                "SELECT covered FROM {schema}.route_slots WHERE slot = $1"
+            )))
+            .bind(slot)
+            .fetch_one(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+            if !covered {
+                tx.commit().await.map_err(map_sqlx_error)?;
+                self.refresh_claim_routes(pool).await?;
+                return Ok(PruneOutcome::Blocked { slot });
+            }
+        }
 
         // Slot row lock: second resource in the queue-ring lock order
         // (ring advisory lock → slot row → child ACCESS EXCLUSIVE).
@@ -23617,11 +23877,8 @@ impl QueueStorage {
         let receipt_tomb_child = receipt_completion_tombstone_child_name(schema, slot as usize);
         let delta_child = terminal_delta_child_name(schema, slot as usize);
 
-        // Queue prune has three common skip gates. Check them before
-        // taking ACCESS EXCLUSIVE on the ready/terminal child tables so
-        // a known-busy slot does not block hot claim reads behind a
-        // doomed truncate attempt. These are only MVCC snapshots; the
-        // same gates are checked again after the exclusive locks.
+        // Keep busy slots out of the writer freeze. These snapshots are
+        // checked again after in-flight writers have committed.
         let active_leases = queue_prune_has_active_leases_tx(&mut tx, schema, slot).await?;
 
         if active_leases {
@@ -23660,30 +23917,28 @@ impl QueueStorage {
             set_lock_timeout_tx(&mut tx, self.prune_lock_timeout).await?;
 
             let lock_started = Instant::now();
-            // Claims read segments before ready rows, while producers write in
-            // the opposite order. Queue behind segment readers, then abandon
-            // the transaction rather than wait with an exclusive child held.
-            async {
-                sqlx::query(audited_sql(format!(
-                    "LOCK TABLE {segment_child} IN ACCESS EXCLUSIVE MODE"
-                )))
-                .persistent(false)
-                .execute(tx.as_mut())
-                .await?;
-                sqlx::query(audited_sql(format!(
-                    "LOCK TABLE {ready_child}, {claim_attempt_child}, {done_child}, {tomb_child}, {receipt_batch_child}, {receipt_tomb_child}, {delta_child} IN ACCESS EXCLUSIVE MODE NOWAIT"
-                )))
-                .persistent(false)
-                .execute(tx.as_mut())
-                .await
-            }
+            // Claimers read segments first, producers write entries first.
+            // Never wait for another partition while holding the segment.
+            // SHARE ROW EXCLUSIVE keeps readers moving through the scans.
+            let remaining = format!(
+                "{ready_child}, {claim_attempt_child}, {done_child}, {tomb_child}, {receipt_batch_child}, {receipt_tomb_child}, {delta_child}"
+            );
+            sqlx::query(audited_sql(format!(
+                "LOCK TABLE {segment_child} IN SHARE ROW EXCLUSIVE MODE"
+            )))
+            .persistent(false)
+            .execute(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
-            let lock_duration = lock_started.elapsed();
+            sqlx::query(audited_sql(format!(
+                "LOCK TABLE {remaining} IN SHARE ROW EXCLUSIVE MODE NOWAIT"
+            )))
+            .persistent(false)
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+            let freeze_duration = lock_started.elapsed();
 
-            // The pre-lock gates are only an MVCC snapshot. If an in-flight
-            // producer or claimer committed while the exclusive partition
-            // lock waited, these post-lock gates see it before TRUNCATE.
             let active_leases =
                 queue_prune_has_active_leases_tx(&mut tx, schema, slot).await?;
             if active_leases {
@@ -23902,6 +24157,30 @@ impl QueueStorage {
                 .await
                 .map_err(map_sqlx_error)?;
 
+            let upgrade_started = Instant::now();
+            acquire_prune_exclusive_tx(
+                &mut tx,
+                PruneUpgrade::Queue { segment: &segment_child, remaining: &remaining },
+                self.prune_lock_timeout,
+            ).await?;
+            let lock_duration = freeze_duration + upgrade_started.elapsed();
+
+            // Receipt claims write the frozen attempt partition and closures
+            // only accumulate. A direct lease can still commit while the
+            // upgrade waits for the reader that selected its ready row.
+            let active_leases = queue_prune_has_active_leases_tx(&mut tx, schema, slot).await?;
+            if active_leases || queue_prune_has_pending_ready_tx(&mut tx, schema, slot).await? {
+                return Ok(PruneOutcome::SkippedActive {
+                    slot,
+                    reason: if active_leases {
+                        SkipReason::QueueActiveLeases
+                    } else {
+                        SkipReason::QueuePendingReady
+                    },
+                    count: busy_indicator(true),
+                });
+            }
+
             let truncate_started = Instant::now();
             self
                 .truncate_used_children_tx(
@@ -23964,6 +24243,11 @@ impl QueueStorage {
         }
         .await;
 
+        // A late lease can veto truncate after the failed rows were carried.
+        if matches!(locked, Ok(PruneOutcome::SkippedActive { .. })) {
+            tx.rollback().await.map_err(map_sqlx_error)?;
+            return locked;
+        }
         let commit_started = Instant::now();
         let mut outcome = settle_prune_tx(tx, locked, PruneOutcome::Blocked { slot }).await?;
         if let PruneOutcome::Pruned {
@@ -24433,16 +24717,12 @@ impl QueueStorage {
     /// `lease_claim_closure_batches_<slot>` children. Takes the full ADR-023
     /// lock sequence:
     ///
-    /// 1. The claim-ring rotation advisory lock (serialises with rotate;
-    ///    #371 — replaces the pre-ledger `FOR UPDATE` on the
-    ///    `claim_ring_state` singleton).
-    /// 2. `FOR UPDATE` on the target `claim_ring_slots` row.
-    /// 3. Proves every claim in the sealed partition has closure evidence.
-    /// 4. `LOCK TABLE ACCESS EXCLUSIVE` on all claim-ring children with a
-    ///    short transaction-local `lock_timeout` (serialises with in-flight
-    ///    claim/complete/rescue writers; gives up under sustained
-    ///    contention).
-    /// 5. Rechecks the slot is not the current one and that every
+    /// 1. Serialize with rotation via the advisory lock (ledger) or
+    ///    the `claim_ring_state` singleton (compat).
+    /// 2. Prove every claim in the sealed partition has closure evidence.
+    /// 3. Take bounded `ACCESS EXCLUSIVE` locks on the claim partitions.
+    /// 4. Lock the target `claim_ring_slots` row in rescue's lock order.
+    /// 5. Recheck the slot is not the current one and that every
     ///    claim still has closure evidence.
     /// 6. `TRUNCATE` all claim-ring children in a single statement.
     ///
@@ -24497,25 +24777,8 @@ impl QueueStorage {
         tracing::Span::current().record("slot", slot);
         tracing::Span::current().record("generation", generation);
 
-        // Lock the slot row so concurrent rotate/prune observe the same
-        // state machine transition.
-        let slot_locked: Option<i32> = sqlx::query_scalar(audited_sql(format!(
-            r#"
-            SELECT slot FROM {schema}.claim_ring_slots
-            WHERE slot = $1
-            FOR UPDATE
-            "#
-        )))
-        .bind(slot)
-        .fetch_optional(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?;
-
-        if slot_locked.is_none() {
-            tx.commit().await.map_err(map_sqlx_error)?;
-            return Ok(PruneOutcome::Noop);
-        }
-
+        // The ring serializer stabilises the target. Rescue locks the
+        // partitions before its cursor row, so prune must do the same.
         let claim_child = claim_child_name(schema, slot as usize);
         let claim_batch_child = claim_batch_child_name(schema, slot as usize);
         let closure_child = closure_child_name(schema, slot as usize);
@@ -24551,13 +24814,29 @@ impl QueueStorage {
             set_lock_timeout_tx(&mut tx, self.prune_lock_timeout).await?;
 
             let lock_started = Instant::now();
-            sqlx::query(audited_sql(format!(
-                "LOCK TABLE {claim_child}, {claim_batch_child}, {closure_child}, {closure_batch_child} IN ACCESS EXCLUSIVE MODE"
+            // Heartbeat and retry can read then update a claim. Freezing
+            // writers here would deadlock with that lock upgrade.
+            let partitions = format!(
+                "{claim_child}, {claim_batch_child}, {closure_child}, {closure_batch_child}"
+            );
+            acquire_prune_exclusive_tx(
+                &mut tx,
+                PruneUpgrade::Claim {
+                    partitions: &partitions,
+                },
+                self.prune_lock_timeout,
+            )
+            .await?;
+            let slot_locked: Option<i32> = sqlx::query_scalar(audited_sql(format!(
+                "SELECT slot FROM {schema}.claim_ring_slots WHERE slot = $1 FOR UPDATE"
             )))
-            .persistent(false)
-            .execute(tx.as_mut())
+            .bind(slot)
+            .fetch_optional(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
+            if slot_locked.is_none() {
+                return Ok(PruneOutcome::Noop);
+            }
             let lock_duration = lock_started.elapsed();
 
             // After taking ACCESS EXCLUSIVE, recheck that the slot is still
@@ -24594,18 +24873,17 @@ impl QueueStorage {
             }
 
             let truncate_started = Instant::now();
-            self
-                .truncate_used_children_tx(
-                    &mut tx,
-                    &[
-                        &claim_child,
-                        &claim_batch_child,
-                        &closure_child,
-                        &closure_batch_child,
-                    ],
-                )
-                .await
-                .map_err(map_sqlx_error)?;
+            self.truncate_used_children_tx(
+                &mut tx,
+                &[
+                    &claim_child,
+                    &claim_batch_child,
+                    &closure_child,
+                    &closure_batch_child,
+                ],
+            )
+            .await
+            .map_err(map_sqlx_error)?;
             let truncate_duration = truncate_started.elapsed();
             self.ensure_claim_batch_job_index_tx(&mut tx, slot).await?;
             sqlx::query(audited_sql(format!(
@@ -24758,6 +25036,30 @@ mod writer_bind_tests {
             "queue_storage.rs builds a per-row VALUES insert at lines {offenders:?}; \
              use INSERT ... SELECT FROM unnest(...) with one array bind per column"
         );
+    }
+}
+
+#[cfg(test)]
+mod unclaimed_lane_seq_tests {
+    use super::*;
+
+    #[test]
+    fn the_lane_seq_is_negative_distinct_and_carries_the_retained_shard() {
+        let mut seen = std::collections::HashSet::new();
+        for job_id in [1, 2, 1 << 40, (1 << UNCLAIMED_JOB_ID_BITS) - 1] {
+            for shard in [None, Some(0), Some(1), Some(63), Some(i16::MAX - 1)] {
+                let lane_seq = unclaimed_lane_seq(job_id, shard);
+                assert!(lane_seq < 0);
+                assert!(seen.insert(lane_seq), "job {job_id} shard {shard:?}");
+                assert_eq!(unclaimed_retained_shard(lane_seq), shard);
+            }
+        }
+    }
+
+    #[test]
+    fn rows_that_stored_only_the_job_id_retain_no_shard() {
+        assert_eq!(unclaimed_lane_seq(42, None), -42);
+        assert_eq!(unclaimed_retained_shard(-42), None);
     }
 }
 

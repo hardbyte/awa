@@ -1,4 +1,4 @@
--- v065: retain a job's enqueue shard on deferred and DLQ rows.
+-- v070: retain a job's enqueue shard on deferred and DLQ rows.
 -- Tracking: https://github.com/hardbyte/awa/issues/340
 --
 -- Adds a nullable enqueue_shard column to deferred_jobs and dlq_entries in
@@ -11,7 +11,7 @@
 -- execution control on this.
 --
 -- This file is the migration tail. `awa migrate` and
--- `awa migrate --sql --from 64 --to 65` run V23_UP first, which redefines
+-- `awa migrate --sql --from 69 --to 70` run V23_UP first, which redefines
 -- the installer (so fresh installs and prepare_schema create the column) and
 -- defines awa.install_queue_storage_retained_shard. The default substrate is
 -- not replayed: this tail calls only that function for each schema
@@ -58,11 +58,11 @@ BEGIN
             PERFORM awa.install_queue_storage_retained_shard(v_schema);
         EXCEPTION
             WHEN lock_not_available THEN
-                RAISE EXCEPTION 'v065 could not lock %''s deferred_jobs and dlq_entries within lock_timeout % to add the enqueue_shard column; a long transaction holds them. Nothing was migrated: re-run when they are free, or with a longer lock_timeout for the migration session',
+                RAISE EXCEPTION 'v070 could not lock %''s deferred_jobs and dlq_entries within lock_timeout % to add the enqueue_shard column; a long transaction holds them. Nothing was migrated: re-run when they are free, or with a longer lock_timeout for the migration session',
                     quote_ident(v_schema), current_setting('lock_timeout')
                     USING ERRCODE = '55P03';
             WHEN deadlock_detected THEN
-                RAISE EXCEPTION 'v065 deadlocked with a concurrent transaction while locking %''s deferred_jobs and dlq_entries to add the enqueue_shard column. Nothing was migrated: re-run it',
+                RAISE EXCEPTION 'v070 deadlocked with a concurrent transaction while locking %''s deferred_jobs and dlq_entries to add the enqueue_shard column. Nothing was migrated: re-run it',
                     quote_ident(v_schema)
                     USING ERRCODE = '40P01';
         END;
@@ -73,5 +73,5 @@ END;
 $$;
 
 INSERT INTO awa.schema_version (version, description)
-VALUES (65, 'Retain the enqueue shard on deferred and DLQ rows')
+VALUES (70, 'Retain the enqueue shard on deferred and DLQ rows')
 ON CONFLICT (version) DO NOTHING;

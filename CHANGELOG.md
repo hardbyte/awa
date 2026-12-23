@@ -6,6 +6,12 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Upgrading
 
+- Schema v066 adds [optional compact claim routing](docs/upgrade-0.6-to-0.7.md#optional-compact-claim-routing-v066)
+  for receipt-mode queues. The migration leaves routing off. Enable it
+  separately after rollout to avoid opening unrelated sealed children
+  during claims. Activation leaves segment writers running. Maintenance
+  summarizes cold slots and captures late writes there.
+
 - **Build the tag indexes after upgrading** (ADR-049). As the migrator, run
   `awa storage build-tag-index --wait`. There is no migration: empty
   partitions and new schemas are indexed during `awa migrate` and schema
@@ -94,7 +100,7 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 - **A cancel heard before its handler starts now stops the handler from running.** A cancel notification that reached the runtime between the job's claim and the start of its handler was missed, so the handler ran in full with `is_cancelled()` false and its side effects happened, though its result was discarded. The runtime now keeps such a cancel for its attempt, for up to five minutes and at most 256 per registry shard, and skips the handler, logging `Skipping a handler whose attempt was cancelled before it started`. Cancellation stays cooperative: a notification that arrives after the handler starts, is dropped from that cache, or is lost with the listener connection does not stop it.
 - **Claimed jobs are no longer left for rescue when a claimer lease refresh fails.** A pool timeout or dropped connection right after a queue-storage claim committed made the dispatcher log `Failed to claim queue storage jobs` and leave the claimed jobs until rescue ran them; they now run immediately, and the cached lease is dropped so the next claim reads it again.
-- [Ring prune stays blocked under claim load](docs/troubleshooting.md#ring-prune-stays-blocked-under-claim-load) covers queue and claim ring prunes that overlapping claims keep `blocked` (#721): symptoms, how to tell it from a lane pinning the queue ring or abandoned claims, a lock query for both rings that works under either ring cursor authority, and mitigations. 0.7 does not fix it yet. The section also covers long readers of the queue-storage tables, such as monitoring queries, which stall prune for as long as they run, with a query that lists them for every ring.
+- [Ring prune stays blocked under claim load](docs/troubleshooting.md#ring-prune-stays-blocked-under-claim-load) covers queue and claim ring prunes that overlapping claims keep `blocked` (#721): symptoms, how to tell it from a lane pinning the queue ring or abandoned claims, a lock query for both rings that works under either ring cursor authority, and mitigations. The section also covers long readers of the queue-storage tables, such as monitoring queries, which stall prune for as long as they run, with a query that lists them for every ring.
 - [Storage isolation](docs/deployment.md#storage-isolation) recommends a separate database for queues likely to sit paused, unserved or starved under strict priority, since every queue in a database shares one queue ring, one claim ring and one maintenance leader (#779, #721). It covers what the boundary contains, setup for producers and runtimes, costs, and why a separate queue-storage schema in the same database is not a boundary.
 - **`drain_queue` no longer leaves a drained lane pinning the queue ring** when 1,000 or more rolled-back inserts preceded its jobs. Drain steps each lane's claim cursor past rows it has cancelled, but its window started at the cursor, so a run of rolled-back enqueue reservations wider than one window left the window empty and the cursor behind the gap, and the lane kept its ready rows in the oldest sealed slot until something claimed from it. Each window now starts at the lane's first committed row at or after the cursor.
 - **A retry storm no longer floods the connection pool with finalize transactions.** On queue storage, every finalize other than a batched completion opens its own transaction: retries, snoozes, cancels, callback waits, failures and DLQ moves, completions with registered or handler-staged follow-up enqueues, and completions written directly after a completion batch fails. Nothing bounded how many ran at once, so a thousand jobs returning a retryable error together could queue a thousand transactions on a small pool while claims, heartbeats and the completion batcher waited behind them. These transactions now pass a runtime-wide finalize gate, sized by the new `ClientBuilder::max_concurrent_finalizes` (default: a quarter of the pool, clamped to `4..=64`), separate from the claim gate. A finalize waiting for the gate keeps its heartbeat, and the wait does not count toward its two-minute retry budget. Batched completions and canonical storage are not gated. No schema or SQL change.
@@ -127,7 +133,22 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
   `error.type` is a fixed class (`bind_limit`, `timeout`, `lock_not_available`, `deadlock`, `serialization_failure`, `connection`, `database`, or the `AwaError` variant), never a message; `AwaError::error_type()` and `awa_model::sqlx_error_type()` give it. The [example alert rules](docs/grafana/alerts/README.md) gain `awa_maintenance_branch_failing`, `awa_promotion_due_lag_high` and `awa_maintenance_leader_count`.
 
+### Forward-ported from 0.6.20
+
+- Everything [0.6.20](https://github.com/hardbyte/awa/releases/tag/v0.6.20) shipped that applies to this branch; see its release notes for the details. `ClientBuilder::meter_provider`, the OpenTelemetry 0.33 range, the canonical rescue, promotion and duplicate-cancellation fixes and the admin UI fixes are already in this section's Added and Fixed lists. 0.6.20's fix for a deleted `maintenance.prune` row in `awa.runtime_controls` does not apply here, because this branch does not have the prune control; adopting it is #784.
+- **`awa_maintenance_leader_count` fires when no runtime reports `awa_maintenance_leader`.** The rule summed the metric, so a fleet with no runtime reporting it had no data, and `noDataState: OK` hid it. It now reads `sum(awa_maintenance_leader) or vector(0)`, so a silent fleet counts as 0 leaders.
+- **The due gauges of a queue that drops out fall back to 0.** `awa.queue.due.depth` and `awa.queue.due.lag` were recorded for the queues listed and the queues with due work, so a queue that dropped out of both, such as a canonical queue once a storage transition drained it, kept its last depth and lag. The leader now records 0 once for each key the previous pass recorded and this one leaves out.
+- **A runtime that stops leading zeroes its due and leader gauges.** Only the leader records `awa.queue.due.depth` and `awa.queue.due.lag`, so an ex-leader kept exporting its last values, and the due-lag alert could fire after a new leader had drained the backlog. The ex-leader now records 0 for each due gauge it recorded once the maintenance branches of its leadership term have finished. `awa.maintenance.leader` drops to 0 once the leader check detects the lost connection (every `leader_check_interval`, 30 s by default), without waiting for those branches.
+- **`QueueStorage::reset` clears rescue's claim-slot proofs.** Ring generations restart at zero after a reset, so a kept proof could match a slot's new generation and let rescue skip it. Proofs are cached per `QueueStorage` instance, and `reset` clears only the caller's; another instance can reuse a proof from before the reset for up to its 30-second lifetime if a slot's generation recurs.
+- **Rescue proves a sealed claim slot again after the ring has rotated through it.** Rescue keys each claim-slot proof on the slot's generation. It now reads that generation from the cursor of whichever ring authority is current: the rotation ledger once it is authoritative, and the ring-state cursor while 0.6 leaders still rotate, because a 0.6 rotator does not advance `claim_ring_slots.generation`. The cursor is read once at the start of the pass, so a slot the ring rotates into, even while it is being proven, is proven again once sealed, and, within one `QueueStorage` instance, a proof never outlives the ring rotating into its slot and out again.
+
 ### Added
+
+- **External resources across a parked job: a recipe and its executable cases** (#920). [`docs/external-resources.md`](docs/external-resources.md) shows how a job that holds a sandbox, VM or volume across a callback wait keeps an application ledger fenced by `run_lease`, and who releases the resource: the handler, a `Rescued` hook, and a periodic reaper that never reaps a `waiting_external` job for idleness. `awa/tests/external_resource_recipe_test.rs` runs the five failure modes from the issue, and a crash between a release and its teardown, against queue storage with today's API.
+
+- **`ClientBuilder::meter_provider`** (#912). The client records awa's metrics with the provider the application passes, under the meter name `awa`, instead of the global provider. An application whose `opentelemetry` is a different 0.x version from awa's no longer loses awa's metrics silently: passing its provider fails to compile, and rustc names the two `opentelemetry` versions. The global provider stays the default when none is passed; the admin UI server and the CLI still read it. `scripts/check-otel-range.sh` type-checks the call at both ends of the supported range.
+
+- **Runtime attempt lists: migration v065, `admin::attempt_instances` and `admin::runtime_attempts`** ([ADR-055](docs/adr/055-attempt-instance.md), #905). v065 adds `awa.runtime_attempts`, one row per runtime instance listing the long-running `(job_id, run_lease)` attempts it holds, and a nullable `awa.runtime_instances.attempts_unpublished_since`. `admin::attempt_instances` finds the instance that lists each given attempt for the active storage, `admin::runtime_attempts` reads one instance's list, and `RuntimeInstance` gains `attempts_unpublished_since`. All three read a schema before v065 as "not reported". The maintenance leader deletes a dead instance's list with its snapshot. Runtimes do not publish yet; see the [upgrade guide](docs/upgrade-0.6-to-0.7.md#v065-runtime-attempt-lists) for the migration.
 
 - **Admin UI: navigation by task, and a page for every object it lists.** The sidebar groups Overview, Investigate (Jobs, Dead letters), Configure (Queues, Job kinds, Schedules) and Operate (Fleet, Bulk operations), with badges for the DLQ depth, unhealthy instances and active bulk operations; paths are unchanged. Each queue has a hub at `/queues/<name>` with Overview, Jobs, Dead letters and Config tabs, and holds the queue's pause and drain; `/jobs?q=queue:x` is now a plain filtered list. Job kinds (`/kinds/<kind>`), schedules (`/cron/<name>`, now listed in a table) and bulk operations (`/batch-ops/<id>`, with the form at `/batch-ops/new` kept in the URL) get their own pages, and every kind, queue, schedule, tag, instance and operation the UI shows links to its page. Every page opens with breadcrumbs and one heading, timestamps share one format with the zone on hover and a local/UTC toggle, and each job state has its own colour, icon and label. Older `/jobs?kind=` and `/dlq?queue=` links now filter instead of being ignored. A queue's running jobs are compared with the summed capacity of every live instance serving it, rather than with one instance's.
 
@@ -176,22 +197,14 @@ Notable changes between releases. Detailed migration notes for storage transitio
 - **Alert rules for ring maintenance, the DLQ and long transactions** ([#376](https://github.com/hardbyte/awa/issues/376)). The Prometheus rule set adds `awa_ring_rotation_stalled` (a ring has skipped every rotation as busy for 15 minutes), `awa_ring_prune_blocked` (every prune of a ring for 30 minutes was blocked by a lock), `awa_maintenance_branch_overrunning` and `awa_dlq_growing`. The Postgres rule set adds `awa_pg_long_transaction`, which fires on a transaction older than 5 minutes. `validate-grafana.sh` now evaluates every rule's query against the live Prometheus and Postgres, and fails on a rule with an incomplete query.
 - **Per-queue worker utilization metrics (#733).** Every runtime samples `awa.queue.worker.in_use` (worker slots held by a running handler or one waiting for finalizer capacity) and `awa.queue.worker.capacity` (`max_workers`, or in weighted mode `min_workers` plus the overflow pool) for each queue on each runtime snapshot, so a dashboard can plot utilization as in-use ÷ capacity. Waits grow steeply once utilization stays above about 0.8; see [sizing workers from utilization](docs/configuration.md#sizing-workers-from-utilization). The overview Grafana dashboard has a **Worker utilization by queue** panel.
 - **The queue-storage prune `lock_timeout` is configurable, and prune
-  attempts are counted by outcome for every ring.** Prune (queue, lease and
-  claim rings) and terminal-delta rollup take their exclusive locks under a
-  10 ms `lock_timeout` that could only be changed through the hidden
-  `QueueStorage::with_prune_lock_timeout`. When short readers of the ring
-  partitions held a conflicting lock at that instant, prune reported
-  `blocked` every tick and the rings stopped recycling. Set it with
-  `ClientBuilder::prune_lock_timeout` (Rust) or
-  `queue_storage_prune_lock_timeout_ms` on `client.start()` (Python); the
-  timeout applies separately to each lock acquisition, not to the whole prune;
-  queue prune takes its other initial partition locks with `NOWAIT`. Later
-  statements also run under the timeout. The
-  default stays 10 ms and zero or a value above PostgreSQL's `lock_timeout`
-  maximum is rejected. Start logs a warning when the value is at or above the
-  connection's `deadlock_timeout` (prune waiting that long can make deadlock
-  detection cancel a claim instead) or `statement_timeout`. `with_prune_lock_timeout` is now
-  public, with `set_prune_lock_timeout` and `prune_lock_timeout()`.
+  attempts are counted by outcome for every ring.** Set the base lock
+  wait with `ClientBuilder::prune_lock_timeout` (Rust) or
+  `queue_storage_prune_lock_timeout_ms` on `client.start()` (Python).
+  The default is 10 ms. Zero and values above PostgreSQL's maximum are
+  rejected. Startup warns if a single wait can reach `deadlock_timeout`
+  or a lock statement can reach `statement_timeout`.
+  `QueueStorage::with_prune_lock_timeout` is now public, with
+  `set_prune_lock_timeout` and `prune_lock_timeout()`.
   `awa_maintenance_prune_attempts_total{awa_ring,awa_ring_outcome,awa_ring_reason}`
   gains `backed_off` (prune skipped by the post-`skipped_active` backoff) and
   `error` (prune failed with a database error) alongside the existing
@@ -221,7 +234,7 @@ Notable changes between releases. Detailed migration notes for storage transitio
   `($n IS NULL OR …)` and degraded to minutes once Postgres switched it to a
   generic plan; at 50,000 retained jobs a rare-tag lookup now takes tens of
   milliseconds instead of more than two minutes.
-- **A retried job goes back to the enqueue shard it came from (#340, migration v065).** Deferred and DLQ rows keep the shard of the lane their job was claimed from, and a scheduled job with an `ordering_key` keeps the shard its key selects. Retries, snoozes, rescues, promotion of scheduled jobs, DLQ retries, manual retries, priority aging and queue or priority moves put the job back on that shard, wrapped to the destination queue's current `enqueue_shards`, instead of picking one through the rotor. A job's retries therefore stay in its key's lane. Awa still promises no order across retries. Rows written before v065, by older binaries or through the SQL compatibility insert functions carry no retained shard and are routed through the rotor as before. See [v065](docs/upgrade-0.6-to-0.7.md#v065-retained-enqueue-shard).
+- **A retried job goes back to the enqueue shard it came from (#340, migration v070).** Deferred and DLQ rows keep the shard of the lane their job was claimed from, and a scheduled job with an `ordering_key` keeps the shard its key selects. Retries, snoozes, rescues, promotion of scheduled jobs, DLQ retries, manual retries, priority aging and queue or priority moves put the job back on that shard, wrapped to the destination queue's `enqueue_shards`, instead of picking one through the rotor. A running process caches that width, so a change applies once it restarts. A job's retries therefore stay in its key's lane. Awa still promises no order across retries. Rows written before v070, by older binaries or through the SQL compatibility insert functions carry no retained shard and are routed through the rotor as before. See [v070](docs/upgrade-0.6-to-0.7.md#v070-retained-enqueue-shard).
 - **Automatic retries spread wider (#733, migration v059).** `awa.backoff_duration` drew the delay before a retry from `2^attempt` seconds plus 0 to 25%, so jobs that failed together retried close together and hit a recovering dependency at once. The delay is now `2^attempt` seconds times a random factor in [0.5, 1.5), capped at 24 hours as before: the mean is the base delay (previously 12.5% above it), the shortest possible delay halves, and in a simulation of 10,000 jobs failing together the peak retry rate for each attempt falls by about 3.5×. v059 is one function replacement with no table locks, and binaries before it use the new delays as soon as it commits. See [v059](docs/upgrade-0.6-to-0.7.md#v059-wider-retry-jitter).
 - **Dashboard refreshes share one bounded polling scheduler.** Managed views coalesce mutation/focus/manual demand, reconcile independently, pause in hidden tabs and retain stale data on failures. Selected jobs and manually refreshed counts keep their refresh exceptions. Aggregate caches fence obsolete fills after local mutations and return source-observation/cache-age headers. See [admin observation](docs/admin-observation.md) for scope and validation limits.
 
@@ -230,6 +243,14 @@ Notable changes between releases. Detailed migration notes for storage transitio
 - **`GET /api/stats/timeseries` is deprecated.** It counts jobs by the minute they were created and their current state, and the admin UI no longer reads it. It keeps working; use `GET /api/stats/outcomes` for outcomes over time.
 
 ### Fixed
+
+- **A worker that resolves to the canonical engine heartbeats its running jobs** ([#935](https://github.com/hardbyte/awa/issues/935)). The heartbeat service was handed the builder's configured storage instead of the engine `start()` resolved. A default, queue-storage-capable worker that resolved to canonical (the `Auto` role on a database holding a canonical job before its first runtime, or a `canonical_drain` worker during the staged transition) wrote its heartbeats to the queue-storage plane, where they matched nothing. `awa.jobs_hot.heartbeat_at` stayed at the claim time, so maintenance rescued and re-ran every attempt that outlived `heartbeat_staleness`. Workers built with `canonical_storage()` and workers on queue storage were not affected. No migration is required.
+
+- **Completing a batch of receipt claims no longer locks unrelated done partitions** ([#721](https://github.com/hardbyte/awa/issues/721)). PostgreSQL took those locks while planning an unused check for older row receipts. Mixed batches still check row receipts. No migration is required.
+
+- **Ring prune under overlapping claims** ([#721](https://github.com/hardbyte/awa/issues/721)). Queue prune checks receipt closures and computes terminal counts while readers can continue. On a segment timeout or a busy child, queue prune releases the exclusive locks before retrying within the same bounded schedule. This lets a periodic reader finish between attempts. Claim prune and receipt rescue lock row claims before compact batches and partitions before the rescue cursor. No migration is required.
+
+- **awa accepts OpenTelemetry 0.33.** The `opentelemetry` and `opentelemetry_sdk` range is now `>=0.30, <0.34` and `tracing-opentelemetry` `>=0.31, <0.35`. Each 0.x version is a separate crate with its own global meter provider, so an application whose `opentelemetry` differs from awa's records awa's metrics to a provider with no exporter. Before, an application on 0.33 could not share a copy with awa at all. Cargo resolves `tracing-opentelemetry`, and through it awa's `opentelemetry`, to the newest version the range allows unless the application's lock file already holds them, so an application on 0.33 shares one copy by default, and an application on 0.30 to 0.32 needs one `cargo update --precise` to share it, which a later plain `cargo update` undoes; [the dashboard guide](docs/grafana/README.md#3-verify-metrics-are-flowing) gives the commands. awa's own lock file, the test exporter and the Python extension move to 0.33.
 
 - **Admin UI: a queue's failed count is no longer shown as live failures while the dead-letter count can't load.** The server's per-queue failed counts include dead letters, and the queue hub, the Queues list and the Overview's queues table subtracted a dead-letter count of 0 when its read failed or hadn't finished. They now show "—" with the read's error, as the Overview's figures do.
 
@@ -683,9 +704,15 @@ for each step.
   validates checksums needs V1's checksum cleared. A runner that applies v045
   in one transaction with earlier migrations must first take
   `LOCK TABLE awa.cron_jobs IN ACCESS EXCLUSIVE MODE`, as `awa migrate` does.
-- **Rust library users: sqlx 0.9.** Query functions accept only
+- **Rust library users: sqlx 0.9.1 or later.** Query functions accept only
   `&'static str`, so wrap SQL you build at run time in `awa::audited_sql`, and
-  only after validating anything interpolated into it.
+  only after validating anything interpolated into it. awa requires 0.9.1
+  because 0.9.0 does not set `TCP_NODELAY`, which stalls small round trips to
+  Postgres over TCP by about 40 ms
+  ([#505](https://github.com/hardbyte/awa/issues/505)).
+- **`hostaddr` in a connection URL, or `PGHOSTADDR`, no longer replaces
+  `host`** (sqlx 0.9.1). As in libpq, `hostaddr` is the address to connect to
+  and `host` is still the name used for TLS.
   `storage::flip_ring_authority` now takes a `&PgPool`.
 - **Rust library users: `JobRow` is `#[non_exhaustive]`.** This is a source
   break: code outside awa can no longer build a `JobRow` with a struct literal
@@ -1000,10 +1027,7 @@ for each step.
 - **Enqueue sends one `unnest` INSERT per batch.** The COPY entry points
   (`QueueStorage::enqueue_params_copy`, `insert_many_copy` and the Python
   `*_copy` methods) use it for batches under 2,048 rows, which is faster at
-  that size and avoids a ~40 ms stall per COPY under sqlx 0.9.0, which does
-  not set `TCP_NODELAY`. Larger batches still use COPY. The 0.7 release waits
-  on a sqlx release with transact-rs/sqlx#4336
-  ([#505](https://github.com/hardbyte/awa/issues/505)).
+  that size. Larger batches still use COPY.
 - **Each enqueued job writes one fewer index entry (v050).** v050 drops the
   `lane_shard` index from every `ready_entries` partition, in the `awa` schema
   and each custom schema the migration upgrades; lanes are looked up through

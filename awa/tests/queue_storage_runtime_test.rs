@@ -6999,9 +6999,11 @@ async fn test_ring_rotation_ledger_append_is_a_generation_cas() {
 ///
 /// Under `columns` the schema also takes the shape a 0.6 schema has after the
 /// upgrade: the singleton cursor columns hold the cursor and are NOT NULL,
-/// each `{ring}_ring_slots.generation` holds the generation at which the ring
-/// last opened that slot (-1 for a slot it has not opened yet), and that
-/// column has no DEFAULT.
+/// `queue_ring_slots.generation` holds the generation at which the ring last
+/// opened each slot (-1 for a slot it has not opened yet), and the
+/// `{ring}_ring_slots.generation` columns have no DEFAULT. A 0.6 rotator
+/// stamps only the queue ring's per-slot generation, so the lease and claim
+/// rings' columns are left as they are.
 async fn set_ring_authority(pool: &sqlx::PgPool, schema: &str, authority: &str) {
     sqlx::query(audited_sql(format!(
         "UPDATE {schema}.ring_cursor_authority SET authority = $1, \
@@ -7040,7 +7042,9 @@ async fn set_ring_authority(pool: &sqlx::PgPool, schema: &str, authority: &str) 
             .execute(pool)
             .await
             .expect("give the ring the 0.6 column shape");
-            stamp_ring_slot_generations(pool, schema, ring).await;
+            if ring == "queue" {
+                stamp_ring_slot_generations(pool, schema, ring).await;
+            }
         }
     }
 }
@@ -7048,7 +7052,8 @@ async fn set_ring_authority(pool: &sqlx::PgPool, schema: &str, authority: &str) 
 /// Stamp every `{ring}_ring_slots.generation` with the generation at which
 /// the ring last opened that slot, given the singleton columns' cursor
 /// (`slot = generation mod slot_count`), or -1 for a slot not yet opened.
-/// This is the per-slot state a 0.6 rotator leaves.
+/// This is the per-slot state a 0.6 rotator leaves on the queue ring; it does
+/// not stamp the lease and claim rings' column.
 async fn stamp_ring_slot_generations(pool: &sqlx::PgPool, schema: &str, ring: &str) {
     sqlx::query(audited_sql(format!(
         "UPDATE {schema}.{ring}_ring_slots AS slots \
@@ -7070,8 +7075,8 @@ async fn stamp_ring_slot_generations(pool: &sqlx::PgPool, schema: &str, ring: &s
 }
 
 /// Advance a ring the way a 0.6 rotator does under compat authority: move the
-/// singleton columns and stamp the newly opened slot's generation, leaving the
-/// rotation ledger untouched.
+/// singleton columns and, for the queue ring only, stamp the newly opened
+/// slot's generation, leaving the rotation ledger untouched.
 async fn advance_ring_as_0_6(pool: &sqlx::PgPool, schema: &str, ring: &str, generation: i64) {
     sqlx::query(audited_sql(format!(
         "UPDATE {schema}.{ring}_ring_state \
@@ -7082,7 +7087,9 @@ async fn advance_ring_as_0_6(pool: &sqlx::PgPool, schema: &str, ring: &str, gene
     .execute(pool)
     .await
     .expect("advance the ring columns as a 0.6 rotator does");
-    stamp_ring_slot_generations(pool, schema, ring).await;
+    if ring == "queue" {
+        stamp_ring_slot_generations(pool, schema, ring).await;
+    }
 }
 
 async fn ring_authority(pool: &sqlx::PgPool, schema: &str) -> String {
@@ -11127,13 +11134,8 @@ async fn test_queue_storage_rescue_walks_the_current_slot_a_0_6_rotator_advanced
     )
     .await;
     set_ring_authority(&pool, schema, "columns").await;
-    sqlx::raw_sql(audited_sql(format!(
-        "UPDATE {schema}.claim_ring_state SET current_slot = 1, generation = 1 WHERE singleton; \
-         UPDATE {schema}.claim_ring_slots SET generation = 1 WHERE slot = 1"
-    )))
-    .execute(&pool)
-    .await
-    .expect("advance the claim cursor as a 0.6 rotator does");
+    // A 0.6 rotator moves only the claim ring's singleton columns.
+    advance_ring_as_0_6(&pool, schema, "claim", 1).await;
 
     let options = awa::model::RescueBatchOptions::default();
     let rescue = || {
@@ -11175,6 +11177,77 @@ async fn test_queue_storage_rescue_walks_the_current_slot_a_0_6_rotator_advanced
         batch.rescued.iter().map(|job| job.id).collect::<Vec<_>>(),
         vec![job_id],
         "the dead claim in the current slot is rescued"
+    );
+}
+
+/// Under compat ring authority a 0.6 rotator advances only `claim_ring_state`,
+/// so `claim_ring_slots.generation` keeps its install value. A proof that a
+/// sealed slot is closed must not stay keyed on that column: after the ring
+/// rotates into the slot and out again, rescue proves it again and finds a
+/// dead claim taken there meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_queue_storage_rescue_reproves_a_slot_a_0_6_rotator_rotated_through() {
+    let (_db_guard, pool) = setup_pool(10).await;
+    let queue = "qs_rescue_compat_reprove";
+    let schema = "awa_qs_runtime_rescue_compat_reprove";
+    let store = create_store_with_config(
+        &pool,
+        QueueStorageConfig {
+            schema: schema.to_string(),
+            queue_slot_count: 4,
+            lease_slot_count: 2,
+            queue_stripe_count: 1,
+            lease_claim_receipts: true,
+            claim_slot_count: 4,
+        },
+    )
+    .await;
+    set_ring_authority(&pool, schema, "columns").await;
+    let options = awa::model::RescueBatchOptions::default();
+    let rescue = || {
+        store.rescue_stale_heartbeats_batch(&pool, Duration::from_secs(90), &|_| false, &options)
+    };
+
+    // Every slot but the current one is empty, so rescue proves each closed.
+    let first = rescue().await.expect("rescue an empty ring");
+    assert!(first.rescued.is_empty());
+
+    // A 0.6 rotator opens slot 1, a worker claims a job there and dies, and
+    // the rotator moves on to slot 2, sealing slot 1 with an open claim.
+    advance_ring_as_0_6(&pool, schema, "claim", 1).await;
+    let job_id = enqueue_job(
+        &pool,
+        &store,
+        &CompleteJob { id: 0 },
+        InsertOpts {
+            queue: queue.to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let claimed = store
+        .claim_runtime_batch(&pool, queue, 1, Duration::from_secs(30))
+        .await
+        .expect("claim into slot 1");
+    assert_eq!(
+        claimed[0].claim.claim_slot, 1,
+        "claims follow the column cursor"
+    );
+    advance_ring_as_0_6(&pool, schema, "claim", 2).await;
+    age_receipt_claim(
+        &pool,
+        &store,
+        claimed[0].job.id,
+        claimed[0].job.run_lease,
+        Duration::from_secs(300),
+    )
+    .await;
+
+    let batch = rescue().await.expect("rescue the dead claim");
+    assert_eq!(
+        batch.rescued.iter().map(|job| job.id).collect::<Vec<_>>(),
+        vec![job_id],
+        "the dead claim in the slot the ring rotated through is rescued"
     );
 }
 
@@ -16985,12 +17058,6 @@ async fn wait_for_lock_waiter(pool: &sqlx::PgPool, fragment: &str) {
     }
 }
 
-/// `TRUNCATE` is not MVCC-safe: a read whose snapshot predates a prune and
-/// reaches the pruned slot after the prune commits would see the slot empty,
-/// and could not see the failed row prune re-homed into the live slot either.
-/// A point read locks the ring before it takes its snapshot, so one that
-/// starts while prune holds the slot waits for the prune and must find the
-/// failed job in the live slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_queue_storage_load_job_finds_failed_row_carried_by_concurrent_prune() {
     let (_db_guard, pool) = setup_pool(10).await;
@@ -17028,9 +17095,7 @@ async fn test_queue_storage_load_job_finds_failed_row_carried_by_concurrent_prun
         RotateOutcome::Rotated { slot: 1, .. }
     ));
 
-    // Hold prune after it has locked slot 0 and before it carries the failed
-    // row into slot 1, then start a read so it queues behind prune's slot 0
-    // lock.
+    // Block carry into slot 1 while readers still have access to slot 0.
     let mut holder = pool.begin().await.expect("begin carry holder");
     sqlx::query(audited_sql(format!(
         "LOCK TABLE {schema}.done_entries_1 IN SHARE MODE"
@@ -17042,11 +17107,13 @@ async fn test_queue_storage_load_job_finds_failed_row_carried_by_concurrent_prun
     let prune = store.prune_oldest(&pool, Duration::from_secs(3600));
     let read = async {
         wait_for_lock_waiter(&pool, "WITH carried AS").await;
-        let release = async {
-            wait_for_lock_waiter(&pool, "IN ACCESS SHARE MODE").await;
-            holder.rollback().await.expect("release carry holder");
-        };
-        let (job, ()) = tokio::join!(store.load_job(&pool, job_id), release);
+        let job = tokio::time::timeout(
+            scaled_timeout(Duration::from_secs(5)),
+            store.load_job(&pool, job_id),
+        )
+        .await
+        .expect("read the original row while prune carries it");
+        holder.rollback().await.expect("release carry holder");
         job
     };
     let (pruned, job) = tokio::join!(prune, read);
@@ -20209,6 +20276,359 @@ async fn test_queue_prune_releases_segment_lock_on_every_tail_conflict() {
         PruneOutcome::Pruned { slot: 0, .. }
     ));
     assert_eq!(store.queue_counts(&pool, "q").await.unwrap().terminal, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_queue_prune_retries_a_busy_done_child_without_pinning_claims() {
+    let (_guard, pool) = setup_pool(8).await;
+    let schema = "awa_qs_prune_retry_done";
+    let store = sealed_prune_store(&pool, schema).await;
+    let mut reader = pool.begin().await.unwrap();
+    sqlx::query(audited_sql(format!(
+        "LOCK TABLE {schema}.done_entries_0 IN ACCESS SHARE MODE"
+    )))
+    .execute(reader.as_mut())
+    .await
+    .unwrap();
+
+    let prune_pool = pool.clone();
+    let prune = tokio::spawn(async move { store.prune_oldest(&prune_pool, Duration::ZERO).await });
+    let deadline = Instant::now() + ci_timing::scaled_timeout(Duration::from_secs(10));
+    loop {
+        let between_attempts: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM pg_locks JOIN pg_stat_activity USING (pid)
+                WHERE relation = $1::regclass AND mode = 'ShareRowExclusiveLock'
+                  AND granted AND state = 'idle in transaction'
+                  AND query LIKE 'ROLLBACK TO SAVEPOINT%'
+            )",
+        )
+        .bind(format!("{schema}.ready_segments_0"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if between_attempts {
+            break;
+        }
+        assert!(
+            !prune.is_finished() && Instant::now() < deadline,
+            "no retry after a busy done child"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    sqlx::query(audited_sql(format!(
+        "LOCK TABLE {schema}.ready_segments_0, {schema}.ready_entries_0,
+                    {schema}.ready_claim_attempt_batches_0 IN ACCESS SHARE MODE"
+    )))
+    .execute(reader.as_mut())
+    .await
+    .expect("a reader must be able to finish before the upgrade retries");
+    reader.commit().await.unwrap();
+    assert!(matches!(
+        prune.await.unwrap().unwrap(),
+        PruneOutcome::Pruned { slot: 0, .. }
+    ));
+}
+
+async fn sealed_prune_store(pool: &sqlx::PgPool, schema: &str) -> QueueStorage {
+    let store = create_store_with_config(
+        pool,
+        QueueStorageConfig {
+            schema: schema.to_owned(),
+            queue_slot_count: 4,
+            lease_slot_count: 2,
+            claim_slot_count: 4,
+            lease_claim_receipts: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    store.enqueue_batch(pool, "sealed", 2, 2).await.unwrap();
+    let sealed = store
+        .claim_runtime_batch(pool, "sealed", 2, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .complete_runtime_batch(pool, &sealed)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(matches!(
+        store.rotate(pool).await.unwrap(),
+        RotateOutcome::Rotated { slot: 1, .. }
+    ));
+    assert!(matches!(
+        store.rotate_claims(pool).await.unwrap(),
+        RotateOutcome::Rotated { slot: 1, .. }
+    ));
+    store
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_prune_wins_against_overlapping_claim_transactions() {
+    for millis in [400, 500, 550] {
+        prune_with_overlapping_claims(Duration::from_millis(millis)).await;
+    }
+}
+
+async fn prune_with_overlapping_claims(hold: Duration) {
+    let (_guard, pool) = setup_pool(12).await;
+    let schema = "awa_qs_prune_overlap";
+    let store = Arc::new(sealed_prune_store(&pool, schema).await);
+    let held_queues = ["held_a", "held_b", "held_c", "held_d"];
+    for queue in held_queues {
+        store.enqueue_batch(&pool, queue, 2, 1).await.unwrap();
+    }
+    store.enqueue_batch(&pool, "live", 2, 2_000).await.unwrap();
+
+    // Independent lanes ensure every holder really claims a row. Each
+    // transaction outlasts the longest single upgrade request.
+    let mut traffic = tokio::task::JoinSet::new();
+    let (started, mut ready) = tokio::sync::mpsc::channel(held_queues.len());
+    for (index, queue) in held_queues.into_iter().enumerate() {
+        let pool = pool.clone();
+        let started = started.clone();
+        traffic.spawn(async move {
+            tokio::time::sleep(hold / 4 * index as u32).await;
+            let mut first = true;
+            loop {
+                let mut tx = pool.begin().await.unwrap();
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM awa_qs_prune_overlap.claim_ready_runtime($1, 1, 0, 0)",
+                )
+                .bind(queue)
+                .fetch_one(tx.as_mut())
+                .await
+                .unwrap();
+                assert_eq!(count, 1);
+                if first {
+                    started.send(()).await.unwrap();
+                    first = false;
+                }
+                tokio::time::sleep(hold).await;
+                tx.rollback().await.unwrap();
+            }
+        });
+    }
+    drop(started);
+    let progress = Arc::new(AtomicUsize::new(0));
+    for deadline in [Duration::ZERO, Duration::from_secs(30)] {
+        let store = store.clone();
+        let pool = pool.clone();
+        let progress = progress.clone();
+        traffic.spawn(async move {
+            loop {
+                let claimed = store
+                    .claim_runtime_batch(&pool, "live", 2, deadline)
+                    .await
+                    .unwrap();
+                let jobs: Vec<_> = claimed
+                    .iter()
+                    .map(|entry| (entry.job.id, entry.job.run_lease))
+                    .collect();
+                if !jobs.is_empty() {
+                    assert_eq!(
+                        store.heartbeat_batch(&pool, &jobs).await.unwrap(),
+                        jobs.len()
+                    );
+                    let completed = store.complete_runtime_batch(&pool, &claimed).await.unwrap();
+                    assert_eq!(completed.len(), jobs.len());
+                    progress.fetch_add(completed.len(), Ordering::Relaxed);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+    }
+
+    let outcomes = tokio::time::timeout(scaled_timeout(Duration::from_secs(15)), async {
+        for _ in held_queues {
+            ready.recv().await.expect("every holder claimed a job");
+        }
+        let before = progress.load(Ordering::Relaxed);
+        let mut outcomes = Vec::new();
+        for _ in 0..2 {
+            let outcome = store.prune_oldest(&pool, Duration::ZERO).await.unwrap();
+            outcomes.push(outcome);
+            if matches!(outcome, PruneOutcome::Pruned { slot: 0, .. }) {
+                break;
+            }
+        }
+        assert!(
+            progress.load(Ordering::Relaxed) > before,
+            "live queue stalled during {outcomes:?}"
+        );
+        outcomes
+    })
+    .await
+    .expect("bounded queue prune");
+    traffic.abort_all();
+    while let Some(result) = traffic.join_next().await {
+        let error = result.expect_err("traffic runs until cancelled");
+        assert!(error.is_cancelled(), "traffic failed: {error}");
+    }
+    assert!(
+        matches!(outcomes.last(), Some(PruneOutcome::Pruned { slot: 0, .. })),
+        "hold={hold:?}: {outcomes:?}"
+    );
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM awa_qs_prune_overlap.ready_entries_0")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
+    assert!(matches!(
+        store.rotate(&pool).await.unwrap(),
+        RotateOutcome::Rotated { slot: 2, .. }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_claim_prune_locks_partitions_before_rescue_cursor() {
+    let (_guard, pool) = setup_pool(6).await;
+    let store = sealed_prune_store(&pool, "awa_qs_prune_cursor").await;
+    let mut rescue = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE awa_qs_prune_cursor.lease_claims_0 IN ROW SHARE MODE")
+        .execute(rescue.as_mut())
+        .await
+        .unwrap();
+    let release = async {
+        wait_for_lock_waiter(&pool, "LOCK TABLE awa_qs_prune_cursor.lease_claims_0").await;
+        sqlx::query(
+            "SELECT slot FROM awa_qs_prune_cursor.claim_ring_slots WHERE slot = 0 FOR UPDATE NOWAIT",
+        )
+        .fetch_one(rescue.as_mut())
+        .await
+        .expect("rescue must be able to update its cursor");
+        sqlx::query("LOCK TABLE awa_qs_prune_cursor.lease_claims_0 IN ROW EXCLUSIVE MODE NOWAIT")
+            .execute(rescue.as_mut())
+            .await
+            .expect("claim readers must be able to upgrade to writers");
+        rescue.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(store.prune_oldest_claims(&pool), release);
+    assert!(matches!(
+        result.unwrap(),
+        PruneOutcome::Pruned { slot: 0, .. }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_claim_prune_rescue_locks_row_local_before_compact() {
+    for deadline in [false, true] {
+        check_rescue_partition_order(deadline).await;
+    }
+}
+
+async fn check_rescue_partition_order(deadline: bool) {
+    let (_guard, pool) = setup_pool(6).await;
+    let store = sealed_prune_store(&pool, "awa_qs_deadline_order").await;
+    let cursor = if deadline {
+        "batch_deadline_cursor_deadline_at"
+    } else {
+        "rescue_cursor_claimed_at"
+    };
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE awa_qs_deadline_order.lease_claim_batches_1 IN ACCESS EXCLUSIVE MODE")
+        .execute(blocker.as_mut())
+        .await
+        .unwrap();
+    let release = async {
+        wait_for_lock_waiter(&pool, cursor).await;
+        let locked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_locks AS waiting JOIN pg_locks AS held USING (pid, database)
+                 WHERE waiting.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                   AND waiting.relation = 'awa_qs_deadline_order.lease_claim_batches_1'::regclass
+                   AND NOT waiting.granted
+                   AND held.relation = 'awa_qs_deadline_order.lease_claims_1'::regclass
+                   AND held.granted
+             )",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        blocker.commit().await.unwrap();
+        assert!(
+            locked,
+            "rescue of {cursor} must follow claim prune's partition order"
+        );
+    };
+    let rescue = async {
+        if !deadline {
+            store
+                .rescue_stale_heartbeats(&pool, Duration::from_secs(60))
+                .await
+        } else {
+            store.rescue_expired_deadlines(&pool).await
+        }
+    };
+    let (result, ()) = tokio::join!(rescue, release);
+    result.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_queue_prune_rolls_back_carry_for_late_lease() {
+    let (_guard, pool) = setup_pool(6).await;
+    let schema = "awa_qs_prune_late_lease";
+    let store = create_store(&pool, schema)
+        .await
+        .with_prune_lock_timeout(Duration::from_secs(5))
+        .unwrap();
+    store.enqueue_batch(&pool, "late", 2, 1).await.unwrap();
+    let claimed = store
+        .claim_runtime_batch(&pool, "late", 1, Duration::ZERO)
+        .await
+        .unwrap();
+    let job = &claimed[0].job;
+    store
+        .fail_terminal(&pool, job.id, job.run_lease, "retained", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        store.rotate(&pool).await.unwrap(),
+        RotateOutcome::Rotated { slot: 1, .. }
+    ));
+
+    let mut claimer = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE awa_qs_prune_late_lease.ready_segments_0 IN ACCESS SHARE MODE")
+        .execute(claimer.as_mut())
+        .await
+        .unwrap();
+    let commit_lease = async {
+        wait_for_lock_waiter(&pool, "ready_segments_0 IN ACCESS EXCLUSIVE MODE").await;
+        sqlx::query(
+            "INSERT INTO awa_qs_prune_late_lease.leases
+             (lease_slot, lease_generation, ready_slot, ready_generation, job_id, queue, priority, lane_seq)
+             VALUES (0, 0, 0, 0, 9000001, 'late', 2, 9000001)",
+        )
+        .execute(claimer.as_mut())
+        .await
+        .unwrap();
+        claimer.commit().await.unwrap();
+    };
+    let (outcome, ()) = tokio::join!(
+        store.prune_oldest(&pool, Duration::from_secs(3600)),
+        commit_lease
+    );
+    assert!(matches!(
+        outcome.unwrap(),
+        PruneOutcome::SkippedActive {
+            reason: SkipReason::QueueActiveLeases,
+            ..
+        }
+    ));
+    let slots: Vec<i32> = sqlx::query_scalar(
+        "SELECT ready_slot FROM awa_qs_prune_late_lease.done_entries WHERE job_id = $1",
+    )
+    .bind(job.id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(slots, [0]);
 }
 
 struct CallbackProgressWorker;
@@ -26267,6 +26687,71 @@ async fn receipt_admin_ids(pool: &sqlx::PgPool, filter: admin::ListJobsFilter) -
         .collect()
 }
 
+#[tokio::test]
+async fn test_compact_completion_ignores_unrelated_queue_slot(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (_guard, pool) = setup_pool(4).await;
+    let store = create_store_with_config(&pool, unique_cancel_store_config("completion")).await;
+    store.enqueue_batch(&pool, "old", 2, 1).await?;
+    store.rotate(&pool).await?;
+    store.enqueue_batch(&pool, "live", 2, 8).await?;
+    let jobs = store
+        .claim_runtime_batch(&pool, "live", 8, Duration::ZERO)
+        .await?;
+    assert_eq!(jobs.len(), 8);
+    assert!(jobs
+        .iter()
+        .all(|job| job.claim.ready_slot == 1 && job.claim.claim_batch_id.is_some()));
+    let mut retirement = pool.begin().await?;
+    sqlx::query("LOCK TABLE completion.ready_segments_0, completion.ready_entries_0,
+        completion.ready_claim_attempt_batches_0, completion.done_entries_0, completion.ready_tombstones_0,
+        completion.receipt_completion_batches_0, completion.receipt_completion_tombstones_0,
+        completion.queue_terminal_count_deltas_0 IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *retirement).await?;
+    let completed = tokio::time::timeout(
+        scaled_timeout(Duration::from_secs(5)),
+        store.complete_runtime_batch(&pool, &jobs),
+    )
+    .await??;
+    assert_eq!(completed.len(), jobs.len());
+    retirement.rollback().await?;
+    assert!(store.complete_runtime_batch(&pool, &jobs).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_compact_completion_preserves_mixed_receipts() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (_guard, pool) = setup_pool(4).await;
+    let schema = "mixed_completion";
+    let store = create_store_with_config(&pool, unique_cancel_store_config(schema)).await;
+    store.enqueue_batch(&pool, "mixed", 2, 3).await?;
+    let mut old = store
+        .claim_runtime_batch(&pool, "mixed", 1, Duration::ZERO)
+        .await?;
+    assert_eq!(old.len(), 1);
+    rewrite_as_row_local_claims(&pool, schema, &mut old, Duration::from_secs(60)).await;
+    let mut jobs = store
+        .claim_runtime_batch(&pool, "mixed", 2, Duration::ZERO)
+        .await?;
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs
+        .iter()
+        .all(|job| job.claim.claim_slot == old[0].claim.claim_slot
+            && job.claim.claim_batch_id.is_some()));
+    jobs.extend(old);
+    let mut completed = store.complete_runtime_batch(&pool, &jobs).await?;
+    let mut expected: Vec<_> = jobs
+        .iter()
+        .map(|job| (job.job.id, job.job.run_lease))
+        .collect();
+    completed.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(completed, expected);
+    assert!(store.complete_runtime_batch(&pool, &jobs).await?.is_empty());
+    Ok(())
+}
+
 /// A per-slot receipt read touches only that slot's claim-ring partitions, so a
 /// lock held on another slot's closure evidence, as claim-ring prune takes, does
 /// not hold it up.
@@ -27435,13 +27920,13 @@ async fn test_point_read_first_snapshot_follows_ready_prune_carry() {
         .await
         .expect("identify the reader");
 
-    let mut carry_gate = pool.begin().await.expect("begin the carry gate");
+    let mut commit_gate = pool.begin().await.expect("begin the commit gate");
     sqlx::query(audited_sql(format!(
-        "LOCK TABLE {schema}.done_entries_1 IN SHARE MODE"
+        "LOCK TABLE {schema}.queue_terminal_live_counts IN SHARE MODE"
     )))
-    .execute(carry_gate.as_mut())
+    .execute(commit_gate.as_mut())
     .await
-    .expect("hold the live carry destination");
+    .expect("hold prune after truncate and before commit");
     let prune_store = store.clone();
     let prune_connection = pruner_pool.clone();
     let mut pruner = tokio::spawn(async move {
@@ -27469,8 +27954,8 @@ async fn test_point_read_first_snapshot_follows_ready_prune_carry() {
         loop {
             let waiting: Option<String> = sqlx::query_scalar(wait_sql)
                 .bind(pruner_pid)
-                .bind(format!("{schema}.done_entries_1"))
-                .bind(format!("%INSERT INTO {schema}.done_entries%"))
+                .bind(format!("{schema}.queue_terminal_live_counts"))
+                .bind(format!("%DELETE FROM {schema}.queue_terminal_live_counts%"))
                 .fetch_optional(&pool)
                 .await?;
             if waiting.is_some() {
@@ -27501,7 +27986,7 @@ async fn test_point_read_first_snapshot_follows_ready_prune_carry() {
 
     // Release every gate and join both tasks before outcome assertions, so
     // the old-source negative control cannot strand a read or lock holder.
-    let released = tokio::time::timeout(bound, carry_gate.rollback()).await;
+    let released = tokio::time::timeout(bound, commit_gate.rollback()).await;
     let prune_result = match tokio::time::timeout(bound, &mut pruner).await {
         Ok(result) => Some(result),
         Err(_) => {
@@ -27525,8 +28010,8 @@ async fn test_point_read_first_snapshot_follows_ready_prune_carry() {
     let reader_closed = tokio::time::timeout(bound, reader_pool.close()).await;
 
     released
-        .expect("release the carry gate within the bound")
-        .expect("roll back the carry gate");
+        .expect("release the commit gate within the bound")
+        .expect("roll back the commit gate");
     pruner_closed.expect("close the pruner pool");
     reader_closed.expect("close the reader pool");
     let waiting_query = observed
@@ -27535,7 +28020,7 @@ async fn test_point_read_first_snapshot_follows_ready_prune_carry() {
     let pruned = prune_result
         .expect("prune finishes within the bound")
         .expect("join the pruner")
-        .expect("prune succeeds after the carry gate releases");
+        .expect("prune succeeds after the commit gate releases");
     assert!(
         matches!(
             pruned,
