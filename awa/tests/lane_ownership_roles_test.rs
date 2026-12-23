@@ -794,24 +794,39 @@ async fn set_only_schema_owner_membership_repairs_legacy_lanes_and_restores_role
             migrator = cluster.migrator_name
         ))))
         .await?;
-    cluster
-        .admin
-        .execute(sqlx::raw_sql(sql(format!(
-            "GRANT {owner} TO {migrator} WITH INHERIT FALSE; \
-             GRANT {owner} TO {migrator} WITH SET TRUE",
-            owner = cluster.owner_name,
-            migrator = cluster.migrator_name
-        ))))
-        .await?;
+    let server_version: i32 =
+        sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+            .fetch_one(&cluster.admin)
+            .await?;
+    // PostgreSQL 15 and older set inheritance per role, not per membership,
+    // and report the right to SET ROLE as MEMBER.
+    let (set_only, set_privilege) = if server_version < 160_000 {
+        (
+            format!("ALTER ROLE {} NOINHERIT", cluster.migrator_name),
+            "MEMBER",
+        )
+    } else {
+        (
+            format!(
+                "GRANT {owner} TO {migrator} WITH INHERIT FALSE; \
+                 GRANT {owner} TO {migrator} WITH SET TRUE",
+                owner = cluster.owner_name,
+                migrator = cluster.migrator_name
+            ),
+            "SET",
+        )
+    };
+    cluster.admin.execute(sqlx::raw_sql(sql(set_only))).await?;
 
     let mut conn = cluster.migrator.acquire().await?;
     let (inherits_owner, can_set_owner, can_create): (bool, bool, bool) = sqlx::query_as(
         "SELECT pg_has_role(current_user, $1, 'USAGE'), \
-                pg_has_role(current_user, $1, 'SET'), \
+                pg_has_role(current_user, $1, $2), \
                 has_schema_privilege(current_user, 'awa', 'USAGE') \
                 AND has_schema_privilege(current_user, 'awa', 'CREATE')",
     )
     .bind(&cluster.owner_name)
+    .bind(set_privilege)
     .fetch_one(&mut *conn)
     .await?;
     assert!(!inherits_owner);
