@@ -58,6 +58,8 @@ jobs:
               - 'scripts/tests/test_check_package_layers.py'
               - '**/pyproject.toml'
               - 'docs/security/database-roles.md'
+              - 'docs/grafana/awa-dashboard-postgres.json'
+              - 'docs/grafana/alerts/awa-alerts-postgres.yaml'
               - '.github/workflows/ci.yml'
             python:
               - 'awa-python/**'
@@ -104,8 +106,9 @@ jobs:
           frontend=$(only awa-ui/frontend | digest)
           # validate-grafana.sh checks the dashboards published under docs/grafana.
           telemetry=$({ except $not_code && only docs/grafana; } | digest)
-          # documented_roles_runtime_test runs the grants in this guide.
-          rust_test=$({ except $not_code && only docs/security/database-roles.md; } | digest)
+          # documented_roles_runtime_test runs the grants in this guide, and
+          # jobs_view_scaling_test the queries in the Postgres dashboard and alerts.
+          rust_test=$({ except $not_code && only docs/security/database-roles.md docs/grafana; } | digest)
 
           # A job with no key here never skips.
           declare -A inputs=([tla-storage]=$tla [agent-skills]=$skills [frontend-lint]=$frontend [telemetry-validation]=$telemetry)
@@ -287,8 +290,9 @@ jobs:
     # automatically) lands in `rest`, awa-worker's tests run as `worker`, and
     # the remaining workspace crates plus doctests run as `workspace`. Shard membership lives in
     # scripts/ci-test-shard.sh; the lint job runs its `check` mode so renames
-    # can't silently drop coverage.
-    timeout-minutes: 30
+    # can't silently drop coverage. `heavy` takes up to 29 minutes on a slow
+    # runner.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
