@@ -586,10 +586,13 @@ async fn claims_match_retained_jobs_under_load() {
         }));
     }
 
-    let deadline = Instant::now() + Duration::from_secs(8);
+    // A slow machine may need longer than the load window to prune three times.
+    let started = Instant::now();
+    let give_up = scaled_timeout(Duration::from_secs(20));
     let mut pruned = 0;
     let mut turn = 0;
-    while Instant::now() < deadline {
+    while started.elapsed() < Duration::from_secs(8) || (pruned < 3 && started.elapsed() < give_up)
+    {
         turn += 1;
         ring.store.rotate(ring.pool()).await.expect("rotate");
         // Every other prune carries the failed jobs forward.
