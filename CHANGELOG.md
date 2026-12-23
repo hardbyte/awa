@@ -9,6 +9,17 @@ Notable changes between releases. Detailed migration notes for storage transitio
 The first published 0.7 build. The 0.7.0-alpha.1 section below was dated but
 never tagged, so read both when upgrading from 0.6.
 
+### Known issues
+
+- **A unique key can outlive its job** ([#577](https://github.com/hardbyte/awa/issues/577)).
+  The default unique states include `completed`. Once a finished job is pruned
+  its key stays claimed, so later jobs with that key are refused. To release
+  the key when the job finishes, leave `completed` out of the states; in
+  Python, `unique_opts={"states": 0b10111}`.
+- **`awa migrate` can deadlock with a busy 0.6 fleet**
+  ([#877](https://github.com/hardbyte/awa/issues/877)). PostgreSQL cancels one
+  side. If it is the migration, run it again, or stop the workers first.
+
 ### Upgrading
 
 This release adds migrations v053 to v067. Finalize the storage transition on
