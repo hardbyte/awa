@@ -3595,9 +3595,11 @@ async fn test_v011_reseeds_singleton_when_upgrading_from_v010() {
     let status = storage::status(&pool)
         .await
         .expect("storage_status should succeed after re-seed");
-    assert_eq!(status.current_engine, "canonical");
-    assert_eq!(status.active_engine, "canonical");
-    assert_eq!(status.state, "canonical");
+    // The re-seeded row says canonical, and v075 then moves the empty database
+    // to queue storage.
+    assert_eq!(status.current_engine, "queue_storage");
+    assert_eq!(status.active_engine, "queue_storage");
+    assert_eq!(status.state, "active");
 }
 
 // ── Legacy V3-only upgrade (0.3.0 exact, no V4/V5) ──────────────
