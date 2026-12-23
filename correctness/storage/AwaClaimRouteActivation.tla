@@ -47,9 +47,11 @@ Guard ==
     /\ ~DrainPrior \/ writer = "idle"
     /\ UNCHANGED <<mode, covered, written, physical, bound, writer, scan, sample, delta>>
 
-\* The slot row serializes refresh with reopening, never with inserts.
+\* The slot row serializes refresh with reopening, never with inserts. A
+\* refresh starts uncovered. A move that tightens the bounds of its lane does
+\* the same to a covered slot, which stays covered meanwhile.
 Start ==
-    /\ guarded /\ ~covered /\ scan = "idle"
+    /\ guarded /\ scan = "idle"
     /\ scan' = "started" /\ delta' = 0
     /\ UNCHANGED <<mode, guarded, covered, written, physical, bound, writer, sample>>
 
@@ -60,8 +62,15 @@ ReadChild ==
 Finish ==
     /\ scan = "sampled" /\ scan' = "idle"
     /\ \/ /\ covered' = TRUE /\ bound' = Max(sample, IF DeleteFirst THEN delta ELSE 0)
-       \/ /\ covered' = FALSE /\ bound' = bound
+       \/ UNCHANGED <<covered, bound>>
     /\ UNCHANGED <<mode, guarded, written, physical, writer, sample, delta>>
+
+\* A move takes the lane's last rows to another slot under a lock that keeps
+\* writers out. The old bound may stay too high.
+MoveOut ==
+    /\ writer = "idle" /\ scan = "idle"
+    /\ physical' \in 0..physical
+    /\ UNCHANGED <<mode, guarded, covered, written, bound, writer, scan, sample, delta>>
 
 Truncate ==
     /\ writer = "idle" /\ scan = "idle" /\ physical' = 0
@@ -83,6 +92,6 @@ Conservative == covered => physical <= bound
 Online == (writer = "idle" /\ written < 4 => ENABLED BeginWrite)
           /\ (mode # "compact" => ENABLED Activate)
 Next == Activate \/ Rollback \/ BeginWrite \/ Commit \/ Abort \/ Guard \/ Start
-        \/ ReadChild \/ Finish \/ Truncate \/ Reopen \/ DeferReopen
+        \/ ReadChild \/ Finish \/ MoveOut \/ Truncate \/ Reopen \/ DeferReopen
 Spec == Init /\ [][Next]_vars
 ====

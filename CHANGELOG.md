@@ -25,6 +25,11 @@ Notable changes between releases. Detailed migration notes for storage transitio
   migration leaves parking off. New metrics
   `awa.maintenance.prune.parked_rows` and
   `awa.maintenance.prune.parked_attempts`.
+- **Parked slots and [compact claim routing](docs/upgrade-0.6-to-0.7.md#optional-compact-claim-routing-v066)
+  can be enabled together** (v076, #721, #779). Each refused while the other
+  was on, although a busy schema can need both: routing keeps claims from
+  locking the slots that prune wants, and parking empties the slots that
+  stalled jobs and long attempts hold. Both stay off by default.
 
 ### Deprecated
 

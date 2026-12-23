@@ -1825,7 +1825,12 @@ BEGIN
     --------------------------------------------------------------------
 
     IF to_regclass(format('%I.claim_route_state', p_schema)) IS NOT NULL THEN
+        -- The directory also covers the parked slots (ADR-058), if any.
         EXECUTE format('SELECT count(*) FROM %I.route_slots', p_schema) INTO v_slot;
+        IF to_regclass(format('%I.parked_slots', p_schema)) IS NOT NULL THEN
+            EXECUTE format('SELECT count(*) FROM %1$I.route_slots
+                            WHERE slot NOT IN (SELECT slot FROM %1$I.parked_slots)', p_schema) INTO v_slot;
+        END IF;
         IF v_slot <> p_queue_slot_count THEN
             RAISE EXCEPTION 'compact claim routing fixes the queue slot count at %', v_slot
                 USING ERRCODE = '22023';
@@ -4706,14 +4711,14 @@ $install$;
 
 -- Only expand probes that need a physical child. PL/pgSQL plans each
 -- branch lazily, even when the surrounding statement uses a generic plan.
-CREATE OR REPLACE FUNCTION awa.claim_slot_probe(template TEXT, slots INT)
+CREATE OR REPLACE FUNCTION awa.claim_slot_probe(template TEXT, slots INT[])
 RETURNS TEXT LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $probe$
     SELECT CASE WHEN slots IS NULL THEN replace(template, '@slot@', '')
         ELSE chr(10) || 'CASE v_target_slot ' ||
              string_agg('WHEN ' || slot || ' THEN ' || replace(template, '@slot@', '_' || slot),
                         chr(10) ORDER BY slot) || ' END CASE;'
         END
-    FROM generate_series(0, slots - 1) AS slot
+    FROM unnest(slots) AS slot
 $probe$;
 
 CREATE OR REPLACE FUNCTION awa.install_claim_functions(
@@ -4729,7 +4734,7 @@ DECLARE
     v_parked_slots INT[];
     v_claimed_cte TEXT;
     v_claim_runtime REGPROCEDURE;
-    v_probe_slots INT := CASE WHEN p_use_routes THEN p_queue_slot_count END;
+    v_probe_slots INT[];
     v_resolve CONSTANT TEXT := $resolve$
             SELECT r.ready_slot, r.ready_generation INTO v_target_slot, v_target_generation
             FROM %1$I.next_run(p_queue, v_lane_priority, v_lane_shard, v_lane_claim_seq) r;
@@ -4738,15 +4743,14 @@ BEGIN
     IF p_schema !~ '^[a-z_][a-z0-9_]*$' OR (p_use_routes AND NOT p_lease_claim_receipts) THEN
         RAISE EXCEPTION 'invalid claim function configuration';
     END IF;
-    -- Parked slots (ADR-058) are claimed like ring slots. A compact route
-    -- never names one, so routing would leave their rows unclaimed.
+    -- Parked slots (ADR-058) are claimed like ring slots.
     IF to_regclass(format('%I.ring_parking_state', p_schema)) IS NOT NULL THEN
-        IF p_use_routes THEN
-            RAISE EXCEPTION 'compact claim routing cannot be used in a schema with parked slots';
-        END IF;
         EXECUTE format('SELECT array_agg(slot ORDER BY slot) FROM %I.parked_slots', p_schema)
             INTO v_parked_slots;
         v_claim_slots := v_claim_slots || v_parked_slots;
+    END IF;
+    IF p_use_routes THEN
+        v_probe_slots := v_claim_slots;
     END IF;
     --------------------------------------------------------------------
     -- claim_ready_runtime() function. The claim CTE branches on the

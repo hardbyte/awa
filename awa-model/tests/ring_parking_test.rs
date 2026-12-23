@@ -56,6 +56,45 @@ async fn install(pool: &PgPool, schema: &str) -> TestResult<QueueStorage> {
     Ok(store)
 }
 
+async fn configure_routes(pool: &PgPool, store: &QueueStorage, enabled: bool) -> TestResult {
+    sqlx::query("SELECT awa.configure_claim_routes($1, $2)")
+        .bind(store.schema())
+        .bind(enabled)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Slots whose summary is complete, so that a claim probes one only when a
+/// bound names its lane.
+async fn covered_slots(pool: &PgPool, store: &QueueStorage) -> TestResult<Vec<i32>> {
+    Ok(sqlx::query_scalar(audited_sql(format!(
+        "SELECT slot FROM {}.route_slots WHERE covered ORDER BY slot",
+        store.schema()
+    )))
+    .fetch_all(pool)
+    .await?)
+}
+
+/// No covered slot holds a segment past every bound of its lane, which a
+/// claim would never find.
+async fn assert_routes_find_every_segment(pool: &PgPool, store: &QueueStorage) -> TestResult {
+    let schema = store.schema();
+    let hidden: i64 = sqlx::query_scalar(audited_sql(format!(
+        "SELECT count(*) FROM {schema}.ready_segments s
+         JOIN {schema}.route_slots r ON r.slot = s.ready_slot AND r.covered
+         WHERE NOT EXISTS (
+             SELECT FROM {schema}.route_ends e
+             WHERE (e.queue, e.priority, e.enqueue_shard, e.ready_slot)
+                 = (s.queue, s.priority, s.enqueue_shard, s.ready_slot)
+               AND e.next_lane_seq >= s.next_lane_seq)"
+    )))
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(hidden, 0, "segments that no route names");
+    Ok(())
+}
+
 /// Enqueue `count` jobs in one batch, and so in one segment.
 async fn enqueue(
     pool: &PgPool,
@@ -349,7 +388,7 @@ async fn a_claim_ahead_of_its_cursor_is_not_moved(pool: PgPool) -> TestResult {
 }
 
 #[sqlx::test(migrations = false)]
-async fn parking_is_opt_in_and_excludes_compact_routing(pool: PgPool) -> TestResult {
+async fn parking_is_opt_in_and_needs_receipts(pool: PgPool) -> TestResult {
     let store = prepare(&pool, "parking_modes", true).await?;
     assert_eq!(store.parked_slots(&pool).await?, None);
     enqueue(&pool, &store, LANE, 0..3).await?;
@@ -373,21 +412,256 @@ async fn parking_is_opt_in_and_excludes_compact_routing(pool: PgPool) -> TestRes
             .map(|parked| parked.enabled),
         Some(false)
     );
-    let routing = sqlx::query("SELECT awa.configure_claim_routes('parking_modes', true)")
-        .execute(&pool)
-        .await;
-    assert!(routing
-        .expect_err("routing never names a parked slot")
-        .to_string()
-        .contains("parked slots"));
-
-    let routed = prepare(&pool, "parking_routed", true).await?;
-    sqlx::query("SELECT awa.configure_claim_routes('parking_routed', true)")
-        .execute(&pool)
-        .await?;
-    assert!(routed.configure_ring_parking(&pool, true).await.is_err());
     let leases = prepare(&pool, "parking_leases", false).await?;
     assert!(leases.configure_ring_parking(&pool, true).await.is_err());
+    Ok(())
+}
+
+/// Either feature can be enabled first, and turning either off leaves the
+/// other working.
+#[sqlx::test(migrations = false)]
+async fn compact_routing_finds_parked_rows(pool: PgPool) -> TestResult {
+    for (schema, routes_first) in [("routes_first", true), ("parking_first", false)] {
+        let store = prepare(&pool, schema, true).await?;
+        if routes_first {
+            configure_routes(&pool, &store, true).await?;
+            // What v066 created before the directory covered parked slots.
+            sqlx::query(
+                "ALTER TABLE routes_first.route_ends DROP CONSTRAINT route_ends_ready_slot_check,
+                 ADD CONSTRAINT route_ends_ready_slot_check CHECK (ready_slot >= 0 AND ready_slot < 4)",
+            )
+            .execute(&pool)
+            .await?;
+        }
+        enqueue(&pool, &store, LANE, 0..300).await?;
+        wrap_ring(&pool, &store).await?;
+        store.configure_ring_parking(&pool, true).await?;
+        if !routes_first {
+            // Parked before there is a directory, so its first summary has
+            // to find the rows.
+            assert_eq!(park_all(&pool, &store, LANE, 0).await?, 300);
+            configure_routes(&pool, &store, true).await?;
+        }
+        store.prepare_schema(&pool).await?;
+        if routes_first {
+            assert_eq!(park_all(&pool, &store, LANE, 0).await?, 300);
+        }
+        // The enabling statement covers no slot. A prune asks for it first.
+        let mut pruned = store.prune_oldest(&pool, Duration::ZERO).await?;
+        if matches!(pruned, PruneOutcome::Blocked { .. }) {
+            pruned = store.prune_oldest(&pool, Duration::ZERO).await?;
+        }
+        assert!(
+            matches!(pruned, PruneOutcome::Pruned { slot: 0, .. }),
+            "{pruned:?}"
+        );
+        store.rotate(&pool).await?;
+        assert_eq!(
+            covered_slots(&pool, &store).await?,
+            [1, 2, 3, 1000, 1001],
+            "{schema}"
+        );
+        assert_routes_find_every_segment(&pool, &store).await?;
+
+        // Rows past the parked ones wait their turn in the ring.
+        enqueue(&pool, &store, LANE, 300..310).await?;
+        let first = store
+            .claim_runtime_batch(&pool, LANE, 100, Duration::from_secs(60))
+            .await?;
+        assert_eq!(first.len(), 100);
+        assert_eq!(first[0].job.args["n"], 0);
+        store.complete_runtime_batch(&pool, &first).await?;
+
+        // Routing off, then on again after more rows were parked without it.
+        configure_routes(&pool, &store, false).await?;
+        let second = store
+            .claim_runtime_batch(&pool, LANE, 100, Duration::from_secs(60))
+            .await?;
+        assert_eq!(second[0].job.args["n"], 100);
+        store.complete_runtime_batch(&pool, &second).await?;
+        configure_routes(&pool, &store, true).await?;
+        store.configure_ring_parking(&pool, false).await?;
+        assert_eq!(
+            work_off(&pool, &store, LANE).await?,
+            (200..310).collect::<Vec<_>>(),
+            "{schema}"
+        );
+    }
+    Ok(())
+}
+
+/// Routing that was turned off before its directory covered parked slots does
+/// not stop maintenance from emptying one.
+#[sqlx::test(migrations = false)]
+async fn an_older_routing_directory_does_not_stop_reclaim(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_older").await?;
+    configure_routes(&pool, &store, true).await?;
+    configure_routes(&pool, &store, false).await?;
+    sqlx::query("DELETE FROM parking_older.route_slots WHERE slot >= 1000")
+        .execute(&pool)
+        .await?;
+    enqueue(&pool, &store, LANE, 0..5).await?;
+    wrap_ring(&pool, &store).await?;
+    assert_eq!(park_all(&pool, &store, LANE, 0).await?, 5);
+    assert_eq!(work_off(&pool, &store, LANE).await?, [0, 1, 2, 3, 4]);
+    let outcome = store
+        .compact_parked_slots(&pool, Duration::ZERO, Duration::from_secs(5))
+        .await?
+        .prune;
+    assert!(
+        matches!(outcome, Some(PruneOutcome::Pruned { slot: 1000, .. })),
+        "{outcome:?}"
+    );
+    configure_routes(&pool, &store, true).await?;
+    store.rotate(&pool).await?;
+    assert_eq!(covered_slots(&pool, &store).await?, [1, 2, 3, 1000, 1001]);
+    Ok(())
+}
+
+/// A summary that scanned the source slot before a move would publish the old
+/// bound after it, so the move waits its turn.
+#[sqlx::test(migrations = false)]
+async fn a_move_gives_way_to_a_summary_of_its_slots(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_summary").await?;
+    configure_routes(&pool, &store, true).await?;
+    enqueue(&pool, &store, LANE, 0..5).await?;
+    wrap_ring(&pool, &store).await?;
+    for slot in [0, 1000] {
+        sqlx::query("UPDATE parking_summary.route_slots SET covered = false WHERE slot = $1")
+            .bind(slot)
+            .execute(&pool)
+            .await?;
+        let mut summary = pool.begin().await?;
+        sqlx::query("SELECT parking_summary.summarize_routes()")
+            .execute(summary.as_mut())
+            .await?;
+        assert_eq!(
+            park(&pool, &store, LANE, 0).await?,
+            LaneParkOutcome::Blocked
+        );
+        summary.commit().await?;
+    }
+    assert_eq!(park_all(&pool, &store, LANE, 0).await?, 5);
+    let ahead: Vec<i32> = sqlx::query_scalar(
+        "SELECT DISTINCT ready_slot FROM parking_summary.route_ends
+         WHERE queue = $1 AND next_lane_seq > (
+             SELECT parking_summary.sequence_next_value(seq_name)
+             FROM parking_summary.queue_claim_heads WHERE queue = $1)",
+    )
+    .bind(LANE)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(ahead, [1000], "only the parked slot is on the lane's route");
+    assert_eq!(work_off(&pool, &store, LANE).await?, [0, 1, 2, 3, 4]);
+    Ok(())
+}
+
+/// With both features on, a claim holds up neither the reclaim of a ring slot
+/// (#721) nor that of a parked slot, even on a lane whose rows were parked.
+#[sqlx::test(migrations = false)]
+async fn an_open_claim_does_not_block_reclaim(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_locks").await?;
+    configure_routes(&pool, &store, true).await?;
+    enqueue(&pool, &store, LANE, 0..3_000).await?;
+    wrap_ring(&pool, &store).await?;
+    assert_eq!(park_all(&pool, &store, LANE, 0).await?, 3_000);
+    // Cover every sealed slot, the parked ones included.
+    let _ = store.prune_oldest(&pool, Duration::ZERO).await?;
+
+    let segments_locked = |queue: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await?;
+            let claimed: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM parking_locks.claim_ready_runtime($1, 10, 0, 0)",
+            )
+            .bind(queue)
+            .fetch_one(tx.as_mut())
+            .await?;
+            let locked: Vec<String> = sqlx::query_scalar(
+                "SELECT DISTINCT relation::regclass::text FROM pg_locks
+                 WHERE pid = pg_backend_pid() AND locktype = 'relation'
+                   AND relation::regclass::text ~ 'ready_segments_[0-9]+$' ORDER BY 1",
+            )
+            .fetch_all(tx.as_mut())
+            .await?;
+            TestResult::Ok((tx, claimed, locked))
+        }
+    };
+    enqueue(&pool, &store, OTHER, 1..5).await?;
+    let (busy, claimed, locked) = segments_locked(OTHER).await?;
+    assert_eq!(claimed, 4);
+    assert_eq!(locked, ["parking_locks.ready_segments_3"], "a busy lane");
+    let (parked, claimed, locked) = segments_locked(LANE).await?;
+    assert_eq!(claimed, 10);
+    assert_eq!(
+        locked,
+        [
+            "parking_locks.ready_segments_1000",
+            "parking_locks.ready_segments_3"
+        ],
+        "a parked lane"
+    );
+    // Both claims are still open.
+    assert_pruned(&pool, &store, 0).await?;
+    parked.rollback().await?;
+
+    // Swap the parked slots and empty the first one under a claim of the lane
+    // that is still in the second.
+    let mut left = 3_000;
+    while left > 1_000 {
+        let claimed = store
+            .claim_runtime_batch(&pool, LANE, 200, Duration::from_secs(60))
+            .await?;
+        left -= claimed.len();
+        store.complete_runtime_batch(&pool, &claimed).await?;
+    }
+    let compact = || store.compact_parked_slots(&pool, Duration::ZERO, Duration::from_secs(5));
+    assert!(compact().await?.switched);
+    assert_eq!(park_all(&pool, &store, LANE, 1000).await?, 1_000);
+    let bounds: Vec<(i32, i64)> = sqlx::query_as(
+        "SELECT ready_slot, count(*) FROM parking_locks.route_ends
+         WHERE queue = $1 AND ready_slot >= 1000 GROUP BY 1 ORDER BY 1",
+    )
+    .bind(LANE)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        bounds,
+        [(1000, 1), (1001, 1)],
+        "one bound for each slot, not one for each segment"
+    );
+    let (parked, claimed, locked) = segments_locked(LANE).await?;
+    assert_eq!(claimed, 10);
+    assert_eq!(
+        locked,
+        [
+            "parking_locks.ready_segments_1001",
+            "parking_locks.ready_segments_3"
+        ],
+        "a parked lane after compaction"
+    );
+    let outcome = compact().await?.prune;
+    assert!(
+        matches!(outcome, Some(PruneOutcome::Pruned { slot: 1000, .. })),
+        "{outcome:?}"
+    );
+    parked.rollback().await?;
+    busy.rollback().await?;
+
+    // The emptied slot's bounds go with the next refresh.
+    enqueue(&pool, &store, OTHER, 5..6).await?;
+    store.rotate(&pool).await?;
+    assert_routes_find_every_segment(&pool, &store).await?;
+    let stale: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM parking_locks.route_ends WHERE ready_slot = 1000")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(stale, 0);
+    assert_eq!(
+        work_off(&pool, &store, LANE).await?,
+        (2_000..3_000).collect::<Vec<_>>()
+    );
     Ok(())
 }
 
@@ -437,7 +711,20 @@ async fn a_parked_partition_matches_a_ring_partition(pool: PgPool) -> TestResult
 /// left behind.
 #[sqlx::test(migrations = false)]
 async fn parking_under_load_runs_every_job_once(pool: PgPool) -> TestResult {
+    run_every_job_once_under_load(pool, false).await
+}
+
+/// The same with claims routed through the compact directory.
+#[sqlx::test(migrations = false)]
+async fn routed_parking_under_load_runs_every_job_once(pool: PgPool) -> TestResult {
+    run_every_job_once_under_load(pool, true).await
+}
+
+async fn run_every_job_once_under_load(pool: PgPool, routed: bool) -> TestResult {
     let store = Arc::new(install(&pool, "parking_stress").await?);
+    if routed {
+        configure_routes(&pool, &store, true).await?;
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let lanes = ["s0", "s1", "s2"];
     let mut tasks = tokio::task::JoinSet::new();
@@ -546,6 +833,16 @@ async fn parking_under_load_runs_every_job_once(pool: PgPool) -> TestResult {
                 store.prune_oldest_claims(&pool).await?;
                 store.prune_oldest_leases(&pool).await?;
                 tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            TestResult::Ok(0)
+        });
+    }
+    if routed {
+        let (store, pool, stop) = (store.clone(), pool.clone(), stop.clone());
+        tasks.spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                assert_routes_find_every_segment(&pool, &store).await?;
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
             TestResult::Ok(0)
         });

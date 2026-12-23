@@ -313,6 +313,7 @@ impl QueueStorage {
         .await
         .map_err(map_sqlx_error)?;
 
+        let routed = self.lock_route_slots_tx(tx, [from_slot, to_slot]).await?;
         let head_locked: Option<i32> = sqlx::query_scalar(audited_sql(format!(
             r#"
             SELECT 1 FROM {schema}.queue_claim_heads
@@ -465,6 +466,7 @@ impl QueueStorage {
             .await?;
         self.cut_moved_segments_tx(tx, lane, from, (cursor, end))
             .await?;
+        self.tighten_lane_routes_tx(tx, lane, routed).await?;
         Ok(LaneParkOutcome::Moved {
             rows,
             more: batch_rows == PARK_BATCH_ROWS,
@@ -689,6 +691,90 @@ impl QueueStorage {
         Ok(())
     }
 
+    /// Lock the claim route state of the two slots of a move, and return those
+    /// that have a summary.
+    ///
+    /// Fails without waiting while a slot is being summarised: that scan may
+    /// not see the move, and would leave the lane's old bound in a slot no
+    /// later refresh visits.
+    async fn lock_route_slots_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        slots: [i32; 2],
+    ) -> Result<Vec<i32>, AwaError> {
+        let schema = self.schema();
+        let (_, has_routes) = self.queue_ring_layout_tx(tx).await?;
+        if !has_routes {
+            return Ok(Vec::new());
+        }
+        let states: Vec<(i32, bool)> = sqlx::query_as(audited_sql(format!(
+            r#"
+            SELECT slot, covered FROM {schema}.route_slots
+            WHERE slot = ANY($1)
+            ORDER BY slot
+            FOR UPDATE NOWAIT
+            "#
+        )))
+        .bind(slots.as_slice())
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(states
+            .into_iter()
+            .filter_map(|(slot, covered)| covered.then_some(slot))
+            .collect())
+    }
+
+    /// Make a lane's claim route bounds in `slots` exact again after a move,
+    /// so that its claims leave the slot it left alone and the slot it went to
+    /// has one bound rather than one for each segment.
+    ///
+    /// `tx` holds the slots' route state and the ring's serializer, and keeps
+    /// writers out of the source segments. Only a move writes the target's, so
+    /// no bound of a writer in flight is dropped.
+    async fn tighten_lane_routes_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        lane: &Lane<'_>,
+        slots: Vec<i32>,
+    ) -> Result<(), AwaError> {
+        let schema = self.schema();
+        for slot in slots {
+            let segments = ready_segment_child_name(schema, ring_slot_number(slot, "queue")?);
+            // The scan runs in a later statement than the delete, as in
+            // `summarize_routes`.
+            for statement in [
+                format!(
+                    r#"
+                    DELETE FROM {schema}.route_ends
+                    WHERE queue = $1 AND priority = $2 AND enqueue_shard = $3 AND ready_slot = $4
+                    "#
+                ),
+                format!(
+                    r#"
+                    INSERT INTO {schema}.route_ends
+                        (queue, priority, enqueue_shard, next_lane_seq, ready_slot)
+                    SELECT queue, priority, enqueue_shard, max(next_lane_seq), $4
+                    FROM {segments}
+                    WHERE queue = $1 AND priority = $2 AND enqueue_shard = $3
+                    GROUP BY queue, priority, enqueue_shard
+                    "#
+                ),
+            ] {
+                sqlx::query(audited_sql(statement))
+                    .persistent(false)
+                    .bind(lane.queue)
+                    .bind(lane.priority)
+                    .bind(lane.enqueue_shard)
+                    .bind(slot)
+                    .execute(tx.as_mut())
+                    .await
+                    .map_err(map_sqlx_error)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Reclaim parked storage. Empties the standby slot, by moving what is
     /// still live in it to the active one and truncating it. When it is
     /// empty, empties the active slot if nothing in it is live, or swaps
@@ -825,6 +911,12 @@ impl QueueStorage {
             tx.commit().await.map_err(map_sqlx_error)?;
             return Ok(PruneOutcome::Blocked { slot });
         }
+        let (_, has_routes) = self.queue_ring_layout_tx(&mut tx).await?;
+        if has_routes && !self.claim_route_covers_tx(&mut tx, slot).await? {
+            tx.commit().await.map_err(map_sqlx_error)?;
+            self.refresh_claim_routes(pool).await?;
+            return Ok(PruneOutcome::Blocked { slot });
+        }
         let current = self
             .ring_cursor_tx(&mut tx, RingFamily::Queue, authority)
             .await?;
@@ -852,6 +944,18 @@ impl QueueStorage {
         .execute(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
+        // A ring slot's old bounds go when it is reopened. A parked slot never
+        // is, so ask the next refresh to clear them.
+        let (_, has_routes) = self.queue_ring_layout_tx(tx).await?;
+        if has_routes {
+            sqlx::query(audited_sql(format!(
+                "UPDATE {schema}.route_slots SET covered = false WHERE slot = $1"
+            )))
+            .bind(slot)
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        }
         Ok(())
     }
 }
