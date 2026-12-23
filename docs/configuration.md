@@ -350,7 +350,7 @@ The escalated interval is used only when it is shorter than the configured `prio
 
 **What it costs.** While escalated, rows of the queue older than the lane's last write are served oldest-first across priorities, a bounded priority inversion that strict-priority queues may not want. It helps only when the starved rows are older than the heads of the lanes above them; if a higher lane's head is older, that lane is claimed first, as under strict priority. It does nothing for a paused or unserved queue, and rate limits, permits and `max_workers` apply as before. Each runtime that serves a queue with escalation enabled reads the pin every 10 seconds. While a lane pins the ring, the read is three queries: the pin itself, which probes each lane's rows in the slot by index (about 17 ms warm for 256 lanes over 2 million ready rows), whether the pinned queues are served, and the age of each queue's oldest pending segment, an index probe per lane (about 4 ms for the same lanes). `awa.dispatch.ring_pin_escalated_claims` counts the claims that returned jobs with an escalated interval, by `awa_job_queue`.
 
-No schema change. Runtimes on 0.6 before 0.6.21, or on 0.7.0-alpha.2 or earlier, do not escalate.
+No schema change. Runtimes on 0.6 before 0.6.21, or on 0.7 before 0.7.0-alpha.2, do not escalate.
 
 To turn escalation off for a queue, call `ClientBuilder::queue_ring_pin_aging_escalation(queue, false)` (Rust), or set `"ring_pin_aging_escalation": False` in a Python queue dict or pass `ring_pin_aging_escalation=False` to `PartitionedQueue.queue_configs`. The queue then always claims with `priority_aging_interval`. See [queue ring stops wrapping behind an unclaimed lane](troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane).
 
@@ -485,6 +485,38 @@ await client.start([("email", 8)])
 ```
 
 Both surfaces must be called before `start()` / `build()`. Declaring a descriptor for a queue the client doesn't run is an error, so dead references show up at startup instead of silently producing stale rows.
+
+## Maintenance leader election { #leader-election }
+
+One runtime at a time is the maintenance leader. It promotes scheduled and retryable jobs, rescues stale heartbeats and expired deadlines and callbacks, rotates and prunes queue storage, cleans up retained rows and evaluates cron schedules. Leadership is a PostgreSQL session advisory lock: every runtime tries to take it, the one that does leads until its session ends, and the others retry.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `ClientBuilder::leader_election_interval` (Rust) / `leader_election_interval_ms` (Python) | `10s` | How often a runtime that does not lead retries the lock. Lower values fail over faster. |
+| `ClientBuilder::leader_check_interval` (Rust) | `30s` | How long the leader goes without a successful read on its lock session before it probes it. The leader reads the [prune control](runtime-controls.md) there about every second and gives up leadership at once if the connection is gone; after three failed probes it gives up too. |
+| `ClientBuilder::maintenance_leader` (Rust) / `maintenance_leader` (Python) | `true` | Whether the runtime contends for leadership at all. |
+
+The intervals change how quickly leadership moves, not where it lands: any runtime can win the lock. To keep leadership off some deployments, such as GPU or bulk workers whose pools are sized for their jobs, start them with `maintenance_leader(false)`:
+
+```rust
+let client = Client::builder(pool)
+    .queue("bulk", QueueConfig::default())
+    .register::<BulkExport, _, _>(handle_bulk_export)
+    .maintenance_leader(false)
+    .build()?;
+```
+
+```python
+await client.start([("bulk", 8)], maintenance_leader=False)
+```
+
+A runtime started this way never tries the lock, even when it is the only runtime. Everything else it does is unchanged: it claims and executes jobs, heartbeats them, publishes runtime snapshots, reports runtime-control observations and syncs its own periodic job declarations to `awa.cron_jobs`, where whichever runtime leads evaluates them.
+
+- **Keep at least one runtime that may lead.** With none live, nothing promotes scheduled or retryable jobs, rescues abandoned attempts or rotates queue storage; jobs that are already available still run. An opted-out runtime logs a warning when it sees no other live runtime that may lead, and records the count it sees as `awa.maintenance.leader_eligible_runtimes`. Every runtime records `awa.maintenance.leader_eligible` (`1` or `0`).
+- **Register rescue follow-ups on the runtimes that may lead.** Rescue runs on the leader, so `Rescued` lifecycle hooks and `Rescued` enqueue specs fire from the leader's registrations. One registered only on an opted-out runtime never fires. This already holds for any runtime that is not leading; opting out makes it permanent.
+- **Keep periodic job declarations identical across runtimes that declare the same name.** Every opted-out runtime writes its own declarations each `cron_sync_interval`, as the leader does. An unchanged declaration writes nothing, but two runtimes that declare one name differently, as during a rolling deploy that changes a schedule, overwrite each other until the old runtimes are gone.
+- **Configure maintenance on the runtimes that may lead.** Settings that only the leader uses, such as retention, rescue intervals, per-queue retention overrides and the queue-storage prune lock timeout, have no effect on an opted-out runtime.
+- **Reporting needs access to `awa.runtime_maintenance_eligibility`.** Migration v067 adds the table, which opted-out runtimes write to and `awa control status`, the admin API (`leader_eligible_instances`, and `maintenance_leader` per instance) and the admin UI read. The runtime role needs `SELECT, INSERT, DELETE` on it, which the default privileges in [Database roles](security/database-roles.md#runtime-grants) grant. Without the grants, an opted-out runtime still never leads but is shown as eligible, and it logs a warning at startup. Runtimes from before the option always contend and are shown as eligible.
 
 ## Reliability timings: heartbeat, deadline, rescue
 

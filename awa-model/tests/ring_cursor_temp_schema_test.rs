@@ -270,6 +270,15 @@ fn definer_call(schema: &str, name: &str) -> Option<String> {
         "provision_lane_sequences" => format!(
             "SELECT {schema}.provision_lane_sequences('shadow_queue', 0::smallint, 1::smallint)"
         ),
+        // PUBLIC and the runtime roles may not run these two, but an operator
+        // may, through its own grant.
+        "halt_runtime_scope" => {
+            format!("SELECT * FROM {schema}.halt_runtime_scope('maintenance.prune', 'shadow')")
+        }
+        "resume_runtime_scope" => format!(
+            "SELECT * FROM {schema}.resume_runtime_scope('maintenance.prune',
+                 (SELECT halt_id FROM {schema}.runtime_controls))"
+        ),
         "ensure_claim_batch_job_index" => {
             format!("SELECT {schema}.ensure_claim_batch_job_index(0)")
         }
