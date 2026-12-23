@@ -222,6 +222,13 @@ pub struct QueueStorageConfig {
     /// reclaimed by rotation + TRUNCATE rather than by row-level
     /// DELETE.
     pub claim_slot_count: usize,
+    /// Physical queues (`queue#0`, `queue#1`, …) behind each logical queue.
+    ///
+    /// Deprecated since 0.7 and removed in 0.8: leave it at
+    /// `1`. For a hot queue use enqueue shards (`awa.queue_meta.enqueue_shards`),
+    /// or [`PartitionedQueue`](crate::PartitionedQueue) where partitions need
+    /// their own policies. The upgrade guide has the steps to drain a striped
+    /// queue. A value above `1` logs a warning once per process.
     pub queue_stripe_count: usize,
     /// Use the receipt-plane short path: claim writes compact batches into
     /// `lease_claim_batches` for both zero-deadline and deadline-backed
@@ -5177,6 +5184,17 @@ impl QueueStorage {
             ));
         }
         validate_ident(&config.schema)?;
+        if config.queue_stripe_count > 1 {
+            static STRIPES_DEPRECATED: std::sync::Once = std::sync::Once::new();
+            STRIPES_DEPRECATED.call_once(|| {
+                tracing::warn!(
+                    queue_stripe_count = config.queue_stripe_count,
+                    "queue_stripe_count is deprecated and will be removed in 0.8; \
+                     use enqueue shards or PartitionedQueue, and drain the striped \
+                     queues first (see the 0.6 to 0.7 upgrade guide)"
+                );
+            });
+        }
         Ok(Self {
             config,
             next_stripe_probe: AtomicUsize::new(0),
@@ -14834,7 +14852,7 @@ impl QueueStorage {
             pool,
             queues
                 .into_iter()
-                .map(|queue| format!("awa:{}", self.logical_queue_name(&queue))),
+                .map(|queue| crate::wakeup::queue_channel(self.logical_queue_name(&queue))),
         );
     }
 
@@ -14848,7 +14866,7 @@ impl QueueStorage {
         // `unnest($1::text[])` rather than one round-trip per channel.
         let channels: Vec<String> = queues
             .into_iter()
-            .map(|queue| format!("awa:{}", self.logical_queue_name(&queue)))
+            .map(|queue| crate::wakeup::queue_channel(self.logical_queue_name(&queue)))
             .collect::<BTreeSet<String>>()
             .into_iter()
             .collect();

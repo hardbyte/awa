@@ -4800,7 +4800,7 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn reconnect_replays_committed_outcomes_without_duplicate_followups(pool: PgPool) {
         let _database_guard = RECONNECT_DB_LOCK.lock().await;
-        awa_model::migrations::run(&pool).await.unwrap();
+        crate::test_support::migrate_to_canonical(&pool).await;
         let metrics = test_metrics();
         let specs = reconnect_specs();
         let (_, batcher) = crate::completion::CompletionBatcher::new(
@@ -4936,7 +4936,7 @@ false,
     #[sqlx::test(migrations = false)]
     async fn reconnect_replays_staged_follow_ups_once(pool: PgPool) {
         let _database_guard = RECONNECT_DB_LOCK.lock().await;
-        awa_model::migrations::run(&pool).await.unwrap();
+        crate::test_support::migrate_to_canonical(&pool).await;
         let metrics = test_metrics();
         let no_specs: Arc<EnqueueSpecsByOutcome> = Arc::new(HashMap::new());
         let (_, batcher) = crate::completion::CompletionBatcher::new(

@@ -18,6 +18,7 @@ fn database_url() -> String {
 
 async fn mixed_callback(pool: &sqlx::PgPool) -> (i64, uuid::Uuid) {
     migrations::run(pool).await.unwrap();
+    awa_testing::setup::reset_to_canonical(pool).await;
     let job = awa::insert_with(
         pool,
         &WebhookPayment { order_id: 462 },

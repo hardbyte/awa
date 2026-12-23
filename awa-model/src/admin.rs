@@ -6458,8 +6458,8 @@ pub async fn retry_external_in_tx(
     })?;
     // jobs_hot only notifies on INSERT. This direct UPDATE must wake the
     // canonical dispatcher itself; PostgreSQL delivers it only on commit.
-    sqlx::query("SELECT pg_notify('awa:' || $1, '')")
-        .bind(&row.queue)
+    sqlx::query("SELECT pg_notify($1, '')")
+        .bind(crate::wakeup::queue_channel(&row.queue))
         .execute(tx.as_mut())
         .await?;
     Ok(row)

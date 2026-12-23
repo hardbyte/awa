@@ -108,6 +108,7 @@ async fn setup_pool(max_connections: u32) -> sqlx::PgPool {
     migrations::run(&pool)
         .await
         .expect("Failed to run migrations");
+    awa_testing::setup::reset_to_canonical(&pool).await;
     pool
 }
 

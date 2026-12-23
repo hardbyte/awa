@@ -37,6 +37,11 @@ claimable.
 3. **Removal in 0.8.** Canonical claim, execution, and trigger paths are deleted. Upgrades
    step 0.5 → 0.6 (finalize) → 0.7 → 0.8. A read-only drain/inspection check may remain so
    0.8 can still refuse legibly rather than misbehave against a canonical remnant.
+   **Amendment (v075):** `awa migrate` also finalizes a fresh database itself, with the
+   same check as worker startup. Before, an application that enqueued before its first
+   worker started left a new 0.7 database on the canonical engine for good
+   ([#935](https://github.com/hardbyte/awa/issues/935)). A database with canonical jobs or a
+   live runtime is still never finalized by a migration.
 4. **Model coverage.** `correctness/storage/AwaStorageTransition.tla` gains a `Migrate07`
    action gated by `Migrate07GateOpen`, with the invariant
    `Migrate07OnlyOnQuiescedCanonical`: a 0.7 migration never lands while canonical work

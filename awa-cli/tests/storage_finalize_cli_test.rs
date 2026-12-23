@@ -189,6 +189,7 @@ async fn check_on_fresh_canonical_state_reports_blocked() {
     let pool = pool().await;
     reset_schema(&pool).await;
     migrations::run(&pool).await.expect("migrate");
+    awa_testing::setup::reset_to_canonical(&pool).await;
 
     let assert = run_cli(&["storage", "finalize", "--check"])
         .assert()
@@ -214,6 +215,7 @@ async fn check_when_ready_exits_zero_without_finalizing() {
     let pool = pool().await;
     reset_schema(&pool).await;
     migrations::run(&pool).await.expect("migrate");
+    awa_testing::setup::reset_to_canonical(&pool).await;
 
     let schema = "awa_finalize_cli_qs";
     prepare_queue_storage_schema(&pool, schema).await;
@@ -255,6 +257,7 @@ async fn wait_finalizes_immediately_when_ready() {
     let pool = pool().await;
     reset_schema(&pool).await;
     migrations::run(&pool).await.expect("migrate");
+    awa_testing::setup::reset_to_canonical(&pool).await;
 
     let schema = "awa_finalize_cli_qs";
     prepare_queue_storage_schema(&pool, schema).await;
@@ -290,6 +293,7 @@ async fn wait_times_out_with_blocker() {
     let pool = pool().await;
     reset_schema(&pool).await;
     migrations::run(&pool).await.expect("migrate");
+    awa_testing::setup::reset_to_canonical(&pool).await;
 
     let schema = "awa_finalize_cli_qs";
     prepare_queue_storage_schema(&pool, schema).await;

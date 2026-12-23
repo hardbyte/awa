@@ -212,6 +212,8 @@ async fn ensure_template_database() -> &'static str {
             migrations::run(&template_pool)
                 .await
                 .expect("Failed to run migrations on queue_storage template database");
+            // Each test installs and activates its own schema.
+            awa_testing::setup::reset_to_canonical(&template_pool).await;
             // CREATE DATABASE ... TEMPLATE requires the template to have no
             // active connections.
             template_pool.close().await;
@@ -18679,10 +18681,10 @@ async fn test_available_count_matches_ready_entries_scan() {
 
     // ── checkpoint 4: enqueue another 10 at a different priority ─────
     store
-        .enqueue_batch(&pool, queue, 5, 10)
+        .enqueue_batch(&pool, queue, 4, 10)
         .await
-        .expect("Failed to enqueue priority=5 jobs");
-    assert_all_three_agree(&pool, &store, queue, "after enqueue 10 @ p5").await;
+        .expect("Failed to enqueue priority=4 jobs");
+    assert_all_three_agree(&pool, &store, queue, "after enqueue 10 @ p4").await;
 
     // ── checkpoint 5: cancel an available row ────────────────────────
     // Pick a still-available job at priority 2 and cancel it.

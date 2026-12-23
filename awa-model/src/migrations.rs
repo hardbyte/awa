@@ -5,7 +5,7 @@ use sqlx::PgPool;
 use tracing::{info, warn};
 
 /// Current schema version.
-pub const CURRENT_VERSION: i32 = 71;
+pub const CURRENT_VERSION: i32 = 75;
 
 /// Migrations that require an exclusive (no-live-runtime) upgrade window.
 ///
@@ -387,6 +387,17 @@ const MIGRATIONS: &[(i32, &str, &[&str])] = &[
         "Optional parked slots for lanes that pin the queue ring",
         &[V23_UP, V71_UP],
     ),
+    (
+        73,
+        "Let only roles that write the lane tables create lanes",
+        &[V23_UP, V73_UP],
+    ),
+    (
+        74,
+        "Wake-ups for queue names longer than 59 bytes",
+        &[V74_UP],
+    ),
+    (75, "Start new databases on queue storage", &[V75_UP]),
 ];
 
 const V1_UP: &str = include_str!("../migrations/v001_canonical_schema.sql");
@@ -467,6 +478,9 @@ const V68_UP: &str = include_str!("../migrations/v068_jobs_compat_priority_aging
 const V69_UP: &str = include_str!("../migrations/v069_fleet_rate_limit_overrides.sql");
 const V70_UP: &str = include_str!("../migrations/v070_installer_locks_only_changes.sql");
 const V71_UP: &str = include_str!("../migrations/v071_ring_parking.sql");
+const V73_UP: &str = include_str!("../migrations/v073_restrict_lane_provisioning.sql");
+const V74_UP: &str = include_str!("../migrations/v074_long_queue_notify_channel.sql");
+const V75_UP: &str = include_str!("../migrations/v075_new_databases_use_queue_storage.sql");
 
 /// Old version numbers from pre-0.4 releases that used V3/V4/V5 numbering.
 /// Also tolerates the unreleased inline-V6 branch numbering used during review.

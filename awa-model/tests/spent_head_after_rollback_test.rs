@@ -49,6 +49,14 @@ enum Layout {
 
 async fn setup(pool: &PgPool) -> Result<QueueStorage, Box<dyn std::error::Error>> {
     migrations::run(pool).await?;
+    // Migrating leaves a new database on queue storage; this test stages the
+    // transition itself.
+    sqlx::query("UPDATE awa.storage_transition_state SET current_engine = 'canonical', state = 'canonical', details = '{}'::jsonb, finalized_at = NULL")
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM awa.runtime_storage_backends")
+        .execute(pool)
+        .await?;
     let store = QueueStorage::new(QueueStorageConfig {
         schema: SCHEMA.to_string(),
         queue_slot_count: 4,
