@@ -11,11 +11,6 @@ never tagged, so read both when upgrading from 0.6.
 
 ### Known issues
 
-- **A unique key can outlive its job** ([#577](https://github.com/hardbyte/awa/issues/577)).
-  The default unique states include `completed`. Once a finished job is pruned
-  its key stays claimed, so later jobs with that key are refused. To release
-  the key when the job finishes, leave `completed` out of the states; in
-  Python, `unique_opts={"states": 0b10111}`.
 - **`awa migrate` can deadlock with a busy 0.6 fleet**
   ([#877](https://github.com/hardbyte/awa/issues/877)). PostgreSQL cancels one
   side. If it is the migration, run it again, or stop the workers first.
@@ -27,6 +22,18 @@ This release adds migrations v053 to v067. Finalize the storage transition on
 [0.6→0.7 upgrade guide](docs/upgrade-0.6-to-0.7.md) has the details for each
 step.
 
+- **A unique key is released when its job is pruned
+  ([#577](https://github.com/hardbyte/awa/issues/577), ADR-057).** Queue prune
+  left the key claimed for ever, so with the default options, which count
+  `completed`, a job could never be inserted again once it had run. Now the key
+  is free as soon as the completed job is pruned, which on a busy queue can be
+  seconds after it finished. If you relied on the old behaviour to refuse
+  duplicates for a while, including with `by_period`, switch to the new
+  `InsertOpts::unique_for_period` (Rust) or `unique_opts={"period": ...}`
+  (Python), which hold the key until a fixed window ends. Holds are reliable
+  once every worker runs this release. The maintenance leader deletes claims
+  that earlier releases left behind; `awa storage release-unique-claims` does
+  it at once, and `--dry-run` counts them. No migration.
 - **Schema v067 needs runtime access to `awa.runtime_controls`** (#784). A runtime
   that cannot read the table does not prune. Installations with one database
   role, or with the default privileges from the security guide, need nothing;

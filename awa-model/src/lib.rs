@@ -26,6 +26,7 @@ mod storage_footprint_sql;
 pub mod tag_index;
 pub mod trace;
 pub mod unique;
+pub mod unique_claims;
 mod wakeup;
 
 pub use wakeup::flush_wakeups;
