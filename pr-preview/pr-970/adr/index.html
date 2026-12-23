@@ -2916,6 +2916,12 @@
 <td>Queue prune releases the keys of the jobs it removes; <code>unique_for_period</code> holds a key until its window ends; a sweep collects ended holds and orphaned claims.</td>
 <td></td>
 </tr>
+<tr>
+<td style="text-align: right;">058</td>
+<td><a href="058-parked-slots/">Stalled lanes and long attempts are moved out of the rings</a></td>
+<td>Opt-in: when a lane nobody claims pins a full queue ring, the maintenance leader moves its unclaimed rows, in short batches that keep their order, into one of two slots outside the ring. An attempt older than a minute that holds a full ring moves too, without interrupting it. The rings keep reclaiming storage for every other queue (#779).</td>
+<td><span class="awa-status awa-status--accepted">Accepted</span></td>
+</tr>
 </tbody>
 </table>
 <h2 id="correctness-evidence">Correctness evidence<a class="headerlink" href="#correctness-evidence" title="Permanent link">&para;</a></h2>
