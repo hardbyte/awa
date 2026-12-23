@@ -85,6 +85,10 @@
          <lastmod>2026-12-23</lastmod>
     </url>
     <url>
+         <loc>https://hardbyte.github.io/awa/runtime-controls/</loc>
+         <lastmod>2026-12-23</lastmod>
+    </url>
+    <url>
          <loc>https://hardbyte.github.io/awa/security/</loc>
          <lastmod>2026-12-23</lastmod>
     </url>
@@ -322,6 +326,14 @@
     </url>
     <url>
          <loc>https://hardbyte.github.io/awa/adr/055-attempt-instance/</loc>
+         <lastmod>2026-12-23</lastmod>
+    </url>
+    <url>
+         <loc>https://hardbyte.github.io/awa/adr/056-fleet-rate-limits/</loc>
+         <lastmod>2026-12-23</lastmod>
+    </url>
+    <url>
+         <loc>https://hardbyte.github.io/awa/adr/057-unique-claim-lifetime/</loc>
          <lastmod>2026-12-23</lastmod>
     </url>
     <url>

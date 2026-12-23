@@ -1410,6 +1410,8 @@
       
         
       
+        
+      
     
     
     
@@ -1482,6 +1484,34 @@
     
   
     Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../runtime-controls/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Runtime controls
   
 
     
@@ -1582,10 +1612,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_5" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_6" >
         
           
-          <label class="md-nav__link" for="__nav_5_5" id="__nav_5_5_label" tabindex="">
+          <label class="md-nav__link" for="__nav_5_6" id="__nav_5_6_label" tabindex="">
             
   
   
@@ -1603,8 +1633,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_5_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_5_5">
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5_6">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -3583,6 +3613,18 @@ datasource. Run the whole thing locally with <code>scripts/telemetry-e2e-local.s
 <td>Gauge</td>
 <td>runtime.instance_id</td>
 <td><code>1</code> on the runtime holding the maintenance leader lock, <code>0</code> on every other runtime, one series per runtime even when several clients share a process. Summed over a fleet it is <code>1</code>: <code>0</code> means nothing promotes, rescues or prunes, and more than <code>1</code> past a handover means two leaders</td>
+</tr>
+<tr>
+<td><code>awa.maintenance.leader_eligible</code></td>
+<td>Gauge</td>
+<td><code>awa.runtime.instance_id</code></td>
+<td><code>1</code> when this runtime contends for maintenance leadership, <code>0</code> when it was started with <code>maintenance_leader(false)</code></td>
+</tr>
+<tr>
+<td><code>awa.maintenance.leader_eligible_runtimes</code></td>
+<td>Gauge</td>
+<td>—</td>
+<td>Recorded only by runtimes started with <code>maintenance_leader(false)</code>: how many other live runtimes may take leadership. <code>0</code> means none will</td>
 </tr>
 </tbody>
 </table>

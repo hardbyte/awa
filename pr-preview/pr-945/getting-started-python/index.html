@@ -1631,6 +1631,8 @@
       
         
       
+        
+      
     
     
     
@@ -1700,6 +1702,34 @@
     
   
     Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../runtime-controls/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Runtime controls
   
 
     
@@ -1797,10 +1827,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_5" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_6" >
         
           
-          <label class="md-nav__link" for="__nav_5_5" id="__nav_5_5_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_5_6" id="__nav_5_6_label" tabindex="0">
             
   
   
@@ -1818,8 +1848,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_5_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_5_5">
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5_6">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -3035,6 +3065,12 @@ Bridging</a>):</p>
 <p>They take the same arguments, validate the same way and run the same statement
 as the client methods. Sync forms are <code>upsert_cron_job_sync</code> and
 <code>delete_cron_job_sync</code>.</p>
+<p>If your users own the schedules, keep a table of them and change it in the same
+transaction. Read it for listings, limits and permissions, and don't query
+<code>awa.cron_jobs</code>, whose columns can change in any release. To let a user pause a
+schedule, mark your row and call <code>delete_cron_job</code>. To resume, call
+<code>upsert_cron_job</code> again. The new schedule doesn't catch up on fires it missed,
+except one due within the last minute.</p>
 <h2 id="orm-transaction-bridging">ORM Transaction Bridging<a class="headerlink" href="#orm-transaction-bridging" title="Permanent link">&para;</a></h2>
 <p>Most applications should keep using their normal database stack for business tables. Use <code>AsyncClient</code>/<code>Client</code> for workers, admin calls, migrations, and queue-only producers; when a web request already has a transaction, enqueue through <code>awa.bridge</code> on that same connection/session.</p>
 <p>Install the app database libraries you already use, for example:</p>

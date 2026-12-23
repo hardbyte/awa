@@ -1402,6 +1402,8 @@
       
         
       
+        
+      
     
     
     
@@ -1471,6 +1473,34 @@
     
   
     Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../runtime-controls/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Runtime controls
   
 
     
@@ -1568,10 +1598,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_5" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_6" >
         
           
-          <label class="md-nav__link" for="__nav_5_5" id="__nav_5_5_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_5_6" id="__nav_5_6_label" tabindex="0">
             
   
   
@@ -1589,8 +1619,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_5_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_5_5">
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5_6">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -2476,7 +2506,9 @@
 <h2 id="status">Status<a class="headerlink" href="#status" title="Permanent link">&para;</a></h2>
 <p>Accepted — Tier 1 implemented for 0.7 (<a href="https://github.com/hardbyte/awa/issues/396">#396</a>,
 from <a href="https://github.com/hardbyte/awa/issues/385">#385</a>); Tier 2 tracked in
-<a href="https://github.com/hardbyte/awa/issues/397">#397</a>.</p>
+<a href="https://github.com/hardbyte/awa/issues/397">#397</a>. <a href="../056-fleet-rate-limits/">ADR-056</a> adds
+fleet rate limits, burst overrides, an override revision and audit fields, and removes the first
+guard rail: rate limits can be enabled, retuned and cleared live.</p>
 <h2 id="context">Context<a class="headerlink" href="#context" title="Permanent link">&para;</a></h2>
 <p>Worker runtime parameters are read from the builder at startup, so tuning a live fleet
 (poll cadence, batch size, rate limits, attempt deadlines) requires a rolling restart.
@@ -2492,8 +2524,10 @@ applied live. The database is already the fleet's control plane.</p>
 <ul>
 <li>The <strong>builder value is the default</strong>; a non-NULL override wins; NULL (or clearing)
   reverts to the builder value. Whole-state writes: <code>set</code> replaces the full override row.</li>
-<li>Dispatchers refresh overrides on a <strong>slow cadence (10s)</strong> — one single-row read per
-  claimer per cadence, not a per-poll control query — and apply them in the dispatch loop.
+<li>Each runtime refreshes overrides on a <strong>slow cadence (10s)</strong> — one read covering all its
+  queues per cadence, not a per-poll control query — and publishes changes to its
+  dispatchers, which apply them in the dispatch loop. One read per dispatcher made idle
+  load grow with the queue count (<a href="https://github.com/hardbyte/awa/issues/957">#957</a>).
   A change is fleet-consistent within roughly one cadence.</li>
 <li>Mutation surfaces: <code>awa_model::admin::{set,clear,queue}_runtime_overrides</code> and
   <code>awa queue overrides set|clear|show</code>.</li>

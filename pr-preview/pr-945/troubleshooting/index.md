@@ -210,6 +210,21 @@ Cancel a `stuck_job` whose mask leaves out `cancelled`. When the mask claims `ca
 
 Prevention: choose `unique_states` masks that are *closed under runtime transitions* — retry/rescue move `running -> retryable`, snooze moves `running -> scheduled`, and promotion moves `retryable -> available` or `scheduled -> available`. A mask a transition can enter from outside (for example `{scheduled, available, retryable}` without `running`) intentionally permits a newer enqueue during execution, so the superseded old attempt can end in a fallback cancellation. `{}` (no dedup) and the full non-terminal set `{scheduled, available, running, retryable}` avoid that race; pair the full mask with a short `by_period` bucket if you need "a change during a run still gets a fresh run" semantics.
 
+## Unique Insert Refused but No Job Holds the Key
+
+Symptom: an insert fails with a unique conflict, and no job with that key exists.
+
+Before 0.6.21 and 0.7.0-alpha.2, queue prune left the claim of each unique job it removed ([#577](https://github.com/hardbyte/awa/issues/577)). Once the maintenance leader runs one of those releases or later, it deletes those claims in the background. To see how many there are, or to delete them now:
+
+```bash
+awa storage release-unique-claims --dry-run
+awa storage release-unique-claims
+```
+
+It is safe on a live fleet. If an older worker is still the maintenance leader, it goes on leaving claims behind, so finish the rollout first.
+
+A row in `awa.job_unique_claims` with a negative `job_id` is not a leak. It holds a key inserted with `unique_for_period` until that epoch second.
+
 ## Producer Enqueue Is Slower Than Expected
 
 ### What It Usually Means
@@ -300,6 +315,21 @@ If no leader appears:
 - verify Postgres connectivity from worker pods
 - confirm the worker process actually called `start()`
 - make sure the pool is not exhausted
+
+### No Runtime May Lead
+
+A runtime started with `maintenance_leader(false)` (Python `maintenance_leader=False`) never takes leadership. If every live runtime is started that way, leadership stays vacant: jobs that are already available still run, but scheduled and retryable jobs stop being promoted, abandoned attempts are not rescued, and queue storage stops rotating. An alert on a missing maintenance leader fires and does not clear on its own.
+
+Signs:
+
+- an opted-out runtime logs `no live runtime that may lead is visible`
+- `awa.maintenance.leader_eligible_runtimes` is `0` on an opted-out runtime
+- `awa control status` shows `"leader_eligible_runtimes": 0`, and each runtime shows `"maintenance_leader": false`
+- the admin UI marks every runtime "Never leads"
+
+Start or scale up a deployment that may lead (the default), and leadership is taken within one `leader_election_interval`. If leadership instead keeps moving between deployments, or lands on one you would rather keep it off, opt those deployments out and keep at least two runtimes that may lead, so a restart of one does not leave leadership vacant.
+
+`awa control status` and the admin UI show opted-out runtimes only when the runtime role can write `awa.runtime_maintenance_eligibility` and the reader can read it. Otherwise every runtime reads as eligible. See [maintenance leader election](../configuration/index.md#leader-election).
 
 ### Tuning
 

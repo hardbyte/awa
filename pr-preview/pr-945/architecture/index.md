@@ -229,6 +229,8 @@ The cadence does not delay a logically empty slot, including a lease heap whose 
 
 The byte value is a rotation trigger, not a storage bound. A batch can overshoot it between decisions, a busy next slot can prevent reuse while producers continue writing, and completions can add data to a sealed slot. Total retained storage and history visibility therefore depend on workload, tick delays, pruning and in-flight jobs as well as this setting. Benchmark evidence must cover warmed rings: with 16 queue slots and a five-second fill window, allow at least two complete wraps before measuring steady turnover.
 
+Operators can durably halt this reclamation with the `maintenance.prune` control (`awa control halt`). A leader that observes the halt stops admitting rotation, prune, terminal count rollup, cleanup, admin metadata refresh and descriptor publication, while enqueue, dispatch, promotion and rescue continue; the rings stay where they are until `awa control resume`. See [runtime controls](../runtime-controls/index.md).
+
 Rotation is also gated on the entire ring having something left to seal or prune. Queue and claim rotation report `skipped_idle` only when their parent-table probes find no rows across any slot; lease rotation skips only when the whole lease ring has no reclaimable physical storage above bounded empty-index overhead. An empty current slot can still rotate while other slots retain rows or reclaimable lease storage, subject to the usual target-slot safety gates. A fully drained ring therefore stops rotating entirely — the cursor's slot and generation freeze until the next write lands — which keeps the ring bookkeeping free of dead-tuple churn under a pinned MVCC horizon. Once the oldest sealed generation has been pruned at that cursor, later idle ticks report `already_pruned` without repeating `TRUNCATE`; a new maintenance leader may conservatively repeat the prune, and because a prune truncates children with reclaimable heap, auxiliary-fork, index or TOAST storage, that repeat swaps no relfilenode after physical reclamation. Lease rotation also continues while a lease child holds storage above bounded empty-index overhead, so delete-emptied active children can seal and reclaim. A lease child can have a zero-byte heap after completion and ordinary VACUUM while expanded indexes remain; rotation and prune still reclaim it. The probe ignores only empty btree/GiST metadata (one block each) and BRIN metadata (three main-fork blocks and three FSM blocks, or four FSM blocks below a 4 KiB server block size) on supported PostgreSQL 17 to 19, and conservatively reclaims allocated storage for other index methods. While a ring keeps reporting `skipped_idle`, the maintenance leader checks it less often: each consecutive idle outcome doubles the gap between checks, up to the largest whole multiple of the rotate interval that fits in 4 seconds (4 seconds at the default 1-second interval), and any other outcome restores the configured rotate interval. A rotate interval above 2 seconds gets no backoff. The first rows written into an idle ring can be observed up to that gap later, which only shifts when its first slot can seal. A ring that has never rotated (generation 0) has no sealed slot, so its idle ticks skip the prune pass as well. A frozen generation on a quiet queue is expected and healthy; a frozen generation **with** rows accumulating (`skipped_busy` outcomes) is the pinned-ring condition to alert on.
 
 The maintenance leader runs these parent-table probes on one connection it holds while it leads, with `application_name` `awa-maintenance-idle-check`, and feeds their result to the gate; the rotation itself still runs on the pool. Planning a probe of a partitioned parent loads every partition's relcache entry and index metadata into the session that runs it, so the gate adds that metadata to this one session rather than to every pooled one. The connection is opened through the pool and detached from it, so it takes no pool slot; it closes when leadership ends and is replaced after a failed probe or rotation.
@@ -327,16 +329,23 @@ The storage model-to-code correspondence is maintained in [`correctness/storage/
 
 ## Crate Structure
 
-```text
-awa (workspace)
-├── awa-macros        proc macro: #[derive(JobArgs)]
-├── awa-model         types, SQL, migrations, insert/admin/cron APIs
-├── awa-worker        runtime: client, dispatcher, executor, heartbeat, maintenance
-├── awa               facade crate re-exporting model + worker APIs
-├── awa-testing       integration-test helpers
-├── awa-ui            axum API + embedded React dashboard
-├── awa-cli           migrations, admin, storage, and web UI CLI
-└── awa-python        PyO3 Python bindings
-```
+Packages sit in layers, listed here from the top down. A package may depend only on packages in a lower layer, never on one above or beside it. Dev, build and optional dependencies follow the same rule.
+
+| Layer | Package | Purpose |
+|---|---|---|
+| 8 | `examples/` | Rust and Python demo apps |
+| 7 | `awa-python` | PyO3 Python bindings, published as `awa-pg` |
+| 6 | `awa-cli` | migrations, admin, storage, and web UI CLI |
+| 6 | `awa-seaorm` | SeaORM integration helpers |
+| 5 | `awa` | facade crate re-exporting model + worker APIs |
+| 5 | `awa-ui` | axum API + embedded React dashboard |
+| 4 | `awa-testing` | integration-test helpers |
+| 3 | `awa-worker` | runtime: client, dispatcher, executor, heartbeat, maintenance |
+| 2 | `awa-metrics` | OpenTelemetry metric definitions |
+| 1 | `awa-model` | types, SQL, migrations, insert/admin/cron APIs |
+| 0 | `awa-macros` | proc macro: `#[derive(JobArgs)]` |
+| 0 | `pg-session-lock` | session advisory locks for sqlx pools |
+
+`awa-python` sits above `awa-cli` because the optional `awa-pg[ui]` extra installs it. CI enforces the layers with [`scripts/check-package-layers.py`](https://github.com/hardbyte/awa/blob/main/scripts/check-package-layers.py). A new package needs a layer there and a row here.
 
 `awa-model` owns schema and storage APIs. `awa-worker` owns runtime behavior. `awa` is the normal Rust facade. `awa-python` embeds the same worker runtime behind Python bindings, so mixed Rust/Python fleets share storage semantics.

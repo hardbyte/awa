@@ -1408,6 +1408,8 @@
       
         
       
+        
+      
     
     
     
@@ -1477,6 +1479,34 @@
     
   
     Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../runtime-controls/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Runtime controls
   
 
     
@@ -1574,10 +1604,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_5" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_6" >
         
           
-          <label class="md-nav__link" for="__nav_5_5" id="__nav_5_5_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_5_6" id="__nav_5_6_label" tabindex="0">
             
   
   
@@ -1595,8 +1625,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_5_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_5_5">
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5_6">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -2873,6 +2903,18 @@
 <td><a href="055-attempt-instance/">Runtimes report the long-running attempts they hold</a></td>
 <td>Each runtime publishes the <code>(job_id, run_lease)</code> pairs of the attempts it has held for more than a snapshot interval, at most 1,000 and only when the list or their total changes, to a per-instance <code>runtime_attempts</code> row, and admin reads join them to running jobs for job-to-instance links and the runtime page's long-running list; claim, heartbeat and finalize rows are unchanged, and the cost per runtime is bounded independent of throughput.</td>
 <td><span class="awa-status awa-status--accepted">Accepted</span></td>
+</tr>
+<tr>
+<td style="text-align: right;">056</td>
+<td><a href="056-fleet-rate-limits/">Fleet rate limits</a></td>
+<td>A queue's fleet rate limit is split between the live runtimes serving it by worker capacity, recomputed on the override refresh; limits can be enabled, retuned and cleared live, and each runtime reports the override revision and rate it applied (v069). Amends 010 and 038.</td>
+<td><span class="awa-status awa-status--accepted">Accepted</span></td>
+</tr>
+<tr>
+<td style="text-align: right;">057</td>
+<td><a href="057-unique-claim-lifetime/">A unique key lasts as long as its job, or until a chosen period ends</a></td>
+<td>Queue prune releases the keys of the jobs it removes; <code>unique_for_period</code> holds a key until its window ends; a sweep collects ended holds and orphaned claims.</td>
+<td></td>
 </tr>
 </tbody>
 </table>

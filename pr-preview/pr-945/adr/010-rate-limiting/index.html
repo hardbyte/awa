@@ -1402,6 +1402,8 @@
       
         
       
+        
+      
     
     
     
@@ -1471,6 +1473,34 @@
     
   
     Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../runtime-controls/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Runtime controls
   
 
     
@@ -1568,10 +1598,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_5" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_6" >
         
           
-          <label class="md-nav__link" for="__nav_5_5" id="__nav_5_5_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_5_6" id="__nav_5_6_label" tabindex="0">
             
   
   
@@ -1589,8 +1619,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_5_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_5_5">
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5_6">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -2548,7 +2578,7 @@
 <p>Rate limiting is applied in <code>poll_once()</code> after acquiring concurrency permits but before claiming from the database:</p>
 <div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>permits = acquire_permits()          // non-blocking
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>rate_available = token_bucket.available()
-</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>batch_size = min(permits, rate_available, 10)
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>batch_size = min(permits, rate_available, claim_batch_size)
 </span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>if batch_size == 0: return           // rate limited, try next poll
 </span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>jobs = claim(batch_size)             // DB claim
 </span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>token_bucket.consume(jobs.len())
@@ -2577,7 +2607,7 @@
 </ul>
 <h3 id="negative">Negative<a class="headerlink" href="#negative" title="Permanent link">&para;</a></h3>
 <ul>
-<li><strong>Per-worker, not global:</strong> Each worker instance has its own token bucket. With N workers, the effective global rate is <code>N * max_rate</code>. This is acceptable for most use cases; global rate limiting would require distributed coordination (Redis, advisory locks).</li>
+<li><strong>Per-worker, not global:</strong> Each worker instance has its own token bucket. With N workers, the effective global rate is <code>N * max_rate</code>. <a href="../056-fleet-rate-limits/">ADR-056</a> adds a fleet rate limit that each runtime enforces its share of; this limit keeps its per-runtime meaning.</li>
 <li><strong>Approximate under low poll intervals:</strong> The bucket refills on each poll. If <code>poll_interval</code> is longer than <code>1/max_rate</code>, tokens accumulate between polls and dispatch in bursts equal to the burst size. This is by design — the burst parameter controls this behavior.</li>
 </ul>
 <h2 id="relationship-to-adr-019">Relationship to ADR-019<a class="headerlink" href="#relationship-to-adr-019" title="Permanent link">&para;</a></h2>
