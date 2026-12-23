@@ -22,8 +22,7 @@ jobs:
     strategy:
       matrix:
         postgres: ["17", "18"]
-        # `locked` is the workspace's Cargo.lock, the oldest sqlx 0.9 release
-        # awa builds with; `newest` is the latest 0.9.x on crates.io.
+        # `locked` is the sqlx release in the workspace's Cargo.lock; `newest` is the latest 0.9.x on crates.io.
         sqlx: [locked, newest]
     services:
       postgres:
