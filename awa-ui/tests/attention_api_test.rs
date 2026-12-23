@@ -129,6 +129,7 @@ fn snapshot(heartbeat_interval_ms: Option<u64>) -> RuntimeSnapshotInput {
             queue: "att_any".to_string(),
             in_flight: 0,
             overflow_held: None,
+            rate_control: None,
             config: QueueRuntimeConfigSnapshot {
                 mode: QueueRuntimeMode::HardReserved,
                 max_workers: Some(4),
@@ -143,6 +144,7 @@ fn snapshot(heartbeat_interval_ms: Option<u64>) -> RuntimeSnapshotInput {
                 dlq_enabled: Some(false),
                 rate_limit: None,
                 heartbeat_interval_ms,
+                fleet_rate_limit: None,
             },
         }],
         queue_descriptor_hashes: HashMap::new(),
