@@ -6,6 +6,7 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Fixed
 
+- **A worker that resolves to the canonical engine heartbeats its running jobs** ([#935](https://github.com/hardbyte/awa/issues/935)). The heartbeat service was handed the builder's configured storage instead of the engine `start()` resolved. A default, queue-storage-capable worker that resolved to canonical (the `Auto` role on a database holding a canonical job before its first runtime, or a `canonical_drain` worker during the staged transition) wrote its heartbeats to the queue-storage plane, where they matched nothing. `awa.jobs_hot.heartbeat_at` stayed at the claim time, so maintenance rescued and re-ran every attempt that outlived `heartbeat_staleness`. Workers built with `canonical_storage()` and workers on queue storage were not affected. No migration is required.
 - **Ring prune under overlapping claims** ([#721](https://github.com/hardbyte/awa/issues/721)). After a lock timeout, queue prune can give readers two more opportunities to run between capped requests without raising the maximum single wait. Stale receipt rescue now locks row claims before compact batches, matching claim prune. No migration is required.
 
 ## [0.6.20] — 2026-12-08

@@ -344,6 +344,8 @@ The auto-finalize fast-path **only** fires on a truly fresh DB. Any of these con
 - `prepared_engine` is already set (operator started the staged path)
 - another runtime is heartbeating in `awa.runtime_instances`
 
+A job enqueued between `migrate` and the first worker start, such as a seed job or one from a producer deployed ahead of its workers, counts as a canonical job. The database then stays on canonical storage, which `awa storage status` shows as `state: canonical`, until it goes through the staged path. To start on queue storage, start a worker before anything enqueues.
+
 If you specifically want the staged path on a fresh cluster (e.g., to rehearse the transition flow), insert one canonical job before starting any worker, then follow the upgrade-from-0.5.x path.
 
 ### Upgrading from `0.5.x`
