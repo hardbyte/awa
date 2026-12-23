@@ -94,6 +94,11 @@ summary refresh in separate transactions after activation. Watch uncovered
 slots, rotation latency and vacuum progress on `route_ends`. Switching
 readers back leaves maintenance active for in-flight claims.
 
+From v067 a runtime role that cannot read `awa.runtime_controls` stops pruning.
+If the deployment has no default privileges for new `awa` tables, apply the
+[runtime control grants](../../docs/security/database-roles.md#runtime-control-privileges)
+with the migration, then check `awa control status`.
+
 Do not skip a major version. 0.5 → 0.7 is unsupported; step through 0.6.
 
 ## Restricted Database Roles
@@ -156,6 +161,20 @@ neither other queues' promotion nor rescue
 (`awa_maintenance_promote_lane_contention_total` counts the hand-offs). Every
 worker dispatches and heartbeats its own attempts. There is no `pg_cron` or
 external scheduler.
+
+To contain lock pressure or an incident in reclamation without stopping the
+fleet, `awa control halt --reason '..'` stops rotation, prune, rollups and
+cleanup while dispatch, promotion and rescue continue. Check `awa control
+status`: only `halted` means every live runtime has observed it and drained;
+`unconfirmed` or `degraded` names the runtimes that have not. Storage grows
+during a halt, so lift it soon with `awa control resume --halt <halt_id>`.
+Halt and resume need the operator grants in
+[runtime controls](../../docs/runtime-controls.md).
+
+`maintenance_leader(false)` (Python `maintenance_leader=False`) keeps a runtime
+out of leader election. Keep at least one live runtime without it, or
+promotion, rescue and prune stop: `leader_eligible_runtimes` in `awa control
+status` must be above 0.
 
 Late completions from a rescued attempt lose against the newer attempt via the
 `run_lease` guard, so rescue never double-commits. Set `heartbeat_staleness`

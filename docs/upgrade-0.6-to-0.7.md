@@ -491,6 +491,18 @@ The old read was wrong for any lane whose unclaimed rows in its target slot were
 
 v065 creates `awa.runtime_attempts`, where each runtime will publish the long-running attempts it holds ([ADR-055](adr/055-attempt-instance.md)), and adds a nullable `attempts_unpublished_since` column to `awa.runtime_instances`. The table is new, with no foreign key and no trigger. The column has no default, so adding it is a catalog change; it takes an `ACCESS EXCLUSIVE` lock on `runtime_instances` for that moment, which waits only for snapshot writes and admin reads of a table with one row per instance. Nothing is scanned or rewritten, and no job, queue-storage or claim function is touched. Binaries before v065 never read or write either, and their snapshot upserts name their columns, so they run before or after the migration and rolling back binaries needs no schema change. Admin reads treat a missing table or column as "not reported". The runtime role needs `SELECT, INSERT, UPDATE, DELETE` on the new table: the [default privileges](security/database-roles.md#runtime-grants) granted to `awa_runtime` cover it; if you granted on `ALL TABLES` once instead, run that grant again after migrating. External migration runners apply `awa migrate --sql --from 64 --to 65`.
 
+## v067: runtime controls
+
+v067 adds the `maintenance.prune` control, so an operator can [halt maintenance pruning](runtime-controls.md) with `awa control halt`, and `awa.runtime_maintenance_eligibility`, where runtimes started with [`maintenance_leader(false)`](configuration.md#leader-election) record it. These are the objects that 0.6.16 and 0.6.17 installed as the `prune_controls` and `runtime_maintenance_eligibility` schema patches. On a database that has them, v067 keeps a current halt, recorded opt-outs and operator grants, and changes nothing else. Without them it creates three tables and three functions. It locks no table that existed before and takes milliseconds.
+
+**Check the runtime role's grants before you roll out.** A runtime that cannot read `awa.runtime_controls` does not prune, so storage grows. The default privileges in [Database roles](security/database-roles.md#runtime-grants) cover it. Without them, run the grants in [Runtime control privileges](security/database-roles.md#runtime-control-privileges) in the same change as the migration. A single-role deployment needs nothing. `awa control status` reports `running` once every live runtime can read the control.
+
+A pruning halt that is in force when you upgrade stays in force. 0.6.16 and later runtimes honour it, so a mixed fleet from those versions does too.
+
+If you grant privileges on all tables or all functions in `awa` after this migration, run the last three statements in [Database roles](security/database-roles.md#runtime-grants) again, or runtimes can halt and resume pruning. Run all three: the `REVOKE` on `awa.runtime_controls` also removes the `SELECT` that the next statement restores, and a runtime without it does not prune.
+
+Rolling back binaries needs no schema change. Runtimes without `maintenance_leader(false)` contend for leadership again.
+
 ## Tag indexes (ADR-049)
 
 Tags become the indexed way to find jobs on queue storage. There is no
@@ -808,6 +820,41 @@ time. Foreign ownership still fails startup and requires explicit transfer.
 During mixed-manifest rollouts, existing definitions retain their last agreed
 value; new names can be inserted immediately. Definition updates wait for fresh
 capable fleet agreement, while removals additionally wait through grace.
+
+### Cron on 0.6 runtimes still running after v045
+
+v045 adds columns to `awa.cron_jobs`. A 0.6 runtime up to 0.6.20 that is still
+running loads its schedules with a prepared `SELECT *`, which PostgreSQL then
+rejects on every connection that ran it before the migration:
+
+```
+Failed to load cron jobs for evaluation error=... cached plan must not change result type
+```
+
+The connection keeps failing until the pool replaces it, by default within 30
+minutes. While that runtime leads maintenance, schedules fire late, and a
+schedule that comes due more than once in the gap follows its missed-fire
+policy. Jobs, claims and the other maintenance work are not affected.
+
+If a 0.6 runtime will stay up after `awa migrate` and you rely on cron, close
+the idle connections of the runtime role once, right after the migration:
+
+```sql
+SELECT count(pg_terminate_backend(pid))
+FROM pg_stat_activity
+WHERE datname = current_database()
+  AND usename = 'awa_runtime'  -- your runtime role
+  AND state = 'idle'
+  AND pid <> pg_backend_pid();
+```
+
+This needs membership in the runtime role or `pg_signal_backend`. The pools
+reconnect and the maintenance leader may be re-elected. It closes idle
+connections of anything else that uses the role, so run it where a reconnect
+is acceptable. A connection that was busy at that moment keeps its old plan
+until it is replaced, so check the log and run it again if the error continues.
+Only replacing the 0.6 runtimes removes the problem for certain; do that if
+cron must stay on time.
 
 ### v048 claim cursor compatibility
 

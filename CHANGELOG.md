@@ -6,6 +6,15 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Upgrading
 
+- **Schema v067 needs runtime access to `awa.runtime_controls`** (#784). A runtime
+  that cannot read the table does not prune. Installations with one database
+  role, or with the default privileges from the security guide, need nothing;
+  others must grant access together with the migration. See the
+  [upgrade guide](docs/upgrade-0.6-to-0.7.md#v067-runtime-controls).
+- **Cron can fire late on 0.6 runtimes that stay up after the migration**
+  (#939). Replace them promptly, or close their idle database connections once
+  after `awa migrate`. See the
+  [upgrade guide](docs/upgrade-0.6-to-0.7.md#cron-on-06-runtimes-still-running-after-v045).
 - Schema v066 adds [optional compact claim routing](docs/upgrade-0.6-to-0.7.md#optional-compact-claim-routing-v066)
   for receipt-mode queues. The migration leaves routing off. Enable it
   separately after rollout to avoid opening unrelated sealed children
@@ -136,7 +145,7 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Forward-ported from 0.6.20
 
-- Everything [0.6.20](https://github.com/hardbyte/awa/releases/tag/v0.6.20) shipped that applies to this branch; see its release notes for the details. `ClientBuilder::meter_provider`, the OpenTelemetry 0.33 range, the canonical rescue, promotion and duplicate-cancellation fixes and the admin UI fixes are already in this section's Added and Fixed lists. 0.6.20's fix for a deleted `maintenance.prune` row in `awa.runtime_controls` does not apply here, because this branch does not have the prune control; adopting it is #784.
+- Everything [0.6.20](https://github.com/hardbyte/awa/releases/tag/v0.6.20) shipped that applies to this branch; see its release notes for the details. `ClientBuilder::meter_provider`, the OpenTelemetry 0.33 range, the canonical rescue, promotion and duplicate-cancellation fixes and the admin UI fixes are already in this section's Added and Fixed lists. Its fix for a deleted `maintenance.prune` control row is part of schema v067, below.
 - **`awa_maintenance_leader_count` fires when no runtime reports `awa_maintenance_leader`.** The rule summed the metric, so a fleet with no runtime reporting it had no data, and `noDataState: OK` hid it. It now reads `sum(awa_maintenance_leader) or vector(0)`, so a silent fleet counts as 0 leaders.
 - **The due gauges of a queue that drops out fall back to 0.** `awa.queue.due.depth` and `awa.queue.due.lag` were recorded for the queues listed and the queues with due work, so a queue that dropped out of both, such as a canonical queue once a storage transition drained it, kept its last depth and lag. The leader now records 0 once for each key the previous pass recorded and this one leaves out.
 - **A runtime that stops leading zeroes its due and leader gauges.** Only the leader records `awa.queue.due.depth` and `awa.queue.due.lag`, so an ex-leader kept exporting its last values, and the due-lag alert could fire after a new leader had drained the backlog. The ex-leader now records 0 for each due gauge it recorded once the maintenance branches of its leadership term have finished. `awa.maintenance.leader` drops to 0 once the leader check detects the lost connection (every `leader_check_interval`, 30 s by default), without waiting for those branches.
@@ -145,6 +154,9 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Added
 
+- **`awa control`: halt and resume maintenance pruning** (#784, forward-ported from 0.6.16 and 0.6.20). `awa control halt --reason ..` durably stops every runtime that supports it from starting rotation, prune, rollups, cleanup and metadata refresh, while enqueue, dispatch, cron, promotion and rescue continue. `awa control status` reports whether each live runtime has observed the halt, and `awa control resume --halt <id>` lifts exactly that halt. The leader watches the control on its lock session about once a second, so it now also notices a lost session within seconds, and shutdown gives its maintenance branches up to five seconds to finish. See [runtime controls](docs/runtime-controls.md).
+
+- **`ClientBuilder::maintenance_leader(false)`, Python `maintenance_leader=False`** (#784, forward-ported from 0.6.17). Keeps a runtime out of leader election, so bulk or GPU workers never run maintenance. The runtime still syncs its own periodic job declarations. `awa control status`, the admin API and the admin UI show which runtimes may lead, and `awa.maintenance.leader_eligible` and `awa.maintenance.leader_eligible_runtimes` record it. See [leader election](docs/configuration.md#leader-election).
 - **Python: manage cron schedules at runtime.** `Client` and `AsyncClient` gain `upsert_cron_job`, `pause_cron_job`, `resume_cron_job` and `trigger_cron_job`, and `Transaction` and `SyncTransaction` gain `upsert_cron_job`, so a schedule can be created, changed, paused or fired while the application runs and, inside a transaction, commits or rolls back with it. `upsert_cron_job` is idempotent by name, validates the cron expression and timezone, and writes an unowned row that the maintenance leader evaluates without a restart; owner-scoped reconciliation never retires it, and it raises rather than overwrite a schedule an authoritative owner holds or one that has been retired. `awa.cron_next_fire_times(cron_expr, timezone, after=, count=)` returns the next fire times (up to 1000), evaluated as the scheduler does. `awa.bridge` gains `upsert_cron_job` and `delete_cron_job` (and `_sync` forms), which write a schedule on the application's own asyncpg, psycopg, SQLAlchemy or Django connection, so it commits with the application's rows; they run the same statement as the client. See [Schedules created at runtime](docs/getting-started-python.md#schedules-created-at-runtime).
 - **Cron: a changed schedule takes effect from the change.** When an upsert or an owner's reconciliation changes a schedule's expression or timezone, its evaluation cursor (`last_enqueued_at`) moves to the update time, so `catch_up` and `coalesce` never fire times from before the new schedule existed. Identical upserts, argument-only changes and pause/resume keep the cursor. The leader also claims a fire only while the schedule it evaluated still has the same expression, timezone and missed-fire policy, so an edit between evaluation and enqueue no longer fires a time from the old schedule. A change to the arguments alone does not hold the fire back: the job gets the new arguments. A schedule that an open transaction is editing is skipped until a later evaluation, so it no longer holds back every other schedule.
 

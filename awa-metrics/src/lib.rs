@@ -77,6 +77,9 @@ pub mod names {
     pub const MAINTENANCE_RESCUE_PASS_SIZE: &str = "awa.maintenance.rescue.pass_size";
     pub const MAINTENANCE_RESCUE_OLDEST_AGE: &str = "awa.maintenance.rescue.oldest_attempt_age";
     pub const MAINTENANCE_LEADER: &str = "awa.maintenance.leader";
+    pub const MAINTENANCE_LEADER_ELIGIBLE: &str = "awa.maintenance.leader_eligible";
+    pub const MAINTENANCE_LEADER_ELIGIBLE_RUNTIMES: &str =
+        "awa.maintenance.leader_eligible_runtimes";
     pub const MAINTENANCE_PROMOTE_BATCHES: &str = "awa.maintenance.promote_batches";
     pub const MAINTENANCE_PROMOTE_BATCH_SIZE: &str = "awa.maintenance.promote_batch_size";
     pub const MAINTENANCE_PROMOTE_DURATION: &str = "awa.maintenance.promote_duration";
@@ -238,6 +241,13 @@ pub struct AwaMetrics {
     /// 0 means no runtime runs promotion, rescue or prune, and more than 1
     /// for longer than a handover means two leaders.
     pub maintenance_leader: Gauge<i64>,
+    /// Whether this runtime contends for maintenance leadership (1) or was
+    /// started with `maintenance_leader(false)` (0).
+    pub maintenance_leader_eligible: Gauge<i64>,
+    /// Live runtimes, not shutting down, that may take maintenance
+    /// leadership, as seen by a runtime that has opted out. Only opted-out
+    /// runtimes record it; 0 means nothing visible will take leadership.
+    pub maintenance_leader_eligible_runtimes: Gauge<i64>,
     /// Total jobs parked for external callback.
     pub jobs_waiting_external: Counter<u64>,
     /// Current queue depth per state — how many jobs are in each state per queue.
@@ -601,6 +611,19 @@ impl AwaMetrics {
                 .i64_gauge(names::MAINTENANCE_LEADER)
                 .with_description(
                     "Whether this runtime holds the maintenance leader lock (1) or not (0)",
+                )
+                .with_unit("{runtime}")
+                .build(),
+            maintenance_leader_eligible: meter
+                .i64_gauge(names::MAINTENANCE_LEADER_ELIGIBLE)
+                .with_description(
+                    "Whether this runtime contends for maintenance leadership (1) or not (0)",
+                )
+                .build(),
+            maintenance_leader_eligible_runtimes: meter
+                .i64_gauge(names::MAINTENANCE_LEADER_ELIGIBLE_RUNTIMES)
+                .with_description(
+                    "Live runtimes that may take maintenance leadership, seen by an opted-out runtime",
                 )
                 .with_unit("{runtime}")
                 .build(),
@@ -1382,6 +1405,23 @@ impl AwaMetrics {
             ),
             None => self.maintenance_leader.record(i64::from(leader), &[]),
         }
+    }
+
+    /// Record whether the runtime `instance_id` contends for maintenance
+    /// leadership.
+    pub fn record_maintenance_leader_eligible(&self, instance_id: &str, eligible: bool) {
+        self.maintenance_leader_eligible.record(
+            i64::from(eligible),
+            &[opentelemetry::KeyValue::new(
+                "awa.runtime.instance_id",
+                instance_id.to_string(),
+            )],
+        );
+    }
+
+    /// Record how many live runtimes may take maintenance leadership.
+    pub fn record_maintenance_leader_eligible_runtimes(&self, count: i64) {
+        self.maintenance_leader_eligible_runtimes.record(count, &[]);
     }
 
     /// Record the number of live runtimes reporting a given storage capability.

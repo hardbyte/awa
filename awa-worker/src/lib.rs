@@ -18,6 +18,7 @@ mod notify_hub;
 mod output;
 mod ring_pin;
 mod runtime;
+mod runtime_control;
 mod storage;
 
 // Re-exports

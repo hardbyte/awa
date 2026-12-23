@@ -131,6 +131,7 @@ nav:
   - Operations:
       - Operations index: operations/index.md
       - Configuration: configuration.md
+      - Runtime controls: runtime-controls.md
       - Deployment: deployment.md
       - Managed Postgres: deploying-on-managed-postgres.md
       - Migrations:
