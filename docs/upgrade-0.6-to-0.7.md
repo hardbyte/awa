@@ -507,6 +507,12 @@ Rolling back binaries needs no schema change. Runtimes without `maintenance_lead
 
 v068 replaces the function behind the `awa.jobs` view, so a job claimed at an aged priority is listed as `running` instead of missing until it finishes. It changes no table and no claim or completion function, so 0.7 binaries from before it run against it unchanged.
 
+## v069: fleet rate limit overrides
+
+v069 adds `override_fleet_rate_limit`, `override_fleet_rate_burst`, `override_rate_burst`, `overrides_revision`, `overrides_updated_by` and `overrides_reason` to `awa.queue_meta` ([ADR-056](adr/056-fleet-rate-limits.md)). It takes an `ACCESS EXCLUSIVE` lock on `awa.queue_meta`, a small control table, until the migration commits, waiting at most 2 s when no `lock_timeout` is set; `overrides_revision` has a constant default, so the table is not rewritten. Binaries before v069 read and write the ADR-038 override columns by name, so they can run before or after it; their writes leave the new columns alone and do not advance the revision. Binaries from this release read the ADR-038 columns when the new ones are missing, so they can run before the migration, but setting a fleet limit or a burst needs it.
+
+A runtime before this release ignores fleet limits and reports no applied revision. While it serves a queue, the other runtimes count its worker capacity in their shares, so the fleet stays nearer the limit, but its own starts are not limited. `awa queue overrides show` lists it as reporting no rate control. External migration runners apply `awa migrate --sql --from 68 --to 69`.
+
 ## Tag indexes (ADR-049)
 
 Tags become the indexed way to find jobs on queue storage. There is no
