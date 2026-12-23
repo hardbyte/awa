@@ -7417,72 +7417,73 @@ impl QueueStorage {
         Ok(rows.len())
     }
 
-    /// Enqueue ready rows that take no uniqueness claims in one autocommit
-    /// statement: the lane reservations, the ring cursor, the job ids, the
-    /// ready rows and their segments.
+    /// Enqueue ready rows that take no uniqueness claims, in one autocommit
+    /// statement where it can: the lane reservations, the ring cursor, the job
+    /// ids, the ready rows and their segments.
     ///
-    /// Returns `None`, with nothing written, when the statement can't serve
-    /// the batch, and the caller then enqueues it in its own transaction:
-    /// the schema has no `enqueue_ring_cursor()` this role may execute, a
-    /// lane is not provisioned yet, or the session's default isolation level
-    /// is not READ COMMITTED (see [`crate::isolation`]).
-    async fn enqueue_ready_rows_in_one_statement(
+    /// A transaction enqueues the batch when the statement can't: the schema
+    /// has no `enqueue_ring_cursor()` this role may execute, a lane is not
+    /// provisioned yet, or the session's default isolation level is not READ
+    /// COMMITTED (see [`crate::isolation`]). The rows are routed to their
+    /// shards once, so the rotor advances the same either way.
+    async fn enqueue_ready_rows_without_claims(
         &self,
         pool: &PgPool,
-        rows: &[RuntimeReadyRow],
-    ) -> Result<Option<usize>, AwaError> {
+        rows: Vec<RuntimeReadyRow>,
+    ) -> Result<usize, AwaError> {
         let mut conn = pool.acquire().await.map_err(map_sqlx_error)?;
-        if !self.enqueue_ring_cursor_callable(&mut *conn).await? {
-            return Ok(None);
+        let grouped = self.group_ready_rows_by_shard(&mut conn, rows).await?;
+        if self.enqueue_ring_cursor_callable(&mut *conn).await?
+            && self
+                .enqueue_grouped_ready_rows_in_one_statement(&mut conn, &grouped)
+                .await?
+        {
+            return Ok(grouped.values().map(Vec::len).sum());
         }
 
-        let grouped = self
-            .group_ready_rows_by_shard(&mut conn, rows.to_vec())
+        let mut tx = crate::isolation::begin_read_committed_on(&mut conn)
+            .await
+            .map_err(map_sqlx_error)?;
+        let total = self
+            .insert_grouped_ready_rows_tx(&mut tx, grouped, true)
             .await?;
-        // Lane positions here are offsets from the start each lane's
-        // reservation returns. `grouped` iterates in lane-lock order.
-        let mut lanes = Vec::with_capacity(grouped.len());
-        let mut lane_numbers = Vec::with_capacity(rows.len());
-        let mut ready_rows = Vec::with_capacity(rows.len());
-        for ((queue, priority, enqueue_shard), lane_rows) in grouped {
-            let lane_number = lanes.len() as i32 + 1;
-            lanes.push((queue, priority, enqueue_shard, lane_rows.len() as i64));
-            for (offset, row) in lane_rows.into_iter().enumerate() {
-                lane_numbers.push(lane_number);
-                ready_rows.push(RuntimeReadyInsert {
-                    job_id: 0,
-                    kind: row.kind,
-                    queue: row.queue,
-                    args: row.args,
-                    priority: row.priority,
-                    attempt: row.attempt,
-                    run_lease: row.run_lease,
-                    max_attempts: row.max_attempts,
-                    run_at: row.run_at,
-                    attempted_at: row.attempted_at,
-                    lane_seq: offset as i64,
-                    enqueue_shard,
-                    created_at: row.created_at,
-                    unique_key: row.unique_key,
-                    unique_states: row.unique_states,
-                    payload: row.payload,
-                });
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(total)
+    }
+
+    /// Returns false, with nothing written, when the statement can't serve
+    /// the batch.
+    async fn enqueue_grouped_ready_rows_in_one_statement(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        grouped: &BTreeMap<(String, i16, i16), Vec<RuntimeReadyRow>>,
+    ) -> Result<bool, AwaError> {
+        // `grouped` iterates in lane-lock order. Lane positions here are
+        // offsets from the start each lane's reservation returns.
+        let mut lane_numbers = Vec::new();
+        let mut lane_offsets = Vec::new();
+        let mut rows = Vec::new();
+        let mut segment_lanes = Vec::new();
+        let mut segment_first_offsets = Vec::new();
+        let mut segment_next_offsets = Vec::new();
+        let mut segment_run_ats = Vec::new();
+        for (index, lane_rows) in grouped.values().enumerate() {
+            let lane_number = index as i32 + 1;
+            // One segment for each run of rows with the same `run_at`, as
+            // `ready_segments_from_rows` splits them.
+            let mut first_offset = 0_i64;
+            for run in lane_rows.chunk_by(|row, next| row.run_at == next.run_at) {
+                let next_offset = first_offset + run.len() as i64;
+                segment_lanes.push(lane_number);
+                segment_first_offsets.push(first_offset);
+                segment_next_offsets.push(next_offset);
+                segment_run_ats.push(run[0].run_at);
+                lane_numbers.extend(std::iter::repeat_n(lane_number, run.len()));
+                lane_offsets.extend(first_offset..next_offset);
+                rows.extend(run);
+                first_offset = next_offset;
             }
         }
-        let segments = Self::ready_segments_from_rows(&ready_rows);
-        let segment_lanes: Vec<i32> = segments
-            .iter()
-            .map(|segment| {
-                lanes
-                    .iter()
-                    .position(|(queue, priority, enqueue_shard, _)| {
-                        *queue == segment.queue
-                            && *priority == segment.priority
-                            && *enqueue_shard == segment.enqueue_shard
-                    })
-                    .map_or(0, |index| index as i32 + 1)
-            })
-            .collect();
 
         let schema = self.schema();
         let job_id_sequence = self.job_id_sequence();
@@ -7601,33 +7602,32 @@ impl QueueStorage {
             SELECT EXISTS (SELECT 1 FROM ring)
             "#
         )))
-        .bind(lanes.iter().map(|lane| lane.0.as_str()).collect::<Vec<_>>())
-        .bind(lanes.iter().map(|lane| lane.1).collect::<Vec<_>>())
-        .bind(lanes.iter().map(|lane| lane.2).collect::<Vec<_>>())
-        .bind(lanes.iter().map(|lane| lane.3).collect::<Vec<_>>())
+        .bind(grouped.keys().map(|lane| lane.0.as_str()).collect::<Vec<_>>())
+        .bind(grouped.keys().map(|lane| lane.1).collect::<Vec<_>>())
+        .bind(grouped.keys().map(|lane| lane.2).collect::<Vec<_>>())
+        .bind(grouped.values().map(|rows| rows.len() as i64).collect::<Vec<_>>())
         .bind(&lane_numbers)
-        .bind(ready_rows.iter().map(|row| row.lane_seq).collect::<Vec<_>>())
-        .bind(ready_rows.iter().map(|row| row.kind.as_str()).collect::<Vec<_>>())
-        .bind(ready_rows.iter().map(|row| &row.args).collect::<Vec<_>>())
-        .bind(ready_rows.iter().map(|row| row.attempt).collect::<Vec<_>>())
-        .bind(ready_rows.iter().map(|row| row.run_lease).collect::<Vec<_>>())
-        .bind(ready_rows.iter().map(|row| row.max_attempts).collect::<Vec<_>>())
-        .bind(ready_rows.iter().map(|row| row.run_at).collect::<Vec<_>>())
-        .bind(ready_rows.iter().map(|row| row.attempted_at).collect::<Vec<_>>())
-        .bind(ready_rows.iter().map(|row| row.created_at).collect::<Vec<_>>())
-        .bind(ready_rows.iter().map(|row| row.unique_key.as_deref()).collect::<Vec<_>>())
-        .bind(ready_rows.iter().map(|row| row.unique_states.as_deref()).collect::<Vec<_>>())
-        .bind(ready_rows.iter().map(|row| storage_payload(&row.payload)).collect::<Vec<_>>())
+        .bind(&lane_offsets)
+        .bind(rows.iter().map(|row| row.kind.as_str()).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| &row.args).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.attempt).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.run_lease).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.max_attempts).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.run_at).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.attempted_at).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.created_at).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.unique_key.as_deref()).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.unique_states.as_deref()).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| storage_payload(&row.payload)).collect::<Vec<_>>())
         .bind(&segment_lanes)
-        .bind(segments.iter().map(|segment| segment.first_lane_seq).collect::<Vec<_>>())
-        .bind(segments.iter().map(|segment| segment.next_lane_seq).collect::<Vec<_>>())
-        .bind(segments.iter().map(|segment| segment.first_run_at).collect::<Vec<_>>())
-        .fetch_one(&mut *conn)
+        .bind(&segment_first_offsets)
+        .bind(&segment_next_offsets)
+        .bind(&segment_run_ats)
+        .fetch_one(conn)
         .await;
 
         match enqueued {
-            Ok(true) => Ok(Some(ready_rows.len())),
-            Ok(false) => Ok(None),
+            Ok(enqueued) => Ok(enqueued),
             Err(sqlx::Error::Database(err))
                 if matches!(err.code().as_deref(), Some("42883" | "42501")) =>
             {
@@ -7636,15 +7636,15 @@ impl QueueStorage {
                 // transaction path probes again.
                 self.enqueue_ring_cursor_present
                     .store(false, Ordering::Relaxed);
-                Ok(None)
+                Ok(false)
             }
             Err(err) => Err(map_sqlx_error(err)),
         }
     }
 
-    /// Whether [`Self::enqueue_ready_rows_in_one_statement`] can serve a
-    /// batch: every job is ready and none takes a uniqueness claim.
-    fn enqueues_in_one_statement(
+    /// Whether every job in a batch is ready and none takes a uniqueness
+    /// claim.
+    fn all_ready_without_claims(
         ready_rows: &[RuntimeReadyRow],
         deferred_rows: &[DeferredJobRow],
     ) -> bool {
@@ -7667,6 +7667,16 @@ impl QueueStorage {
         }
 
         let grouped = self.group_ready_rows_by_shard(tx.as_mut(), rows).await?;
+        self.insert_grouped_ready_rows_tx(tx, grouped, unique_claims_synced)
+            .await
+    }
+
+    async fn insert_grouped_ready_rows_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        grouped: BTreeMap<(String, i16, i16), Vec<RuntimeReadyRow>>,
+        unique_claims_synced: bool,
+    ) -> Result<usize, AwaError> {
         let total_rows: usize = grouped.values().map(Vec::len).sum();
         let missing_job_ids = grouped
             .values()
@@ -9038,14 +9048,12 @@ impl QueueStorage {
         let queues_to_notify: Vec<String> =
             ready_rows.iter().map(|row| row.queue.clone()).collect();
 
-        if Self::enqueues_in_one_statement(&ready_rows, &deferred_rows) {
-            if let Some(total) = self
-                .enqueue_ready_rows_in_one_statement(pool, &ready_rows)
-                .await?
-            {
-                self.wake_queues_after_commit(pool, queues_to_notify);
-                return Ok(total);
-            }
+        if Self::all_ready_without_claims(&ready_rows, &deferred_rows) {
+            let total = self
+                .enqueue_ready_rows_without_claims(pool, ready_rows)
+                .await?;
+            self.wake_queues_after_commit(pool, queues_to_notify);
+            return Ok(total);
         }
 
         let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
@@ -9161,16 +9169,14 @@ impl QueueStorage {
         let queues_to_notify: Vec<String> =
             ready_rows.iter().map(|row| row.queue.clone()).collect();
 
-        if Self::enqueues_in_one_statement(&ready_rows, &deferred_rows)
+        if Self::all_ready_without_claims(&ready_rows, &deferred_rows)
             && ready_rows.len() < COPY_MIN_ROWS
         {
-            if let Some(total) = self
-                .enqueue_ready_rows_in_one_statement(pool, &ready_rows)
-                .await?
-            {
-                self.wake_queues_after_commit(pool, queues_to_notify);
-                return Ok(total);
-            }
+            let total = self
+                .enqueue_ready_rows_without_claims(pool, ready_rows)
+                .await?;
+            self.wake_queues_after_commit(pool, queues_to_notify);
+            return Ok(total);
         }
 
         let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
