@@ -11,6 +11,10 @@ Notable changes between releases. Detailed migration notes for storage transitio
   role, or with the default privileges from the security guide, need nothing;
   others must grant access together with the migration. See the
   [upgrade guide](docs/upgrade-0.6-to-0.7.md#v067-runtime-controls).
+- **Cron can fire late on 0.6 runtimes that stay up after the migration**
+  (#939). Replace them promptly, or close their idle database connections once
+  after `awa migrate`. See the
+  [upgrade guide](docs/upgrade-0.6-to-0.7.md#cron-on-06-runtimes-still-running-after-v045).
 - Schema v066 adds [optional compact claim routing](docs/upgrade-0.6-to-0.7.md#optional-compact-claim-routing-v066)
   for receipt-mode queues. The migration leaves routing off. Enable it
   separately after rollout to avoid opening unrelated sealed children

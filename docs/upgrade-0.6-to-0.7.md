@@ -815,6 +815,38 @@ During mixed-manifest rollouts, existing definitions retain their last agreed
 value; new names can be inserted immediately. Definition updates wait for fresh
 capable fleet agreement, while removals additionally wait through grace.
 
+### Cron on 0.6 runtimes still running after v045
+
+v045 adds columns to `awa.cron_jobs`. A 0.6 runtime up to 0.6.20 that is still
+running loads its schedules with a prepared `SELECT *`, which PostgreSQL then
+rejects on every connection that ran it before the migration:
+
+```
+Failed to load cron jobs for evaluation error=... cached plan must not change result type
+```
+
+The connection keeps failing until the pool replaces it, by default within 30
+minutes. While that runtime leads maintenance, schedules fire late, and a
+schedule that comes due more than once in the gap follows its missed-fire
+policy. Jobs, claims and the other maintenance work are not affected.
+
+If a 0.6 runtime will stay up after `awa migrate` and you rely on cron, close
+the idle connections of the runtime role once, right after the migration:
+
+```sql
+SELECT count(pg_terminate_backend(pid))
+FROM pg_stat_activity
+WHERE datname = current_database()
+  AND usename = 'awa_runtime'  -- your runtime role
+  AND state = 'idle'
+  AND pid <> pg_backend_pid();
+```
+
+This needs membership in the runtime role or `pg_signal_backend`. The pools
+reconnect and the maintenance leader may be re-elected. It closes idle
+connections of anything else that uses the role, so run it where a reconnect
+is acceptable. Replacing the 0.6 runtimes promptly has the same effect.
+
 ### v048 claim cursor compatibility
 
 Current runtimes work against both the pre-v048 and the v048 claim result shape and advance the lane cursor after every committed claim on either schema. `claim_ready_runtime` still returns `lane_drained`; current runtimes ignore it. v048 adds same-lane committed-evidence catch-up inside the claim, which covers an advance that never ran (for example a claimer that stopped between commit and advance). Legacy materialized-lease claims write no attempt evidence, so only their post-commit advance moves the cursor. Cursor folding uses committed evidence for the selected ready generation and re-routes before claiming a newer segment; it does not make asynchronous acknowledgments durable or change at-least-once delivery. See the correctness mapping for the bounded range and crash/promotion proof boundaries.
