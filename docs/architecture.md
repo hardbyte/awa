@@ -327,16 +327,23 @@ The storage model-to-code correspondence is maintained in [`correctness/storage/
 
 ## Crate Structure
 
-```text
-awa (workspace)
-├── awa-macros        proc macro: #[derive(JobArgs)]
-├── awa-model         types, SQL, migrations, insert/admin/cron APIs
-├── awa-worker        runtime: client, dispatcher, executor, heartbeat, maintenance
-├── awa               facade crate re-exporting model + worker APIs
-├── awa-testing       integration-test helpers
-├── awa-ui            axum API + embedded React dashboard
-├── awa-cli           migrations, admin, storage, and web UI CLI
-└── awa-python        PyO3 Python bindings
-```
+Packages sit in layers, listed here from the top down. A package may depend only on packages in a lower layer, never on one above or beside it. Dev, build and optional dependencies follow the same rule.
+
+| Layer | Package | Purpose |
+|---|---|---|
+| 8 | `examples/` | Rust and Python demo apps |
+| 7 | `awa-python` | PyO3 Python bindings, published as `awa-pg` |
+| 6 | `awa-cli` | migrations, admin, storage, and web UI CLI |
+| 6 | `awa-seaorm` | SeaORM integration helpers |
+| 5 | `awa` | facade crate re-exporting model + worker APIs |
+| 5 | `awa-ui` | axum API + embedded React dashboard |
+| 4 | `awa-testing` | integration-test helpers |
+| 3 | `awa-worker` | runtime: client, dispatcher, executor, heartbeat, maintenance |
+| 2 | `awa-metrics` | OpenTelemetry metric definitions |
+| 1 | `awa-model` | types, SQL, migrations, insert/admin/cron APIs |
+| 0 | `awa-macros` | proc macro: `#[derive(JobArgs)]` |
+| 0 | `pg-session-lock` | session advisory locks for sqlx pools |
+
+`awa-python` sits above `awa-cli` because the optional `awa-pg[ui]` extra installs it. CI enforces the layers with [`scripts/check-package-layers.py`](https://github.com/hardbyte/awa/blob/main/scripts/check-package-layers.py). A new package needs a layer there and a row here.
 
 `awa-model` owns schema and storage APIs. `awa-worker` owns runtime behavior. `awa` is the normal Rust facade. `awa-python` embeds the same worker runtime behind Python bindings, so mixed Rust/Python fleets share storage semantics.
