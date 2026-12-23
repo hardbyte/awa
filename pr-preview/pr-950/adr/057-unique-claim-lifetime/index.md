@@ -65,8 +65,8 @@ job is one transaction, so a statement that sees the claim sees the job too.
 slot empty and does not find the failed jobs it carried forward. The sweep takes
 `ACCESS SHARE` on the job tables before its snapshot, so no prune can commit
 between the two. It checks every queue-storage schema in the database, since
-they share the claims table, and stops if it finds one whose tables it should
-not read.
+they share the claims table. It deletes nothing if it finds one whose tables it
+should not read, or one installed after it listed them.
 
 ## Consequences
 
@@ -79,7 +79,6 @@ not read.
   deletes the job, whatever the period.
 - Another tool that reads `awa.job_unique_claims.job_id` must expect negative
   values.
-
 - Job ids are unique per schema, not per database. In a database with several
   queue-storage schemas, the sweep keeps an orphaned claim while another schema
   retains a job with the same id. Matching the key as well would need each

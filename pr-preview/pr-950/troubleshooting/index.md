@@ -214,7 +214,7 @@ Prevention: choose `unique_states` masks that are *closed under runtime transiti
 
 Symptom: an insert fails with a unique conflict, and no job with that key exists.
 
-Before the fix for [#577](https://github.com/hardbyte/awa/issues/577), queue prune left the claim of each unique job it removed. Once the maintenance leader runs a release with the fix, it deletes those claims in the background. To see how many there are, or to delete them now:
+Before 0.6.21 and 0.7.0-alpha.2, queue prune left the claim of each unique job it removed ([#577](https://github.com/hardbyte/awa/issues/577)). Once the maintenance leader runs one of those releases or later, it deletes those claims in the background. To see how many there are, or to delete them now:
 
 ```bash
 awa storage release-unique-claims --dry-run
