@@ -847,3 +847,25 @@ async fn test_delete_clears_paused_row() {
         .any(|r| r.name == "delete_paused");
     assert!(!still_there);
 }
+
+/// A migration can add a column to `awa.cron_jobs` while this binary runs. A
+/// connection that has already listed the schedules must keep listing them.
+#[tokio::test]
+async fn test_list_cron_jobs_survives_a_column_added_on_the_same_connection() {
+    let _evaluator = CRON_EVALUATOR.read().await;
+    let pool = setup().await;
+    let mut tx = pool.begin().await.unwrap();
+
+    let before = list_cron_jobs(&mut *tx).await.unwrap().len();
+    sqlx::query("ALTER TABLE awa.cron_jobs ADD COLUMN added_by_a_later_release TEXT")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let after = list_cron_jobs(&mut *tx)
+        .await
+        .expect("the prepared listing must stay valid after a column is added")
+        .len();
+    assert_eq!(before, after);
+
+    tx.rollback().await.unwrap();
+}
