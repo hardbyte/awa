@@ -32,8 +32,18 @@ needs it on the `_1000` and `_1001` partitions (`leases` has only `_1000`),
 `parked_slots` and
 `ring_parking_state` too.
 
-`SELECT awa.configure_ring_parking('awa', false)` stops further moves. Rows
-already parked are still claimed, attempts already parked end as usual, and
+An older runtime that joins later can still claim and complete jobs. While it
+is live, long attempts stay in the rings.
+
+To stop further moves:
+
+```sql
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT awa.configure_ring_parking('awa', false);
+COMMIT;
+```
+
+Rows already parked are still claimed, attempts already parked end as usual, and
 their slots are still emptied.
 
 `awa.maintenance.prune.parked_rows` counts the jobs moved, by lane, and

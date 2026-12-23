@@ -12,10 +12,12 @@
 --
 -- This migration installs functions only. A schema that never enables parking
 -- keeps its partitions, claim functions and query plans, so N-1 binaries run
--- the same before and after it. Enabling is a separate owner operation. Once
--- enabled, N-1 binaries claim and complete parked rows like any others,
--- because the claim is dispatched on the row's slot; enabling is refused while
--- one is live because an N-1 maintenance leader never empties a parked slot.
+-- the same before and after it. Enabling is a separate owner operation, and
+-- refused while an N-1 binary is live. One that joins later claims and
+-- completes parked jobs like any others, because the claim is dispatched on
+-- the row's slot. It could not complete an attempt that was moved while it ran
+-- it, so attempts are not moved while it is live, and as maintenance leader it
+-- never empties a parked slot.
 --
 -- Live load of the migration: function replacement, no table lock. Enabling
 -- creates each partition on its own and attaches it, which takes SHARE UPDATE
@@ -23,6 +25,25 @@
 
 CREATE OR REPLACE FUNCTION awa.ring_parking_min_version() RETURNS text
 LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$ SELECT '0.7.0'::text $$;
+
+-- Whether a runtime seen lately may be unable to complete an attempt that was
+-- moved while it ran it. Maintenance asks before each move, because a binary
+-- can join after parking was enabled. It names its own version, which it knows
+-- to be able: a prerelease counts as unable otherwise.
+CREATE OR REPLACE FUNCTION awa.live_runtime_lacks_ring_parking(p_able_version text DEFAULT NULL)
+RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp AS $lacks$
+    SELECT EXISTS (
+        SELECT FROM awa.runtime_instances
+        WHERE last_seen_at >= clock_timestamp() - interval '90 seconds'
+          AND binary_version IS DISTINCT FROM COALESCE(p_able_version, '')
+          AND CASE WHEN binary_version ~ '^(0|[1-9][0-9]{0,19})([.](0|[1-9][0-9]{0,19})){2}$'
+                   THEN 18446744073709551615::numeric < ANY(string_to_array(binary_version, '.')::numeric[])
+                     OR string_to_array(binary_version, '.')::numeric[]
+                        < string_to_array(awa.ring_parking_min_version(), '.')::numeric[]
+                   ELSE true END
+    )
+$lacks$;
 
 CREATE OR REPLACE FUNCTION awa.configure_ring_parking(p_schema text, p_enabled boolean)
 RETURNS void LANGUAGE plpgsql SECURITY INVOKER
@@ -32,6 +53,7 @@ AS $configure$
 DECLARE
     v_slots integer;
     v_routes_enabled boolean := false;
+    v_installed boolean;
     v_table text;
     v_slot integer;
     v_template regclass;
@@ -75,18 +97,11 @@ BEGIN
     END IF;
 
     LOCK TABLE awa.runtime_instances IN SHARE MODE NOWAIT;
-    IF EXISTS (
-        SELECT FROM awa.runtime_instances
-        WHERE last_seen_at >= clock_timestamp() - interval '90 seconds'
-          AND CASE WHEN binary_version ~ '^(0|[1-9][0-9]{0,19})([.](0|[1-9][0-9]{0,19})){2}$'
-                   THEN 18446744073709551615::numeric < ANY(string_to_array(binary_version, '.')::numeric[])
-                     OR string_to_array(binary_version, '.')::numeric[]
-                        < string_to_array(awa.ring_parking_min_version(), '.')::numeric[]
-                   ELSE true END
-    ) THEN
+    IF awa.live_runtime_lacks_ring_parking() THEN
         RAISE EXCEPTION 'live runtime lacks parked slot capability';
     END IF;
 
+    v_installed := to_regclass(format('%I.ring_parking_state', p_schema)) IS NOT NULL;
     -- Slot numbers are far from the ring's, so no ring size reaches them and
     -- a row's slot says whether it is parked.
     EXECUTE format($ddl$
@@ -145,6 +160,16 @@ BEGIN
             -- Attaching builds the parent's primary key on the partition.
             EXECUTE format('ALTER TABLE %1$I.%2$I ATTACH PARTITION %1$I.%3$I FOR VALUES IN (%4$s)',
                            p_schema, v_table, v_child, v_slot);
+            -- The creator's default privileges may grant more than the ring
+            -- partitions do.
+            FOR v_item IN
+                SELECT DISTINCT CASE acl.grantee WHEN 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(acl.grantee)) END AS grantee
+                FROM pg_class AS child
+                CROSS JOIN LATERAL aclexplode(child.relacl) AS acl
+                WHERE child.oid = to_regclass(format('%I.%I', p_schema, v_child)) AND acl.grantee <> child.relowner
+            LOOP
+                EXECUTE format('REVOKE ALL ON %I.%I FROM %s', p_schema, v_child, v_item.grantee);
+            END LOOP;
             FOR v_item IN
                 SELECT acl.privilege_type,
                        CASE acl.grantee WHEN 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(acl.grantee)) END AS grantee
@@ -161,6 +186,16 @@ BEGIN
 
     v_template := to_regclass(format('%I.queue_ring_state', p_schema));
     FOREACH v_child IN ARRAY ARRAY['parked_slots', 'ring_parking_state'] LOOP
+        IF NOT v_installed THEN
+            FOR v_item IN
+                SELECT DISTINCT CASE acl.grantee WHEN 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(acl.grantee)) END AS grantee
+                FROM pg_class AS child
+                CROSS JOIN LATERAL aclexplode(child.relacl) AS acl
+                WHERE child.oid = to_regclass(format('%I.%I', p_schema, v_child)) AND acl.grantee <> child.relowner
+            LOOP
+                EXECUTE format('REVOKE ALL ON %I.%I FROM %s', p_schema, v_child, v_item.grantee);
+            END LOOP;
+        END IF;
         FOR v_item IN
             SELECT acl.privilege_type,
                    CASE acl.grantee WHEN 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(acl.grantee)) END AS grantee

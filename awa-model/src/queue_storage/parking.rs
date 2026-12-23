@@ -139,6 +139,24 @@ impl QueueStorage {
         .map_err(map_sqlx_error)
     }
 
+    /// Read the parked slots and keep them as they are until the transaction
+    /// ends. Turning parking off waits for that, so no move commits after it.
+    pub(super) async fn lock_parked_slots_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+    ) -> Result<Option<ParkedSlots>, AwaError> {
+        if self.parked_slots_on(tx.as_mut()).await?.is_none() {
+            return Ok(None);
+        }
+        let schema = self.schema();
+        sqlx::query_as(audited_sql(format!(
+            "SELECT enabled, active_slot FROM {schema}.ring_parking_state WHERE singleton FOR SHARE"
+        )))
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)
+    }
+
     /// Create the schema's parked slots and let maintenance use them, or stop
     /// it from parking more. An owner operation; see
     /// `awa.configure_ring_parking`.
@@ -262,7 +280,7 @@ impl QueueStorage {
         if !acquired {
             return Ok(LaneParkOutcome::Blocked);
         }
-        let Some(parked) = self.parked_slots_on(tx.as_mut()).await? else {
+        let Some(parked) = self.lock_parked_slots_tx(tx).await? else {
             return Ok(LaneParkOutcome::Nothing);
         };
         if is_parked_slot(from_slot) {

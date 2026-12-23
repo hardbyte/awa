@@ -49,6 +49,7 @@ AwaClaimTargetBound.tla        ;; AwaClaimTargetBoundUnboundedPrefixMoves.cfg ;;
 AwaClaimTargetBound.tla        ;; AwaClaimTargetBoundUnboundedWholeMoves.cfg ;; NoSkippedRow is violated ;; whole-range move, then a new row lands in the source slot
 AwaParkedSlots.tla             ;; AwaParkedSlotsNoEvidenceCheck.cfg       ;; RunOnce is violated ;; a claimed row moved before the cursor passes it is claimed again
 AwaParkedSlots.tla             ;; AwaParkedSlotsNoSourceLock.cfg          ;; CancelHolds is violated ;; a cancel tombstones the slot its row has left
+AwaParkedSlots.tla             ;; AwaParkedSlotsNoCursorCheck.cfg         ;; RunOnce is violated ;; a running attempt moved before the cursor passes it is claimed again
 AwaParkedAttempts.tla          ;; AwaParkedAttemptsNoTableLock.cfg       ;; NeverMissed is violated ;; a waiter on the lease reports a moved attempt lost
 AwaParkedAttempts.tla          ;; AwaParkedAttemptsBySlot.cfg            ;; NeverMissed is violated ;; a completion looks for the lease in the slot it claimed from
 AwaParkedAttempts.tla          ;; AwaParkedAttemptsNoParkedBeat.cfg      ;; CanBeat is violated ;; a moved attempt can no longer be heartbeaten

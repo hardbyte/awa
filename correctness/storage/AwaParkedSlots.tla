@@ -24,7 +24,9 @@ EXTENDS Naturals, FiniteSets, TLC
 \*                row it would move (production: TRUE).
 \* LockSource     a move excludes a cancel that has found its row in the
 \*                source slot (production: TRUE).
-CONSTANTS CheckEvidence, LockSource, Limit
+\* CheckCursor    a running attempt's row is moved only once the cursor has
+\*                passed it (production: TRUE).
+CONSTANTS CheckEvidence, LockSource, CheckCursor, Limit
 
 VARIABLES status, where, evidence, runs, cursor, next, active, cancel, reported
 vars == <<status, where, evidence, runs, cursor, next, active, cancel, reported>>
@@ -126,6 +128,15 @@ Move(s) ==
                               IF p \in moved THEN "none" ELSE evidence[p]]
     /\ UNCHANGED <<runs, cursor, next, active, cancel, reported>>
 
+\* A running attempt's row leaves its slot and its evidence stays there. At or
+\* past the cursor the row then reads as unclaimed.
+MoveAttempt(p) ==
+    /\ status[p] = "ran" /\ where[p] \in {"R1", Standby}
+    /\ CheckCursor => p < cursor
+    /\ where' = [where EXCEPT ![p] = active]
+    /\ status' = [status EXCEPT ![p] = IF p < cursor THEN "ran" ELSE "ready"]
+    /\ UNCHANGED <<evidence, runs, cursor, next, active, cancel, reported>>
+
 Switch ==
     /\ Held(Standby) = {} /\ Held(active) # {}
     /\ active' = Standby
@@ -142,7 +153,7 @@ Prune(s) ==
     /\ UNCHANGED <<where, runs, cursor, next, active, cancel, reported>>
 
 Next == \/ \E s \in Slots : Enqueue(s) \/ Move(s) \/ Prune(s)
-        \/ \E p \in Positions : FindCancel(p)
+        \/ \E p \in Positions : FindCancel(p) \/ MoveAttempt(p)
         \/ WriteCancel \/ Claim \/ Advance \/ SkipTombstone \/ Switch
 
 NoSkippedRow == \A p \in Positions : status[p] = "ready" => cursor <= p
@@ -154,10 +165,10 @@ TypeOK == /\ status \in [Positions -> {"free", "ready", "ran", "cancelled", "gon
           /\ where \in [Positions -> Slots]
           /\ evidence \in [Positions -> Slots \cup {"none"}]
           /\ cursor \in 1..(N + 1) /\ next \in 1..(N + 1) /\ active \in Parked
-\* A full ring slot can always be freed: nothing but a claim in flight or a
-\* cancel in flight stops a batch, and both end.
+\* A full ring slot can always be freed, without a claim: when no cancel is in
+\* flight, maintenance can move its rows, empty it or move the cursor.
 MoverNotStuck ==
     (Held("R1") # {} /\ cancel.row = 0) =>
-        ENABLED Move("R1") \/ ENABLED Prune("R1") \/ ENABLED Advance \/ ENABLED Claim
+        ENABLED Move("R1") \/ ENABLED Prune("R1") \/ ENABLED Advance \/ ENABLED SkipTombstone
 Spec == Init /\ [][Next]_vars
 ====

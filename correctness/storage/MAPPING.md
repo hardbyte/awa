@@ -447,9 +447,10 @@ ADR-054 states the obligations these leave on a mover, and `AwaParkedSlots` chec
 | `Advance`, `SkipTombstone` | the post-commit cursor advance, and the leader's advance over spent head rows |
 | `FindCancel`, `WriteCancel` | the cancel paths, which lock the ready row and then insert into `ready_tombstones` |
 | `Move` | one `QueueStorage::park_lane` batch; `CheckEvidence` is its evidence probe, `LockSource` its `EXCLUSIVE` lock on the source ready partition |
+| `MoveAttempt` | the ready row of one attempt moved by `QueueStorage::park_attempts`; `CheckCursor` is its test that the lane cursor has passed the row |
 | `Switch`, `Prune` | `QueueStorage::compact_parked_slots`, and queue prune for the ring slot |
 
-`NoSkippedRow`, `NoLostRow`, `RunOnce` and `CancelHolds` hold with both guards. `NoEvidenceCheck` runs a job twice and `NoSourceLock` runs a cancelled one. Not modelled: segments (each position is its own), more than one lane, the completion of a claimed job, and the copy of a cancelled job's fields into its terminal row, which `ring_parking_test` covers.
+`NoSkippedRow`, `NoLostRow`, `RunOnce` and `CancelHolds` hold with all three guards, and `MoverNotStuck` says that maintenance can always free a full ring slot without waiting for a claim. `NoEvidenceCheck` and `NoCursorCheck` run a job twice and `NoSourceLock` runs a cancelled one. Not modelled: segments (each position is its own), more than one lane, the completion of a claimed job, and the copy of a cancelled job's fields into its terminal row, which `ring_parking_test` covers.
 
 `AwaParkedAttempts` models one open attempt, the calls that end it, its heartbeat, and prune.
 

@@ -7,6 +7,7 @@
 
 use super::parking::PARKED_QUEUE_SLOTS;
 use super::*;
+use std::collections::BTreeSet;
 
 /// The partition of `leases` that holds parked attempts. It is not part of the
 /// lease ring and is never truncated.
@@ -19,6 +20,9 @@ const PARK_ATTEMPT_BATCH: i64 = 200;
 /// The outcome of the claim closure a parked attempt leaves behind.
 const PARKED_CLAIM_OUTCOME: &str = "parked";
 
+/// A ready lane's queue, priority and enqueue shard.
+type LaneKey = (String, i16, i16);
+
 /// What one [`QueueStorage::park_attempts`] call did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -27,8 +31,9 @@ pub enum AttemptParkOutcome {
     Parked { attempts: usize, more: bool },
     /// No attempt is old enough and still in a ring.
     Nothing,
-    /// Another transaction holds the ring, the leases or every attempt found.
-    /// Try again.
+    /// Another transaction holds the ring, the leases or every attempt found,
+    /// the claim cursors had not passed the attempts yet, or a live runtime
+    /// could not find a moved attempt. Try again.
     Blocked,
 }
 
@@ -39,6 +44,8 @@ impl QueueStorage {
     /// The attempts go on running: they keep their `run_lease`, heartbeat,
     /// deadline and callback, and end through the same calls. An attempt whose
     /// lock a completion, heartbeat or rescue holds is left for the next call.
+    /// So is one its lane's claim cursor has not passed; the call moves the
+    /// cursor.
     #[tracing::instrument(skip(self, pool), name = "queue_storage.park_attempts")]
     pub async fn park_attempts(
         &self,
@@ -52,7 +59,7 @@ impl QueueStorage {
             return Ok(AttemptParkOutcome::Nothing);
         }
         let attempts = self.attempts_in_rings(pool, min_age).await?;
-        self.park_attempts_batch(pool, &attempts).await
+        self.park_attempts_batch(pool, &attempts, true).await
     }
 
     /// Move the attempts whose ready row is in the standby parked slot to the
@@ -72,7 +79,7 @@ impl QueueStorage {
         .fetch_all(pool)
         .await
         .map_err(map_sqlx_error)?;
-        self.park_attempts_batch(pool, &attempts).await
+        self.park_attempts_batch(pool, &attempts, false).await
     }
 
     async fn attempts_in_rings(
@@ -116,6 +123,7 @@ impl QueueStorage {
         &self,
         pool: &PgPool,
         attempts: &[(i64, i64)],
+        from_ring: bool,
     ) -> Result<AttemptParkOutcome, AwaError> {
         if attempts.is_empty() {
             return Ok(AttemptParkOutcome::Nothing);
@@ -124,30 +132,52 @@ impl QueueStorage {
             .begin_with(DRAIN_TRANSACTION_BEGIN)
             .await
             .map_err(map_sqlx_error)?;
-        let moved = self.park_attempts_tx(&mut tx, attempts).await;
-        settle_prune_tx(tx, moved, AttemptParkOutcome::Blocked).await
+        let moved = self.park_attempts_tx(&mut tx, attempts, from_ring).await;
+        let (outcome, lagging) =
+            settle_prune_tx(tx, moved, (AttemptParkOutcome::Blocked, BTreeSet::new())).await?;
+        // Nobody may claim from these lanes for long, and their cursors move
+        // at the next claim otherwise.
+        let lagging: Vec<LaneKey> = lagging.into_iter().collect();
+        self.advance_spent_lane_heads(pool, &lagging, SpentClaimAdvanceLimit::WindowsPerLane(1))
+            .await?;
+        Ok(outcome)
     }
 
+    /// Also returns the lanes whose claim cursor has not passed an attempt.
     async fn park_attempts_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, Postgres>,
         attempts: &[(i64, i64)],
-    ) -> Result<AttemptParkOutcome, AwaError> {
+        from_ring: bool,
+    ) -> Result<(AttemptParkOutcome, BTreeSet<LaneKey>), AwaError> {
         let schema = self.schema();
+        let mut lagging = BTreeSet::new();
         set_lock_timeout_tx(tx, CLAIM_CURSOR_ADVANCE_LOCK_TIMEOUT).await?;
         // Keeps prune out of the slots the ready rows leave and enter.
         let (_, acquired) = self
             .acquire_ring_serializer_tx(tx, RingFamily::Queue)
             .await?;
         if !acquired {
-            return Ok(AttemptParkOutcome::Blocked);
+            return Ok((AttemptParkOutcome::Blocked, lagging));
         }
-        let Some(parked) = self.parked_slots_on(tx.as_mut()).await? else {
-            return Ok(AttemptParkOutcome::Nothing);
+        let parked = match self.lock_parked_slots_tx(tx).await? {
+            Some(parked) if parked.enabled || !from_ring => parked,
+            _ => return Ok((AttemptParkOutcome::Nothing, lagging)),
         };
+        // A binary that looks for an attempt in the slot it was claimed from
+        // may have joined since parking was enabled.
+        let unable: bool = sqlx::query_scalar("SELECT awa.live_runtime_lacks_ring_parking($1)")
+            .bind(env!("CARGO_PKG_VERSION"))
+            .fetch_one(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        if unable {
+            tracing::debug!("Attempts stay in the rings while an older runtime is live");
+            return Ok((AttemptParkOutcome::Blocked, lagging));
+        }
         let locked = self.try_lock_receipt_attempt_keys_tx(tx, attempts).await?;
         if locked.is_empty() {
-            return Ok(AttemptParkOutcome::Blocked);
+            return Ok((AttemptParkOutcome::Blocked, lagging));
         }
         // A completion, callback or rescue that waited for a lease row this
         // transaction moves would find it deleted and take the attempt for
@@ -164,63 +194,92 @@ impl QueueStorage {
 
         let job_ids: Vec<i64> = locked.iter().map(|(job_id, _)| *job_id).collect();
         let run_leases: Vec<i64> = locked.iter().map(|(_, run_lease)| *run_lease).collect();
-        // A body that was moved to another lane under the attempt leaves two
-        // rows for it. Which one is the attempt's needs its claim evidence,
-        // which stays behind, so such an attempt keeps its slots.
-        let movable: Vec<(i64, i64)> = sqlx::query_as(audited_sql(format!(
-            r#"
-            SELECT lease.job_id, lease.run_lease
+        // The attempt's own body is the one that is not tombstoned: a change of
+        // priority leaves a tombstoned one, which may be at the same position
+        // of its lane. A lease does not name its lane, because an aged claim
+        // records the priority it was claimed at.
+        //
+        // The evidence that a body was claimed stays behind, so a claim must
+        // not look at its position again. Cursors only move forward, and only
+        // under the claim head's lock, which a claim holds from before it reads
+        // the cursor. A claim that starts later reads one past the body.
+        let candidates: Vec<(i64, i64, String, i16, i16, bool)> =
+            sqlx::query_as(audited_sql(format!(
+                r#"
+            SELECT lease.job_id, lease.run_lease, ready.queue, ready.priority,
+                   ready.enqueue_shard,
+                   ready.lane_seq < {schema}.sequence_next_value(claims.seq_name)
             FROM unnest($1::bigint[], $2::bigint[]) AS input(job_id, run_lease)
             JOIN {schema}.leases AS lease
               ON lease.job_id = input.job_id AND lease.run_lease = input.run_lease
+            JOIN {schema}.ready_entries AS ready
+              ON ready.ready_slot = lease.ready_slot
+             AND ready.ready_generation = lease.ready_generation
+             AND ready.queue = lease.queue
+             AND ready.enqueue_shard = lease.enqueue_shard
+             AND ready.lane_seq = lease.lane_seq
+             AND ready.job_id = lease.job_id
+             AND ready.run_lease + 1 = lease.run_lease
+            JOIN {schema}.queue_claim_heads AS claims
+              ON claims.queue = ready.queue
+             AND claims.priority = ready.priority
+             AND claims.enqueue_shard = ready.enqueue_shard
             WHERE (lease.lease_slot <> {PARKED_LEASE_SLOT} OR lease.ready_slot <> $3)
-              AND 1 = (
-                  SELECT count(*) FROM {schema}.ready_entries AS ready
-                  WHERE ready.ready_slot = lease.ready_slot
-                    AND ready.ready_generation = lease.ready_generation
-                    AND ready.queue = lease.queue
-                    AND ready.enqueue_shard = lease.enqueue_shard
-                    AND ready.lane_seq = lease.lane_seq
-                    AND ready.job_id = lease.job_id
-                    AND ready.run_lease + 1 = lease.run_lease
-              )
               AND NOT EXISTS (
                   SELECT 1 FROM {schema}.ready_tombstones AS tomb
-                  WHERE tomb.ready_slot = lease.ready_slot
-                    AND tomb.ready_generation = lease.ready_generation
-                    AND tomb.queue = lease.queue
-                    AND tomb.enqueue_shard = lease.enqueue_shard
-                    AND tomb.lane_seq = lease.lane_seq
-                    AND tomb.job_id = lease.job_id
+                  WHERE tomb.ready_slot = ready.ready_slot
+                    AND tomb.ready_generation = ready.ready_generation
+                    AND tomb.queue = ready.queue
+                    AND tomb.priority = ready.priority
+                    AND tomb.enqueue_shard = ready.enqueue_shard
+                    AND tomb.lane_seq = ready.lane_seq
               )
             "#
-        )))
-        .bind(&job_ids)
-        .bind(&run_leases)
-        .bind(parked.active_slot)
-        .fetch_all(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?;
-        if movable.is_empty() {
-            return Ok(AttemptParkOutcome::Nothing);
+            )))
+            .bind(&job_ids)
+            .bind(&run_leases)
+            .bind(parked.active_slot)
+            .fetch_all(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        let mut movable = Vec::with_capacity(candidates.len());
+        let mut priorities = Vec::with_capacity(candidates.len());
+        for (job_id, run_lease, queue, priority, enqueue_shard, passed) in candidates {
+            if passed {
+                movable.push((job_id, run_lease));
+                priorities.push(priority);
+            } else {
+                lagging.insert((queue, priority, enqueue_shard));
+            }
         }
-        self.move_attempts_tx(tx, &movable, parked.active_slot)
+        if movable.is_empty() {
+            let outcome = if lagging.is_empty() {
+                AttemptParkOutcome::Nothing
+            } else {
+                AttemptParkOutcome::Blocked
+            };
+            return Ok((outcome, lagging));
+        }
+        self.move_attempts_tx(tx, &movable, &priorities, parked.active_slot)
             .await?;
         self.close_receipt_pairs_tx(tx, &movable, PARKED_CLAIM_OUTCOME)
             .await?;
-        Ok(AttemptParkOutcome::Parked {
+        let outcome = AttemptParkOutcome::Parked {
             attempts: movable.len(),
             more: attempts.len() as i64 == PARK_ATTEMPT_BATCH,
-        })
+        };
+        Ok((outcome, lagging))
     }
 
     /// Move the leases of `attempts` to the parked lease partition and their
-    /// ready rows to `to_slot`. Each ready row gets a segment of its own, so
+    /// ready rows, which are in the lanes of `priorities`, to `to_slot`. Each
+    /// ready row gets a segment of its own, so
     /// that the slot's usage counts it.
     async fn move_attempts_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, Postgres>,
         attempts: &[(i64, i64)],
+        priorities: &[i16],
         to_slot: i32,
     ) -> Result<(), AwaError> {
         debug_assert!(PARKED_QUEUE_SLOTS.contains(&to_slot));
@@ -258,7 +317,10 @@ impl QueueStorage {
             bodies AS (
                 DELETE FROM {schema}.ready_entries AS ready
                 USING leases
+                JOIN unnest($1::bigint[], $2::bigint[], $4::smallint[])
+                    AS input(job_id, run_lease, lane_priority) USING (job_id, run_lease)
                 WHERE ready.ready_slot = leases.ready_slot
+                  AND ready.priority = input.lane_priority
                   AND ready.ready_slot <> $3
                   AND ready.ready_generation = leases.ready_generation
                   AND ready.queue = leases.queue
@@ -301,6 +363,7 @@ impl QueueStorage {
         .bind(&job_ids)
         .bind(&run_leases)
         .bind(to_slot)
+        .bind(priorities)
         .execute(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;

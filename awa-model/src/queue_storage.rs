@@ -948,6 +948,13 @@ pub struct PendingReadyLane {
     pub last_write_age: Duration,
 }
 
+fn lane_keys(lanes: &[PendingReadyLane]) -> Vec<(String, i16, i16)> {
+    lanes
+        .iter()
+        .map(|lane| (lane.queue.clone(), lane.priority, lane.enqueue_shard))
+        .collect()
+}
+
 /// What bounds one spent-claim-head advance call.
 #[derive(Debug, Clone, Copy)]
 enum SpentClaimAdvanceLimit {
@@ -10816,22 +10823,6 @@ impl QueueStorage {
                     .iter()
                     .map(|entry| entry.job.id)
                     .collect();
-                let queues: Vec<String> = materialized_claimed
-                    .iter()
-                    .map(|entry| entry.claim.queue.clone())
-                    .collect();
-                let priorities: Vec<i16> = materialized_claimed
-                    .iter()
-                    .map(|entry| entry.claim.priority)
-                    .collect();
-                let enqueue_shards: Vec<i16> = materialized_claimed
-                    .iter()
-                    .map(|entry| entry.claim.enqueue_shard)
-                    .collect();
-                let lane_seqs: Vec<i64> = materialized_claimed
-                    .iter()
-                    .map(|entry| entry.claim.lane_seq)
-                    .collect();
                 let run_leases: Vec<i64> = materialized_claimed
                     .iter()
                     .map(|entry| entry.job.run_lease)
@@ -10841,22 +10832,19 @@ impl QueueStorage {
                 // rows in one round-trip. Receipt claims may materialize a
                 // lease after the original claim, and maintenance can park the
                 // attempt, so the lease and its ready row can be in other
-                // slots than the claim carried. Match on the lane position
-                // and attempt identity, which never change, and write the
+                // slots than the claim carried. An aged claim's lease also
+                // holds another priority than its lane's. Match on the
+                // attempt's identity, which never changes, and write the
                 // terminal row where the lease says the ready row is.
                 let deleted: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
                     r#"
-                    WITH completed(job_id, queue, priority, enqueue_shard, lane_seq, run_lease) AS (
-                        SELECT * FROM unnest($1::bigint[], $2::text[], $3::smallint[], $4::smallint[], $5::bigint[], $6::bigint[])
+                    WITH completed(job_id, run_lease) AS (
+                        SELECT * FROM unnest($1::bigint[], $2::bigint[])
                     ),
                     deleted AS (
                         DELETE FROM {schema}.leases AS leases
                         USING completed
                         WHERE leases.job_id = completed.job_id
-                          AND leases.queue = completed.queue
-                          AND leases.priority = completed.priority
-                          AND leases.enqueue_shard = completed.enqueue_shard
-                          AND leases.lane_seq = completed.lane_seq
                           AND leases.run_lease = completed.run_lease
                         RETURNING
                             leases.ready_slot,
@@ -10904,10 +10892,6 @@ impl QueueStorage {
                     "#
                 )))
                 .bind(&job_ids)
-                .bind(&queues)
-                .bind(&priorities)
-                .bind(&enqueue_shards)
-                .bind(&lane_seqs)
                 .bind(&run_leases)
                 .fetch_all(tx.as_mut())
                 .await
@@ -10942,16 +10926,7 @@ impl QueueStorage {
         }
 
         let lease_slots: Vec<i32> = claimed.iter().map(|entry| entry.claim.lease_slot).collect();
-        let queues: Vec<String> = claimed
-            .iter()
-            .map(|entry| entry.claim.queue.clone())
-            .collect();
-        let priorities: Vec<i16> = claimed.iter().map(|entry| entry.claim.priority).collect();
-        let enqueue_shards: Vec<i16> = claimed
-            .iter()
-            .map(|entry| entry.claim.enqueue_shard)
-            .collect();
-        let lane_seqs: Vec<i64> = claimed.iter().map(|entry| entry.claim.lane_seq).collect();
+        let job_ids: Vec<i64> = claimed.iter().map(|entry| entry.job.id).collect();
         let run_leases: Vec<i64> = claimed.iter().map(|entry| entry.job.run_lease).collect();
 
         // Single CTE-as-DML statement: delete the leases and the matching
@@ -10959,20 +10934,19 @@ impl QueueStorage {
         // the lease deletion (so its RETURNING is observable to the
         // attempt-state delete and to the final SELECT), and `del_attempts`
         // hangs off it. Saves one round-trip per completion batch versus
-        // issuing the attempt-state delete as a separate statement.
+        // issuing the attempt-state delete as a separate statement. An aged
+        // claim's lease holds another priority than its lane's, so the match
+        // is on the attempt's identity.
         let deleted: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
             r#"
-            WITH completed(lease_slot, queue, priority, enqueue_shard, lane_seq, run_lease) AS (
-                SELECT * FROM unnest($1::int[], $2::text[], $3::smallint[], $4::smallint[], $5::bigint[], $6::bigint[])
+            WITH completed(lease_slot, job_id, run_lease) AS (
+                SELECT * FROM unnest($1::int[], $2::bigint[], $3::bigint[])
             ),
             deleted AS (
                 DELETE FROM {schema}.leases AS leases
                 USING completed
                 WHERE leases.lease_slot = completed.lease_slot
-                  AND leases.queue = completed.queue
-                  AND leases.priority = completed.priority
-                  AND leases.enqueue_shard = completed.enqueue_shard
-                  AND leases.lane_seq = completed.lane_seq
+                  AND leases.job_id = completed.job_id
                   AND leases.run_lease = completed.run_lease
                 RETURNING
                     leases.ready_slot,
@@ -11020,10 +10994,7 @@ impl QueueStorage {
             "#
         )))
         .bind(&lease_slots)
-        .bind(&queues)
-        .bind(&priorities)
-        .bind(&enqueue_shards)
-        .bind(&lane_seqs)
+        .bind(&job_ids)
         .bind(&run_leases)
         .fetch_all(tx.as_mut())
         .await
@@ -13526,9 +13497,9 @@ impl QueueStorage {
         lanes: &[PendingReadyLane],
         max_windows: usize,
     ) -> Result<SpentClaimHeadAdvances, AwaError> {
-        self.advance_spent_claim_heads_limited(
+        self.advance_spent_lane_heads(
             pool,
-            lanes,
+            &lane_keys(lanes),
             SpentClaimAdvanceLimit::WindowsPerLane(max_windows),
         )
         .await
@@ -13552,14 +13523,20 @@ impl QueueStorage {
         lanes: &[PendingReadyLane],
         budget: Duration,
     ) -> Result<SpentClaimHeadAdvances, AwaError> {
-        self.advance_spent_claim_heads_limited(pool, lanes, SpentClaimAdvanceLimit::Budget(budget))
-            .await
+        self.advance_spent_lane_heads(
+            pool,
+            &lane_keys(lanes),
+            SpentClaimAdvanceLimit::Budget(budget),
+        )
+        .await
     }
 
-    async fn advance_spent_claim_heads_limited(
+    /// [`Self::advance_spent_claim_heads`] for lanes given as queue, priority
+    /// and enqueue shard.
+    async fn advance_spent_lane_heads(
         &self,
         pool: &PgPool,
-        lanes: &[PendingReadyLane],
+        lanes: &[(String, i16, i16)],
         limit: SpentClaimAdvanceLimit,
     ) -> Result<SpentClaimHeadAdvances, AwaError> {
         let started = std::time::Instant::now();
@@ -13651,14 +13628,19 @@ impl QueueStorage {
             .bind(
                 lanes
                     .iter()
-                    .map(|lane| lane.queue.as_str())
+                    .map(|(queue, _, _)| queue.as_str())
                     .collect::<Vec<_>>(),
             )
-            .bind(lanes.iter().map(|lane| lane.priority).collect::<Vec<_>>())
             .bind(
                 lanes
                     .iter()
-                    .map(|lane| lane.enqueue_shard)
+                    .map(|(_, priority, _)| *priority)
+                    .collect::<Vec<_>>(),
+            )
+            .bind(
+                lanes
+                    .iter()
+                    .map(|(_, _, enqueue_shard)| *enqueue_shard)
                     .collect::<Vec<_>>(),
             )
             .fetch_all(probe.as_mut())

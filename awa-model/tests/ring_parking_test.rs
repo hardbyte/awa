@@ -455,9 +455,15 @@ async fn parking_under_load_runs_every_job_once(pool: PgPool) -> TestResult {
         });
     }
     let completed = Arc::new(tokio::sync::Mutex::new(BTreeMap::<i64, usize>::new()));
+    let delivered = Arc::new(tokio::sync::Mutex::new(BTreeSet::<(i64, i64)>::new()));
     for worker in 0..4_usize {
-        let (store, pool, stop, completed) =
-            (store.clone(), pool.clone(), stop.clone(), completed.clone());
+        let (store, pool, stop, completed, delivered) = (
+            store.clone(),
+            pool.clone(),
+            stop.clone(),
+            completed.clone(),
+            delivered.clone(),
+        );
         tasks.spawn(async move {
             let mut round = worker;
             let started = Instant::now();
@@ -473,6 +479,13 @@ async fn parking_under_load_runs_every_job_once(pool: PgPool) -> TestResult {
                 let claimed = store
                     .claim_runtime_batch(&pool, lanes[round % 3], batch, Duration::from_secs(600))
                     .await?;
+                {
+                    let mut delivered = delivered.lock().await;
+                    for job in &claimed {
+                        let attempt = (job.job.id, job.job.run_lease);
+                        assert!(delivered.insert(attempt), "{attempt:?} was claimed twice");
+                    }
+                }
                 if claimed.is_empty() && held.is_empty() {
                     tokio::time::sleep(Duration::from_millis(3)).await;
                     continue;
@@ -908,6 +921,251 @@ async fn a_parked_attempt_ends_like_any_other(pool: PgPool) -> TestResult {
     .fetch_one(&pool)
     .await?;
     assert_eq!(leftovers, 0);
+    Ok(())
+}
+
+/// A claim commits before the lane's cursor follows it, and a worker that dies
+/// in between leaves the cursor behind. The evidence that the row was claimed
+/// stays in the slot the attempt leaves. Moved ahead of the cursor, the
+/// attempt would stop its lane, or run again once that slot is emptied.
+#[sqlx::test(migrations = false)]
+async fn an_attempt_waits_for_the_cursor_to_pass_it(pool: PgPool) -> TestResult {
+    for (schema, jobs) in [("parking_lag_rest", 5), ("parking_lag_empty", 2)] {
+        let store = install(&pool, schema).await?;
+        enqueue(&pool, &store, LANE, 0..jobs).await?;
+        let claim = || async {
+            TestResult::Ok(
+                sqlx::query_scalar::<_, i64>(audited_sql(format!(
+                    "SELECT job_id FROM {schema}.claim_ready_runtime($1, 2, 0::float8, 0::float8)"
+                )))
+                .bind(LANE)
+                .fetch_all(&pool)
+                .await?,
+            )
+        };
+        let first = claim().await?;
+        assert_eq!(first.len(), 2);
+        let refused = store.park_attempts(&pool, Duration::ZERO).await?;
+        // The refused call moved the cursor, so the next one parks them.
+        let parked = store.park_attempts(&pool, Duration::ZERO).await?;
+        for _ in 1..SLOTS {
+            store.rotate(&pool).await?;
+        }
+        store.prune_oldest(&pool, Duration::ZERO).await?;
+        let second = claim().await?;
+        assert!(
+            second.iter().all(|job| !first.contains(job)),
+            "{schema}: claimed {first:?}, then {second:?}"
+        );
+        assert_eq!(second.len() as i64, (jobs - 2).min(2), "{schema}");
+        assert_eq!(refused, AttemptParkOutcome::Blocked);
+        assert_eq!(
+            parked,
+            AttemptParkOutcome::Parked {
+                attempts: 2,
+                more: false
+            }
+        );
+    }
+    Ok(())
+}
+
+/// The body a priority change leaves behind can sit at the same position of
+/// its lane as the attempt's own, and an aged claim records another priority
+/// than its lane's. Neither keeps the attempt in the ring.
+#[sqlx::test(migrations = false)]
+async fn a_reprioritised_and_an_aged_attempt_are_parked(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_priority").await?;
+    enqueue(&pool, &store, LANE, 0..1).await?;
+    enqueue(&pool, &store, OTHER, 0..1).await?;
+    let job = job_ids(&pool, &store, LANE).await?[0];
+    assert!(store.set_priority(&pool, job, 1).await?);
+    let positions: Vec<(i16, i64)> = sqlx::query_as(
+        "SELECT priority, lane_seq FROM parking_priority.ready_entries
+         WHERE job_id = $1 ORDER BY priority",
+    )
+    .bind(job)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(positions, [(1, positions[0].1), (2, positions[0].1)]);
+    let moved = store
+        .claim_runtime_batch(&pool, LANE, 1, Duration::from_secs(600))
+        .await?;
+    sqlx::query(
+        "UPDATE parking_priority.ready_entries SET run_at = now() - interval '1 hour'
+         WHERE queue = $1",
+    )
+    .bind(OTHER)
+    .execute(&pool)
+    .await?;
+    let aged = store
+        .claim_runtime_batch_with_aging(
+            &pool,
+            OTHER,
+            1,
+            Duration::from_secs(600),
+            Duration::from_secs(1),
+        )
+        .await?;
+    assert_eq!((moved.len(), aged.len()), (1, 1));
+    assert_eq!((moved[0].job.priority, aged[0].job.priority), (1, 1));
+    assert_eq!(
+        store.park_attempts(&pool, Duration::ZERO).await?,
+        AttemptParkOutcome::Parked {
+            attempts: 2,
+            more: false
+        }
+    );
+    let bodies: Vec<(i16, bool)> = sqlx::query_as(
+        "SELECT priority, ready_slot >= 1000 FROM parking_priority.ready_entries
+         ORDER BY queue DESC, priority",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(bodies, [(1, true), (2, false), (2, true)]);
+    for claimed in [&moved, &aged] {
+        assert_eq!(store.complete_runtime_batch(&pool, claimed).await?.len(), 1);
+    }
+    Ok(())
+}
+
+/// An aged claim's lease holds the priority it was claimed at, not its lane's.
+/// It completes all the same, with parking on or off.
+#[sqlx::test(migrations = false)]
+async fn an_aged_attempt_with_a_lease_completes(pool: PgPool) -> TestResult {
+    for (schema, receipts) in [("aged_leases", false), ("aged_receipts", true)] {
+        let store = prepare(&pool, schema, receipts).await?;
+        enqueue(&pool, &store, LANE, 0..1).await?;
+        sqlx::query(audited_sql(format!(
+            "UPDATE {schema}.ready_entries SET run_at = now() - interval '1 hour'"
+        )))
+        .execute(&pool)
+        .await?;
+        let aged = store
+            .claim_runtime_batch_with_aging(
+                &pool,
+                LANE,
+                1,
+                Duration::from_secs(600),
+                Duration::from_secs(1),
+            )
+            .await?;
+        store
+            .register_callback(
+                &pool,
+                aged[0].job.id,
+                aged[0].job.run_lease,
+                Duration::from_secs(600),
+            )
+            .await?;
+        assert_eq!(
+            store.complete_runtime_batch(&pool, &aged).await?.len(),
+            1,
+            "{schema}"
+        );
+    }
+    Ok(())
+}
+
+/// A binary that cannot find a moved attempt may join after parking was
+/// enabled. While one is live, attempts stay where it can find them.
+#[sqlx::test(migrations = false)]
+async fn attempts_stay_put_while_an_older_runtime_is_live(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_fleet").await?;
+    enqueue(&pool, &store, LANE, 0..1).await?;
+    store
+        .claim_runtime_batch(&pool, LANE, 1, Duration::from_secs(600))
+        .await?;
+    let register = |version: &'static str| {
+        sqlx::query(
+            "INSERT INTO awa.runtime_instances (
+                 instance_id, pid, version, binary_version, started_at, last_seen_at,
+                 snapshot_interval_ms, healthy, postgres_connected, poll_loop_alive,
+                 heartbeat_alive, maintenance_alive, shutting_down, leader)
+             VALUES (gen_random_uuid(), 1, $1, $1, now(), now(), 10000,
+                     true, true, true, true, true, false, false)",
+        )
+        .bind(version)
+        .execute(&pool)
+    };
+    register(env!("CARGO_PKG_VERSION")).await?;
+    register("0.6.20").await?;
+    assert_eq!(
+        store.park_attempts(&pool, Duration::ZERO).await?,
+        AttemptParkOutcome::Blocked
+    );
+    sqlx::query("DELETE FROM awa.runtime_instances WHERE binary_version = '0.6.20'")
+        .execute(&pool)
+        .await?;
+    assert!(matches!(
+        store.park_attempts(&pool, Duration::ZERO).await?,
+        AttemptParkOutcome::Parked { attempts: 1, .. }
+    ));
+    Ok(())
+}
+
+/// A move that starts while parking is being turned off gives up, so that none
+/// commits after the change has.
+#[sqlx::test(migrations = false)]
+async fn no_move_overlaps_turning_parking_off(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_off").await?;
+    enqueue(&pool, &store, LANE, 0..2).await?;
+    store
+        .claim_runtime_batch(&pool, LANE, 1, Duration::from_secs(600))
+        .await?;
+    wrap_ring(&pool, &store).await?;
+    let mut off = pool.begin().await?;
+    sqlx::query("SELECT awa.configure_ring_parking('parking_off', false)")
+        .execute(&mut *off)
+        .await?;
+    assert_eq!(
+        store.park_attempts(&pool, Duration::ZERO).await?,
+        AttemptParkOutcome::Blocked
+    );
+    assert_eq!(
+        park(&pool, &store, LANE, 0).await?,
+        LaneParkOutcome::Blocked
+    );
+    off.commit().await?;
+    assert_eq!(
+        store.park_attempts(&pool, Duration::ZERO).await?,
+        AttemptParkOutcome::Nothing
+    );
+    assert_eq!(
+        park(&pool, &store, LANE, 0).await?,
+        LaneParkOutcome::Nothing
+    );
+    Ok(())
+}
+
+/// The partitions a schema gets later are readable by those who can read the
+/// ones it had, whatever the owner's default privileges say.
+#[sqlx::test(migrations = false)]
+async fn parked_partitions_do_not_widen_access(pool: PgPool) -> TestResult {
+    let store = prepare(&pool, "parking_grants", true).await?;
+    let role = format!("parking_reader_{}", std::process::id());
+    sqlx::raw_sql(audited_sql(format!(
+        "CREATE ROLE {role};
+         ALTER DEFAULT PRIVILEGES IN SCHEMA parking_grants GRANT SELECT ON TABLES TO {role}"
+    )))
+    .execute(&pool)
+    .await?;
+    let enabled = store.configure_ring_parking(&pool, true).await;
+    let readable: Result<Vec<String>, _> = sqlx::query_scalar(
+        "SELECT oid::regclass::text FROM pg_class
+         WHERE relnamespace = 'parking_grants'::regnamespace AND relkind IN ('r', 'p')
+           AND has_table_privilege($1, oid, 'SELECT')",
+    )
+    .bind(&role)
+    .fetch_all(&pool)
+    .await;
+    sqlx::raw_sql(audited_sql(format!(
+        "DROP OWNED BY {role}; DROP ROLE {role}"
+    )))
+    .execute(&pool)
+    .await?;
+    enabled?;
+    assert_eq!(readable?, Vec::<String>::new());
     Ok(())
 }
 

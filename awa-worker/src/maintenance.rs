@@ -5019,9 +5019,23 @@ impl MaintenanceService {
             self.clear_queue_ring_pin(read_at);
             return;
         };
-        if self.park_pinning_lanes(runtime, &pin, ring_full).await {
+        let pin = if self.park_pinning_lanes(runtime, &pin, ring_full).await {
             prune_tracker.reset(PRUNE_BRANCH_QUEUE);
-        }
+            // A lane whose rows were moved no longer pins the slot.
+            match runtime.store.queue_ring_pin(&self.pool).await {
+                Ok(Some(pin)) => pin,
+                Ok(None) => {
+                    self.clear_queue_ring_pin(read_at);
+                    return;
+                }
+                Err(err) => {
+                    debug!(error = %err, "Failed to read the queue ring's pin after parking lanes");
+                    return;
+                }
+            }
+        } else {
+            pin
+        };
         let causes = self.ring_pin_watch.publish(
             crate::ring_pin::read_pin(&runtime.store, &self.pool, &pin).await,
             read_at,
