@@ -16,6 +16,8 @@ use awa::{
 use ci_timing::scaled_timeout;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const QUEUE: &str = "branch_isolation";
@@ -33,9 +35,14 @@ struct IsolationProbe {
     overrun: bool,
 }
 
+/// The jobs whose handler returned `Completed`, with that attempt. Prune can
+/// delete a completed job's rows within seconds, so the tests can't rely on
+/// reading them back.
+type Completions = Arc<Mutex<HashMap<i64, i16>>>;
+
 /// A runtime on its own pool, so the test's own reads and the lock holder
 /// never compete with it for connections.
-async fn client(pool: &PgPool) -> Client {
+async fn client(pool: &PgPool, completions: Completions) -> Client {
     let runtime_pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(10)
         .connect_with((*pool.connect_options()).clone())
@@ -52,12 +59,14 @@ async fn client(pool: &PgPool) -> Client {
                 ..Default::default()
             },
         )
-        .register::<IsolationProbe, _, _>(|args: IsolationProbe, ctx: &awa::JobContext| {
-            let first_attempt = ctx.job.attempt <= 1;
+        .register::<IsolationProbe, _, _>(move |args: IsolationProbe, ctx: &awa::JobContext| {
+            let (id, attempt) = (ctx.job.id, ctx.job.attempt);
+            let completions = completions.clone();
             async move {
-                if args.overrun && first_attempt {
+                if args.overrun && attempt <= 1 {
                     tokio::time::sleep(Duration::from_secs(30)).await;
                 }
+                completions.lock().unwrap().insert(id, attempt);
                 Ok(JobResult::Completed)
             }
         })
@@ -86,11 +95,12 @@ async fn client(pool: &PgPool) -> Client {
 /// returned transaction holds `FOR UPDATE`.
 async fn leader_with_blocked_cron_sync(
     pool: &PgPool,
+    completions: Completions,
 ) -> (Client, sqlx::Transaction<'static, sqlx::Postgres>) {
     migrations::run(pool).await.unwrap();
     // Register both schedules once, then lock `CRON`'s row so the next
     // leader's startup sync waits on it.
-    let first = client(pool).await;
+    let first = client(pool, completions.clone()).await;
     first.start().await.unwrap();
     let deadline = tokio::time::Instant::now() + scaled_timeout(Duration::from_secs(10));
     loop {
@@ -116,7 +126,7 @@ async fn leader_with_blocked_cron_sync(
         .await
         .unwrap();
 
-    let leader = client(pool).await;
+    let leader = client(pool, completions).await;
     leader.start().await.unwrap();
     let deadline = tokio::time::Instant::now() + scaled_timeout(Duration::from_secs(10));
     while !leader.health_check().await.leader {
@@ -153,8 +163,8 @@ async fn leader_with_blocked_cron_sync(
 
 #[sqlx::test(migrations = false)]
 async fn a_blocked_cron_sync_does_not_delay_promotion_or_rescue(pool: PgPool) {
-    let (leader, holder) = leader_with_blocked_cron_sync(&pool).await;
-    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
+    let completions = Completions::default();
+    let (leader, holder) = leader_with_blocked_cron_sync(&pool, completions.clone()).await;
     let scheduled = awa::insert_with(
         &pool,
         &IsolationProbe { overrun: false },
@@ -183,22 +193,14 @@ async fn a_blocked_cron_sync_does_not_delay_promotion_or_rescue(pool: PgPool) {
     let started = Instant::now();
     let finished = tokio::time::timeout(scaled_timeout(Duration::from_secs(15)), async {
         for id in [scheduled.id, overrun.id] {
-            loop {
-                let state = store.load_job(&pool, id).await.unwrap().unwrap().state;
-                if state == JobState::Completed {
-                    break;
-                }
+            while !completions.lock().unwrap().contains_key(&id) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
     })
     .await;
     let waited = started.elapsed();
-    let mut states = Vec::new();
-    for id in [scheduled.id, overrun.id] {
-        let job = store.load_job(&pool, id).await.unwrap().unwrap();
-        states.push(format!("job {id}: {:?} attempt {}", job.state, job.attempt));
-    }
+    let completed = completions.lock().unwrap().clone();
 
     // The cron sync is still waiting on the lock. Shutdown must not wait on it
     // without bound: 5 s drain, 5 s branch grace, then margin.
@@ -213,7 +215,14 @@ async fn a_blocked_cron_sync_does_not_delay_promotion_or_rescue(pool: PgPool) {
 
     assert!(
         finished.is_ok(),
-        "with the cron sync blocked, promotion and deadline rescue made no progress for {waited:?}: {states:?}"
+        "with the cron sync blocked, promotion and deadline rescue made no progress for {waited:?}: \
+         jobs {} and {}, completed (by attempt) {completed:?}",
+        scheduled.id,
+        overrun.id
+    );
+    assert!(
+        completed[&overrun.id] > 1,
+        "the overrunning first attempt completed, so nothing was rescued"
     );
     assert!(
         shutdown.is_ok(),
@@ -226,7 +235,7 @@ async fn a_blocked_cron_sync_does_not_delay_promotion_or_rescue(pool: PgPool) {
 /// one ever larger partition.
 #[sqlx::test(migrations = false)]
 async fn a_blocked_cron_sync_does_not_stop_the_rings(pool: PgPool) {
-    let (leader, holder) = leader_with_blocked_cron_sync(&pool).await;
+    let (leader, holder) = leader_with_blocked_cron_sync(&pool, Completions::default()).await;
     let generations = "SELECT ARRAY[(SELECT generation FROM awa.queue_ring_state),
                                     (SELECT generation FROM awa.claim_ring_state)]";
     let before: Vec<i64> = sqlx::query_scalar(generations)
@@ -269,7 +278,7 @@ async fn a_blocked_cron_sync_does_not_stop_the_rings(pool: PgPool) {
 /// sync, so schedules already stored keep firing while the sync waits.
 #[sqlx::test(migrations = false)]
 async fn stored_schedules_fire_while_the_startup_sync_waits(pool: PgPool) {
-    let (leader, holder) = leader_with_blocked_cron_sync(&pool).await;
+    let (leader, holder) = leader_with_blocked_cron_sync(&pool, Completions::default()).await;
     let since = chrono::Utc::now();
     let deadline = tokio::time::Instant::now() + scaled_timeout(Duration::from_secs(10));
     let fired = loop {
@@ -300,7 +309,7 @@ async fn stored_schedules_fire_while_the_startup_sync_waits(pool: PgPool) {
 /// shutdown stays bounded.
 #[sqlx::test(migrations = false)]
 async fn losing_leadership_while_hygiene_is_stuck_stops_promotion(pool: PgPool) {
-    let (leader, holder) = leader_with_blocked_cron_sync(&pool).await;
+    let (leader, holder) = leader_with_blocked_cron_sync(&pool, Completions::default()).await;
     let holder_pid: i32 = sqlx::query_scalar(
         "SELECT l.pid FROM pg_locks l
          WHERE l.locktype = 'advisory' AND l.granted
