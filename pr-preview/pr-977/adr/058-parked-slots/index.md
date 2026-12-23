@@ -58,7 +58,7 @@ Parking needs receipt mode.
 
 The directory covers the parked slots as it does a sealed ring slot: the insert trigger on their segments records a bound for each segment a move writes, and a refresh summarises them. They are never opened, so the trigger stays. A slot that is not summarised yet is probed by every claim, as in the ring, so enabling either feature on a live schema hides no row.
 
-- A move rewrites its lane's bounds in both slots, in its own transaction. Otherwise the lane's claims would go on locking the slot that the move is meant to free, and a large backlog would leave one bound for every 256 positions. It skips a slot whose summary is being refreshed, where the trigger's bounds are already safe.
+- A move rewrites its lane's bounds in both slots, in its own transaction. Otherwise the lane's claims would go on locking the slot that the move is meant to free, and a large backlog would leave one bound for every 256 positions. It gives up while either slot is being summarised, because that scan could restore the old bound, and tries again on the next tick.
 - Emptying a parked slot withdraws its summary, and the next refresh clears its bounds. A ring slot's are cleared when it is reopened.
 - Before it empties a parked slot, maintenance checks that the slot is summarised, and refreshes it first if not, as prune does in the ring.
 
