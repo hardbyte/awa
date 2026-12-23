@@ -462,6 +462,35 @@ Pick the threshold above the longest time a healthy lane's oldest row waits to b
 
 The ring is shared by every queue in the database. To keep queues that are expected to sit paused, unserved or starved from holding back reclamation for the rest, serve them from a separate database; see [storage isolation](deployment.md#storage-isolation). A separate queue-storage schema in the same database is not a boundary, since a database has one active queue-storage schema.
 
+## Ring Stops Wrapping Behind A Long-Running Attempt
+
+Symptoms on queue storage, while claims, completions and the other queues stay healthy:
+
+- `awa.maintenance.prune.attempts` for the queue ring reports `skipped_active` with reason `queue.active_leases` or `queue.unclosed_claim_refs`, and for the claim ring with reason `claim.open`
+- `awa.ring.generation` for those rings stops advancing, and the current slot's partitions grow at the cluster's write rate, for every queue
+- `awa.maintenance.prune.pinned_ready_age` stays at zero, because no lane is waiting to be claimed
+
+A running attempt needs its row in `ready_entries` for its arguments and its claim row for its identity, so prune keeps the queue slot the job was enqueued into and the claim slot it was claimed into until the attempt ends. An attempt that has a lease row (after a callback registration, for example) holds its lease slot too. A job in `waiting_external` is still in its attempt: it holds the same slots for as long as it waits.
+
+Rings are shared by every queue, so one attempt that outlives a trip round the ring stops reclamation for all of them. With the default slots and rotation intervals that trip takes about 16 seconds for the queue ring and 8 for the claim ring while jobs are flowing. A steady stream of such attempts doesn't stop the ring for good. It stretches it: retained storage settles near the write rate of every queue times the longest attempt.
+
+To find the attempts, oldest first:
+
+```sql
+SELECT id, kind, queue, state, attempted_at
+FROM awa.jobs
+WHERE state IN ('running', 'waiting_external')
+ORDER BY attempted_at
+LIMIT 20;
+```
+
+The slots are released when the attempt completes, fails, is cancelled (`awa job cancel <id>`) or is rescued by its deadline. To avoid the stall:
+
+- serve queues with long attempts from [their own database](deployment.md#storage-isolation)
+- split long work into a chain of shorter jobs, or have the callback receiver enqueue the next job instead of parking this one
+- on a [custom queue-storage schema](queue-storage-substrate.md#custom-queue-storage-schemas), choose a larger `queue_slot_count` and `claim_slot_count` when creating it, which lengthens the trip round each ring; the default schema has fixed slot counts, but longer `queue_rotate_interval` and `claim_rotate_interval` lengthen the trip there too, at the cost of larger partitions
+- snooze a job that is only waiting for time to pass: a snoozed job is in the deferred backlog and holds no slot
+
 ## Ring Prune Stays Blocked Under Claim Load
 
 Symptoms on queue storage under sustained claim traffic from several runtimes ([#721](https://github.com/hardbyte/awa/issues/721)):
