@@ -534,7 +534,7 @@ async fn v047_skips_unrelated_schema_without_table_ownership() {
 }
 
 #[tokio::test]
-async fn v047_generated_bundle_replaces_triggers_and_holds_table_locks() {
+async fn v047_generated_bundle_keeps_current_triggers_and_takes_no_table_lock() {
     let db = TestDatabase::queue_storage().await;
     let pool = db.pool();
     let mut tx = pool.begin().await.unwrap();
@@ -548,9 +548,15 @@ async fn v047_generated_bundle_replaces_triggers_and_holds_table_locks() {
         .unwrap();
     let after: i64 = sqlx::query_scalar("SELECT oid::bigint FROM pg_trigger WHERE tgrelid='awa.queue_claim_heads'::regclass AND tgname='queue_claim_heads_sequence_sync'")
         .fetch_one(tx.as_mut()).await.unwrap();
-    assert_ne!(before, after, "replay drops/recreates the trigger");
+    assert_eq!(
+        before, after,
+        "replay keeps a trigger that is already current"
+    );
     let locked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND relation='awa.queue_claim_heads'::regclass AND mode='AccessExclusiveLock' AND granted)")
         .fetch_one(tx.as_mut()).await.unwrap();
-    assert!(locked, "installer DDL locks remain until transaction end");
+    assert!(
+        !locked,
+        "replay over a current substrate locks no head table"
+    );
     tx.rollback().await.unwrap();
 }

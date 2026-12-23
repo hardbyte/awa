@@ -4344,8 +4344,8 @@ async fn test_runtime_version_floor_ignores_stale_old_runtime() {
     pool.close().await;
 }
 
-/// A v043 substrate refresh touches several hot relations in one atomic
-/// transaction. A released worker can hold one of those relations and then
+/// A substrate refresh that adds columns an older schema lacks alters several
+/// hot relations in one atomic transaction. A released worker can hold one of those relations and then
 /// read another that the migration already changed, producing SQLSTATE 40P01.
 /// The runner must retry the whole transaction rather than making operators
 /// rerun `awa migrate` during normal live traffic.
@@ -4357,6 +4357,15 @@ async fn test_live_migration_retries_hot_table_deadlock() {
     simulate_non_canonical_compat_routing(&pool).await;
     insert_runtime_instance_with_role(&pool, "queue_storage", "queue_storage_target").await;
     rewind_schema_version(&pool, 43).await;
+    // The refresh locks only the tables it changes, so give it a column to
+    // restore on both sides of the cycle.
+    sqlx::raw_sql(
+        "ALTER TABLE awa.queue_ring_state DROP COLUMN terminal_counter_trusted_at; \
+         ALTER TABLE awa.deferred_jobs DROP COLUMN finalized_at",
+    )
+    .execute(&pool)
+    .await
+    .expect("drop columns an older schema lacks");
     let deadlocks_before: i64 = sqlx::query_scalar(
         "SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()",
     )
@@ -4501,7 +4510,10 @@ async fn v048_generated_bundle_refreshes_a_stale_installer() {
     assert!(current_shape);
     let locked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND relation='awa.queue_claim_heads'::regclass AND mode='AccessExclusiveLock' AND granted)")
         .fetch_one(tx.as_mut()).await.unwrap();
-    assert!(locked, "installer replay holds DDL locks until commit");
+    assert!(
+        !locked,
+        "replay over a current substrate locks no head table"
+    );
     tx.commit().await.unwrap();
     let version: i32 = sqlx::query_scalar("SELECT max(version) FROM awa.schema_version")
         .fetch_one(pool)

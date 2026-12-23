@@ -126,6 +126,7 @@ Checklist for any new `awa-model/migrations/vNNN_*.sql`:
 
 - [ ] Keep every object used by N−1 binaries compatible: no drops, type changes, or tightened constraints; make new objects and columns additive.
 - [ ] Make the migration safe to re-run: `IF NOT EXISTS` on `CREATE TABLE` / `SEQUENCE` / `INDEX`, `CREATE OR REPLACE` for functions and views, `DROP TRIGGER IF EXISTS` before each `CREATE TRIGGER`, guarded `DO` blocks for anything with no `IF NOT EXISTS` form (`CREATE TYPE`), and `ON CONFLICT (version) DO NOTHING` on the `awa.schema_version` row. `migrations::tests::every_migration_guards_its_ddl` enforces the top-level cases; `test_every_migration_is_individually_re_runnable` proves it against a real database.
+- [ ] In `awa.install_queue_storage_substrate` (v023), run DDL on an existing table through `awa.install_ddl`, or inside an `IF` that finds the change missing. `IF NOT EXISTS` still takes the table's lock, and `prepare_schema` runs the installer beside live fleets. `install_live_fleet_test` enforces this.
 - [ ] Keep every step transaction-safe — the runner applies the whole pending range in one transaction, so no `CREATE INDEX CONCURRENTLY`, `VACUUM`, or statement-level `BEGIN` / `COMMIT` / `ROLLBACK` / `SAVEPOINT`. `migrations::tests::every_migration_step_is_transaction_safe` enforces this.
 - [ ] In the header, link the issue and state how N−1 binaries operate against the migrated schema.
 - [ ] Safe under live load: no long `ACCESS EXCLUSIVE` holds on hot tables; note the expected wall time on realistic data volumes.
