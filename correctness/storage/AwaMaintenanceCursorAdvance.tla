@@ -16,8 +16,8 @@ EXTENDS Naturals, FiniteSets, TLC
 \* A claim, a cancel and a move each hold the lane's queue_claim_heads row
 \* until they commit; a post-commit cursor advance takes it for its own
 \* statement. Released compatibility SQL (`awa.delete_job_compat`) writes
-\* tombstones without the head, so safety must not rest on it: the
-\* unlocked config checks that. The sequence-backed cursor is
+\* tombstones without the head (CompatDelete), so safety must not rest on
+\* it: the unlocked config checks that. The sequence-backed cursor is
 \* non-transactional and set_sequence_next only raises it. Enqueue holds
 \* the lane reservation lock until it commits, so at most one reservation
 \* is in flight and enqueues commit in position order. Retry and rescue
@@ -198,6 +198,18 @@ TombAbort ==
     /\ UNCHANGED <<state, append, cursor, claiming, pendingClaimAdvance,
                    pendingCancelAdvance, maintPhase, maintTarget, claimCount, maintPassedTomb>>
 
+\* `awa.delete_job_compat` tombstones a live row without taking the head and
+\* queues no advance, so it can commit while maintenance holds the head. A
+\* delete racing a claim or tombstone of the same row is outside this model.
+CompatDelete(p) ==
+    /\ state[p] = "live"
+    /\ claiming # p
+    /\ tombing # p
+    /\ state' = [state EXCEPT ![p] = "tomb"]
+    /\ UNCHANGED <<append, cursor, headLock, claiming, tombing, tombAdvance,
+                   pendingClaimAdvance, pendingCancelAdvance, maintPhase,
+                   maintTarget, claimCount, maintPassedTomb>>
+
 \* only_if_current: moves the cursor by one only when it is at the row.
 CancelAdvance(p) ==
     /\ p \in pendingCancelAdvance
@@ -277,7 +289,7 @@ Next ==
     \/ \E p \in Positions : ClaimAdvance(p)
     \/ \E p \in Positions, adv \in BOOLEAN : TombBegin(p, adv)
     \/ TombCommit \/ TombAbort
-    \/ \E p \in Positions : CancelAdvance(p)
+    \/ \E p \in Positions : CancelAdvance(p) \/ CompatDelete(p)
     \/ MaintScan \/ MaintSet
 
 Spec == Init /\ [][Next]_vars

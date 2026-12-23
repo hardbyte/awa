@@ -1,4 +1,4 @@
-import { checkedJson, currentReadSignal, ReadProtocolError } from "./observation/read-control.ts";
+import { ApiError, checkedJson, currentReadSignal, ReadProtocolError } from "./observation/read-control.ts";
 /** Typed fetch wrapper for the AWA API. */
 import { apiPath } from "./base-path.ts";
 
@@ -11,6 +11,8 @@ export interface JobRow {
   priority: number;
   attempt: number;
   max_attempts: number;
+  /** The attempt's lease number; absent from servers that don't send it. */
+  run_lease?: number;
   run_at: string;
   heartbeat_at: string | null;
   deadline_at: string | null;
@@ -84,6 +86,12 @@ export interface QueueOverview extends DescriptorFields {
   completed_last_hour: number;
   lag_seconds: number | null;
   paused: boolean;
+  /** When a paused queue was paused; null while it isn't paused. Absent
+   * from servers before 0.7. */
+  paused_at?: string | null;
+  /** Who paused it, as the pause gave it; null while it isn't paused or
+   * when the pause named no one. Absent from servers before 0.7. */
+  paused_by?: string | null;
 }
 
 export type QueueStats = QueueOverview;
@@ -97,6 +105,16 @@ export interface JobKindOverview extends DescriptorFields {
   job_count: number;
   queue_count: number;
   completed_last_hour: number;
+  /* The fields below are absent from servers before 0.7. */
+  /** The queues `queue_count` counts, sorted. */
+  queues?: string[];
+  available?: number;
+  retryable?: number;
+  /** Running jobs, not counting those waiting for a callback. */
+  running?: number;
+  /** Failed jobs, not counting dead letters. */
+  failed?: number;
+  dead_lettered?: number;
 }
 
 export interface RateLimitSnapshot {
@@ -115,6 +133,8 @@ export interface QueueRuntimeConfigSnapshot {
   priority_aging_interval_secs: number;
   dlq_enabled?: boolean | null;
   rate_limit: RateLimitSnapshot | null;
+  /** The runtime's heartbeat interval; absent or null from a runtime that doesn't report it. */
+  heartbeat_interval_ms?: number | null;
 }
 
 export interface QueueRuntimeSnapshot {
@@ -200,10 +220,76 @@ export interface CronJobRow {
 
 export type StateCounts = Record<string, number>;
 
+/** @deprecated The shape of the deprecated `GET /api/stats/timeseries`. */
 export interface TimeseriesBucket {
   bucket: string;
   state: string;
   count: number;
+}
+
+/** Jobs that reached each terminal outcome within one bucket; null where
+ * the bucket starts before that series' coverage (unknown, not zero). */
+export interface OutcomeBucket {
+  /** The bucket's start. */
+  bucket: string;
+  completed: number | null;
+  failed: number | null;
+  cancelled: number | null;
+  /** Dead letters from this bucket still in the DLQ: retry and purge
+   * delete rows, so a past bucket's count goes down. */
+  dead_lettered: number | null;
+}
+
+/** `GET /api/stats/outcomes`. */
+export interface JobOutcomes {
+  /** The earliest time the completed, failed and cancelled counts are
+   * complete from; null when they are complete for no time, as both engines
+   * report until prune or a rollup records when terminal rows leave. */
+  covered_since: string | null;
+  /** The earliest time the dead-lettered counts are complete from. */
+  dead_lettered_covered_since: string;
+  /** Oldest first, from the earlier coverage time; the last holds the current time. */
+  buckets: OutcomeBucket[];
+}
+
+export interface OutcomeParams {
+  minutes: number;
+  /** Bucket width in seconds: 60, 300, 900 or 3600. */
+  bucketSeconds: number;
+  queue?: string;
+  kind?: string;
+}
+
+/** How many jobs match one condition, with up to five of their ids, the
+ * one longest in the condition first. */
+export interface AttentionCount {
+  count: number;
+  examples: number[];
+}
+
+/** `GET /api/stats/attention`: running jobs that need an operator and
+ * callbacks about to time out, counted over every job on the server. */
+export interface AttentionCounts {
+  observed_at: string;
+  /** Past their deadline, with a stale heartbeat, or both; each job once. */
+  stuck: AttentionCount;
+  past_deadline: AttentionCount;
+  /** Last heartbeat (or claim, before the first) older than `stale_after_ms`. */
+  stale_heartbeat: AttentionCount;
+  heartbeat_interval_ms: number;
+  /** "runtime" when a live runtime reported the interval, else "default". */
+  heartbeat_interval_source: "runtime" | "default";
+  stale_after_ms: number;
+  /** Waiting jobs whose callback times out within `callback_minutes` or has, earliest first. */
+  callback_timeouts: AttentionCount;
+  /** Of `callback_timeouts`, those already past their timeout. */
+  callbacks_overdue: number;
+  callback_minutes: number;
+}
+
+export interface AttentionParams {
+  /** How far ahead a callback timeout counts, in minutes: 1 to 1440. */
+  callbackMinutes: number;
 }
 
 /** A named link to a peer Awa UI serving a different database. */
@@ -258,6 +344,10 @@ export interface BatchOperationFilter {
   dead_lettered?: boolean;
   created_at_gte?: string;
   created_at_lt?: string;
+  /** The cron schedule that enqueued the job. */
+  cron_name?: string;
+  /** The exact DLQ reason; only dead-lettered jobs have one. */
+  dlq_reason?: string;
 }
 
 export interface BatchOperationPayload {
@@ -366,7 +456,14 @@ export interface JobFilterParams {
   dead_lettered?: boolean;
   created_at_gte?: string;
   created_at_lt?: string;
+  /** The cron schedule that enqueued the job; `cron=` on the wire. */
+  cron_name?: string;
+  /** The exact DLQ reason; `reason=` on the wire. */
+  dlq_reason?: string;
 }
+
+/** Query parameters whose name differs from the filter field. */
+const QUERY_NAMES: Record<string, string> = { tags: "tag", states: "state", cron_name: "cron", dlq_reason: "reason" };
 
 export interface ListJobsParams extends JobFilterParams {
   /** One state; kept for callers that predate `states`. */
@@ -389,11 +486,11 @@ function jobFilterQuery(params: ListJobsParams): URLSearchParams {
   for (const [k, v] of Object.entries(params)) {
     if (v === undefined || v === null || v === "") continue;
     if (k === "tags" || k === "states") {
-      for (const item of v as string[]) qs.append(k === "tags" ? "tag" : "state", item);
+      for (const item of v as string[]) qs.append(QUERY_NAMES[k]!, item);
     } else if (k === "ids") {
       if ((v as number[]).length > 0) qs.set("ids", (v as number[]).join(","));
     } else {
-      qs.append(k, String(v));
+      qs.append(QUERY_NAMES[k] ?? k, String(v));
     }
   }
   return qs;
@@ -433,11 +530,13 @@ export function fetchJob(id: number): Promise<JobRow> {
   return apiRead(`/jobs/${id}`);
 }
 
-export function retryJob(id: number): Promise<JobRow> {
+/** Resolves to null when the job was no longer eligible and nothing changed. */
+export function retryJob(id: number): Promise<JobRow | null> {
   return apiFetch(`/jobs/${id}/retry`, { method: "POST" });
 }
 
-export function cancelJob(id: number): Promise<JobRow> {
+/** Resolves to null when the job was no longer eligible and nothing changed. */
+export function cancelJob(id: number): Promise<JobRow | null> {
   return apiFetch(`/jobs/${id}/cancel`, { method: "POST" });
 }
 
@@ -459,6 +558,9 @@ export function bulkCancel(ids: number[]): Promise<JobRow[]> {
 export function fetchBatchOperations(params: {
   state?: string;
   limit?: number;
+  /** With `before_id`, a keyset cursor: the last row's `submitted_at`. */
+  before_submitted_at?: string;
+  before_id?: string;
 } = {}): Promise<BatchOperation[]> {
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
@@ -466,6 +568,10 @@ export function fetchBatchOperations(params: {
   }
   const query = qs.toString();
   return apiRead(`/batch-ops${query ? `?${query}` : ""}`);
+}
+
+export function fetchBatchOperation(id: string): Promise<BatchOperation> {
+  return apiRead(`/batch-ops/${encodeURIComponent(id)}`);
 }
 
 export function previewBatchOperation(
@@ -519,6 +625,39 @@ export function fetchDlq(params: ListDlqParams = {}): Promise<DlqRow[]> {
 
 export function fetchDlqDepth(): Promise<DlqDepthResponse> {
   return apiRead("/dlq/depth");
+}
+
+/** Dead letters sharing a reason, queue and kind. */
+export interface DlqReasonGroup {
+  reason: string;
+  queue: string;
+  kind: string;
+  count: number;
+  /** When the group's earliest row was dead-lettered. */
+  oldest: string;
+  /** When its latest row was. */
+  newest: string;
+}
+
+/**
+ * The DLQ grouped by reason, queue and kind, largest first, or null when
+ * the server has no such endpoint. A server without it answers 404, or 400
+ * where its `/api/dlq/{id}` route reads `reasons` as an id.
+ */
+export async function fetchDlqReasons(
+  params: { queue?: string; kind?: string; limit?: number } = {}
+): Promise<DlqReasonGroup[] | null> {
+  const qs = new URLSearchParams();
+  if (params.queue) qs.set("queue", params.queue);
+  if (params.kind) qs.set("kind", params.kind);
+  if (params.limit !== undefined) qs.set("limit", String(params.limit));
+  const query = qs.toString();
+  try {
+    return await apiRead<DlqReasonGroup[]>(`/dlq/reasons${query ? `?${query}` : ""}`);
+  } catch (error) {
+    if (error instanceof ApiError && (error.status === 404 || error.status === 400)) return null;
+    throw error;
+  }
 }
 
 export function fetchDlqJob(id: number): Promise<DlqRow | null> {
@@ -682,6 +821,31 @@ export function fetchCapabilities(): Promise<Capabilities> {
   return pending;
 }
 
+/** Terminal outcomes over time; null from a server without the endpoint. */
+export async function fetchOutcomes(params: OutcomeParams): Promise<JobOutcomes | null> {
+  const search = new URLSearchParams({ minutes: String(params.minutes), bucket: `${params.bucketSeconds}s` });
+  if (params.queue) search.set("queue", params.queue);
+  if (params.kind) search.set("kind", params.kind);
+  const res = await fetch(apiPath(`/stats/outcomes?${search}`), {
+    headers: { "Content-Type": "application/json" }, credentials: "same-origin", cache: "no-store",
+    redirect: "error", signal: currentReadSignal(),
+  });
+  if (res.status === 404) return null;
+  return checkedJson<JobOutcomes>(res);
+}
+
+/** Stuck jobs and callbacks nearing their timeout; null from a server without the endpoint. */
+export async function fetchAttention(params: AttentionParams): Promise<AttentionCounts | null> {
+  const search = new URLSearchParams({ callback_minutes: String(params.callbackMinutes) });
+  const res = await fetch(apiPath(`/stats/attention?${search}`), {
+    headers: { "Content-Type": "application/json" }, credentials: "same-origin", cache: "no-store",
+    redirect: "error", signal: currentReadSignal(),
+  });
+  if (res.status === 404) return null;
+  return checkedJson<AttentionCounts>(res);
+}
+
+/** @deprecated `GET /api/stats/timeseries` is deprecated; use {@link fetchOutcomes}. */
 export function fetchTimeseries(
   minutes?: number
 ): Promise<TimeseriesBucket[]> {

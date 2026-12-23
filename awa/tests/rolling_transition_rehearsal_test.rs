@@ -56,6 +56,8 @@
 //!     -- --ignored --nocapture
 //! ```
 
+mod ci_timing;
+
 use async_trait::async_trait;
 use awa::audited_sql;
 use awa::model::{insert::insert_with, migrations, storage, QueueStorage, QueueStorageConfig};
@@ -530,9 +532,12 @@ async fn test_rolling_transition_with_live_producers_rust_and_python() {
 
     let (py_ready_tx, mut py_ready_rx) = mpsc::unbounded_channel();
     let mut python_worker = spawn_python_worker(&queue, &qs_schema, py_ready_tx).await;
-    let python_ready = tokio::time::timeout(Duration::from_secs(20), py_ready_rx.recv())
+    let python_ready_timeout = ci_timing::scaled_timeout(Duration::from_secs(20));
+    let python_ready = tokio::time::timeout(python_ready_timeout, py_ready_rx.recv())
         .await
-        .expect("python worker should signal READY within 20s");
+        .unwrap_or_else(|_| {
+            panic!("python worker should signal READY within {python_ready_timeout:?}")
+        });
     assert!(
         python_ready.is_some(),
         "python worker exited before signalling READY"
@@ -561,7 +566,8 @@ async fn test_rolling_transition_with_live_producers_rust_and_python() {
 
     // The snoozer bank must have cycled at least once on the canonical
     // engine before the transition begins.
-    let snooze_baseline_deadline = Instant::now() + Duration::from_secs(30);
+    let snooze_baseline_deadline =
+        Instant::now() + ci_timing::scaled_timeout(Duration::from_secs(30));
     while snooze_performs.load(Ordering::Relaxed) < SNOOZE_JOBS {
         assert!(
             Instant::now() < snooze_baseline_deadline,
@@ -677,7 +683,8 @@ async fn test_rolling_transition_with_live_producers_rust_and_python() {
 
     // ── Phase 5: drain canonical ───────────────────────────────────────
 
-    let drain_deadline = Instant::now() + Duration::from_secs(60);
+    let drain_timeout = ci_timing::scaled_timeout(Duration::from_secs(60));
+    let drain_deadline = Instant::now() + drain_timeout;
     let mut last_backlog = -1i64;
     loop {
         let n = canonical_backlog_count(&pool, &queue).await
@@ -688,7 +695,7 @@ async fn test_rolling_transition_with_live_producers_rust_and_python() {
         }
         if Instant::now() >= drain_deadline {
             panic!(
-                "canonical backlog never reached 0 within 60s; last seen: {n} \
+                "canonical backlog never reached 0 within {drain_timeout:?}; last seen: {n} \
                  (rust={} python={} qs_target={} seeded={})",
                 rust_handled.load(Ordering::Relaxed),
                 python_worker.handler_count(),
@@ -765,7 +772,7 @@ async fn test_rolling_transition_with_live_producers_rust_and_python() {
     // Wait for handlers and durable terminal state to settle. New work
     // goes to queue_storage now, so canonical workers won't pick anything
     // up. The QueueStorageTarget worker drains the rest.
-    let settle_deadline = Instant::now() + Duration::from_secs(30);
+    let settle_deadline = Instant::now() + ci_timing::scaled_timeout(Duration::from_secs(30));
     let mut prior_total: i64 = -1;
     loop {
         let total = rust_handled.load(Ordering::Relaxed)

@@ -1572,8 +1572,7 @@ AS $install$
 DECLARE
     v_slot           INT;
     v_ring           TEXT;
-    v_claimed_cte    TEXT;
-    v_claim_runtime  REGPROCEDURE;
+    v_use_routes     BOOLEAN := FALSE;
     v_identity_rel   REGCLASS;
     v_claimer_owner_index REGCLASS;
     -- #371 staged rolling upgrade: was this a FRESH install (the ring
@@ -1667,6 +1666,19 @@ BEGIN
     -- columns; the 0.8 contract migration drops them. Fresh installs skip
     -- straight to `ledger` because no old binary can exist.
     --------------------------------------------------------------------
+
+    IF to_regclass(format('%I.claim_route_state', p_schema)) IS NOT NULL THEN
+        EXECUTE format('SELECT count(*) FROM %I.route_slots', p_schema) INTO v_slot;
+        IF v_slot <> p_queue_slot_count THEN
+            RAISE EXCEPTION 'compact claim routing fixes the queue slot count at %', v_slot
+                USING ERRCODE = '22023';
+        END IF;
+        EXECUTE format('SELECT enabled FROM %I.claim_route_state WHERE singleton', p_schema)
+        INTO STRICT v_use_routes;
+        IF v_use_routes AND NOT p_lease_claim_receipts THEN
+            RAISE EXCEPTION 'disable compact claim routing before switching to legacy leases';
+        END IF;
+    END IF;
 
     -- Fresh vs. upgrade: probe BEFORE the CREATE IF NOT EXISTS below.
     v_fresh_install := to_regclass(format('%I.queue_ring_state', p_schema)) IS NULL;
@@ -4441,6 +4453,96 @@ BEGIN
     END LOOP;
 
     --------------------------------------------------------------------
+    -- Replica identity for the append-only delta tables, which have no
+    -- primary key. PostgreSQL refuses UPDATE and DELETE on a published
+    -- table without a replica identity, so a `FOR ALL TABLES` or
+    -- `FOR TABLES IN SCHEMA` publication would break the rollup fold and
+    -- prune. FULL costs nothing on INSERT or TRUNCATE, which is all the
+    -- hot path does to these tables. Partitions never inherit the
+    -- parent's setting, so each child is set here as well; the parent is
+    -- set for `publish_via_partition_root` publications.
+    --------------------------------------------------------------------
+
+    FOR v_identity_rel IN
+        SELECT c.oid::regclass
+        FROM pg_class AS c
+        JOIN pg_namespace AS n ON n.oid = c.relnamespace
+        WHERE n.nspname = p_schema
+          AND c.relkind IN ('r', 'p')
+          AND c.relreplident <> 'f'
+          AND c.relname ~ '^queue_terminal_(count_deltas(_[0-9]+)?|rollup_deltas)$'
+        ORDER BY c.relname
+    LOOP
+        EXECUTE format('ALTER TABLE %s REPLICA IDENTITY FULL', v_identity_rel);
+    END LOOP;
+
+
+    --------------------------------------------------------------------
+    -- Seed ring-slot rows. These are row-lock targets (and, for the
+    -- claim ring, rescue-cursor holders); per-slot generations are
+    -- derived from the rotation ledger (#371).
+    --------------------------------------------------------------------
+
+    FOR v_slot IN 0..(p_queue_slot_count - 1) LOOP
+        EXECUTE format(
+            'INSERT INTO %I.queue_ring_slots (slot, generation) VALUES (%s, -1) ON CONFLICT (slot) DO NOTHING',
+            p_schema, v_slot
+        );
+    END LOOP;
+
+    FOR v_slot IN 0..(p_lease_slot_count - 1) LOOP
+        EXECUTE format(
+            'INSERT INTO %I.lease_ring_slots (slot, generation) VALUES (%s, -1) ON CONFLICT (slot) DO NOTHING',
+            p_schema, v_slot
+        );
+    END LOOP;
+
+    FOR v_slot IN 0..(p_claim_slot_count - 1) LOOP
+        EXECUTE format(
+            'INSERT INTO %I.claim_ring_slots (slot, generation) VALUES (%s, -1) ON CONFLICT (slot) DO NOTHING',
+            p_schema, v_slot
+        );
+    END LOOP;
+
+    PERFORM awa.install_claim_functions(p_schema, p_queue_slot_count, p_lease_claim_receipts, v_use_routes);
+    PERFORM awa.refresh_ring_generation_floor_helper(p_schema);
+    PERFORM awa.pin_function_search_paths(p_schema);
+END;
+$install$;
+
+-- Only expand probes that need a physical child. PL/pgSQL plans each
+-- branch lazily, even when the surrounding statement uses a generic plan.
+CREATE OR REPLACE FUNCTION awa.claim_slot_probe(template TEXT, slots INT)
+RETURNS TEXT LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $probe$
+    SELECT CASE WHEN slots IS NULL THEN replace(template, '@slot@', '')
+        ELSE chr(10) || 'CASE v_target_slot ' ||
+             string_agg('WHEN ' || slot || ' THEN ' || replace(template, '@slot@', '_' || slot),
+                        chr(10) ORDER BY slot) || ' END CASE;'
+        END
+    FROM generate_series(0, slots - 1) AS slot
+$probe$;
+
+CREATE OR REPLACE FUNCTION awa.install_claim_functions(
+    p_schema TEXT, p_queue_slot_count INT, p_lease_claim_receipts BOOLEAN, p_use_routes BOOLEAN
+)
+RETURNS VOID LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+SET quote_all_identifiers = off
+AS $claims$
+DECLARE
+    v_slot INT;
+    v_claimed_cte TEXT;
+    v_claim_runtime REGPROCEDURE;
+    v_probe_slots INT := CASE WHEN p_use_routes THEN p_queue_slot_count END;
+    v_resolve CONSTANT TEXT := $resolve$
+            SELECT r.ready_slot, r.ready_generation INTO v_target_slot, v_target_generation
+            FROM %1$I.next_run(p_queue, v_lane_priority, v_lane_shard, v_lane_claim_seq) r;
+    $resolve$;
+BEGIN
+    IF p_schema !~ '^[a-z_][a-z0-9_]*$' OR (p_use_routes AND NOT p_lease_claim_receipts) THEN
+        RAISE EXCEPTION 'invalid claim function configuration';
+    END IF;
+    --------------------------------------------------------------------
     -- claim_ready_runtime() function. The claim CTE branches on the
     -- receipts mode: receipts=TRUE writes compact claim batches into
     -- lease_claim_batches (ADR-023); receipts=FALSE writes directly into
@@ -4805,7 +4907,10 @@ BEGIN
                     %1$I.sequence_next_value(claims.seq_name) AS claim_seq,
                     %1$I.sequence_next_value(enqueues.seq_name) AS next_seq
             ) AS cursors
-            LEFT JOIN LATERAL (
+            LEFT JOIN LATERAL ($create_runtime$ || CASE WHEN p_use_routes THEN $routes$
+                SELECT r.*, NULL::bigint AS next_lane_seq
+                FROM %1$I.next_run(p_queue, claims.priority, claims.enqueue_shard, cursors.claim_seq) r
+$routes$ ELSE $standard$
                 WITH first_segment AS MATERIALIZED (
                     SELECT
                         segment.ready_slot,
@@ -4844,7 +4949,7 @@ BEGIN
                       AND segment.queue = p_queue
                       AND segment.priority = claims.priority
                       AND segment.enqueue_shard = claims.enqueue_shard
-                ) AS slot_bound
+                ) AS slot_bound$standard$ END || $create_runtime$
             ) AS segment_candidate ON TRUE
             CROSS JOIN LATERAL (
                 SELECT
@@ -4884,7 +4989,7 @@ BEGIN
             -- The head lock can be granted after the statement above took its
             -- snapshot, and a transaction that moved rows between slots and
             -- committed in between is not visible to it. Resolve the target
-            -- again in a fresh statement, with the lock held.
+            -- again in a fresh statement, with the lock held.$create_runtime$ || CASE WHEN p_use_routes THEN v_resolve ELSE $standard$
             SELECT segment.ready_slot, segment.ready_generation
             INTO v_target_slot, v_target_generation
             FROM %1$I.ready_segments AS segment
@@ -4930,7 +5035,7 @@ BEGIN
                       AND later_segment.enqueue_shard = v_lane_shard
                 ) AS slot_bound;
             END IF;
-
+$standard$ END || $create_runtime$
             IF v_target_slot IS NULL THEN
                 -- No committed ready segment is visible yet. The enqueue
                 -- sequence may include uncommitted reservations, so do not
@@ -4944,20 +5049,20 @@ BEGIN
             -- it took, so the largest recorded next_lane_seq is a safe
             -- cursor position whether or not the claiming runtime's
             -- post-commit advance ever ran. Reading only committed rows
-            -- keeps an abort of this transaction from stranding live work.
+            -- keeps an abort of this transaction from stranding live work.$create_runtime$ || awa.claim_slot_probe($probe$
             SELECT max(attempts.next_lane_seq)
             INTO v_evidence_next_seq
-            FROM %1$I.ready_claim_attempt_batches AS attempts
+            FROM %1$I.ready_claim_attempt_batches@slot@ AS attempts
             WHERE attempts.ready_slot = v_target_slot
               AND attempts.ready_generation = v_target_generation
               AND attempts.queue = p_queue
               AND attempts.priority = v_lane_priority
               AND attempts.enqueue_shard = v_lane_shard
               AND attempts.next_lane_seq > v_lane_claim_seq;
-
+$probe$, v_probe_slots) || $create_runtime$
             IF v_evidence_next_seq IS NOT NULL THEN
                 PERFORM %1$I.set_sequence_next(v_claim_seq_name, v_evidence_next_seq);
-                v_lane_claim_seq := v_evidence_next_seq;
+                v_lane_claim_seq := v_evidence_next_seq;$create_runtime$ || CASE WHEN p_use_routes THEN v_resolve ELSE $standard$
                 v_target_slot := NULL;
                 SELECT
                     segment.ready_slot,
@@ -4991,12 +5096,38 @@ BEGIN
                       AND later_segment.queue = p_queue
                       AND later_segment.priority = v_lane_priority
                       AND later_segment.enqueue_shard = v_lane_shard
-                ) AS slot_bound;
+                ) AS slot_bound;$standard$ END || $create_runtime$
                 IF v_target_slot IS NULL THEN
                     RETURN;
                 END IF;
             END IF;
-
+$create_runtime$ || CASE WHEN p_use_routes THEN awa.claim_slot_probe($head$
+                SELECT h.lane_seq,
+                       EXISTS (
+                           SELECT FROM %1$I.ready_tombstones@slot@ t
+                           WHERE (t.ready_slot, t.ready_generation, t.queue, t.priority, t.enqueue_shard, t.lane_seq)
+                               = (v_target_slot, v_target_generation, p_queue, v_lane_priority, v_lane_shard, h.lane_seq)
+                       ) OR EXISTS (
+                           SELECT FROM %1$I.ready_claim_attempt_batches@slot@ a
+                           WHERE (a.ready_slot, a.ready_generation, a.queue, a.priority, a.enqueue_shard)
+                               = (v_target_slot, v_target_generation, p_queue, v_lane_priority, v_lane_shard)
+                             AND a.first_lane_seq <= h.lane_seq AND a.next_lane_seq > h.lane_seq
+                             AND a.lane_ranges @> int8range(h.lane_seq, h.lane_seq + 1, '[)')
+                       )
+                INTO v_head_lane_seq, v_head_attempt_spent
+                FROM (
+                    SELECT ready.lane_seq FROM %1$I.ready_entries@slot@ ready
+                    WHERE (ready.ready_slot, ready.ready_generation, ready.queue, ready.priority, ready.enqueue_shard)
+                        = (v_target_slot, v_target_generation, p_queue, v_lane_priority, v_lane_shard)
+                      AND ready.lane_seq >= v_lane_claim_seq
+                      AND ready.lane_seq < COALESCE((
+                          SELECT start_pos FROM %1$I.next_run(p_queue, v_lane_priority, v_lane_shard, v_lane_claim_seq, v_target_slot, v_target_generation)
+                      ), 9223372036854775807)
+                    ORDER BY ready.lane_seq LIMIT 1
+                ) h;
+$head$, v_probe_slots) || $routes$
+            IF v_head_lane_seq IS NULL THEN
+$routes$ ELSE $standard$
             SELECT
                 ready.job_id,
                 ready.run_lease,
@@ -5040,7 +5171,7 @@ BEGIN
             ORDER BY ready.lane_seq ASC
             LIMIT 1;
 
-            IF NOT FOUND THEN
+            IF NOT FOUND THEN$standard$ END || $create_runtime$
                 -- The segment row is committed by the same transaction as
                 -- the ready rows, so this should only happen during a rolling
                 -- upgrade or after manual catalog damage. Keep the claim
@@ -5079,7 +5210,7 @@ BEGIN
             ELSE
                 v_deadline_at := NULL::timestamptz;
             END IF;
-
+$create_runtime$ || CASE WHEN p_use_routes THEN '' ELSE $standard$
             SELECT EXISTS (
                 SELECT 1 FROM %1$I.ready_tombstones AS tomb
                 WHERE tomb.ready_slot = v_target_slot
@@ -5209,8 +5340,42 @@ BEGIN
                     INTO v_head_attempt_spent;
                 END IF;
             END IF;
-
-            IF COALESCE(v_head_attempt_spent, FALSE) THEN
+$standard$ END || $create_runtime$
+            IF COALESCE(v_head_attempt_spent, FALSE) THEN$create_runtime$ || CASE WHEN p_use_routes THEN $routes$
+                -- The recovery path is cold. Avoid retaining a second set
+                -- of per-child plans after encountering tombstones.
+                EXECUTE format($spent$
+                    WITH selected AS (
+                        SELECT lane_seq FROM %1$I.ready_entries_%%1$s
+                        WHERE (ready_slot, ready_generation, queue, priority, enqueue_shard)
+                            = ($1, $2, $3, $4, $5)
+                          AND lane_seq >= $6
+                          AND lane_seq < COALESCE((
+                              SELECT start_pos FROM %1$I.next_run($3, $4, $5, $6, $1, $2, $7)
+                          ), 9223372036854775807)
+                        ORDER BY lane_seq LIMIT $7
+                    ), prefix AS (
+                        SELECT s.lane_seq, bool_and(
+                            EXISTS (
+                                SELECT FROM %1$I.ready_tombstones_%%1$s t
+                                WHERE (t.ready_slot, t.ready_generation, t.queue, t.priority, t.enqueue_shard, t.lane_seq)
+                                    = ($1, $2, $3, $4, $5, s.lane_seq) OFFSET 0
+                            ) OR EXISTS (
+                                SELECT FROM %1$I.ready_claim_attempt_batches_%%1$s a
+                                WHERE (a.ready_slot, a.ready_generation, a.queue, a.priority, a.enqueue_shard)
+                                    = ($1, $2, $3, $4, $5)
+                                  AND a.first_lane_seq <= s.lane_seq AND a.next_lane_seq > s.lane_seq
+                                  AND a.lane_ranges @> int8range(s.lane_seq, s.lane_seq + 1, '[)')
+                            )
+                        ) OVER (ORDER BY s.lane_seq) AS spent
+                        FROM selected s
+                    )
+                    SELECT max(lane_seq) + 1 FROM prefix WHERE spent
+                $spent$, v_target_slot)
+                INTO v_spent_next_seq
+                USING v_target_slot, v_target_generation, p_queue, v_lane_priority, v_lane_shard,
+                      v_lane_claim_seq, v_claim_limit;
+$routes$ ELSE $standard$
                 WITH selected AS (
                 SELECT
                     ready.job_id,
@@ -5347,7 +5512,7 @@ BEGIN
             INTO v_spent_next_seq
             FROM spent_prefix
             WHERE unspent_through = 0;
-
+$standard$ END || $create_runtime$
                 IF v_spent_next_seq IS NOT NULL THEN
                     -- Safe in-transaction sequence movement: only skip the
                     -- leading run of committed rows with already-committed
@@ -5430,31 +5595,6 @@ BEGIN
         p_schema,
         'Queue-storage claim allocator. Claims committed ready lanes, skips spent/tombstoned lanes, and leaves claim-cursor advancement safe under transaction rollback.'
     );
-
-    --------------------------------------------------------------------
-    -- Replica identity for the append-only delta tables, which have no
-    -- primary key. PostgreSQL refuses UPDATE and DELETE on a published
-    -- table without a replica identity, so a `FOR ALL TABLES` or
-    -- `FOR TABLES IN SCHEMA` publication would break the rollup fold and
-    -- prune. FULL costs nothing on INSERT or TRUNCATE, which is all the
-    -- hot path does to these tables. Partitions never inherit the
-    -- parent's setting, so each child is set here as well; the parent is
-    -- set for `publish_via_partition_root` publications.
-    --------------------------------------------------------------------
-
-    FOR v_identity_rel IN
-        SELECT c.oid::regclass
-        FROM pg_class AS c
-        JOIN pg_namespace AS n ON n.oid = c.relnamespace
-        WHERE n.nspname = p_schema
-          AND c.relkind IN ('r', 'p')
-          AND c.relreplident <> 'f'
-          AND c.relname ~ '^queue_terminal_(count_deltas(_[0-9]+)?|rollup_deltas)$'
-        ORDER BY c.relname
-    LOOP
-        EXECUTE format('ALTER TABLE %s REPLICA IDENTITY FULL', v_identity_rel);
-    END LOOP;
-
 
     --------------------------------------------------------------------
     -- Per-queue-slot claim bodies. Each addresses its own ring children
@@ -5578,7 +5718,10 @@ BEGIN
                   -- Stop below the next segment of another slot, from the
                   -- same snapshot as the rows; see claim_ready_runtime.
                   AND ready.lane_seq < COALESCE((
-                      SELECT min(bounding.first_lane_seq)
+                      $create_slot$ || CASE WHEN p_use_routes THEN $routes$
+                      SELECT start_pos FROM %1$I.next_run(p_queue, p_lane_priority, p_lane_shard, p_lane_claim_seq,
+                                              p_target_slot, p_target_generation, p_claim_limit)
+                  $routes$ ELSE $standard$SELECT min(bounding.first_lane_seq)
                       FROM (
                           SELECT
                               segment.ready_slot,
@@ -5594,7 +5737,7 @@ BEGIN
                       ) AS bounding
                       WHERE (bounding.ready_slot, bounding.ready_generation)
                             IS DISTINCT FROM (p_target_slot, p_target_generation)
-                  ), 9223372036854775807)
+                  $standard$ END || $create_slot$), 9223372036854775807)
                 ORDER BY ready.lane_seq ASC
                 LIMIT p_claim_limit
             ),
@@ -5664,37 +5807,10 @@ BEGIN
         );
     END LOOP;
 
-    --------------------------------------------------------------------
-    -- Seed ring-slot rows. These are row-lock targets (and, for the
-    -- claim ring, rescue-cursor holders); per-slot generations are
-    -- derived from the rotation ledger (#371).
-    --------------------------------------------------------------------
-
-    FOR v_slot IN 0..(p_queue_slot_count - 1) LOOP
-        EXECUTE format(
-            'INSERT INTO %I.queue_ring_slots (slot, generation) VALUES (%s, -1) ON CONFLICT (slot) DO NOTHING',
-            p_schema, v_slot
-        );
-    END LOOP;
-
-    FOR v_slot IN 0..(p_lease_slot_count - 1) LOOP
-        EXECUTE format(
-            'INSERT INTO %I.lease_ring_slots (slot, generation) VALUES (%s, -1) ON CONFLICT (slot) DO NOTHING',
-            p_schema, v_slot
-        );
-    END LOOP;
-
-    FOR v_slot IN 0..(p_claim_slot_count - 1) LOOP
-        EXECUTE format(
-            'INSERT INTO %I.claim_ring_slots (slot, generation) VALUES (%s, -1) ON CONFLICT (slot) DO NOTHING',
-            p_schema, v_slot
-        );
-    END LOOP;
-
-    PERFORM awa.refresh_ring_generation_floor_helper(p_schema);
-    PERFORM awa.pin_function_search_paths(p_schema);
 END;
-$install$;
+$claims$;
+
+REVOKE EXECUTE ON FUNCTION awa.install_claim_functions(TEXT, INT, BOOLEAN, BOOLEAN) FROM PUBLIC;
 
 COMMENT ON FUNCTION awa.install_queue_storage_substrate(TEXT, INT, INT, INT, BOOLEAN) IS
     'Installs the queue-storage substrate (sequences, ring-state singletons, partitioned ready/tombstone/done/lease tables, lane indexes, claim_ready_runtime()) into the named schema. The default ''awa'' substrate is migration-owned and default-shaped: lease_claim_receipts=TRUE and (queue=16, lease=8, claim=8). Operators wanting non-default slot counts or lease_claim_receipts=FALSE must use a custom queue-storage schema. SECURITY INVOKER, takes a per-schema advisory xact lock. See #308.';
