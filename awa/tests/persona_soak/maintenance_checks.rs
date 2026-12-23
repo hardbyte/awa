@@ -2,42 +2,173 @@
 //! (`maintenance-metrics.jsonl`) against the declared intents:
 //!
 //! - every ring's `awa.ring.generation` keeps advancing, unless rotation reports the ring
-//!   idle or filling, or the ready lanes pinning it are explained;
+//!   idle or filling, or the ready lanes pinning it are explained. A leader in this process
+//!   that records no rotation outcome at all is stuck, not idle;
 //! - prune `blocked` does not rise while `pruned` stays flat (#721);
 //! - a ready lane pinning the queue ring for longer than a bound is explained by declared
-//!   intent or by claims still moving through its queue;
+//!   intent on its queue or by claims still moving through that lane;
 //! - after an operator operation on a pinning lane, the pin clears within a bound.
 //!
 //! The capture covers the runtimes in this process. While a runtime in another process
 //! leads, its metrics are missing, and the in-process gauges repeat their last values, so
-//! a lane is judged only at exports where this process's leader was pruning.
+//! a lane is judged only at exports where this process's leader was pruning. A leader also
+//! zeroes the pinned-age gauge as it steps down, so whether a pin cleared is read from
+//! storage ([`sample`]), as is which session leads.
 
 use super::intent::{logical, Intent, IntentSpan};
 use super::shared::Shared;
+use super::stop::Stop;
+use awa::model::{QueueStorage, QueueStorageConfig};
 use serde::Serialize;
 use serde_json::Value;
+use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-/// When the oracle saw each queue's claim cursor move, by physical queue name.
+/// When the oracle saw each lane's claim cursor move.
+pub type Moves = HashMap<Lane, Vec<i64>>;
+
 #[derive(Default)]
 pub struct ProgressLog {
-    moves: Mutex<HashMap<String, Vec<i64>>>,
+    /// lane -> (last cursor, when it moved)
+    lanes: Mutex<HashMap<Lane, (i64, Vec<i64>)>>,
 }
 
 impl ProgressLog {
-    pub fn moved(&self, queue: &str, at_ms: i64) {
-        self.moves
-            .lock()
-            .expect("progress log")
-            .entry(queue.to_string())
-            .or_default()
-            .push(at_ms);
+    pub fn observe(&self, lane: Lane, cursor: i64, at_ms: i64) {
+        let mut lanes = self.lanes.lock().expect("progress log");
+        let (last, moves) = lanes.entry(lane).or_insert_with(|| (cursor, Vec::new()));
+        if *last != cursor {
+            *last = cursor;
+            moves.push(at_ms);
+        }
     }
 
-    pub fn snapshot(&self) -> HashMap<String, Vec<i64>> {
-        self.moves.lock().expect("progress log").clone()
+    pub fn snapshot(&self) -> Moves {
+        self.lanes
+            .lock()
+            .expect("progress log")
+            .iter()
+            .map(|(lane, (_, moves))| (lane.clone(), moves.clone()))
+            .collect()
+    }
+}
+
+/// The oldest sealed queue ring slot and the lanes pinning it, read from storage.
+#[derive(Debug, Clone, Default)]
+pub struct PinSample {
+    pub at_ms: i64,
+    pub generation: i64,
+    pub lanes: BTreeSet<Lane>,
+}
+
+/// Which kind of session held the maintenance lock at a sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leader {
+    /// A runtime of this process, whose metrics the capture covers.
+    InProcess,
+    Elsewhere,
+    None,
+}
+
+#[derive(Default)]
+pub struct RingLog {
+    pins: Mutex<Vec<PinSample>>,
+    leaders: Mutex<Vec<(i64, Leader)>>,
+}
+
+const SAMPLE_EVERY: Duration = Duration::from_secs(10);
+/// `MaintenanceService`'s leader election lock.
+const LEADER_LOCK_KEY: i64 = 0x4157_415f_4d41_494e;
+
+/// Reads the queue ring's pin and the maintenance leader every ten seconds until `stop`.
+pub async fn sample(shared: Arc<Shared>, pool: PgPool, stop: Stop) {
+    let store = QueueStorage::new(QueueStorageConfig {
+        schema: shared
+            .info
+            .queue_storage_schema
+            .clone()
+            .unwrap_or_else(|| "awa".into()),
+        ..QueueStorageConfig::default()
+    });
+    let store = match store {
+        Ok(store) => store,
+        Err(error) => {
+            shared.incomplete(format!("queue ring sampler: {error}"), vec![]);
+            return;
+        }
+    };
+    loop {
+        match store.queue_ring_pin(&pool).await {
+            Ok(pin) => {
+                shared.check_answered("queue_ring_pin");
+                let at_ms = shared.now_ms();
+                let pin = pin.map_or_else(PinSample::default, |pin| PinSample {
+                    at_ms,
+                    generation: pin.generation,
+                    lanes: pin
+                        .lanes
+                        .into_iter()
+                        .map(|lane| Lane::new(lane.queue, lane.priority, lane.enqueue_shard))
+                        .collect(),
+                });
+                shared
+                    .rings
+                    .pins
+                    .lock()
+                    .expect("ring pins")
+                    .push(PinSample { at_ms, ..pin });
+            }
+            Err(awa::AwaError::Database(error)) => {
+                shared.oracle_query_failed("queue_ring_pin", &error)
+            }
+            Err(error) => shared.incomplete(format!("queue ring pin: {error}"), vec![]),
+        }
+        let leader: Result<Option<String>, _> = sqlx::query_scalar(
+            "SELECT a.application_name
+             FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+             WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1
+               AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+               AND l.classid::bigint = $1 AND l.objid::bigint = $2
+             LIMIT 1",
+        )
+        .bind(LEADER_LOCK_KEY >> 32)
+        .bind(LEADER_LOCK_KEY & 0xffff_ffff)
+        .fetch_optional(&pool)
+        .await;
+        match leader {
+            Ok(application) => {
+                shared.check_answered("maintenance_leader");
+                let fleets: Vec<String> = shared
+                    .fleets
+                    .lock()
+                    .expect("fleets")
+                    .keys()
+                    .cloned()
+                    .collect();
+                let leader = match application {
+                    None => Leader::None,
+                    Some(application)
+                        if super::resources::runtime_host_of(&application, &fleets).is_some() =>
+                    {
+                        Leader::InProcess
+                    }
+                    Some(_) => Leader::Elsewhere,
+                };
+                shared
+                    .rings
+                    .leaders
+                    .lock()
+                    .expect("leaders")
+                    .push((shared.now_ms(), leader));
+            }
+            Err(error) => shared.oracle_query_failed("maintenance_leader", &error),
+        }
+        if stop.sleep(SAMPLE_EVERY).await {
+            return;
+        }
     }
 }
 
@@ -48,12 +179,25 @@ const PINNED_READY_AGE: &str = "awa.maintenance.prune.pinned_ready_age";
 /// The in-process leader counts as pruning at an export when it recorded a queue-ring
 /// prune attempt within this long before it.
 const LEADING_WITHIN_MS: i64 = 30_000;
+/// A leader records a rotation outcome for every ring far more often than this, idle rings
+/// included, so none in this long means its rotation is not running.
+const ROTATION_SILENT_MS: i64 = 60_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct Lane {
     pub queue: String,
     pub priority: String,
     pub shard: String,
+}
+
+impl Lane {
+    pub fn new(queue: String, priority: i16, shard: i16) -> Self {
+        Self {
+            queue,
+            priority: priority.to_string(),
+            shard: shard.to_string(),
+        }
+    }
 }
 
 /// (metric, ring, outcome).
@@ -146,19 +290,19 @@ impl Series {
             })
     }
 
-    fn prune_total(&self, ring: &str, at_ms: i64) -> f64 {
+    /// The cumulative `metric` count for `ring` over all outcomes as of `at_ms`.
+    fn total(&self, metric: &str, ring: &str, at_ms: i64) -> f64 {
         self.counters
-            .iter()
-            .filter(|((metric, counter_ring, _), _)| {
-                metric == PRUNE_ATTEMPTS && counter_ring == ring
-            })
-            .map(|((_, _, outcome), _)| self.count(PRUNE_ATTEMPTS, ring, outcome, at_ms))
+            .keys()
+            .filter(|(name, counter_ring, _)| name == metric && counter_ring == ring)
+            .map(|(_, _, outcome)| self.count(metric, ring, outcome, at_ms))
             .sum()
     }
 
     /// Whether this process's leader was pruning the queue ring shortly before `at_ms`.
     fn leading(&self, at_ms: i64) -> bool {
-        self.prune_total("queue", at_ms) > self.prune_total("queue", at_ms - LEADING_WITHIN_MS)
+        self.total(PRUNE_ATTEMPTS, "queue", at_ms)
+            > self.total(PRUNE_ATTEMPTS, "queue", at_ms - LEADING_WITHIN_MS)
     }
 
     /// Lanes reported pinning at the export nearest before `at_ms`.
@@ -188,10 +332,11 @@ impl Series {
 /// What the checks may treat as explained.
 pub struct Context<'a> {
     pub spans: &'a [IntentSpan],
-    /// Physical queue -> times its claim cursor was seen moving.
-    pub progress: &'a HashMap<String, Vec<i64>>,
+    pub progress: &'a Moves,
+    /// Who held the maintenance lock, by sample time.
+    pub leaders: &'a [(i64, Leader)],
     pub grace_ms: i64,
-    /// A queue counts as progressing when its cursor moved within this long.
+    /// A lane counts as progressing when its cursor moved within this long.
     pub progress_window_ms: i64,
 }
 
@@ -211,10 +356,25 @@ impl Context<'_> {
             })
     }
 
-    /// Why `queue` (physical) may hold a pinning ready row at `at_ms`, if anything explains it.
-    pub fn explain_pin(&self, queue: &str, at_ms: i64) -> Option<Explanation> {
+    /// Whether a runtime of this process held the maintenance lock at every sample of the
+    /// `window_ms` before `at_ms`.
+    fn led_in_process(&self, at_ms: i64, window_ms: i64) -> bool {
+        let mut samples = self
+            .leaders
+            .iter()
+            .filter(|(sampled, _)| *sampled <= at_ms && *sampled > at_ms - window_ms)
+            .peekable();
+        samples.peek().is_some() && samples.all(|(_, leader)| *leader == Leader::InProcess)
+    }
+
+    /// Why `lane` may hold a pinning ready row at `at_ms`, if anything explains it: an
+    /// intent declared for its whole queue, or claims moving through the lane itself.
+    /// Claims on the queue's other lanes say nothing about this one.
+    pub fn explain_pin(&self, lane: &Lane, at_ms: i64) -> Option<Explanation> {
         if let Some(span) = self.spans.iter().find(|span| {
-            span.queue.is_some() && span.applies_to(queue) && span.covers(at_ms, self.grace_ms)
+            span.queue.is_some()
+                && span.applies_to(&lane.queue)
+                && span.covers(at_ms, self.grace_ms)
         }) {
             return Some(Explanation::Intent {
                 kind: match span.intent {
@@ -224,7 +384,7 @@ impl Context<'_> {
                 detail: span.detail.clone(),
             });
         }
-        if let Some(last) = self.progress.get(queue).and_then(|moves| {
+        if let Some(last) = self.progress.get(lane).and_then(|moves| {
             moves
                 .iter()
                 .copied()
@@ -248,11 +408,15 @@ pub struct RingStall {
     pub from_ms: i64,
     pub to_ms: i64,
     pub rotate_skipped_busy: f64,
+    /// Rotation outcomes of any kind recorded over the stretch; zero means that the
+    /// leader's rotation never ran or never returned.
+    pub rotate_outcomes: f64,
     pub pins: Vec<String>,
 }
 
 /// Stretches of at least `window_ms` in which a ring's generation stood still while its
-/// rotation was skipped busy, and nothing explained the ring being held.
+/// rotation was skipped busy with nothing to explain the ring being held, or recorded no
+/// outcome while a runtime of this process led.
 pub fn ring_stalls(series: &Series, context: &Context, window_ms: i64) -> Vec<RingStall> {
     let mut stalls = Vec::new();
     for (ring, points) in &series.generation {
@@ -275,13 +439,17 @@ pub fn ring_stalls(series: &Series, context: &Context, window_ms: i64) -> Vec<Ri
                         at_ms - window_ms.min(60_000),
                     );
                 let pins = series.pins_at(at_ms);
-                let explained = !busy
-                    || context.holds_locks(at_ms).is_some()
-                    || (ring == "queue"
-                        && !pins.is_empty()
-                        && pins
-                            .iter()
-                            .all(|(lane, _)| context.explain_pin(&lane.queue, at_ms).is_some()));
+                let silent = series.total(ROTATE_ATTEMPTS, ring, at_ms)
+                    == series.total(ROTATE_ATTEMPTS, ring, at_ms - ROTATION_SILENT_MS)
+                    && context.led_in_process(at_ms, ROTATION_SILENT_MS);
+                let explained = context.holds_locks(at_ms).is_some()
+                    || !silent
+                        && (!busy
+                            || (ring == "queue"
+                                && !pins.is_empty()
+                                && pins
+                                    .iter()
+                                    .all(|(lane, _)| context.explain_pin(lane, at_ms).is_some())));
                 match (explained, run_start) {
                     (true, _) => run_start = None,
                     (false, None) => run_start = Some(at_ms),
@@ -302,6 +470,8 @@ pub fn ring_stalls(series: &Series, context: &Context, window_ms: i64) -> Vec<Ri
                                 "skipped_busy",
                                 start,
                             ),
+                            rotate_outcomes: series.total(ROTATE_ATTEMPTS, ring, at_ms)
+                                - series.total(ROTATE_ATTEMPTS, ring, start),
                             pins: pins
                                 .iter()
                                 .map(|(lane, age)| {
@@ -411,7 +581,7 @@ pub fn unexplained_pins(
         if let Some(&(at_ms, age)) = points.iter().find(|(at_ms, age)| {
             *age * 1000.0 > max_age_ms as f64
                 && series.leading(*at_ms)
-                && context.explain_pin(&lane.queue, *at_ms).is_none()
+                && context.explain_pin(lane, *at_ms).is_none()
         }) {
             found.push(UnexplainedPin {
                 lane: lane.clone(),
@@ -438,21 +608,16 @@ pub struct OpRelease {
     /// When the queue was free of every other declared hold after the operation.
     pub released_from_ms: i64,
     pub pinning_lanes: Vec<Lane>,
-    /// Seconds from `released_from_ms` until every pinning lane reported zero; `None` when
-    /// a lane still pinned at the last export.
+    /// Seconds from `released_from_ms` until storage no longer showed any of the lanes
+    /// holding the slot generation it pinned; `None` when one still did at the last sample.
     pub release_seconds: Option<f64>,
     pub over_bound: bool,
 }
 
 /// For each operator operation, whether its queue's lanes pinned the queue ring around it
-/// and how long after it (and after any hold on the queue) the pins took to clear.
-pub fn op_releases(series: &Series, spans: &[IntentSpan], bound_ms: i64) -> Vec<OpRelease> {
-    let last_export = series
-        .pins
-        .values()
-        .filter_map(|points| points.last().map(|point| point.0))
-        .max()
-        .unwrap_or(0);
+/// and how long after it (and after any hold on the queue) the pins took to clear. A lane
+/// is clear once the oldest sealed slot is a later generation or no longer waits for it.
+pub fn op_releases(pins: &[PinSample], spans: &[IntentSpan], bound_ms: i64) -> Vec<OpRelease> {
     let mut releases = Vec::new();
     for span in spans {
         let (Intent::OperatorOp(op), Some(queue), Some(end_ms)) =
@@ -470,32 +635,42 @@ pub fn op_releases(series: &Series, spans: &[IntentSpan], bound_ms: i64) -> Vec<
             })
             .filter_map(|other| other.end_ms)
             .fold(end_ms, i64::max);
-        let pinning: Vec<(&Lane, &Vec<(i64, f64)>)> = series
-            .pins
-            .iter()
-            .filter(|(lane, points)| {
-                logical(&lane.queue) == queue
-                    && points.iter().any(|(at_ms, age)| {
-                        *age > 0.0 && *at_ms >= span.start_ms - 15_000 && *at_ms <= end_ms + 15_000
-                    })
-            })
-            .collect();
-        let mut release_seconds = Some(0.0f64);
-        for (_, points) in &pinning {
-            let cleared = points
+        // The latest generation each of the queue's lanes pinned around the operation.
+        let mut pinning: BTreeMap<&Lane, i64> = BTreeMap::new();
+        for sample in pins.iter().filter(|sample| {
+            sample.at_ms >= span.start_ms - 15_000 && sample.at_ms <= end_ms + 15_000
+        }) {
+            for lane in sample
+                .lanes
                 .iter()
-                .find(|(at_ms, age)| *at_ms > released_from_ms && *age == 0.0)
-                .map(|point| (point.0 - released_from_ms) as f64 / 1000.0);
+                .filter(|lane| logical(&lane.queue) == queue)
+            {
+                pinning.insert(lane, sample.generation);
+            }
+        }
+        let mut release_seconds = Some(0.0f64);
+        let mut over_bound = false;
+        for (lane, generation) in &pinning {
+            let holds = |sample: &PinSample| {
+                sample.generation == *generation && sample.lanes.contains(*lane)
+            };
+            let after: Vec<&PinSample> = pins
+                .iter()
+                .filter(|sample| sample.at_ms > released_from_ms)
+                .collect();
+            let cleared = after.iter().position(|sample| !holds(sample));
+            // Judged from the last sample that still showed the pin, so a skipped sample
+            // cannot stretch the release past the bound.
+            over_bound |= after[..cleared.unwrap_or(after.len())]
+                .last()
+                .is_some_and(|sample| sample.at_ms - released_from_ms > bound_ms);
+            let cleared =
+                cleared.map(|index| (after[index].at_ms - released_from_ms) as f64 / 1000.0);
             release_seconds = match (release_seconds, cleared) {
                 (Some(longest), Some(cleared)) => Some(longest.max(cleared)),
                 _ => None,
             };
         }
-        let over_bound = !pinning.is_empty()
-            && match release_seconds {
-                Some(seconds) => seconds * 1000.0 > bound_ms as f64,
-                None => last_export - released_from_ms > bound_ms,
-            };
         releases.push(OpRelease {
             op: op.to_string(),
             queue: queue.clone(),
@@ -503,7 +678,7 @@ pub fn op_releases(series: &Series, spans: &[IntentSpan], bound_ms: i64) -> Vec<
             start_ms: span.start_ms,
             end_ms,
             released_from_ms,
-            pinning_lanes: pinning.iter().map(|(lane, _)| (*lane).clone()).collect(),
+            pinning_lanes: pinning.keys().map(|lane| (*lane).clone()).collect(),
             release_seconds: if pinning.is_empty() {
                 None
             } else {
@@ -526,6 +701,7 @@ pub struct ProgressVerdict {
 
 /// Runs the maintenance-progress checks over the captured rows and raises violations.
 pub fn evaluate(shared: &Shared, rows: Result<&[Value], &str>) -> ProgressVerdict {
+    let checks = &shared.config.checks;
     let rows = match rows {
         Ok(rows) => rows,
         Err(reason) => {
@@ -535,13 +711,14 @@ pub fn evaluate(shared: &Shared, rows: Result<&[Value], &str>) -> ProgressVerdic
             }
         }
     };
-    let checks = &shared.config.checks;
     let series = Series::from_rows(rows, shared.started_epoch_ms);
     let spans = shared.intents.spans();
     let progress = shared.progress.snapshot();
+    let leaders = shared.rings.leaders.lock().expect("leaders").clone();
     let context = Context {
         spans: &spans,
         progress: &progress,
+        leaders: &leaders,
         grace_ms: checks.pin_release.as_millis() as i64,
         progress_window_ms: checks.pinned_age_max.as_millis() as i64,
     };
@@ -559,15 +736,19 @@ pub fn evaluate(shared: &Shared, rows: Result<&[Value], &str>) -> ProgressVerdic
             &context,
             checks.pinned_age_max.as_millis() as i64,
         ),
-        op_releases: op_releases(&series, &spans, checks.pin_release.as_millis() as i64),
+        op_releases: op_releases(
+            &shared.rings.pins.lock().expect("ring pins"),
+            &spans,
+            checks.pin_release.as_millis() as i64,
+        ),
     };
     for stall in &verdict.ring_stalls {
         shared.violation_at(
             "ring_generation_stalled",
             stall.from_ms,
             format!(
-                "the {} ring stayed at generation {} from {:.0}s to {:.0}s with rotation skipped busy {} time(s), and no declared intent, held locks or claim progress explains it",
-                stall.ring, stall.generation, stall.from_ms as f64 / 1000.0, stall.to_ms as f64 / 1000.0, stall.rotate_skipped_busy
+                "the {} ring stayed at generation {} from {:.0}s to {:.0}s with {} rotation outcome(s) recorded, {} of them skipped busy, and no declared intent, held locks or claim progress explains it",
+                stall.ring, stall.generation, stall.from_ms as f64 / 1000.0, stall.to_ms as f64 / 1000.0, stall.rotate_outcomes, stall.rotate_skipped_busy
             ),
             vec![serde_json::to_string(stall).unwrap_or_default()],
         );
@@ -642,7 +823,7 @@ pub fn render(out: &mut String, verdict: &ProgressVerdict, shared: &Shared) {
     }
     let _ = writeln!(
         out,
-        "- ring generation standing still while rotation is skipped busy, unexplained for {} s: {}",
+        "- ring generation standing still while rotation is skipped busy or silent, unexplained for {} s: {}",
         checks.ring_stall.as_secs(),
         if verdict.ring_stalls.is_empty() {
             "none".to_string()
@@ -695,7 +876,7 @@ pub fn render(out: &mut String, verdict: &ProgressVerdict, shared: &Shared) {
             release.pinning_lanes.len(),
             release
                 .release_seconds
-                .map_or("not by the last export".to_string(), |seconds| format!(
+                .map_or("not by the last sample".to_string(), |seconds| format!(
                     "{seconds:.0} s after the queue was free"
                 ))
         );
@@ -760,13 +941,16 @@ mod tests {
         rows
     }
 
-    fn context<'a>(
-        spans: &'a [IntentSpan],
-        progress: &'a HashMap<String, Vec<i64>>,
-    ) -> Context<'a> {
+    /// The lane [`pin`] reports for `queue`.
+    fn lane(queue: &str) -> Lane {
+        Lane::new(queue.into(), 2, 0)
+    }
+
+    fn context<'a>(spans: &'a [IntentSpan], progress: &'a Moves) -> Context<'a> {
         Context {
             spans,
             progress,
+            leaders: &[],
             grace_ms: 60_000,
             progress_window_ms: 120_000,
         }
@@ -804,12 +988,71 @@ mod tests {
         assert!(ring_stalls(&series, &context(&spans, &progress), 180_000).is_empty());
         assert!(unexplained_pins(&series, &context(&spans, &progress), 120_000).is_empty());
 
-        let moving = HashMap::from([(
-            "alex_a".to_string(),
-            (0..=30).map(|step| step * 10_000).collect::<Vec<i64>>(),
-        )]);
+        let moves: Vec<i64> = (0..=30).map(|step| step * 10_000).collect();
+        let moving = HashMap::from([(lane("alex_a"), moves.clone())]);
         assert!(ring_stalls(&series, &context(&[], &moving), 180_000).is_empty());
         assert!(unexplained_pins(&series, &context(&[], &moving), 120_000).is_empty());
+
+        // Claims on another priority or shard of the queue leave this lane unexplained.
+        for other in [
+            Lane::new("alex_a".into(), 1, 0),
+            Lane::new("alex_a".into(), 2, 1),
+        ] {
+            let moving = HashMap::from([(other, moves.clone())]);
+            assert_eq!(
+                ring_stalls(&series, &context(&[], &moving), 180_000).len(),
+                1
+            );
+            assert_eq!(
+                unexplained_pins(&series, &context(&[], &moving), 120_000).len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn progress_is_recorded_per_lane() {
+        let log = ProgressLog::default();
+        log.observe(lane("q"), 5, 1_000);
+        log.observe(Lane::new("q".into(), 1, 0), 5, 1_000);
+        log.observe(lane("q"), 5, 2_000);
+        log.observe(Lane::new("q".into(), 1, 0), 9, 2_000);
+        let moves = log.snapshot();
+        assert_eq!(moves[&lane("q")], Vec::<i64>::new());
+        assert_eq!(moves[&Lane::new("q".into(), 1, 0)], vec![2_000]);
+    }
+
+    #[test]
+    fn a_leader_whose_rotation_never_returns_is_a_stall() {
+        // The ring rotates until 100 s, then a hygiene branch blocks: every export repeats
+        // the last generation and the last counts.
+        let rows: Vec<Value> = (0..=40)
+            .flat_map(|step| {
+                let done = step.min(10) as f64;
+                [
+                    generation(step * 10, "queue", done),
+                    rotate(step * 10, "queue", "rotated", done),
+                ]
+            })
+            .collect();
+        let series = Series::from_rows(&rows, 0);
+        let progress = HashMap::new();
+        let judge = |leader: Leader| {
+            let leaders: Vec<(i64, Leader)> =
+                (0..=40).map(|step| (step * 10_000, leader)).collect();
+            let context = Context {
+                leaders: &leaders,
+                ..context(&[], &progress)
+            };
+            ring_stalls(&series, &context, 180_000)
+        };
+        let stalls = judge(Leader::InProcess);
+        assert_eq!(stalls.len(), 1);
+        assert_eq!(stalls[0].rotate_outcomes, 0.0);
+        assert!(stalls[0].from_ms >= 100_000, "{stalls:?}");
+        // While another process leads its outcomes are not captured, so silence here is a
+        // missing observation.
+        assert!(judge(Leader::Elsewhere).is_empty());
     }
 
     #[test]
@@ -818,7 +1061,7 @@ mod tests {
         let log = IntentLog::default();
         log.window(Some("other"), Intent::Paused, "unrelated", 0, 300_000);
         let spans = log.spans();
-        let progress = HashMap::from([("tom_7".to_string(), vec![5_000])]);
+        let progress = HashMap::from([(lane("tom_7"), vec![5_000])]);
         let pins = unexplained_pins(&series, &context(&spans, &progress), 120_000);
         assert_eq!(pins.len(), 1);
         assert_eq!(pins[0].lane.queue, "tom_7");
@@ -899,13 +1142,16 @@ mod tests {
             101_000,
         );
         let spans = log.spans();
-        let mut rows = Vec::new();
-        for at_s in (0..=200).step_by(10) {
-            let age = if at_s <= 90 { 30.0 + at_s as f64 } else { 0.0 };
-            rows.push(pin(at_s, "alex_a", age));
-        }
-        let series = Series::from_rows(&rows, 0);
-        let releases = op_releases(&series, &spans, 60_000);
+        let sample = |at_s: i64, generation: i64, queue: Option<&str>| PinSample {
+            at_ms: at_s * 1000,
+            generation,
+            lanes: queue.map(lane).into_iter().collect(),
+        };
+        let clears: Vec<PinSample> = (0..=200)
+            .step_by(10)
+            .map(|at_s| sample(at_s, 7, (at_s <= 90).then_some("alex_a")))
+            .collect();
+        let releases = op_releases(&clears, &spans, 60_000);
         assert_eq!(releases.len(), 2);
         let moved = &releases[0];
         assert_eq!(moved.released_from_ms, 70_000);
@@ -914,12 +1160,19 @@ mod tests {
         assert!(!moved.over_bound);
         assert!(releases[1].pinning_lanes.is_empty());
 
-        let stuck: Vec<Value> = (0..=200)
+        // The same lane pinning a later slot has released the one the operation found.
+        let advances: Vec<PinSample> = (0..=200)
             .step_by(10)
-            .map(|at_s| pin(at_s, "alex_a", 30.0 + at_s as f64))
+            .map(|at_s| sample(at_s, if at_s <= 90 { 7 } else { 8 }, Some("alex_a")))
             .collect();
-        let series = Series::from_rows(&stuck, 0);
-        let releases = op_releases(&series, &spans, 60_000);
+        let releases = op_releases(&advances, &spans, 60_000);
+        assert_eq!(releases[0].release_seconds, Some(30.0));
+
+        let stuck: Vec<PinSample> = (0..=200)
+            .step_by(10)
+            .map(|at_s| sample(at_s, 7, Some("alex_a")))
+            .collect();
+        let releases = op_releases(&stuck, &spans, 60_000);
         assert_eq!(releases[0].release_seconds, None);
         assert!(releases[0].over_bound);
     }

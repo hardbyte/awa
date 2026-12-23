@@ -144,12 +144,16 @@ pub struct Shared {
     pub started_epoch_ms: i64,
     /// Skipped samples and the session timeouts of each sampler pool.
     pub samplers: super::sampling::SamplerLog,
+    /// When each periodic check last had an answer.
+    pub evidence: super::sampling::Evidence,
     /// Postgres backends, connections, prepared statements and idle rates.
     pub resources: super::resources::ResourceLog,
     pub admin_latency: super::admin_latency::AdminLatency,
     pub drains: super::drain_check::DrainLog,
-    /// When each queue's claim cursor was seen moving.
+    /// When each lane's claim cursor was seen moving.
     pub progress: super::maintenance_checks::ProgressLog,
+    /// The queue ring's pin and the maintenance leader, read from the database.
+    pub rings: super::maintenance_checks::RingLog,
     load_started_ms: AtomicI64,
     chaos_until_ms: AtomicI64,
 }
@@ -190,10 +194,12 @@ impl Shared {
                 .map(|elapsed| elapsed.as_millis() as i64)
                 .unwrap_or(0),
             samplers: Default::default(),
+            evidence: Default::default(),
             resources: Default::default(),
             admin_latency: Default::default(),
             drains: Default::default(),
             progress: Default::default(),
+            rings: Default::default(),
             load_started_ms: AtomicI64::new(0),
             chaos_until_ms: AtomicI64::new(0),
         })
@@ -242,8 +248,50 @@ impl Shared {
     pub fn oracle_query_failed(&self, check: &str, error: &sqlx::Error) {
         if super::sampling::skip_reason(error).is_some() {
             self.sample_skipped(&format!("oracle.{check}"), error);
+            self.evidence.skipped(check);
         } else {
             self.incomplete(format!("{check} query failed: {error}"), vec![]);
+        }
+    }
+
+    /// Longest stretch a periodic check may go without an answer: a stall that began and
+    /// ended inside a longer one could have been seen by no sample.
+    fn evidence_limit_ms(&self) -> i64 {
+        (self.config.stall_window + self.config.chaos_slack).as_millis() as i64
+    }
+
+    /// Every query of the periodic check `check` answered. Skipped samples that left it
+    /// unanswered for too long make the oracle incomplete.
+    pub fn check_answered(&self, check: &str) {
+        self.samplers.ok(&format!("oracle.{check}"));
+        if let Some(gap_ms) = self.evidence.answered(
+            check,
+            self.now_ms(),
+            self.load_started_ms(),
+            self.evidence_limit_ms(),
+        ) {
+            self.incomplete(
+                format!("every {check} sample was skipped for {} s", gap_ms / 1000),
+                vec![],
+            );
+        }
+    }
+
+    /// Makes the oracle incomplete for each periodic check that was still unanswered when
+    /// its sampling ended.
+    pub fn close_evidence(&self) {
+        for (check, gap_ms) in self.evidence.open_gaps(
+            self.now_ms(),
+            self.load_started_ms(),
+            self.evidence_limit_ms(),
+        ) {
+            self.incomplete(
+                format!(
+                    "the last {check} samples were all skipped, for {} s",
+                    gap_ms / 1000
+                ),
+                vec![],
+            );
         }
     }
 
@@ -368,6 +416,7 @@ impl Shared {
         &self,
         persona: Persona,
         job_id: i64,
+        run_lease: i64,
         completed_before: bool,
         call_started_ms: u32,
     ) {
@@ -379,6 +428,7 @@ impl Shared {
             |record| {
                 record.flags |= flag::OPERATOR_REMOVED | flag::OPERATOR_CANCEL_OK;
                 record.operator_cancel_ms = now;
+                record.operator_cancel_run_lease = Some(run_lease);
             },
         );
         if completed_before {
@@ -404,8 +454,8 @@ impl Shared {
             .collect()
     }
 
-    /// Records the start of a handler. Hold the returned guard for the duration of
-    /// `perform`; dropping it, including when the runtime is killed, ends the execution.
+    /// Records that a handler returned `Completed`, in the ledger and, with the gate proof
+    /// on, as a durable handler-return witness. A return is not a commit.
     pub async fn record_completed_return(&self, persona: Persona, job: &JobRow) {
         if let Some(proof) = self.gate_proof.get() {
             let started = Instant::now();
@@ -421,6 +471,8 @@ impl Shared {
         self.ledger.mark(job.id, flag::RETURNED_COMPLETED);
     }
 
+    /// Records the start of a handler. Hold the returned guard for the duration of
+    /// `perform`; dropping it, including when the runtime is killed, ends the execution.
     pub fn begin_execution(
         self: &Arc<Self>,
         persona: Persona,
@@ -453,10 +505,16 @@ impl Shared {
                     record.first_start_ms = now.max(1);
                 }
                 record.last_start_ms = now;
-                (
-                    record.operator_cancel_ms != 0 && now > record.operator_cancel_ms,
-                    overlapped,
-                )
+                // Cancelling a running handler is cooperative: the attempt
+                // the cancel closed was claimed before it and may still reach
+                // its handler afterwards. The completion check below and the
+                // final verdict make sure that attempt never counts as done.
+                // Any other attempt starting after the cancel was claimed
+                // after it.
+                let ran_after_cancel = record.operator_cancel_ms != 0
+                    && now > record.operator_cancel_ms
+                    && record.operator_cancel_run_lease != Some(job.run_lease);
+                (ran_after_cancel, overlapped)
             },
         );
         if ran_after_cancel {
@@ -522,6 +580,7 @@ impl Shared {
             .get(&job.queue)
             .map_or(Persona::Chaos, |queue| queue.persona);
         let mut double_complete = false;
+        let mut cancelled_attempt_completed = false;
         self.ledger.with(
             job.id,
             || JobRecord::new(persona, queue_index, now, expect::ANY_TERMINAL, 0),
@@ -532,6 +591,8 @@ impl Shared {
                     record.completed_event_ms = now;
                     record.flags |= flag::COMPLETED_EVENT;
                     double_complete = record.completed_events > 1 && !record.has(flag::DLQ_RETRIED);
+                    cancelled_attempt_completed =
+                        record.operator_cancel_run_lease == Some(job.run_lease);
                 }
                 UntypedJobEvent::Exhausted { .. } => {
                     record.note_terminal(job.run_lease);
@@ -569,6 +630,19 @@ impl Shared {
             UntypedJobEvent::Cancelled { .. } => self.stats(persona).add("handler_cancelled", 1),
             UntypedJobEvent::Retried { .. } => self.stats(persona).add("retried", 1),
             _ => {}
+        }
+        if cancelled_attempt_completed {
+            self.violation(
+                "cancelled_attempt_completed",
+                format!(
+                    "job {} attempt {} was reported completed after an operator cancel of that attempt succeeded",
+                    job.id, job.run_lease
+                ),
+                vec![format!(
+                    "{{\"job_id\":{},\"queue\":\"{}\",\"run_lease\":{}}}",
+                    job.id, job.queue, job.run_lease
+                )],
+            );
         }
         if double_complete {
             self.violation(

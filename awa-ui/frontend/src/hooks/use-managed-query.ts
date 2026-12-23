@@ -6,13 +6,13 @@ import { CapacityError } from "@/lib/observation/scheduler";
 
 function policy(key: QueryKey) {
   const name = String(key[0]);
-  if (!["jobs", "jobs-count", "job", "dlq", "dlq-job", "dlq-depth", "queues", "queue", "queue-runtime", "runtime", "cron", "cron-reconciliation", "batch-ops", "storage", "stats"].includes(name)) {
+  if (!["jobs", "jobs-count", "job", "dlq", "dlq-job", "dlq-depth", "dlq-reasons", "queues", "queue", "queue-runtime", "runtime", "cron", "cron-reconciliation", "batch-ops", "batch-op", "storage", "stats"].includes(name)) {
     throw new Error(`Unmapped managed query: ${name}`);
   }
   return {
     cached: ["queues", "queue-runtime", "runtime", "storage", "stats"].includes(name) && key[1] !== "timeseries",
-    manualOnly: name === "jobs-count", stalesCounts: ["jobs", "job", "dlq", "dlq-job"].includes(name), stopAfterNull: name === "storage",
-    intervalMs: ["job", "batch-ops"].includes(name) ? 2000 : name === "dlq-job" ? 10_000 : undefined,
+    manualOnly: name === "jobs-count", stalesCounts: ["jobs", "job", "dlq", "dlq-job"].includes(name), stopAfterNull: name === "storage" || name === "dlq-reasons" || (name === "stats" && (key[1] === "outcomes" || key[1] === "attention")),
+    intervalMs: ["job", "batch-op"].includes(name) ? 2000 : name === "dlq-job" ? 10_000 : undefined,
   };
 }
 interface Options<T> { queryKey: QueryKey; queryFn: () => Promise<T>; enabled?: boolean; paused?: boolean; staleTime?: number; retry?: boolean }
@@ -39,6 +39,7 @@ export function useManagedQuery<T>(options: Options<T>) {
       if (disposed || attachment.current) return;
       try {
         attachment.current = refreshScheduler.attach({ id, ...limits, paused: paused.current, stale: setStale,
+          retained: () => client.getQueryData(current.queryKey) !== undefined,
           run: async signal => {
             const cancel = () => { void client.cancelQueries({ queryKey: current.queryKey, exact: true }); };
             signal.addEventListener("abort", cancel, { once: true });

@@ -6,6 +6,11 @@ use awa_model::audited_sql;
 use awa_model::cron::{
     atomic_enqueue, list_cron_jobs, upsert_cron_job, CronJobRow, CronMissedFirePolicy,
 };
+use awa_model::isolation::BeginReadCommitted;
+use awa_model::queue_storage::{
+    DlqExpiry, PROMOTED_DUPLICATE_ERROR, RESCUED_EXPIRED_DUPLICATE_ERROR,
+    RESCUED_STALE_DUPLICATE_ERROR, RESCUED_TIMED_OUT_DUPLICATE_ERROR,
+};
 use awa_model::{
     AwaError, JobRow, JobState, PeriodicJob, PromotionLane, PruneOutcome, QueueStorage,
     RescueBatch, RescueBatchOptions, RescueScanProgress, RescueSlotOrder, RotateOutcome,
@@ -13,8 +18,8 @@ use awa_model::{
 };
 use chrono::{DateTime, Utc};
 use croner::Cron;
-use sqlx::pool::PoolConnection;
-use sqlx::{PgPool, Postgres};
+use pg_session_lock::SessionAdvisoryLock;
+use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -26,6 +31,33 @@ use uuid::Uuid;
 
 /// Detached lifecycle hook tasks maintenance may have outstanding at once.
 const MAINTENANCE_LIFECYCLE_EVENT_CAPACITY: usize = 1024;
+/// `application_name` of the connection the leader runs ring idle checks on.
+const IDLE_CHECK_APPLICATION_NAME: &str = "awa-maintenance-idle-check";
+
+/// Closes an idle check connection, giving up after a second on a session the
+/// server no longer answers.
+async fn close_idle_check_conn(conn: sqlx::PgConnection) {
+    use sqlx::Connection;
+    let _ = tokio::time::timeout(Duration::from_secs(1), conn.close()).await;
+}
+
+#[derive(Clone, Copy)]
+enum GatedRing {
+    Queue,
+    Lease,
+    Claim,
+}
+
+/// What per-row canonical promotion did with one due row.
+enum PerRowPromotion {
+    Promoted(String),
+    Cancelled(Box<JobRow>),
+    Skipped,
+}
+
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("23505"))
+}
 
 /// The canonical unique-claim conflict raised by `awa.sync_job_unique_claims`
 /// (SQLSTATE 23505, constraint reported as `idx_awa_jobs_unique`). See #388.
@@ -47,6 +79,14 @@ fn is_unique_claim_conflict(err: &awa_model::AwaError) -> bool {
 /// table triggers keep unique claims and admin dirty keys in sync, so the
 /// #388 unique-claim conflict semantics are unchanged.
 ///
+/// What still makes a canonical attempt eligible for each rescue, rechecked
+/// by the duplicate cancellation that follows a conflicted per-row rescue.
+/// `$4` is the heartbeat staleness in milliseconds.
+const HEARTBEAT_RESCUE_ELIGIBLE: &str = "heartbeat_at < now() - ($4 * interval '1 millisecond')";
+const DEADLINE_RESCUE_ELIGIBLE: &str = "deadline_at IS NOT NULL AND deadline_at < now()";
+const CALLBACK_RESCUE_ELIGIBLE: &str =
+    "callback_timeout_at IS NOT NULL AND callback_timeout_at < now()";
+
 /// Single-row variants of the batched canonical rescue statements, used by
 /// the #388 fallback. Bodies mirror the batch statements exactly; only the
 /// WHERE clause narrows to one id (re-checking the staleness predicate so a
@@ -622,17 +662,73 @@ struct BranchTimer<'a> {
 }
 
 impl<'a> BranchTimer<'a> {
-    /// Stop the timer, record the duration into both the per-branch
-    /// histogram and the tracker's state. Must be called once after the
-    /// body returns — there is no `Drop` impl so a panic-mid-body would
-    /// leave the histogram un-recorded, which is fine: a panicking
-    /// maintenance branch is a bigger story than the missing sample.
+    /// Run the branch body, then stop the timer: see [`Self::finish_with`].
+    /// A failure the body reports through [`branch_failed`] is recorded as
+    /// the sample's `error.type`.
+    async fn run<T>(self, body: impl std::future::Future<Output = T>) -> T {
+        let (value, failure) = BRANCH_FAILURE
+            .scope(std::cell::Cell::new(None), async {
+                let value = body.await;
+                (value, BRANCH_FAILURE.with(std::cell::Cell::get))
+            })
+            .await;
+        self.finish_with(failure);
+        value
+    }
+
+    #[cfg(test)]
     fn finish(self) {
+        self.finish_with(None);
+    }
+
+    /// Stop the timer, record the duration into both the per-branch
+    /// histogram, with `error_type` when the body failed, and the tracker's
+    /// state. Must be called once after the body returns — there is no
+    /// `Drop` impl so a panic-mid-body would leave the histogram
+    /// un-recorded, which is fine: a panicking maintenance branch is a
+    /// bigger story than the missing sample.
+    fn finish_with(self, error_type: Option<&'static str>) {
         let duration = self.started_at.elapsed();
         self.metrics
-            .record_maintenance_branch_duration(self.branch, duration);
+            .record_maintenance_branch_outcome(self.branch, duration, error_type);
         self.tracker.record_finish(self.branch, duration);
     }
+}
+
+tokio::task_local! {
+    /// The `error.type` of the first failure the maintenance branch body
+    /// running on this task reported, if any. Scoped by [`BranchTimer::run`].
+    static BRANCH_FAILURE: std::cell::Cell<Option<&'static str>>;
+}
+
+/// An error a maintenance branch reports, by its low-cardinality class.
+trait BranchError {
+    fn branch_error_type(&self) -> &'static str;
+}
+
+impl BranchError for AwaError {
+    fn branch_error_type(&self) -> &'static str {
+        self.error_type()
+    }
+}
+
+impl BranchError for sqlx::Error {
+    fn branch_error_type(&self) -> &'static str {
+        awa_model::sqlx_error_type(self)
+    }
+}
+
+/// Mark the maintenance branch body running on this task as failed, so its
+/// `awa.maintenance.branch.duration` sample carries `error.type`. The first
+/// failure of a run names it. Outside a branch body, such as the sync a new
+/// leader runs before its loops start, it does nothing.
+fn branch_failed(err: &impl BranchError) {
+    let error_type = err.branch_error_type();
+    let _ = BRANCH_FAILURE.try_with(|failure| {
+        if failure.get().is_none() {
+            failure.set(Some(error_type));
+        }
+    });
 }
 
 /// Owns the per-branch overrun state for the maintenance leader's loops.
@@ -1092,6 +1188,12 @@ const PRUNE_BRANCH_QUEUE: &str = "queue";
 /// Tasks: heartbeat rescue, deadline rescue, scheduled promotion, cleanup,
 /// periodic job sync and evaluation.
 pub struct MaintenanceService {
+    /// The runtime this service belongs to, which keys its
+    /// `awa.maintenance.leader` series.
+    instance_id: Option<Uuid>,
+    /// The `(queue, state)` keys the last queue-health pass recorded due
+    /// gauges for; see [`DueWork::points`].
+    due_recorded: std::sync::Mutex<HashSet<(String, String)>>,
     pool: PgPool,
     metrics: crate::metrics::AwaMetrics,
     cancel: CancellationToken,
@@ -1132,6 +1234,9 @@ pub struct MaintenanceService {
     rescue_heartbeat_cadence: std::sync::Mutex<RescueHeartbeatCadence>,
     rescue_sweeps: std::sync::Mutex<HashMap<RescueKind, RescueSweep>>,
     queue_ring_pin: std::sync::Mutex<QueueRingPinReport>,
+    /// The connection the leader runs the ring idle checks on while it leads,
+    /// detached from the pool so it does not take a pool slot.
+    idle_check_conn: std::sync::Mutex<Option<sqlx::PgConnection>>,
     /// Batches each rescue kind has started under this service, across
     /// passes, for the slot-order rotation.
     rescue_batches_started: std::sync::Mutex<HashMap<RescueKind, usize>>,
@@ -1181,7 +1286,71 @@ const PROMOTE_BATCH_SIZE: i64 = 4_096;
 const PROMOTE_MAX_BATCHES_PER_TICK: usize = 32;
 const CRON_CATCH_UP_LIMIT: usize = 1_000;
 const TERMINAL_COUNT_ROLLUP_MAX_SLOTS_PER_TICK: usize = 4;
-type QueueStorageMetricRow = (String, i64, i64, i64, i64, i64, i64, i64, Option<f64>);
+type QueueStorageMetricRow = (
+    String,
+    i64,
+    i64,
+    i64,
+    i64,
+    i64,
+    i64,
+    i64,
+    Option<f64>,
+    i64,
+    i64,
+    Option<f64>,
+    Option<f64>,
+);
+
+/// Due, unpromoted deferred jobs by `(queue, state)`: how many, and the age
+/// of the oldest, summed and maxed across the storage planes a leader
+/// promotes.
+#[derive(Default)]
+struct DueWork(HashMap<(String, String), (i64, f64)>);
+
+impl DueWork {
+    fn add(&mut self, queue: String, state: String, depth: i64, lag: f64) {
+        let entry = self.0.entry((queue, state)).or_insert((0, 0.0));
+        entry.0 += depth;
+        entry.1 = entry.1.max(lag.max(0.0));
+    }
+
+    /// The `(queue, state, depth, lag)` points to record: both states of
+    /// every queue in `queues` and every queue with due work, with zeroes
+    /// where none is due, and zeroes for each key in `recorded`, the keys the
+    /// previous pass recorded, that this pass would leave out. Without the
+    /// last, a queue that drops out of the queue list, such as a canonical
+    /// queue once a storage transition has drained it, would keep its last
+    /// depth and lag. `recorded` becomes this pass's keys.
+    fn points(
+        mut self,
+        queues: impl Iterator<Item = String>,
+        recorded: &mut HashSet<(String, String)>,
+    ) -> Vec<(String, String, i64, f64)> {
+        let mut points = Vec::new();
+        for queue in queues {
+            for state in ["scheduled", "retryable"] {
+                let key = (queue.clone(), state.to_string());
+                let (depth, lag) = self.0.remove(&key).unwrap_or((0, 0.0));
+                points.push((key.0, key.1, depth, lag));
+            }
+        }
+        for ((queue, state), (depth, lag)) in self.0 {
+            points.push((queue, state, depth, lag));
+        }
+        let current: HashSet<(String, String)> = points
+            .iter()
+            .map(|(queue, state, _, _)| (queue.clone(), state.clone()))
+            .collect();
+        for (queue, state) in recorded.drain() {
+            if !current.contains(&(queue.clone(), state.clone())) {
+                points.push((queue, state, 0, 0.0));
+            }
+        }
+        *recorded = current;
+        points
+    }
+}
 
 /// How long a promotion transaction waits on one lane's locks before the
 /// leader hands the lane to a dedicated waiter and goes on without it.
@@ -1216,6 +1385,7 @@ pub struct QueueStoragePromoter {
     waiting: Arc<std::sync::Mutex<HashSet<(JobState, PromotionLane)>>>,
     waiters: std::sync::Mutex<JoinSet<()>>,
     max_waiters: usize,
+    cancelled: Arc<std::sync::Mutex<Vec<JobRow>>>,
 }
 
 impl QueueStoragePromoter {
@@ -1228,7 +1398,19 @@ impl QueueStoragePromoter {
             metrics,
             waiting: Arc::default(),
             waiters: std::sync::Mutex::new(JoinSet::new()),
+            cancelled: Arc::default(),
         }
+    }
+
+    /// Rows that promotion, by a tick or a lane waiter, cancelled as
+    /// duplicates since the last call.
+    pub fn take_cancelled(&self) -> Vec<JobRow> {
+        std::mem::take(
+            &mut *self
+                .cancelled
+                .lock()
+                .expect("cancelled duplicates poisoned"),
+        )
     }
 
     /// One promotion tick for `state`: batches until one selects fewer rows
@@ -1254,16 +1436,32 @@ impl QueueStoragePromoter {
             let mut skip = self.waiting_lanes(state);
             skip.extend(contended.iter().cloned());
             let batch_started = Instant::now();
+            let mut cancelled = Vec::new();
             let outcome = self
                 .store
-                .promote_due_lanes(
+                .promote_due_lanes_with_cancelled(
                     &self.pool,
                     state,
                     PROMOTE_BATCH_SIZE,
                     Some(PROMOTE_LANE_LOCK_TIMEOUT),
                     &skip,
+                    &mut cancelled,
                 )
-                .await?;
+                .await;
+            // Lanes commit on their own, so record the rows of lanes that
+            // committed before a later lane failed.
+            record_cancelled(&self.cancelled, cancelled);
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    self.metrics.record_promotion_batch_failure(
+                        state.as_str(),
+                        batch_started.elapsed(),
+                        err.error_type(),
+                    );
+                    return Err(err);
+                }
+            };
             self.metrics.record_promotion_batch(
                 state.as_str(),
                 outcome.promoted as u64,
@@ -1321,11 +1519,12 @@ impl QueueStoragePromoter {
         let pool = self.pool.clone();
         let store = Arc::clone(&self.store);
         let metrics = self.metrics.clone();
+        let cancelled = Arc::clone(&self.cancelled);
         self.waiters
             .lock()
             .expect("lane waiters poisoned")
             .spawn(async move {
-                promote_waiting_lane(&pool, &store, &metrics, &guard.key).await;
+                promote_waiting_lane(&pool, &store, &metrics, &cancelled, &guard.key).await;
                 drop(guard);
             });
     }
@@ -1346,24 +1545,36 @@ impl Drop for WaitingLane {
     }
 }
 
+fn record_cancelled(into: &std::sync::Mutex<Vec<JobRow>>, cancelled: Vec<JobRow>) {
+    if !cancelled.is_empty() {
+        into.lock()
+            .expect("cancelled duplicates poisoned")
+            .extend(cancelled);
+    }
+}
+
 async fn promote_waiting_lane(
     pool: &PgPool,
     store: &QueueStorage,
     metrics: &AwaMetrics,
+    cancelled: &std::sync::Mutex<Vec<JobRow>>,
     (state, lane): &(JobState, PromotionLane),
 ) {
     for _ in 0..PROMOTE_MAX_BATCHES_PER_TICK {
         let batch_started = Instant::now();
-        match store
-            .promote_due_lane(
+        let mut lane_cancelled = Vec::new();
+        let outcome = store
+            .promote_due_lane_with_cancelled(
                 pool,
                 *state,
                 lane,
                 PROMOTE_BATCH_SIZE,
                 Some(PROMOTE_LANE_WAITER_LOCK_TIMEOUT),
+                &mut lane_cancelled,
             )
-            .await
-        {
+            .await;
+        record_cancelled(cancelled, lane_cancelled);
+        match outcome {
             Ok(outcome) if !outcome.contended.is_empty() => {
                 metrics.record_promotion_lane_contention(
                     state.as_str(),
@@ -1389,6 +1600,11 @@ async fn promote_waiting_lane(
                 }
             }
             Err(err) => {
+                metrics.record_promotion_batch_failure(
+                    state.as_str(),
+                    batch_started.elapsed(),
+                    err.error_type(),
+                );
                 error!(
                     queue = %lane.queue,
                     priority = lane.priority,
@@ -1458,6 +1674,8 @@ impl MaintenanceService {
         lifecycle_handlers: Arc<HashMap<String, Vec<crate::events::BoxedUntypedEventHandler>>>,
     ) -> Self {
         Self {
+            instance_id: None,
+            due_recorded: std::sync::Mutex::new(HashSet::new()),
             pool,
             metrics,
             cancel,
@@ -1482,6 +1700,7 @@ impl MaintenanceService {
             rescue_heartbeat_cadence: std::sync::Mutex::new(RescueHeartbeatCadence::default()),
             rescue_sweeps: std::sync::Mutex::new(HashMap::new()),
             queue_ring_pin: std::sync::Mutex::new(QueueRingPinReport::default()),
+            idle_check_conn: std::sync::Mutex::new(None),
             rescue_batches_started: std::sync::Mutex::new(HashMap::new()),
             rescue_others_first_offset: AtomicUsize::new(0),
             promote_interval: Duration::from_millis(250),
@@ -1509,6 +1728,13 @@ impl MaintenanceService {
             ring_authority_auto_flip_stable_period: Duration::from_secs(600), // 10min
             ring_authority_flip_aware_since: std::sync::Mutex::new(None),
         }
+    }
+
+    /// The runtime this service belongs to: its `awa.maintenance.leader`
+    /// series carries the id as `awa.runtime.instance_id`.
+    pub(crate) fn instance_id(mut self, instance: Uuid) -> Self {
+        self.instance_id = Some(instance);
+        self
     }
 
     /// #456: register the configured queue-storage runtime of a
@@ -1695,17 +1921,24 @@ impl MaintenanceService {
         self
     }
 
+    fn record_leader_metric(&self, leader: bool) {
+        let instance_id = self.instance_id.map(|id| id.to_string());
+        self.metrics
+            .record_maintenance_leader(instance_id.as_deref(), leader);
+    }
+
     /// Run the maintenance loop. Attempts leader election first.
     pub async fn run(&self) {
         info!("Maintenance service starting");
         self.alive.store(true, Ordering::SeqCst);
         let _alive_guard = MaintenanceAliveGuard(self.alive.clone());
         self.leader.store(false, Ordering::SeqCst);
+        self.record_leader_metric(false);
 
         loop {
             // Try to acquire advisory lock for leader election.
             // We get back a dedicated connection that holds the lock.
-            let mut leader_conn = match self.try_become_leader().await {
+            let mut leader_lock = match self.try_become_leader().await {
                 Ok(Some(conn)) => conn,
                 Ok(None) => {
                     // Not leader — back off and try again
@@ -1733,6 +1966,7 @@ impl MaintenanceService {
 
             debug!("Elected as maintenance leader");
             self.leader.store(true, Ordering::SeqCst);
+            self.record_leader_metric(true);
             if let Some(runtime) = self.storage.queue_storage() {
                 runtime.store.reset_rotation_observations();
             }
@@ -1879,9 +2113,10 @@ impl MaintenanceService {
                             // The advisory lock is session-scoped: if the
                             // connection is alive, the lock is held. If the
                             // query fails, the connection (and lock) are gone.
-                            if sqlx::query("SELECT 1").execute(&mut *leader_conn).await.is_err() {
+                            if sqlx::query("SELECT 1").execute(leader_lock.connection()).await.is_err() {
                                 warn!("Leader connection lost, re-entering election loop");
                                 self.leader.store(false, Ordering::SeqCst);
+                                self.record_leader_metric(false);
                                 Self::stop_cron_evaluator(&cron_eval_cancel, &cron_eval_task);
                                 term.cancel();
                                 return;
@@ -1898,8 +2133,7 @@ impl MaintenanceService {
                         origin = heartbeat_rescue_timer.tick() => {
                             if term.is_cancelled() { return; }
                             if let Some(timer) = branch_tracker.try_begin("rescue_stale_heartbeats", self.heartbeat_rescue_interval, &self.metrics) {
-                                let backlog = self.rescue_stale_heartbeats(origin).await;
-                                timer.finish();
+                                let backlog = timer.run(self.rescue_stale_heartbeats(origin)).await;
                                 if backlog {
                                     heartbeat_rescue_timer.reset_after(RESCUE_BACKLOG_INTERVAL.min(self.heartbeat_rescue_interval));
                                 }
@@ -1908,8 +2142,7 @@ impl MaintenanceService {
                         origin = deadline_rescue_timer.tick() => {
                             if term.is_cancelled() { return; }
                             if let Some(timer) = branch_tracker.try_begin("rescue_expired_deadlines", self.deadline_rescue_interval, &self.metrics) {
-                                let backlog = self.rescue_expired_deadlines(origin).await;
-                                timer.finish();
+                                let backlog = timer.run(self.rescue_expired_deadlines(origin)).await;
                                 if backlog {
                                     deadline_rescue_timer.reset_after(RESCUE_BACKLOG_INTERVAL.min(self.deadline_rescue_interval));
                                 }
@@ -1918,8 +2151,7 @@ impl MaintenanceService {
                         origin = callback_rescue_timer.tick() => {
                             if term.is_cancelled() { return; }
                             if let Some(timer) = branch_tracker.try_begin("rescue_expired_callbacks", self.callback_rescue_interval, &self.metrics) {
-                                let backlog = self.rescue_expired_callbacks(origin).await;
-                                timer.finish();
+                                let backlog = timer.run(self.rescue_expired_callbacks(origin)).await;
                                 if backlog {
                                     callback_rescue_timer.reset_after(RESCUE_BACKLOG_INTERVAL.min(self.callback_rescue_interval));
                                 }
@@ -1928,8 +2160,7 @@ impl MaintenanceService {
                         _ = promote_timer.tick() => {
                             if term.is_cancelled() { return; }
                             if let Some(timer) = branch_tracker.try_begin_without_cooldown("promote_scheduled", self.promote_interval, &self.metrics) {
-                                self.promote_scheduled(&promoters).await;
-                                timer.finish();
+                                timer.run(self.promote_scheduled(&promoters)).await;
                             }
                         }
                     }
@@ -1951,40 +2182,37 @@ impl MaintenanceService {
                         _ = cleanup_timer.tick() => {
                             if term.is_cancelled() { return; }
                             if let Some(timer) = branch_tracker.try_begin("cleanup", self.cleanup_interval, &self.metrics) {
-                                self.cleanup_completed().await;
-                                self.cleanup_dlq_rows().await;
-                                self.cleanup_batch_operations().await;
-                                self.cleanup_stale_runtime_snapshots().await;
-                                self.cleanup_stale_descriptors().await;
-                                timer.finish();
+                                timer.run(async {
+                                    self.cleanup_completed().await;
+                                    self.cleanup_dlq_rows().await;
+                                    self.cleanup_batch_operations().await;
+                                    self.cleanup_stale_runtime_snapshots().await;
+                                    self.cleanup_stale_descriptors().await;
+                                }).await;
                             }
                         }
                         _ = cron_sync_timer.tick() => {
                             if term.is_cancelled() { return; }
                             if let Some(timer) = branch_tracker.try_begin("cron_sync", self.cron_sync_interval, &self.metrics) {
-                                self.sync_periodic_jobs_to_db().await;
-                                timer.finish();
+                                timer.run(self.sync_periodic_jobs_to_db()).await;
                             }
                         }
                         _ = queue_stats_timer.tick() => {
                             if term.is_cancelled() { return; }
                             if let Some(timer) = branch_tracker.try_begin("queue_stats", self.queue_stats_interval, &self.metrics) {
-                                self.publish_queue_health_metrics().await;
-                                timer.finish();
+                                timer.run(self.publish_queue_health_metrics()).await;
                             }
                         }
                         _ = dirty_key_timer.tick() => {
                             if term.is_cancelled() { return; }
                             if let Some(timer) = branch_tracker.try_begin("recompute_dirty_admin_metadata", self.dirty_key_recompute_interval, &self.metrics) {
-                                self.recompute_dirty_admin_metadata().await;
-                                timer.finish();
+                                timer.run(self.recompute_dirty_admin_metadata()).await;
                             }
                         }
                         _ = metadata_reconciliation_timer.tick() => {
                             if term.is_cancelled() { return; }
                             if let Some(timer) = branch_tracker.try_begin("refresh_admin_metadata", self.metadata_reconciliation_interval, &self.metrics) {
-                                self.refresh_admin_metadata().await;
-                                timer.finish();
+                                timer.run(self.refresh_admin_metadata()).await;
                             }
                         }
                         // Aging only rewrites waiting priorities, so it is
@@ -1992,22 +2220,19 @@ impl MaintenanceService {
                         _ = priority_aging_timer.tick() => {
                             if term.is_cancelled() { return; }
                             if let Some(timer) = branch_tracker.try_begin("priority_aging", self.priority_aging_interval, &self.metrics) {
-                                self.age_waiting_priorities().await;
-                                timer.finish();
+                                timer.run(self.age_waiting_priorities()).await;
                             }
                         }
                         _ = batch_operations_timer.tick() => {
                             if term.is_cancelled() { return; }
                             if let Some(timer) = branch_tracker.try_begin("batch_operations", self.batch_operations_interval, &self.metrics) {
-                                self.process_batch_operation().await;
-                                timer.finish();
+                                timer.run(self.process_batch_operation()).await;
                             }
                         }
                         _ = terminal_count_rollup_timer.tick() => {
                             if term.is_cancelled() { return; }
                             if let Some(timer) = branch_tracker.try_begin_without_cooldown("terminal_count_rollup", self.terminal_count_rollup_interval, &self.metrics) {
-                                self.rollup_terminal_count_deltas().await;
-                                timer.finish();
+                                timer.run(self.rollup_terminal_count_deltas()).await;
                             }
                         }
                         _ = async {
@@ -2024,8 +2249,7 @@ impl MaintenanceService {
                                 continue;
                             }
                             if let Some(timer) = branch_tracker.try_begin("rotate_queue", interval, &self.metrics) {
-                                let idle = self.rotate_queue_storage_queue(&prune_tracker).await;
-                                timer.finish();
+                                let idle = timer.run(self.rotate_queue_storage_queue(&prune_tracker)).await;
                                 queue_idle_backoff.record(idle);
                             }
                         }
@@ -2043,8 +2267,7 @@ impl MaintenanceService {
                                 continue;
                             }
                             if let Some(timer) = branch_tracker.try_begin("rotate_lease", interval, &self.metrics) {
-                                let idle = self.rotate_queue_storage_leases(&prune_tracker).await;
-                                timer.finish();
+                                let idle = timer.run(self.rotate_queue_storage_leases(&prune_tracker)).await;
                                 lease_idle_backoff.record(idle);
                             }
                         }
@@ -2062,8 +2285,7 @@ impl MaintenanceService {
                                 continue;
                             }
                             if let Some(timer) = branch_tracker.try_begin("rotate_claim", interval, &self.metrics) {
-                                let idle = self.rotate_queue_storage_claims(&prune_tracker).await;
-                                timer.finish();
+                                let idle = timer.run(self.rotate_queue_storage_claims(&prune_tracker)).await;
                                 claim_idle_backoff.record(idle);
                             }
                         }
@@ -2073,13 +2295,16 @@ impl MaintenanceService {
 
             tokio::join!(leader_check, recovery, hygiene);
             self.leader.store(false, Ordering::SeqCst);
+            self.record_leader_metric(false);
+            self.clear_due_work();
             self.clear_queue_ring_pin();
+            self.release_idle_check_conn().await;
             Self::stop_cron_evaluator(&cron_eval_cancel, &cron_eval_task);
             if self.cancel.is_cancelled() {
                 debug!("Maintenance service shutting down");
-                // Release leader lock on the same connection that acquired it.
-                // If this fails, dropping the connection will release the lock anyway.
-                let _ = Self::release_leader(&mut leader_conn).await;
+                // A failed unlock closes the leader connection, which releases
+                // the lock.
+                let _ = leader_lock.release().await;
                 return;
             }
         }
@@ -2090,32 +2315,13 @@ impl MaintenanceService {
 
     /// Try to acquire the advisory lock for leader election.
     ///
-    /// Returns a dedicated connection holding the lock on success, or `None` if
-    /// another instance already holds the lock. The lock is session-scoped in
-    /// PostgreSQL, so it stays held as long as this connection is alive.
-    async fn try_become_leader(&self) -> Result<Option<PoolConnection<Postgres>>, sqlx::Error> {
-        let mut conn = self.pool.acquire().await?;
-        let result: (bool,) = sqlx::query_as("SELECT pg_try_advisory_lock($1)")
-            .bind(Self::LOCK_KEY)
-            .fetch_one(&mut *conn)
-            .await?;
-        if result.0 {
-            Ok(Some(conn))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Release the advisory lock on the same connection that acquired it.
-    ///
-    /// Dropping the connection also releases the lock (PG session-scoped behavior),
-    /// so this is a best-effort explicit release.
-    async fn release_leader(conn: &mut PoolConnection<Postgres>) -> Result<(), sqlx::Error> {
-        sqlx::query("SELECT pg_advisory_unlock($1)")
-            .bind(Self::LOCK_KEY)
-            .execute(&mut **conn)
-            .await?;
-        Ok(())
+    /// Returns the lock, held on a dedicated pooled connection, or `None` if
+    /// another instance already holds it. The lock is session-scoped, so it
+    /// stays held while that connection is alive. Dropping the guard without
+    /// [`SessionAdvisoryLock::release`] closes the connection rather than
+    /// returning it to the pool with the lock still held.
+    async fn try_become_leader(&self) -> Result<Option<SessionAdvisoryLock>, sqlx::Error> {
+        SessionAdvisoryLock::try_acquire(&self.pool, Self::LOCK_KEY).await
     }
 
     async fn run_cron_evaluator(pool: PgPool, cancel: CancellationToken, interval: Duration) {
@@ -2173,12 +2379,16 @@ impl MaintenanceService {
                             debug!(owner = %owner, hash = ?plan.desired_hash, blockers = ?plan.blockers, blocking_instances = ?plan.blocking_instances, grace_remaining_ms = plan.grace_remaining_ms, proposed_retirements = plan.retirements.len(), applied = plan.applied, "Periodic reconciliation");
                         }
                         Err(err) => {
+                            branch_failed(&err);
                             error!(owner = %owner, error = %err, "Periodic reconciliation failed")
                         }
                     }
                 }
             }
-            Err(err) => error!(error = %err, "Failed to load cron reconciliation owners"),
+            Err(err) => {
+                branch_failed(&err);
+                error!(error = %err, "Failed to load cron reconciliation owners");
+            }
         }
 
         if self.periodic_jobs.is_empty() {
@@ -2187,6 +2397,7 @@ impl MaintenanceService {
 
         for job in self.periodic_jobs.iter() {
             if let Err(err) = upsert_cron_job(&self.pool, job).await {
+                branch_failed(&err);
                 error!(name = %job.name, error = %err, "Failed to sync periodic job");
             }
         }
@@ -2209,9 +2420,36 @@ impl MaintenanceService {
                     finalized = outcome.finalized,
                     "processed batch operation chunk"
                 );
+                self.record_batch_operation_metrics(&outcome);
             }
             Ok(_) => {}
-            Err(err) => warn!(error = %err, "failed to process batch operation chunk"),
+            Err(err) => {
+                branch_failed(&err);
+                warn!(error = %err, "failed to process batch operation chunk");
+            }
+        }
+    }
+
+    /// Counts the DLQ rows a `retry_from_dlq` or `purge_dlq` chunk processed,
+    /// as the synchronous DLQ retry and purge paths do.
+    fn record_batch_operation_metrics(
+        &self,
+        outcome: &awa_model::batch_operations::BatchOperationRunOutcome,
+    ) {
+        use awa_model::batch_operations::BatchOperationKind;
+        let Ok(processed) = u64::try_from(outcome.processed) else {
+            return;
+        };
+        if processed == 0 {
+            return;
+        }
+        let queue = outcome.queue.as_deref();
+        match outcome.op_kind {
+            Some(BatchOperationKind::RetryFromDlq) => {
+                self.metrics.record_dlq_retried(queue, processed)
+            }
+            Some(BatchOperationKind::PurgeDlq) => self.metrics.record_dlq_purged(queue, processed),
+            _ => {}
         }
     }
 
@@ -2222,7 +2460,10 @@ impl MaintenanceService {
                 debug!(deleted, "cleaned up expired batch operations");
             }
             Ok(_) => {}
-            Err(err) => warn!(error = %err, "failed to clean up expired batch operations"),
+            Err(err) => {
+                branch_failed(&err);
+                warn!(error = %err, "failed to clean up expired batch operations");
+            }
         }
     }
 
@@ -2255,7 +2496,10 @@ impl MaintenanceService {
                     "rolled up queue-storage terminal count deltas"
                 );
             }
-            Err(err) => warn!(error = %err, "failed to roll up terminal count deltas"),
+            Err(err) => {
+                branch_failed(&err);
+                warn!(error = %err, "failed to roll up terminal count deltas");
+            }
         }
 
         // #371: the append-only prune-rollup deltas and ring-rotation
@@ -2272,7 +2516,10 @@ impl MaintenanceService {
                 );
             }
             Ok(_) => {}
-            Err(err) => warn!(error = %err, "failed to fold terminal rollup deltas"),
+            Err(err) => {
+                branch_failed(&err);
+                warn!(error = %err, "failed to fold terminal rollup deltas");
+            }
         }
 
         match runtime.store.fold_ring_rotation_ledgers(&self.pool).await {
@@ -2284,7 +2531,10 @@ impl MaintenanceService {
                 );
             }
             Ok(_) => {}
-            Err(err) => warn!(error = %err, "failed to trim ring rotation ledgers"),
+            Err(err) => {
+                branch_failed(&err);
+                warn!(error = %err, "failed to trim ring rotation ledgers");
+            }
         }
 
         // #371 staged upgrade: piggyback the leader's rollup tick to
@@ -2728,6 +2978,7 @@ impl MaintenanceService {
                 )
             }
             Err(err) => {
+                branch_failed(&err);
                 warn!(error = %err, "Failed to read runtime snapshots for stale-heartbeat rescue");
                 (false, None)
             }
@@ -2826,7 +3077,8 @@ impl MaintenanceService {
                     HEARTBEAT_RESCUE_PER_ROW_SQL,
                     Some(staleness_ms),
                     "running",
-                    "rescued as duplicate: heartbeat stale and unique claim held by a newer job",
+                    HEARTBEAT_RESCUE_ELIGIBLE,
+                    RESCUED_STALE_DUPLICATE_ERROR,
                     "heartbeat",
                 )
                 .await
@@ -2876,6 +3128,7 @@ impl MaintenanceService {
                 self.record_rescued_dlq_moves(&rescued, dlq_runtime, "heartbeat_stale");
             }
             Err(err) => {
+                branch_failed(&err);
                 error!(error = %err, "Failed to rescue stale heartbeat jobs");
             }
             _ => {}
@@ -2896,6 +3149,7 @@ impl MaintenanceService {
             }
             Ok(_) => None,
             Err(err) => {
+                branch_failed(&err);
                 error!(error = %err, "Failed to resolve the active queue-storage schema");
                 None
             }
@@ -3012,7 +3266,8 @@ impl MaintenanceService {
                     DEADLINE_RESCUE_PER_ROW_SQL,
                     None,
                     "running",
-                    "rescued as duplicate: deadline expired and unique claim held by a newer job",
+                    DEADLINE_RESCUE_ELIGIBLE,
+                    RESCUED_EXPIRED_DUPLICATE_ERROR,
                     "deadline",
                 )
                 .await
@@ -3059,6 +3314,7 @@ impl MaintenanceService {
                 self.record_rescued_dlq_moves(&rescued, dlq_runtime, "deadline_exceeded");
             }
             Err(err) => {
+                branch_failed(&err);
                 error!(error = %err, "Failed to rescue deadline-expired jobs");
             }
             _ => {}
@@ -3182,7 +3438,8 @@ impl MaintenanceService {
                     CALLBACK_RESCUE_PER_ROW_SQL,
                     None,
                     "waiting_external",
-                    "rescued as duplicate: callback timed out and unique claim held by a newer job",
+                    CALLBACK_RESCUE_ELIGIBLE,
+                    RESCUED_TIMED_OUT_DUPLICATE_ERROR,
                     "callback_timeout",
                 )
                 .await
@@ -3232,6 +3489,7 @@ impl MaintenanceService {
                 self.record_rescued_dlq_moves(&rescued, dlq_runtime, "callback_timeout");
             }
             Err(err) => {
+                branch_failed(&err);
                 error!(error = %err, "Failed to rescue callback-timed-out jobs");
             }
             _ => {}
@@ -3310,6 +3568,7 @@ impl MaintenanceService {
                 debug!(count = ids.len(), "Aged job priorities");
             }
             Err(err) => {
+                branch_failed(&err);
                 error!(error = %err, "Failed to age job priorities");
             }
             _ => {}
@@ -3329,12 +3588,14 @@ impl MaintenanceService {
     /// wins), and a row that can't even be cancelled (its mask claims
     /// `cancelled` too) is skipped with a loud log so it never blocks the
     /// rest of the batch.
+    #[allow(clippy::too_many_arguments)]
     async fn rescue_canonical_per_row(
         &self,
         candidates_sql: &str,
         per_row_sql: &str,
         staleness_ms: Option<i64>,
         from_state: &str,
+        still_eligible: &'static str,
         duplicate_error: &str,
         rescue_kind: &'static str,
     ) -> Result<Vec<JobRow>, awa_model::AwaError> {
@@ -3378,7 +3639,13 @@ impl MaintenanceService {
                          cancelling the superseded job (#388)"
                     );
                     match self
-                        .cancel_unique_conflicted_job(id, from_state, duplicate_error)
+                        .cancel_unique_conflicted_job(
+                            id,
+                            from_state,
+                            still_eligible,
+                            staleness_ms,
+                            duplicate_error,
+                        )
                         .await
                     {
                         Ok(Some(row)) => rescued.push(row),
@@ -3395,11 +3662,13 @@ impl MaintenanceService {
                             );
                         }
                         Err(err) => {
+                            branch_failed(&err);
                             error!(job_id = id, error = %err, rescue_kind, "Failed to cancel unique-conflicted job");
                         }
                     }
                 }
                 Err(err) => {
+                    branch_failed(&err);
                     error!(job_id = id, error = %err, rescue_kind, "Per-row rescue failed");
                 }
             }
@@ -3475,16 +3744,25 @@ impl MaintenanceService {
 
     /// Terminal fallback for a job whose rescue transition conflicts with a
     /// unique claim: the newer claim holder wins, this job is cancelled with
-    /// an error entry naming why. `cancelled` sits outside the default
-    /// unique-states mask, so this transition normally releases nothing and
-    /// claims nothing.
+    /// an error entry naming why. `cancelled` is cleared from the row's mask
+    /// so the cancellation claims nothing even when the mask names it, and
+    /// the original mask is recorded in the error entry for a retry to
+    /// restore; the row keeps its unique key.
+    ///
+    /// The failed rescue statement released its row lock, so the attempt can
+    /// change before this runs: a worker can heartbeat again, or the job can
+    /// be rescued and claimed anew. `still_eligible` is the rescue's own
+    /// condition (`$4` is the staleness in milliseconds, when given), so an
+    /// attempt that no longer meets it is left alone.
     async fn cancel_unique_conflicted_job(
         &self,
         job_id: i64,
         from_state: &str,
+        still_eligible: &'static str,
+        staleness_ms: Option<i64>,
         error_message: &str,
     ) -> Result<Option<JobRow>, awa_model::AwaError> {
-        let row = sqlx::query_as::<_, JobRow>(
+        let query = sqlx::query_as::<_, JobRow>(audited_sql(format!(
             r#"
             UPDATE awa.jobs_hot
             SET state = 'cancelled',
@@ -3500,18 +3778,23 @@ impl MaintenanceService {
                 errors = errors || jsonb_build_object(
                     'error', $3::text,
                     'attempt', attempt,
-                    'at', now()
-                )::jsonb
-            WHERE id = $1 AND state = $2::awa.job_state
+                    'at', now(),
+                    'terminal', true,
+                    'duplicate_unique_states', unique_states::text
+                )::jsonb,
+                unique_states = set_bit(unique_states, 6, 0)
+            WHERE id = $1 AND state = $2::awa.job_state AND ({still_eligible})
             RETURNING *
             "#,
-        )
+        )))
         .bind(job_id)
         .bind(from_state)
-        .bind(error_message)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row)
+        .bind(error_message);
+        let query = match staleness_ms {
+            Some(ms) => query.bind(ms),
+            None => query,
+        };
+        Ok(query.fetch_optional(&self.pool).await?)
     }
 
     /// Signal cancellation to any rescued jobs that are still running on this instance.
@@ -3595,9 +3878,10 @@ impl MaintenanceService {
         if specs.is_empty() {
             return;
         }
-        let mut tx = match self.pool.begin().await {
+        let mut tx = match self.pool.begin_read_committed().await {
             Ok(tx) => tx,
             Err(err) => {
+                branch_failed(&err);
                 error!(
                     job_id = job.id,
                     kind = %job.kind,
@@ -3615,6 +3899,7 @@ impl MaintenanceService {
         match result {
             Ok(()) => {
                 if let Err(err) = tx.commit().await {
+                    branch_failed(&err);
                     error!(
                         job_id = job.id,
                         kind = %job.kind,
@@ -3625,6 +3910,7 @@ impl MaintenanceService {
                 }
             }
             Err(err) => {
+                branch_failed(&err);
                 error!(
                     job_id = job.id,
                     kind = %job.kind,
@@ -3640,6 +3926,9 @@ impl MaintenanceService {
     /// Promote scheduled jobs that are now due.
     #[tracing::instrument(skip(self, promoters), name = "maintenance.promote")]
     async fn promote_scheduled(&self, promoters: &LeaderPromoters) {
+        // Lane waiters commit cancellations between ticks, so deliver them
+        // whether or not anything is due now.
+        self.deliver_promotion_cancellations(promoters).await;
         // Skip the full pass when nothing is due. A row that becomes due or
         // visible after the probe is promoted on the next tick. A failed
         // probe runs the full pass.
@@ -3665,6 +3954,7 @@ impl MaintenanceService {
             .promote_due_state(JobState::Scheduled, "scheduled jobs", promoters)
             .await
         {
+            branch_failed(&err);
             error!(error = %err, "Failed to promote scheduled jobs");
         }
         if let Err(err) = self
@@ -3675,7 +3965,22 @@ impl MaintenanceService {
             )
             .await
         {
+            branch_failed(&err);
             error!(error = %err, "Failed to promote retryable jobs");
+        }
+        self.deliver_promotion_cancellations(promoters).await;
+    }
+
+    /// Emits the `Cancelled` event and rescue metric for every row a
+    /// queue-storage promoter, by a tick or a lane waiter, cancelled as a
+    /// duplicate since the last delivery.
+    async fn deliver_promotion_cancellations(&self, promoters: &LeaderPromoters) {
+        for promoter in [&promoters.primary, &promoters.standby]
+            .into_iter()
+            .flatten()
+        {
+            self.handle_duplicate_cancellations("promotion", &promoter.take_cancelled(), false)
+                .await;
         }
     }
 
@@ -3764,16 +4069,43 @@ impl MaintenanceService {
             if self.cancel.is_cancelled() {
                 break;
             }
-            let (promoted, queues) = self
-                .promote_due_batch(state)
-                .await
-                .map_err(AwaError::Database)?;
-            if promoted == 0 {
-                break;
-            }
+            let batch_started = Instant::now();
+            let batch = match self.promote_due_batch(state).await {
+                Err(err) if is_unique_violation(&err) => {
+                    warn!(
+                        error = %err,
+                        state,
+                        "Batched promotion hit a unique-claim conflict; promoting row by row"
+                    );
+                    self.promote_canonical_per_row(state)
+                        .await
+                        .map(|(promoted, queues, cancelled)| (promoted, queues, Some(cancelled)))
+                }
+                Err(err) => Err(AwaError::Database(err)),
+                Ok((promoted, queues)) => Ok((promoted, queues, None)),
+            };
+            let (promoted, queues, cancelled) = match batch {
+                Ok(batch) => batch,
+                Err(err) => {
+                    self.metrics.record_promotion_batch_failure(
+                        state,
+                        batch_started.elapsed(),
+                        err.error_type(),
+                    );
+                    return Err(err);
+                }
+            };
+            let cancelled = match cancelled {
+                Some(cancelled) => {
+                    self.handle_duplicate_cancellations("promotion", &cancelled, false)
+                        .await;
+                    cancelled.len()
+                }
+                None => 0,
+            };
             promoted_total += promoted;
             notified_queues.extend(queues);
-            if promoted < PROMOTE_BATCH_SIZE as usize {
+            if promoted + cancelled < PROMOTE_BATCH_SIZE as usize {
                 break;
             }
         }
@@ -3786,11 +4118,8 @@ impl MaintenanceService {
     /// cannot prove the partial index applies and falls back to a full
     /// bitmap scan on multi-million-row tables.
     fn promote_sql(state: &'static str) -> String {
-        format!(
+        Self::promote_rows_sql(&format!(
             r#"
-            WITH due AS (
-                DELETE FROM awa.scheduled_jobs
-                WHERE id IN (
                     SELECT id
                     FROM awa.scheduled_jobs
                     WHERE state = '{state}'::awa.job_state
@@ -3798,7 +4127,30 @@ impl MaintenanceService {
                     ORDER BY run_at ASC, id ASC
                     LIMIT $1
                     FOR UPDATE SKIP LOCKED
-                )
+            "#
+        ))
+    }
+
+    /// Promotion of the one due `state` row whose id is `$1`.
+    fn promote_one_sql(state: &'static str) -> String {
+        Self::promote_rows_sql(&format!(
+            r#"
+                    SELECT id
+                    FROM awa.scheduled_jobs
+                    WHERE id = $1
+                      AND state = '{state}'::awa.job_state
+                      AND run_at <= now()
+                    FOR UPDATE SKIP LOCKED
+            "#
+        ))
+    }
+
+    fn promote_rows_sql(selection: &str) -> String {
+        format!(
+            r#"
+            WITH due AS (
+                DELETE FROM awa.scheduled_jobs
+                WHERE id IN ({selection})
                 RETURNING *
             ),
             promoted AS (
@@ -3845,11 +4197,205 @@ impl MaintenanceService {
         )
     }
 
+    /// Cancels the due `state` row `$1` as a duplicate, writing `$2` to its
+    /// errors. The cancelled row keeps its unique key with `cancelled`
+    /// cleared from its mask and the original mask recorded in its error
+    /// entry, so it never holds the key and a later retry restores the mask
+    /// and re-checks ownership.
+    fn cancel_promoted_duplicate_sql(state: &'static str) -> String {
+        format!(
+            r#"
+            WITH due AS (
+                DELETE FROM awa.scheduled_jobs
+                WHERE id = $1
+                  AND state = '{state}'::awa.job_state
+                  AND run_at <= now()
+                RETURNING *
+            )
+            INSERT INTO awa.jobs_hot (
+                id, kind, queue, args, state, priority, attempt, max_attempts,
+                run_at, heartbeat_at, deadline_at, attempted_at, finalized_at,
+                created_at, errors, metadata, tags, unique_key, unique_states,
+                callback_id, callback_timeout_at, callback_filter, callback_on_complete,
+                callback_on_fail, callback_transform, run_lease, progress
+            )
+            SELECT
+                id,
+                kind,
+                queue,
+                args,
+                'cancelled'::awa.job_state,
+                priority,
+                attempt,
+                max_attempts,
+                run_at,
+                NULL,
+                NULL,
+                attempted_at,
+                now(),
+                created_at,
+                errors || jsonb_build_object(
+                    'error', $2::text,
+                    'attempt', attempt,
+                    'at', now(),
+                    'terminal', true,
+                    'duplicate_unique_states', unique_states::text
+                )::jsonb,
+                metadata,
+                tags,
+                unique_key,
+                set_bit(unique_states, 6, 0),
+                NULL,
+                NULL,
+                NULL,
+                NULL,
+                NULL,
+                NULL,
+                run_lease,
+                progress
+            FROM due
+            RETURNING *
+            "#
+        )
+    }
+
+    /// Promote one batch of due `state` rows a statement per row, cancelling
+    /// each row whose promotion conflicts with a unique key another job
+    /// holds. Returns the rows promoted, their queues and the cancelled rows.
+    /// Like the batched selection, it passes over rows another transaction
+    /// holds, so a locked prefix cannot fill the batch; its row locks end
+    /// with the selecting statement.
+    async fn promote_canonical_per_row(
+        &self,
+        state: &'static str,
+    ) -> Result<(usize, HashSet<String>, Vec<JobRow>), AwaError> {
+        let ids: Vec<i64> = sqlx::query_scalar(audited_sql(format!(
+            r#"
+            SELECT id
+            FROM awa.scheduled_jobs
+            WHERE state = '{state}'::awa.job_state
+              AND run_at <= now()
+            ORDER BY run_at ASC, id ASC
+            LIMIT $1
+            FOR UPDATE SKIP LOCKED
+            "#
+        )))
+        .bind(PROMOTE_BATCH_SIZE)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut promoted = 0usize;
+        let mut queues = HashSet::new();
+        let mut cancelled = Vec::new();
+        for id in ids {
+            match self.promote_or_cancel_one(state, id).await {
+                Ok(PerRowPromotion::Promoted(queue)) => {
+                    promoted += 1;
+                    queues.insert(queue);
+                }
+                Ok(PerRowPromotion::Cancelled(row)) => cancelled.push(*row),
+                Ok(PerRowPromotion::Skipped) => {}
+                Err(err) => {
+                    error!(job_id = id, error = %err, state, "Per-row promotion failed");
+                }
+            }
+        }
+        Ok((promoted, queues, cancelled))
+    }
+
+    /// Promotes due `state` row `id`, or cancels it when its own unique key
+    /// is held by another job. One transaction locks the due row first and
+    /// keeps the lock until the promotion or cancellation commits, so a
+    /// concurrent change to the row (a postponed `run_at`, a cancel) either
+    /// lands before the lock, and the row is skipped, or waits and then finds
+    /// the row gone. The promotion runs in a savepoint so a conflict leaves
+    /// the lock in place for the cancellation.
+    async fn promote_or_cancel_one(
+        &self,
+        state: &'static str,
+        id: i64,
+    ) -> Result<PerRowPromotion, sqlx::Error> {
+        let mut tx = self.pool.begin_read_committed().await?;
+        let unique_key: Option<Option<Vec<u8>>> = sqlx::query_scalar(audited_sql(format!(
+            r#"
+            SELECT unique_key
+            FROM awa.scheduled_jobs
+            WHERE id = $1
+              AND state = '{state}'::awa.job_state
+              AND run_at <= now()
+            FOR UPDATE SKIP LOCKED
+            "#
+        )))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(unique_key) = unique_key else {
+            return Ok(PerRowPromotion::Skipped);
+        };
+
+        let mut savepoint = sqlx::Connection::begin(&mut *tx).await?;
+        let conflict =
+            match sqlx::query_scalar::<_, String>(audited_sql(Self::promote_one_sql(state)))
+                .bind(id)
+                .fetch_optional(&mut *savepoint)
+                .await
+            {
+                Ok(queue) => {
+                    savepoint.commit().await?;
+                    tx.commit().await?;
+                    return Ok(queue.map_or(PerRowPromotion::Skipped, PerRowPromotion::Promoted));
+                }
+                Err(err) if is_unique_violation(&err) => err,
+                Err(err) => return Err(err),
+            };
+        savepoint.rollback().await?;
+        #[cfg(test)]
+        tests::per_row_conflict_hook(id).await;
+
+        // Cancel only when the conflict is this job's own unique claim: the
+        // claim index reported it and another job holds the row's key.
+        let constraint = match &conflict {
+            sqlx::Error::Database(db_err) => db_err.constraint().map(str::to_owned),
+            _ => None,
+        };
+        let holder: Option<i64> = match unique_key {
+            Some(key) if constraint.as_deref() == Some("idx_awa_jobs_unique") => {
+                sqlx::query_scalar(
+                    "SELECT job_id FROM awa.job_unique_claims WHERE unique_key = $1 AND job_id <> $2",
+                )
+                .bind(key)
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+            }
+            _ => None,
+        };
+        let Some(holder) = holder else {
+            return Err(conflict);
+        };
+        warn!(
+            job_id = id,
+            claim_holder = holder,
+            state,
+            "Promotion conflicts with a unique claim held by another job; cancelling the duplicate"
+        );
+        let row =
+            sqlx::query_as::<_, JobRow>(audited_sql(Self::cancel_promoted_duplicate_sql(state)))
+                .bind(id)
+                .bind(PROMOTED_DUPLICATE_ERROR)
+                .fetch_optional(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        Ok(row.map_or(PerRowPromotion::Skipped, |row| {
+            PerRowPromotion::Cancelled(Box::new(row))
+        }))
+    }
+
     async fn promote_due_batch(
         &self,
         state: &'static str,
     ) -> Result<(usize, HashSet<String>), sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_read_committed().await?;
         let promote_start = std::time::Instant::now();
         let sql = Self::promote_sql(state);
         let promoted_rows: Vec<(String,)> = sqlx::query_as(audited_sql(sql))
@@ -3871,16 +4417,94 @@ impl MaintenanceService {
         Ok((promoted, queues))
     }
 
+    /// Rotates `ring` through its idle gate, running the gate's probe on
+    /// [`Self::idle_check_conn`]. A failed call closes that connection, and
+    /// the next call opens a fresh one.
+    async fn gated_rotate(
+        &self,
+        runtime: &QueueStorageRuntime,
+        ring: GatedRing,
+    ) -> Result<RotateOutcome, AwaError> {
+        let mut conn = self.take_idle_check_conn().await?;
+        let store = &runtime.store;
+        let cadence = runtime.rotation_cadence;
+        let outcome = match ring {
+            GatedRing::Queue => {
+                store
+                    .rotate_with_cadence_on(&mut conn, &self.pool, cadence)
+                    .await
+            }
+            GatedRing::Lease => {
+                store
+                    .rotate_leases_with_cadence_on(&mut conn, &self.pool, cadence)
+                    .await
+            }
+            GatedRing::Claim => {
+                store
+                    .rotate_claims_with_cadence_on(&mut conn, &self.pool, cadence)
+                    .await
+            }
+        };
+        let surplus = if outcome.is_ok() {
+            let mut slot = self
+                .idle_check_conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.is_none() {
+                *slot = Some(conn);
+                None
+            } else {
+                Some(conn)
+            }
+        } else {
+            Some(conn)
+        };
+        if let Some(conn) = surplus {
+            close_idle_check_conn(conn).await;
+        }
+        outcome
+    }
+
+    async fn take_idle_check_conn(&self) -> Result<sqlx::PgConnection, AwaError> {
+        let held = self
+            .idle_check_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(conn) = held {
+            return Ok(conn);
+        }
+        // Detached, the connection never returns to the pool and does not count
+        // against the pool's size, and the pool may open a replacement.
+        let mut conn = self.pool.acquire().await?.detach();
+        if let Err(err) = sqlx::query("SELECT set_config('application_name', $1, false)")
+            .bind(IDLE_CHECK_APPLICATION_NAME)
+            .execute(&mut conn)
+            .await
+        {
+            close_idle_check_conn(conn).await;
+            return Err(err.into());
+        }
+        Ok(conn)
+    }
+
+    async fn release_idle_check_conn(&self) {
+        let held = self
+            .idle_check_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(conn) = held {
+            close_idle_check_conn(conn).await;
+        }
+    }
+
     async fn rotate_queue_storage_queue(&self, prune_tracker: &PruneBackoffTracker) -> bool {
         let Some(runtime) = self.storage.queue_storage() else {
             return false;
         };
 
-        let idle_cursor = match runtime
-            .store
-            .rotate_with_cadence(&self.pool, runtime.rotation_cadence)
-            .await
-        {
+        let idle_cursor = match self.gated_rotate(runtime, GatedRing::Queue).await {
             Ok(outcome) => {
                 self.metrics.record_rotate_outcome("queue", &outcome);
                 let idle_cursor = match &outcome {
@@ -3917,6 +4541,7 @@ impl MaintenanceService {
                 idle_cursor
             }
             Err(err) => {
+                branch_failed(&err);
                 error!(error = %err, "Failed to rotate queue storage queue segments");
                 return false;
             }
@@ -4011,6 +4636,7 @@ impl MaintenanceService {
             }
             Err(err) => {
                 self.metrics.record_prune_error("queue");
+                branch_failed(&err);
                 error!(error = %err, "Failed to prune queue storage queue segments");
             }
         }
@@ -4077,11 +4703,7 @@ impl MaintenanceService {
             return false;
         };
 
-        let idle_cursor = match runtime
-            .store
-            .rotate_leases_with_cadence(&self.pool, runtime.rotation_cadence)
-            .await
-        {
+        let idle_cursor = match self.gated_rotate(runtime, GatedRing::Lease).await {
             Ok(outcome) => {
                 self.metrics.record_rotate_outcome("lease", &outcome);
                 let idle_cursor = match &outcome {
@@ -4112,6 +4734,7 @@ impl MaintenanceService {
                 idle_cursor
             }
             Err(err) => {
+                branch_failed(&err);
                 error!(error = %err, "Failed to rotate queue storage lease segments");
                 return false;
             }
@@ -4171,6 +4794,7 @@ impl MaintenanceService {
             }
             Err(err) => {
                 self.metrics.record_prune_error("lease");
+                branch_failed(&err);
                 error!(error = %err, "Failed to prune queue storage lease segments");
             }
         }
@@ -4185,11 +4809,7 @@ impl MaintenanceService {
             return false;
         };
 
-        let idle_cursor = match runtime
-            .store
-            .rotate_claims_with_cadence(&self.pool, runtime.rotation_cadence)
-            .await
-        {
+        let idle_cursor = match self.gated_rotate(runtime, GatedRing::Claim).await {
             Ok(outcome) => {
                 self.metrics.record_rotate_outcome("claim", &outcome);
                 let idle_cursor = match &outcome {
@@ -4222,6 +4842,7 @@ impl MaintenanceService {
                 idle_cursor
             }
             Err(err) => {
+                branch_failed(&err);
                 error!(error = %err, "Failed to rotate queue storage claim segments");
                 return false;
             }
@@ -4281,6 +4902,7 @@ impl MaintenanceService {
             }
             Err(err) => {
                 self.metrics.record_prune_error("claim");
+                branch_failed(&err);
                 error!(error = %err, "Failed to prune queue storage claim segments");
             }
         }
@@ -4354,6 +4976,7 @@ impl MaintenanceService {
                 total_deleted += result.rows_affected();
             }
             Err(err) => {
+                branch_failed(&err);
                 error!(error = %err, "Failed to clean up old jobs (global pass)");
             }
             _ => {}
@@ -4394,6 +5017,7 @@ impl MaintenanceService {
                     );
                 }
                 Err(err) => {
+                    branch_failed(&err);
                     error!(
                         queue = %queue_name,
                         messaging.destination.name = %queue_name,
@@ -4416,54 +5040,36 @@ impl MaintenanceService {
             return;
         };
 
-        let schema = runtime.store.schema();
         let override_queues: Vec<&str> = self
             .queue_retention_overrides
             .iter()
             .filter(|(_, policy)| policy.dlq.is_some())
             .map(|(queue, _)| queue.as_str())
             .collect();
-        let retention_secs = i64::try_from(self.dlq_retention.as_secs()).unwrap_or(i64::MAX);
 
-        let global_result = if override_queues.is_empty() {
-            sqlx::query(audited_sql(format!(
-                r#"
-                DELETE FROM {schema}.dlq_entries
-                WHERE job_id IN (
-                    SELECT job_id FROM {schema}.dlq_entries
-                    WHERE dlq_at < now() - make_interval(secs => $1::bigint)
-                    LIMIT $2
-                )
-                "#
-            )))
-            .bind(retention_secs)
-            .bind(self.dlq_cleanup_batch_size)
-            .execute(&self.pool)
-            .await
-        } else {
-            sqlx::query(audited_sql(format!(
-                r#"
-                DELETE FROM {schema}.dlq_entries
-                WHERE job_id IN (
-                    SELECT job_id FROM {schema}.dlq_entries
-                    WHERE dlq_at < now() - make_interval(secs => $1::bigint)
-                      AND queue != ALL($3::text[])
-                    LIMIT $2
-                )
-                "#
-            )))
-            .bind(retention_secs)
-            .bind(self.dlq_cleanup_batch_size)
-            .bind(&override_queues)
-            .execute(&self.pool)
-            .await
-        };
+        // Deleting through the store releases each row's unique claim. A
+        // queue's stripes `q#N` follow `q`'s retention while it stripes.
+        let global_result = runtime
+            .store
+            .delete_expired_dlq_rows(
+                &self.pool,
+                &DlqExpiry {
+                    retention: self.dlq_retention,
+                    limit: self.dlq_cleanup_batch_size,
+                    queue: None,
+                    overridden_queues: &override_queues,
+                    stripe_families: true,
+                    oldest_first: false,
+                },
+            )
+            .await;
 
         match global_result {
-            Ok(result) if result.rows_affected() > 0 => {
-                self.metrics.record_dlq_purged(None, result.rows_affected());
+            Ok(deleted) if deleted > 0 => {
+                self.metrics.record_dlq_purged(None, deleted);
             }
             Err(err) => {
+                branch_failed(&err);
                 error!(error = %err, "Failed to clean up DLQ rows (global pass)");
             }
             _ => {}
@@ -4473,29 +5079,26 @@ impl MaintenanceService {
             let Some(retention) = policy.dlq else {
                 continue;
             };
-            let retention_secs = i64::try_from(retention.as_secs()).unwrap_or(i64::MAX);
-            match sqlx::query(audited_sql(format!(
-                r#"
-                DELETE FROM {schema}.dlq_entries
-                WHERE job_id IN (
-                    SELECT job_id FROM {schema}.dlq_entries
-                    WHERE queue = $3
-                      AND dlq_at < now() - make_interval(secs => $1::bigint)
-                    LIMIT $2
+            match runtime
+                .store
+                .delete_expired_dlq_rows(
+                    &self.pool,
+                    &DlqExpiry {
+                        retention,
+                        limit: self.dlq_cleanup_batch_size,
+                        queue: Some(queue),
+                        overridden_queues: &override_queues,
+                        stripe_families: true,
+                        oldest_first: false,
+                    },
                 )
-                "#
-            )))
-            .bind(retention_secs)
-            .bind(self.dlq_cleanup_batch_size)
-            .bind(queue)
-            .execute(&self.pool)
-            .await
+                .await
             {
-                Ok(result) if result.rows_affected() > 0 => {
-                    self.metrics
-                        .record_dlq_purged(Some(queue), result.rows_affected());
+                Ok(deleted) if deleted > 0 => {
+                    self.metrics.record_dlq_purged(Some(queue), deleted);
                 }
                 Err(err) => {
+                    branch_failed(&err);
                     error!(queue, error = %err, "Failed to clean up DLQ rows");
                 }
                 _ => {}
@@ -4668,13 +5271,15 @@ impl MaintenanceService {
     /// Runs as part of the leader's cleanup cycle (not on every snapshot publish).
     #[tracing::instrument(skip(self), name = "maintenance.cleanup_runtime_snapshots")]
     async fn cleanup_stale_runtime_snapshots(&self) {
-        if let Err(err) = awa_model::admin::cleanup_runtime_snapshots(
-            &self.pool,
-            chrono::TimeDelta::try_hours(24).unwrap(),
-        )
-        .await
-        {
+        let max_age = chrono::TimeDelta::hours(24);
+        if let Err(err) = awa_model::admin::cleanup_runtime_snapshots(&self.pool, max_age).await {
+            branch_failed(&err);
             tracing::warn!(error = %err, "Failed to clean up stale runtime snapshots");
+            return;
+        }
+        if let Err(err) = awa_model::admin::cleanup_runtime_attempts(&self.pool, max_age).await {
+            branch_failed(&err);
+            tracing::warn!(error = %err, "Failed to clean up stale runtime attempt lists");
         }
     }
 
@@ -4696,6 +5301,7 @@ impl MaintenanceService {
                 }
                 Ok(_) => {}
                 Err(err) => {
+                    branch_failed(&err);
                     tracing::warn!(table, error = %err, "Failed to clean up stale descriptors");
                 }
             }
@@ -4715,6 +5321,7 @@ impl MaintenanceService {
                 tracing::debug!(count, "Recomputed dirty admin metadata keys");
             }
             Err(err) => {
+                branch_failed(&err);
                 tracing::warn!(error = %err, "Failed to recompute dirty admin metadata");
             }
             _ => {}
@@ -4729,6 +5336,7 @@ impl MaintenanceService {
             return;
         }
         if let Err(err) = awa_model::admin::refresh_admin_metadata(&self.pool).await {
+            branch_failed(&err);
             tracing::warn!(error = %err, "Failed to refresh admin metadata");
         }
     }
@@ -4744,6 +5352,7 @@ impl MaintenanceService {
         let stats = match awa_model::admin::queue_overviews(&self.pool).await {
             Ok(stats) => stats,
             Err(err) => {
+                branch_failed(&err);
                 tracing::warn!(error = %err, "Failed to query queue stats for metrics");
                 return;
             }
@@ -4771,6 +5380,105 @@ impl MaintenanceService {
                 self.metrics.record_queue_lag(queue, lag_seconds);
             }
         }
+
+        // A canonical leader also promotes the active standby queue-storage
+        // plane's backlog (#456), so its due work counts here too.
+        let mut due = DueWork::default();
+        let canonical = self.collect_canonical_due(&mut due).await;
+        let standby = match self.active_standby_queue_storage().await {
+            Some(standby) => {
+                self.collect_queue_storage_due(standby.store.schema(), &mut due)
+                    .await
+            }
+            None => Ok(()),
+        };
+        if let Err(err) = canonical.and(standby) {
+            branch_failed(&err);
+            tracing::warn!(error = %err, "Failed to query due deferred jobs for metrics");
+            return;
+        }
+        self.record_due_work(stats.iter().map(|stat| stat.queue.clone()), due);
+    }
+
+    /// Due, unpromoted canonical deferred jobs, through the partial due
+    /// indexes on `awa.scheduled_jobs (run_at, id, queue) WHERE state = ...`.
+    async fn collect_canonical_due(&self, due: &mut DueWork) -> Result<(), sqlx::Error> {
+        let rows: Vec<(String, String, i64, f64)> = sqlx::query_as(
+            r#"
+            SELECT queue, 'scheduled', count(*)::bigint,
+                   EXTRACT(EPOCH FROM now() - min(run_at))::double precision
+            FROM awa.scheduled_jobs
+            WHERE state = 'scheduled' AND run_at <= now()
+            GROUP BY queue
+            UNION ALL
+            SELECT queue, 'retryable', count(*)::bigint,
+                   EXTRACT(EPOCH FROM now() - min(run_at))::double precision
+            FROM awa.scheduled_jobs
+            WHERE state = 'retryable' AND run_at <= now()
+            GROUP BY queue
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for (queue, state, depth, lag) in rows {
+            due.add(queue, state, depth, lag);
+        }
+        Ok(())
+    }
+
+    /// Due, unpromoted deferred jobs of a queue-storage plane other than the
+    /// one whose stats query already reports them.
+    async fn collect_queue_storage_due(
+        &self,
+        schema: &str,
+        due: &mut DueWork,
+    ) -> Result<(), sqlx::Error> {
+        let rows: Vec<(String, String, i64, f64)> = sqlx::query_as(audited_sql(format!(
+            r#"
+            SELECT queue, state::text, count(*)::bigint,
+                   EXTRACT(EPOCH FROM now() - min(run_at))::double precision
+            FROM {schema}.deferred_jobs
+            WHERE state IN ('scheduled', 'retryable') AND run_at <= now()
+            GROUP BY queue, state
+            "#
+        )))
+        .fetch_all(&self.pool)
+        .await?;
+        for (queue, state, depth, lag) in rows {
+            due.add(queue, state, depth, lag);
+        }
+        Ok(())
+    }
+
+    /// Record `due` for every queue in `queues`, every queue with due work
+    /// and every queue recorded last pass, with zeroes where none is due, so
+    /// a gauge falls back to 0 once its backlog is promoted or its queue is
+    /// gone. See [`DueWork::points`].
+    fn record_due_work(&self, queues: impl Iterator<Item = String>, due: DueWork) {
+        let points = {
+            let mut recorded = self
+                .due_recorded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            due.points(queues, &mut recorded)
+        };
+        for (queue, state, depth, lag) in points {
+            self.metrics.record_queue_due(&queue, &state, depth, lag);
+        }
+    }
+
+    /// Record 0 for every due gauge this runtime recorded, when it stops
+    /// leading and so stops updating them.
+    fn clear_due_work(&self) {
+        let recorded = std::mem::take(
+            &mut *self
+                .due_recorded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for (queue, state) in recorded {
+            self.metrics.record_queue_due(&queue, &state, 0, 0.0);
+        }
     }
 
     async fn publish_queue_storage_health_metrics(
@@ -4794,7 +5502,8 @@ impl MaintenanceService {
         // through QueueStorage::queue_counts_exact() / admin::state_counts().
         let rows: Vec<QueueStorageMetricRow> = match sqlx::query_as(audited_sql(format!(
             "{} SELECT queue, available, running, waiting_external, scheduled, retryable, \
-             failed_done, failed_dlq, lag_seconds FROM signals ORDER BY queue",
+             failed_done, failed_dlq, lag_seconds, due_scheduled, due_retryable, \
+             due_scheduled_lag, due_retryable_lag FROM signals ORDER BY queue",
             awa_model::queue_storage::queue_signals_sql(
                 schema,
                 awa_model::queue_storage::QueueSignalReads::Gauge,
@@ -4805,10 +5514,14 @@ impl MaintenanceService {
         {
             Ok(rows) => rows,
             Err(err) => {
+                branch_failed(&err);
                 tracing::warn!(error = %err, "Failed to query queue storage stats for metrics");
                 return;
             }
         };
+
+        let mut due = DueWork::default();
+        let mut queues = Vec::with_capacity(rows.len());
 
         for (
             queue,
@@ -4820,6 +5533,10 @@ impl MaintenanceService {
             failed_done,
             failed_dlq,
             lag_seconds,
+            due_scheduled,
+            due_retryable,
+            due_scheduled_lag,
+            due_retryable_lag,
         ) in rows
         {
             self.metrics
@@ -4834,11 +5551,38 @@ impl MaintenanceService {
             self.metrics
                 .record_queue_depth(&queue, "waiting_external", waiting_external);
             self.metrics.record_dlq_depth(&queue, failed_dlq);
+            if due_scheduled > 0 {
+                due.add(
+                    queue.clone(),
+                    "scheduled".into(),
+                    due_scheduled,
+                    due_scheduled_lag.unwrap_or(0.0),
+                );
+            }
+            if due_retryable > 0 {
+                due.add(
+                    queue.clone(),
+                    "retryable".into(),
+                    due_retryable,
+                    due_retryable_lag.unwrap_or(0.0),
+                );
+            }
+            queues.push(queue.clone());
 
             if let Some(lag_seconds) = lag_seconds {
                 self.metrics.record_queue_lag(&queue, lag_seconds);
             }
         }
+
+        // A queue-storage leader also promotes the canonical plane while a
+        // storage transition drains it (#456), so its due work counts here
+        // too. Once the canonical tables are empty this reads nothing.
+        if let Err(err) = self.collect_canonical_due(&mut due).await {
+            branch_failed(&err);
+            tracing::warn!(error = %err, "Failed to query due canonical jobs for metrics");
+            return;
+        }
+        self.record_due_work(queues.into_iter(), due);
     }
 }
 
@@ -5116,7 +5860,7 @@ mod tests {
 
         let mut receipt_lock_tx = service
             .pool
-            .begin()
+            .begin_read_committed()
             .await
             .expect("begin receipt lock transaction");
         sqlx::query(
@@ -5137,6 +5881,431 @@ mod tests {
             .rollback()
             .await
             .expect("release receipt table locks");
+    }
+
+    /// A canonical promotion pass whose first batch meets a unique duplicate
+    /// cancels it and goes on to promote the rest of a backlog larger than
+    /// one batch.
+    /// A conflicted per-row rescue releases its row lock before the
+    /// duplicate cancellation runs, so the attempt can heartbeat in between.
+    /// The cancellation rechecks the rescue's condition and leaves a
+    /// refreshed attempt running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn canonical_rescue_duplicate_cancellation_leaves_a_refreshed_attempt_running() {
+        let _guard = db_test_mutex().lock().await;
+        let pool = setup_pool(4).await;
+        reset_schema(&pool).await;
+        migrations::run(&pool)
+            .await
+            .expect("migrations should succeed");
+
+        let id: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO awa.jobs_hot (
+                kind, queue, args, state, priority, attempt, max_attempts,
+                run_at, heartbeat_at, attempted_at, created_at, errors, metadata,
+                tags, unique_key, unique_states, run_lease
+            )
+            VALUES (
+                'rescue_recheck', 'rescue_recheck', '{}'::jsonb, 'running', 2, 1, 25,
+                now(), now(), now(), now(), ARRAY[]::jsonb[], '{}'::jsonb,
+                ARRAY[]::text[], NULL, NULL, 1
+            )
+            RETURNING id
+            "#,
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("seed running attempt");
+
+        let service = MaintenanceService::new(
+            pool.clone(),
+            metrics_for_test(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            CancellationToken::new(),
+            Arc::new(Vec::new()),
+            InFlightMap::default(),
+            RuntimeStorage::Canonical,
+            Arc::new(HashMap::new()),
+            Arc::new(HashMap::new()),
+        );
+        let cancel = || {
+            service.cancel_unique_conflicted_job(
+                id,
+                "running",
+                HEARTBEAT_RESCUE_ELIGIBLE,
+                Some(60_000),
+                RESCUED_STALE_DUPLICATE_ERROR,
+            )
+        };
+        let state = || async {
+            sqlx::query_scalar::<_, String>("SELECT state::text FROM awa.jobs_hot WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("job state")
+        };
+
+        let refreshed = cancel().await.expect("cancel a refreshed attempt");
+        assert!(refreshed.is_none(), "a fresh heartbeat is not rescued");
+        assert_eq!(state().await, "running");
+
+        sqlx::query(
+            "UPDATE awa.jobs_hot SET heartbeat_at = now() - interval '10 minutes' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("make the heartbeat stale");
+        let stale = cancel()
+            .await
+            .expect("cancel a stale attempt")
+            .expect("a stale attempt is cancelled");
+        assert_eq!(stale.state, JobState::Cancelled);
+        assert_eq!(state().await, "cancelled");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn canonical_promotion_pass_continues_past_a_batch_with_a_duplicate() {
+        let _guard = db_test_mutex().lock().await;
+        let pool = setup_pool(4).await;
+        reset_schema(&pool).await;
+        migrations::run(&pool)
+            .await
+            .expect("migrations should succeed");
+
+        let queue = "canonical_promote_backlog";
+        let due = Utc::now() - chrono::Duration::seconds(60);
+        let unique = Some(awa_model::UniqueOpts {
+            states: 1 << JobState::Available.bit_position(),
+            ..Default::default()
+        });
+        let job = |n: i64, run_at, unique| awa_model::InsertParams {
+            kind: "canonical_promote_backlog".to_string(),
+            args: serde_json::json!({ "n": n }),
+            opts: awa_model::InsertOpts {
+                queue: queue.to_string(),
+                run_at,
+                unique,
+                ..Default::default()
+            },
+        };
+        let duplicate = awa_model::insert_many(
+            &pool,
+            &[job(
+                0,
+                Some(due - chrono::Duration::seconds(1)),
+                unique.clone(),
+            )],
+        )
+        .await
+        .expect("insert duplicate")[0]
+            .id;
+        let holder = awa_model::insert_many(&pool, &[job(0, None, unique)])
+            .await
+            .expect("insert holder")[0]
+            .id;
+        let backlog = PROMOTE_BATCH_SIZE + 100;
+        let rows: Vec<_> = (1..=backlog).map(|n| job(n, Some(due), None)).collect();
+        for chunk in rows.chunks(1_000) {
+            awa_model::insert_many(&pool, chunk)
+                .await
+                .expect("insert backlog");
+        }
+
+        let service = MaintenanceService::new(
+            pool.clone(),
+            metrics_for_test(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            CancellationToken::new(),
+            Arc::new(Vec::new()),
+            InFlightMap::default(),
+            RuntimeStorage::Canonical,
+            Arc::new(HashMap::new()),
+            Arc::new(HashMap::new()),
+        );
+        let mut queues = HashSet::new();
+        let promoted = service
+            .promote_canonical_due("scheduled", &mut queues)
+            .await
+            .expect("one promotion pass");
+        assert_eq!(promoted as i64, backlog);
+
+        let scheduled: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM awa.scheduled_jobs WHERE queue = $1")
+                .bind(queue)
+                .fetch_one(&pool)
+                .await
+                .expect("scheduled count");
+        assert_eq!(scheduled, 0);
+        let states: Vec<(i64, String)> =
+            sqlx::query_as("SELECT id, state::text FROM awa.jobs WHERE id IN ($1, $2) ORDER BY id")
+                .bind(duplicate)
+                .bind(holder)
+                .fetch_all(&pool)
+                .await
+                .expect("states");
+        assert_eq!(
+            states,
+            vec![
+                (duplicate, "cancelled".to_string()),
+                (holder, "available".to_string())
+            ]
+        );
+    }
+
+    type ConflictHook = (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    );
+
+    /// Pauses per-row canonical promotion of a registered job right after its
+    /// promotion fails with a unique conflict and before it is cancelled.
+    static PER_ROW_CONFLICT_HOOKS: std::sync::Mutex<Option<HashMap<i64, ConflictHook>>> =
+        std::sync::Mutex::new(None);
+
+    pub(super) async fn per_row_conflict_hook(job_id: i64) {
+        let hook = PER_ROW_CONFLICT_HOOKS
+            .lock()
+            .expect("hook registry")
+            .as_mut()
+            .and_then(|hooks| hooks.remove(&job_id));
+        if let Some((reached, resume)) = hook {
+            let _ = reached.send(());
+            let _ = resume.await;
+        }
+    }
+
+    /// A due duplicate postponed between its promotion conflict and its
+    /// cancellation must not be cancelled at its new, future `run_at`. The
+    /// per-row promotion holds the due row's lock from before the conflict
+    /// until the cancellation commits, so the postponement waits on it and
+    /// then finds the row gone; it cannot land in between.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn canonical_per_row_promotion_does_not_cancel_a_row_postponed_after_its_conflict() {
+        let _guard = db_test_mutex().lock().await;
+        let pool = setup_pool(4).await;
+        reset_schema(&pool).await;
+        migrations::run(&pool)
+            .await
+            .expect("migrations should succeed");
+
+        let queue = "canonical_promote_postponed";
+        let unique = Some(awa_model::UniqueOpts {
+            states: 1 << JobState::Available.bit_position(),
+            ..Default::default()
+        });
+        let job = |run_at| awa_model::InsertParams {
+            kind: "canonical_promote_postponed".to_string(),
+            args: serde_json::json!({ "n": 1 }),
+            opts: awa_model::InsertOpts {
+                queue: queue.to_string(),
+                run_at,
+                unique: unique.clone(),
+                ..Default::default()
+            },
+        };
+        let duplicate = awa_model::insert_many(
+            &pool,
+            &[job(Some(Utc::now() - chrono::Duration::seconds(60)))],
+        )
+        .await
+        .expect("insert duplicate")[0]
+            .id;
+        let holder = awa_model::insert_many(&pool, &[job(None)])
+            .await
+            .expect("insert holder")[0]
+            .id;
+
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        PER_ROW_CONFLICT_HOOKS
+            .lock()
+            .expect("hook registry")
+            .get_or_insert_with(HashMap::new)
+            .insert(duplicate, (reached_tx, resume_rx));
+
+        let service = MaintenanceService::new(
+            pool.clone(),
+            metrics_for_test(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            CancellationToken::new(),
+            Arc::new(Vec::new()),
+            InFlightMap::default(),
+            RuntimeStorage::Canonical,
+            Arc::new(HashMap::new()),
+            Arc::new(HashMap::new()),
+        );
+        let promotion =
+            tokio::spawn(async move { service.promote_canonical_per_row("scheduled").await });
+        tokio::time::timeout(Duration::from_secs(10), reached_rx)
+            .await
+            .expect("promotion reaches the conflict")
+            .expect("hook fired");
+
+        // Postpone the row by an hour from another connection.
+        let postpone_pool = pool.clone();
+        let postpone = tokio::spawn(async move {
+            sqlx::query(
+                "UPDATE awa.scheduled_jobs SET run_at = now() + interval '1 hour' WHERE id = $1",
+            )
+            .bind(duplicate)
+            .execute(&postpone_pool)
+            .await
+            .expect("postpone")
+            .rows_affected()
+        });
+        // Wait until the postponement has committed or is waiting on a lock.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut postpone_waited = false;
+        while !postpone.is_finished() {
+            postpone_waited = sqlx::query_scalar(
+                r#"
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_stat_activity
+                    WHERE wait_event_type = 'Lock'
+                      AND query LIKE 'UPDATE awa.scheduled_jobs SET run_at%'
+                )
+                "#,
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("lock wait probe");
+            if postpone_waited {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "postponement neither committed nor waited"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        resume_tx.send(()).expect("resume promotion");
+
+        let (promoted, _, cancelled) = promotion
+            .await
+            .expect("promotion task")
+            .expect("per-row promotion");
+        let postponed_rows = tokio::time::timeout(Duration::from_secs(10), postpone)
+            .await
+            .expect("postponement finishes once promotion commits")
+            .expect("postpone task");
+        let (state, run_at): (String, DateTime<Utc>) =
+            sqlx::query_as("SELECT state::text, run_at FROM awa.jobs WHERE id = $1")
+                .bind(duplicate)
+                .fetch_one(&pool)
+                .await
+                .expect("duplicate state");
+
+        assert!(
+            !(state == "cancelled" && postponed_rows == 1),
+            "a row postponed to {run_at} after its conflict was cancelled anyway"
+        );
+        // The lock held across the conflict makes the postponement wait, and
+        // the cancellation of the still-due row commits first.
+        assert!(postpone_waited, "the postponement waits on the row lock");
+        assert_eq!(postponed_rows, 0, "the postponement finds the row gone");
+        assert_eq!(state, "cancelled");
+        assert_eq!(promoted, 0);
+        assert_eq!(
+            cancelled.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![duplicate]
+        );
+        let holder_state: String =
+            sqlx::query_scalar("SELECT state::text FROM awa.jobs WHERE id = $1")
+                .bind(holder)
+                .fetch_one(&pool)
+                .await
+                .expect("holder state");
+        assert_eq!(holder_state, "available");
+    }
+
+    /// A lane waiter commits its cancellations between ticks. A later tick
+    /// that finds nothing due still delivers them: the `Cancelled` event
+    /// fires and the promoter's buffer is empty afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn promotion_tick_with_nothing_due_delivers_a_waiters_cancellations() {
+        let _guard = db_test_mutex().lock().await;
+        let pool = setup_pool(4).await;
+        reset_schema(&pool).await;
+        migrations::run(&pool)
+            .await
+            .expect("migrations should succeed");
+        let store = Arc::new(QueueStorage::new(QueueStorageConfig::default()).expect("store"));
+        store.install(&pool).await.expect("queue storage install");
+
+        let kind = "promotion_waiter_drain";
+        let row = awa_model::insert_many(
+            &pool,
+            &[awa_model::InsertParams {
+                kind: kind.to_string(),
+                args: serde_json::json!({}),
+                opts: awa_model::InsertOpts {
+                    queue: "promotion_waiter_drain".to_string(),
+                    ..Default::default()
+                },
+            }],
+        )
+        .await
+        .expect("insert")
+        .remove(0);
+        let job_id = row.id;
+
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let handler: crate::events::BoxedUntypedEventHandler = Arc::new(move |event| {
+            let events_tx = events_tx.clone();
+            Box::pin(async move {
+                if let crate::events::UntypedJobEvent::Cancelled { job, .. } = event {
+                    let _ = events_tx.send(job.id);
+                }
+            })
+        });
+        let service = MaintenanceService::new(
+            pool.clone(),
+            metrics_for_test(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            CancellationToken::new(),
+            Arc::new(Vec::new()),
+            InFlightMap::default(),
+            RuntimeStorage::Canonical,
+            Arc::new(HashMap::new()),
+            Arc::new(HashMap::from([(kind.to_string(), vec![handler])])),
+        );
+        let promoters = LeaderPromoters {
+            primary: Some(QueueStoragePromoter::new(
+                pool.clone(),
+                store,
+                metrics_for_test(),
+            )),
+            standby: None,
+        };
+        // What a lane waiter does once its lane commits a cancellation.
+        record_cancelled(
+            &promoters.primary.as_ref().expect("primary").cancelled,
+            vec![row],
+        );
+        let due: bool = sqlx::query_scalar(audited_sql(promoters.due_probe_sql()))
+            .fetch_one(&pool)
+            .await
+            .expect("due probe");
+        assert!(!due, "nothing is due");
+
+        service.promote_scheduled(&promoters).await;
+        let delivered = tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
+            .await
+            .expect("the buffered cancellation is delivered")
+            .expect("event channel open");
+        assert_eq!(delivered, job_id);
+        assert!(promoters
+            .primary
+            .as_ref()
+            .expect("primary")
+            .take_cancelled()
+            .is_empty());
     }
 
     /// #456 mirror: a queue-storage-resolved maintenance leader must keep
@@ -5303,6 +6472,49 @@ mod tests {
                 .await
                 .expect("count leftover canonical hot rows");
         assert_eq!(leftover, 0, "no stuck canonical rows may remain");
+    }
+
+    /// A queue/state whose due work was recorded, and which then drops out
+    /// of both the queue list and the due rows, is recorded once more at 0,
+    /// so its gauges do not keep the last depth and lag.
+    #[test]
+    fn due_gauges_of_a_vanished_queue_fall_back_to_zero() {
+        let mut recorded = HashSet::new();
+        let mut due = DueWork::default();
+        due.add("canonical_only".into(), "scheduled".into(), 3, 600.0);
+        let mut first = due.points(std::iter::once("kept".to_string()), &mut recorded);
+        first.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        assert_eq!(
+            first,
+            vec![
+                ("canonical_only".into(), "scheduled".into(), 3, 600.0),
+                ("kept".into(), "retryable".into(), 0, 0.0),
+                ("kept".into(), "scheduled".into(), 0, 0.0),
+            ]
+        );
+
+        let mut second =
+            DueWork::default().points(std::iter::once("kept".to_string()), &mut recorded);
+        second.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        assert_eq!(
+            second,
+            vec![
+                ("canonical_only".into(), "scheduled".into(), 0, 0.0),
+                ("kept".into(), "retryable".into(), 0, 0.0),
+                ("kept".into(), "scheduled".into(), 0, 0.0),
+            ],
+            "the vanished queue is set back to 0"
+        );
+
+        let third = DueWork::default().points(std::iter::empty(), &mut recorded);
+        assert_eq!(
+            third.len(),
+            2,
+            "each key is zeroed once after it vanishes: {third:?}"
+        );
+        assert!(DueWork::default()
+            .points(std::iter::empty(), &mut recorded)
+            .is_empty());
     }
 
     #[test]

@@ -63,6 +63,15 @@ ALTER DEFAULT PRIVILEGES FOR ROLE awa_owner IN SCHEMA awa
 
 If an existing installation created objects as `awa_migrator` without first setting the owner role, transfer every existing schema object to `awa_owner` before relying on owner-scoped defaults. New migrations should use the effective-role command above.
 
+### Optional claim routing
+
+For [compact routing](../upgrade-0.6-to-0.7.md#optional-compact-claim-routing-v066),
+keep producer-only roles off `route_ends`. The late-write trigger runs as
+the schema owner with a pinned search path and no public execute grant.
+Only maintenance needs to replace directory rows. Maintenance uses the
+schema owner's `sync_route_guards(boolean)` function for trigger DDL.
+Keep table ownership and `TRIGGER` with the owner.
+
 ## Lane sequences
 
 Each queue lane, `(queue, priority, enqueue_shard)`, has an enqueue and a claim sequence. From schema v053 they are created by the schema owner, whichever role first enqueues into, claims from or promotes into the lane: the lane helpers call `provision_lane` and `provision_lane_sequences` in the queue-storage schema. These are `SECURITY DEFINER` functions owned by the schema owner with a pinned `search_path`. Like the other runtime-callable functions they are executable by `PUBLIC`, so schema `USAGE` is what gates them, and they only create lanes, after checking that the queue, priority and shard are set and the shard is 0–63. A runtime therefore needs neither schema `CREATE` nor default privileges to start using a new queue, priority or shard. Their inserts into `queue_lanes`, `queue_enqueue_heads` and `queue_claim_heads` fire those tables' triggers as the schema owner, so don't grant `TRIGGER` on them to any other role.
@@ -129,6 +138,8 @@ FROM awa.lane_sequence_problems('awa') \gexec
 From schema v054 each queue-storage schema has `ensure_claim_batch_job_index(slot)`. Claim prune calls it right after truncating a claim slot to give that `lease_claim_batches` partition its GIN index on `job_ids`. It is `SECURITY DEFINER`, owned by the owner of `lease_claim_batches` (creating an index needs table ownership), with a pinned `search_path`. It only creates that one index, and only on a partition that is empty and unlocked. From v056 only a valid, non-partial GIN index on `job_ids` counts; a different index or relation already named `lease_claim_batches_<slot>_job_ids_idx` is left in place with a warning naming it, and that slot keeps scanning until it is dropped or renamed. `PUBLIC` cannot execute it. Each time the migration or installer runs, `EXECUTE` is reset to exactly the roles that then hold `TRUNCATE` on `lease_claim_batches`: a runtime role given `TRUNCATE` later gets it on the next run (or from `GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA` above until then), and a role that has lost `TRUNCATE` loses it. A runtime that cannot execute it skips the step and claims keep working.
 
 ## Custom queue-storage schemas
+
+From schema v062 each queue-storage schema has `enqueue_ring_cursor()` and the sequence `queue_ring_generation_floor` (#847). Enqueues call the function to choose the queue-ring generation they write into; it raises the floor to the generation its caller can see and returns the newer of the two. It is `SECURITY DEFINER`, owned by the owner of `queue_ring_state`, with a pinned `search_path` and every table it reads schema-qualified, and `PUBLIC` may execute it, so the runtime needs no grant on the function or the sequence. It returns only the ring cursor and cannot move the floor past a committed generation. If the migration role can neither give the function to that owner nor read the ring itself, the installer warns and leaves the function out, and enqueues read the cursor directly as before v062.
 
 Repeat the schema, table, sequence, function, and default-privilege grants for a custom queue-storage schema. Prepare custom schemas as the migrator; the runtime needs DML, sequence access, function execution, and `TRUNCATE`, but never DDL. Check lanes in a custom schema with `awa storage lane-sequences --schema <name>`. See [Queue storage](../queue-storage-substrate.md).
 

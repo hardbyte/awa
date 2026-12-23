@@ -15,6 +15,7 @@ use awa_model::admin::{
     RuntimeSnapshotInput, StorageCapability, TransitionRole,
 };
 use awa_model::audited_sql;
+use awa_model::isolation::BeginReadCommitted;
 use awa_model::{
     storage as transition, JobArgs, PartitionedQueue, PeriodicJob, QueueStorageConfig,
     RingRotationCadence,
@@ -34,6 +35,9 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+
+/// How long [`Client::shutdown`] waits for pending queue wake-ups to be sent.
+const SHUTDOWN_WAKEUP_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Errors returned when building a worker client.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -184,8 +188,10 @@ pub struct ClientBuilder {
     cleanup_interval: Option<Duration>,
     queue_retention_overrides: HashMap<String, RetentionPolicy>,
     runtime_snapshot_interval: Duration,
+    meter: Option<opentelemetry::metrics::Meter>,
     queue_stats_interval: Option<Duration>,
     max_concurrent_claims: Option<usize>,
+    max_concurrent_finalizes: Option<usize>,
     dlq_enabled_by_default: bool,
     dlq_retention: Option<Duration>,
     dlq_cleanup_batch_size: Option<i64>,
@@ -250,8 +256,10 @@ impl ClientBuilder {
             cleanup_interval: None,
             queue_retention_overrides: HashMap::new(),
             runtime_snapshot_interval: Duration::from_secs(10),
+            meter: None,
             queue_stats_interval: None,
             max_concurrent_claims: None,
+            max_concurrent_finalizes: None,
             dlq_enabled_by_default: false,
             dlq_retention: None,
             dlq_cleanup_batch_size: None,
@@ -917,6 +925,21 @@ impl ClientBuilder {
         self
     }
 
+    /// Record awa's metrics with `provider`, under the meter name `awa`.
+    ///
+    /// Without this the client records to the global meter provider of the
+    /// `opentelemetry` crate awa is built against. If the application's
+    /// `opentelemetry` is a different 0.x version, that is a different
+    /// provider and awa's metrics never reach the application's exporter;
+    /// passing the provider here makes that mismatch a compile error instead.
+    pub fn meter_provider<P>(mut self, provider: &P) -> Self
+    where
+        P: opentelemetry::metrics::MeterProvider + ?Sized,
+    {
+        self.meter = Some(provider.meter("awa"));
+        self
+    }
+
     /// Set how often runtime observability snapshots are published (default: 10s).
     pub fn runtime_snapshot_interval(mut self, interval: Duration) -> Self {
         self.runtime_snapshot_interval = interval;
@@ -955,6 +978,20 @@ impl ClientBuilder {
     /// clamped to `4..=64`.
     pub fn max_concurrent_claims(mut self, limit: usize) -> Self {
         self.max_concurrent_claims = Some(limit.max(1));
+        self
+    }
+
+    /// Bound the number of direct finalize transactions this runtime runs
+    /// concurrently on queue storage: retries, snoozes, cancels, callback
+    /// waits, failures, completions with follow-up enqueues, and completions
+    /// written directly after a completion batch fails. Completions written
+    /// by the completion batcher and canonical storage are not counted.
+    /// Defaults to a quarter of the pool, clamped to `4..=64`. Independent of
+    /// [`Self::max_concurrent_claims`]. The limit also caps direct finalize
+    /// throughput; raise it for workloads dominated by retries, snoozes or
+    /// callback waits when the pool has connections to spare.
+    pub fn max_concurrent_finalizes(mut self, limit: usize) -> Self {
+        self.max_concurrent_finalizes = Some(limit.max(1));
         self
     }
 
@@ -1017,30 +1054,20 @@ impl ClientBuilder {
         self
     }
 
-    /// Override the PostgreSQL `lock_timeout` the maintenance leader applies to
-    /// the exclusive-lock steps of queue, lease and claim ring prune and of
-    /// terminal-delta rollup (default 10 ms).
+    /// Set the base lock timeout for ring prune and terminal delta rollup
+    /// (default 10 ms). Queue prune doubles the exclusive wait up to 310 ms
+    /// and claim prune up to 320 ms. A longer base takes precedence. If the
+    /// base is below 310 ms, queue prune can retry twice at the ceiling
+    /// with reader gaps of 310 and 450 ms. Queue prune waits only on the
+    /// segment and takes the remaining partitions with `NOWAIT`. A segment
+    /// timeout or busy child during the upgrade releases the exclusive
+    /// locks before retrying from the segment.
     ///
-    /// Queue ring prune waits only on its `ready_segments` lock; its other
-    /// partition locks use `NOWAIT`, so a reader holding one of them makes it
-    /// `blocked` immediately whatever the timeout.
-    ///
-    /// Each lock acquisition gets its own timeout; this does not bound the
-    /// whole prune. A lock timeout rolls back the prune and records `blocked`
-    /// in `awa.maintenance.prune.attempts`; the maintenance loop retries on a
-    /// later tick. The short default keeps the pending `ACCESS EXCLUSIVE`
-    /// request from stalling claims and enqueues behind it.
-    /// Raise it when `blocked` outcomes persist and the rings stop recycling
-    /// because short-lived readers (admin queries, dashboards) repeatedly hold
-    /// the ring partitions at the moment prune tries. Keep it well below
-    /// PostgreSQL's `deadlock_timeout` (default 1 s), so that a waiting prune
-    /// is abandoned before deadlock detection can pick a claim as the victim,
-    /// and below any `statement_timeout`; [`Self::start`] logs a warning when
-    /// it is not. A zero timeout, or one above
-    /// PostgreSQL's `lock_timeout` maximum (`i32::MAX` ms), makes
-    /// [`Self::build`] fail. Only takes effect when queue storage is active.
-    /// May be set before or after [`Self::queue_storage`]; retained across
-    /// storage configuration changes.
+    /// Each acquisition gets its own timeout. A claim prune statement can
+    /// wait for four partitions. [`Self::start`] warns if a single wait can
+    /// reach `deadlock_timeout` or a statement can reach `statement_timeout`.
+    /// [`Self::build`] rejects zero and values above `i32::MAX` milliseconds.
+    /// Only applies to queue storage, in either builder order.
     pub fn prune_lock_timeout(mut self, timeout: Duration) -> Self {
         self.prune_lock_timeout = Some(timeout);
         self
@@ -1258,7 +1285,10 @@ impl ClientBuilder {
             }
         }
 
-        let metrics = crate::metrics::AwaMetrics::from_global();
+        let metrics = match &self.meter {
+            Some(meter) => crate::metrics::AwaMetrics::new(meter),
+            None => crate::metrics::AwaMetrics::from_global(),
+        };
         let queue_in_flight = Arc::new(
             self.queues
                 .iter()
@@ -1271,7 +1301,12 @@ impl ClientBuilder {
                 .map(|(name, _)| (name.clone(), Arc::new(AtomicBool::new(false))))
                 .collect(),
         );
-        let dlq_policy = DlqPolicy::new(self.dlq_enabled_by_default, self.dlq_overrides);
+        let dlq_policy = DlqPolicy::new(self.dlq_enabled_by_default, self.dlq_overrides)
+            .with_queue_stripe_count(
+                self.storage
+                    .queue_storage()
+                    .map_or(1, |runtime| runtime.store.queue_stripe_count()),
+            );
 
         let health_addr = match self.health_addr {
             Some(addr) => Some(addr),
@@ -1339,6 +1374,7 @@ impl ClientBuilder {
             queue_retention_overrides: self.queue_retention_overrides,
             queue_stats_interval: self.queue_stats_interval,
             max_concurrent_claims: self.max_concurrent_claims,
+            max_concurrent_finalizes: self.max_concurrent_finalizes,
             dlq_policy,
             dlq_retention: self.dlq_retention,
             dlq_cleanup_batch_size: self.dlq_cleanup_batch_size,
@@ -1447,6 +1483,7 @@ pub struct Client {
     queue_retention_overrides: HashMap<String, RetentionPolicy>,
     queue_stats_interval: Option<Duration>,
     max_concurrent_claims: Option<usize>,
+    max_concurrent_finalizes: Option<usize>,
     dlq_policy: DlqPolicy,
     dlq_retention: Option<Duration>,
     dlq_cleanup_batch_size: Option<i64>,
@@ -1492,6 +1529,7 @@ struct RuntimeReporterState {
     pid: i32,
     version: &'static str,
     snapshot_interval: Duration,
+    heartbeat_interval: Duration,
     effective_storage: Arc<RwLock<RuntimeStorage>>,
     queue_storage_capable: bool,
     transition_role: TransitionWorkerRole,
@@ -1745,6 +1783,7 @@ impl Client {
             pid: self.runtime_pid,
             version: self.runtime_version,
             snapshot_interval: self.runtime_snapshot_interval,
+            heartbeat_interval: self.heartbeat_interval,
             effective_storage: self.effective_storage.clone(),
             queue_storage_capable: self.storage.queue_storage().is_some(),
             transition_role: self.transition_role,
@@ -1761,9 +1800,8 @@ impl Client {
         let Some(runtime) = self.storage.queue_storage() else {
             return;
         };
-        let timeout = runtime.store.prune_lock_timeout();
-        let timeout_ms = timeout.as_millis().max(1) as u64;
-        let risks = match crate::storage::check_prune_lock_timeout(&self.pool, timeout).await {
+        let store = &runtime.store;
+        let risks = match crate::storage::check_prune_lock_timeout(&self.pool, store).await {
             Ok(risks) => risks,
             Err(err) => {
                 debug!(error = %err, "Could not read lock settings to check the prune lock timeout");
@@ -1773,18 +1811,44 @@ impl Client {
         for risk in risks {
             match risk {
                 crate::storage::PruneLockTimeoutRisk::DeadlockTimeout { limit_ms } => warn!(
-                    prune_lock_timeout_ms = timeout_ms,
+                    prune_lock_timeout_ms = store.prune_lock_timeout().as_millis() as u64,
+                    prune_lock_wait_ceiling_ms = store.prune_lock_wait_ceiling().as_millis() as u64,
                     deadlock_timeout_ms = limit_ms,
-                    "Prune lock timeout is at or above deadlock_timeout; a waiting prune can \
-                     make PostgreSQL run deadlock detection and cancel a concurrent claim. \
-                     Keep the timeout well below deadlock_timeout"
+                    "Prune's longest lock wait reaches deadlock_timeout. PostgreSQL may cancel a concurrent claim during deadlock detection."
                 ),
                 crate::storage::PruneLockTimeoutRisk::StatementTimeout { limit_ms } => warn!(
-                    prune_lock_timeout_ms = timeout_ms,
+                    prune_lock_timeout_ms = store.prune_lock_timeout().as_millis() as u64,
+                    prune_lock_statement_wait_ms = store.prune_lock_statement_wait_ceiling().as_millis() as u64,
                     statement_timeout_ms = limit_ms,
-                    "Prune lock timeout is at or above statement_timeout; prune is cancelled \
-                     by the statement timeout and fails instead of reporting blocked"
+                    "A prune lock statement can reach statement_timeout while locking multiple partitions. Cancellation fails the prune instead of reporting blocked."
                 ),
+            }
+        }
+    }
+
+    /// awa's own transactions name READ COMMITTED, but single statements it
+    /// runs outside one, such as heartbeats, take the session's default
+    /// isolation.
+    /// Above READ COMMITTED those fail with serialization errors under
+    /// contention instead of waiting and seeing the rows they waited for.
+    async fn warn_on_default_isolation_above_read_committed(&self) {
+        let isolation: Result<String, sqlx::Error> =
+            sqlx::query_scalar("SELECT current_setting('default_transaction_isolation')")
+                .fetch_one(&self.pool)
+                .await;
+        match isolation {
+            Ok(isolation) if isolation != "read committed" && isolation != "read uncommitted" => {
+                warn!(
+                    default_transaction_isolation = %isolation,
+                    "The worker pool's default_transaction_isolation is above read committed; \
+                     single statements outside awa's transactions run at that level and can fail with \
+                     serialization errors. Give the pool's connections \
+                     default_transaction_isolation = 'read committed'"
+                )
+            }
+            Ok(_) => {}
+            Err(err) => {
+                debug!(error = %err, "Could not read default_transaction_isolation")
             }
         }
     }
@@ -1863,6 +1927,7 @@ impl Client {
         self.log_transition_startup_status(&effective_storage)
             .await?;
         self.warn_on_unsafe_prune_lock_timeout().await;
+        self.warn_on_default_isolation_above_read_committed().await;
 
         admin::sync_queue_descriptors(
             &self.pool,
@@ -1941,6 +2006,9 @@ impl Client {
             self.finalizers.clone(),
             self.service_cancel.clone(),
             runtime_worker_capacity,
+            self.max_concurrent_finalizes.unwrap_or_else(|| {
+                (self.pool.options().get_max_connections() as usize / 4).clamp(4, 64)
+            }),
         ));
 
         // Admin cancellation listener: fires the in-flight cancel flag
@@ -1977,7 +2045,7 @@ impl Client {
         // Start heartbeat service (uses service_cancel — stays alive during drain)
         let heartbeat = HeartbeatService::new(
             self.pool.clone(),
-            self.storage.clone(),
+            effective_storage.clone(),
             self.in_flight.clone(),
             self.heartbeat_interval,
             self.heartbeat_alive.clone(),
@@ -2017,6 +2085,7 @@ impl Client {
                 _ => None,
             },
         )
+        .instance_id(self.runtime_instance_id)
         .promote_interval(self.promote_interval);
         if let Some(interval) = self.heartbeat_rescue_interval {
             maintenance = maintenance.heartbeat_rescue_interval(interval);
@@ -2204,6 +2273,8 @@ impl Client {
     /// 3. Wait for dispatchers to exit
     /// 4. Drain in-flight jobs (heartbeat + maintenance still alive!)
     /// 5. Stop heartbeat + maintenance
+    /// 6. Send pending queue wake-ups, for at most one second beyond
+    ///    `timeout`
     pub async fn shutdown(&self, timeout: Duration) {
         info!("Initiating graceful shutdown");
 
@@ -2283,6 +2354,11 @@ impl Client {
             self.metrics.record_queue_workers(queue, 0, 0);
         }
 
+        // Phase 6: Send the wake-ups that retries and enqueues during the
+        // drain left pending, so other runtimes claim those jobs now rather
+        // than at their next poll.
+        awa_model::flush_wakeups(&self.pool, SHUTDOWN_WAKEUP_FLUSH_TIMEOUT).await;
+
         info!("Awa worker runtime stopped");
     }
 
@@ -2315,7 +2391,7 @@ impl Client {
         default_action: awa_model::DefaultAction,
         run_lease: Option<i64>,
     ) -> Result<awa_model::ResolveOutcome, awa_model::AwaError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_read_committed().await?;
         let outcome =
             admin::resolve_callback_in_tx(&mut tx, callback_id, payload, default_action, run_lease)
                 .await?;
@@ -2375,7 +2451,7 @@ impl Client {
         payload: Option<serde_json::Value>,
         run_lease: Option<i64>,
     ) -> Result<awa_model::JobRow, awa_model::AwaError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_read_committed().await?;
         let job = admin::complete_external_in_tx(&mut tx, callback_id, payload, run_lease).await?;
         self.dispatch_callback_followups_in_tx(
             &mut tx,
@@ -2403,7 +2479,7 @@ impl Client {
         callback_id: Uuid,
         opts: awa_model::ExternalCompletion,
     ) -> Result<awa_model::JobRow, awa_model::AwaError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_read_committed().await?;
         let (job, dropped) =
             admin::complete_external_reporting_output_in_tx(&mut tx, callback_id, opts).await?;
         self.dispatch_callback_followups_in_tx(
@@ -2437,7 +2513,7 @@ impl Client {
         error: &str,
         run_lease: Option<i64>,
     ) -> Result<awa_model::JobRow, awa_model::AwaError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_read_committed().await?;
         let job = admin::fail_external_in_tx(&mut tx, callback_id, error, run_lease).await?;
         let outcome_ctx = crate::enqueue_specs::OutcomeContext::Exhausted {
             error: error.to_string(),
@@ -2479,7 +2555,7 @@ impl Client {
         callback_id: Uuid,
         run_lease: Option<i64>,
     ) -> Result<awa_model::JobRow, awa_model::AwaError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_read_committed().await?;
         let parked_attempt: Option<i16> = sqlx::query_scalar(
             "SELECT attempt FROM awa.jobs \
              WHERE callback_id = $1 AND state = 'waiting_external' \
@@ -2665,7 +2741,7 @@ impl RuntimeReporterState {
 
     async fn publish_evidence_checked(&self, check: bool) -> Result<(), awa_model::AwaError> {
         let snapshot = self.snapshot_input().await;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_read_committed().await?;
         awa_model::cron_reconciliation::lock(&mut tx).await?;
         admin::upsert_runtime_snapshot(&mut *tx, &snapshot).await?;
         if let Some(config) = &self.periodic_reconciliation {
@@ -2816,6 +2892,9 @@ impl RuntimeReporterState {
                     max_rate: rl.max_rate,
                     burst: rl.burst,
                 }),
+                heartbeat_interval_ms: Some(
+                    u64::try_from(self.heartbeat_interval.as_millis()).unwrap_or(u64::MAX),
+                ),
             },
         }
     }
@@ -2924,6 +3003,10 @@ impl RuntimeReporterState {
         if let Err(err) = self.publish_evidence().await {
             warn!(error = %err, "Failed to publish runtime snapshot");
         }
+        self.metrics.record_maintenance_leader(
+            Some(&self.instance_id.to_string()),
+            self.leader.load(Ordering::SeqCst),
+        );
 
         if self.queue_storage_capable {
             match transition::status_report(&self.pool).await {
@@ -3142,13 +3225,12 @@ mod tests {
             .queue("q", QueueConfig::default())
             .build()
             .unwrap();
+        let store = client.storage.queue_storage_store().unwrap();
+        assert_eq!(store.prune_lock_timeout(), Duration::from_millis(10));
+        assert_eq!(store.prune_lock_wait_ceiling(), Duration::from_millis(320));
         assert_eq!(
-            client
-                .storage
-                .queue_storage_store()
-                .unwrap()
-                .prune_lock_timeout(),
-            Duration::from_millis(10)
+            store.prune_lock_statement_wait_ceiling(),
+            Duration::from_millis(1280)
         );
     }
 
@@ -3175,20 +3257,16 @@ mod tests {
             .await
             .expect("connect with session limits");
 
-        assert!(check_prune_lock_timeout(&pool, Duration::from_millis(100))
-            .await
-            .unwrap()
-            .is_empty());
+        let mut store = awa_model::QueueStorage::new(QueueStorageConfig::default()).unwrap();
         assert_eq!(
-            check_prune_lock_timeout(&pool, Duration::from_millis(300))
-                .await
-                .unwrap(),
+            check_prune_lock_timeout(&pool, &store).await.unwrap(),
             vec![PruneLockTimeoutRisk::DeadlockTimeout { limit_ms: 200 }]
         );
+        store
+            .set_prune_lock_timeout(Duration::from_millis(750))
+            .unwrap();
         assert_eq!(
-            check_prune_lock_timeout(&pool, Duration::from_secs(5))
-                .await
-                .unwrap(),
+            check_prune_lock_timeout(&pool, &store).await.unwrap(),
             vec![
                 PruneLockTimeoutRisk::DeadlockTimeout { limit_ms: 200 },
                 PruneLockTimeoutRisk::StatementTimeout { limit_ms: 3000 },

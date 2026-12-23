@@ -59,6 +59,9 @@ pub fn available_cte(schema: &str) -> String {
     )
 }
 
+/// queue, priority, enqueue shard, backlog, claim cursor.
+type LaneCursorRow = (String, i16, i16, i64, i64);
+
 #[derive(Default)]
 struct StallTracker {
     /// queue -> (claim cursor, millis when the cursor last moved, already reported)
@@ -194,6 +197,7 @@ impl Oracle {
         let schema = schema(&self.shared);
         let terminal = terminal_cte(&schema);
         let started = std::time::Instant::now();
+        let mut answered = true;
 
         let duplicates: Result<Vec<(i64, i64, Vec<String>)>, _> =
             sqlx::query_as(awa::audited_sql(format!(
@@ -225,7 +229,10 @@ impl Oracle {
                     );
                 }
             }
-            Err(error) => self.query_failed("terminal_uniqueness", &error),
+            Err(error) => {
+                answered = false;
+                self.query_failed("terminal_uniqueness", &error);
+            }
         }
 
         let available = available_cte(&schema);
@@ -261,7 +268,8 @@ impl Oracle {
                 let confirmed: std::collections::HashSet<i64> = match still {
                     Ok(rows) => rows.into_iter().map(|row| row.0).collect(),
                     Err(error) => {
-                        self.query_failed("terminal_live_confirm", &error);
+                        answered = false;
+                        self.query_failed("terminal_uniqueness", &error);
                         Default::default()
                     }
                 };
@@ -285,7 +293,13 @@ impl Oracle {
                 }
             }
             Ok(_) => {}
-            Err(error) => self.query_failed("terminal_live", &error),
+            Err(error) => {
+                answered = false;
+                self.query_failed("terminal_uniqueness", &error);
+            }
+        }
+        if answered {
+            self.shared.check_answered("terminal_uniqueness");
         }
         self.shared.run.observe(
             "oracle_terminal_check_ms",
@@ -306,9 +320,13 @@ impl Oracle {
         .bind(((scan_started_ms - since_ms) as f64 / 1000.0 + 15.0).max(20.0))
         .fetch_all(&self.pool)
         .await;
-        self.last_cancel_scan_ms = scan_started_ms;
         let rows = match rows {
-            Ok(rows) => rows,
+            Ok(rows) => {
+                // A skipped scan leaves its rows to the next one.
+                self.last_cancel_scan_ms = scan_started_ms;
+                self.shared.check_answered("unexplained_cancels");
+                rows
+            }
             Err(error) => {
                 self.query_failed("unexplained_cancels", &error);
                 return;
@@ -390,6 +408,7 @@ impl Oracle {
             }
         };
         if rows.is_empty() {
+            self.shared.check_answered("promotion");
             return;
         }
         // Re-read so that a job promoted a moment ago is not reported.
@@ -404,10 +423,11 @@ impl Oracle {
         let still = match still {
             Ok(still) => still,
             Err(error) => {
-                self.query_failed("promotion_confirm", &error);
+                self.query_failed("promotion", &error);
                 return;
             }
         };
+        self.shared.check_answered("promotion");
         let stuck: Vec<_> = rows.iter().filter(|row| still.contains(&row.0)).collect();
         if stuck.is_empty() {
             return;
@@ -436,14 +456,16 @@ impl Oracle {
 
     async fn check_stall(&mut self) {
         let schema = schema(&self.shared);
-        let rows: Result<Vec<(String, i64, i64)>, _> = sqlx::query_as(awa::audited_sql(format!(
-            "SELECT c.queue,
-                    COALESCE(sum({schema}.sequence_next_value(e.seq_name) - {schema}.sequence_next_value(c.seq_name)), 0)::bigint,
-                    COALESCE(sum({schema}.sequence_next_value(c.seq_name)), 0)::bigint
-             FROM {schema}.queue_claim_heads c
-             JOIN {schema}.queue_enqueue_heads e
-               ON e.queue = c.queue AND e.priority = c.priority AND e.enqueue_shard = c.enqueue_shard
-             GROUP BY c.queue"
+        let rows: Result<Vec<LaneCursorRow>, _> = sqlx::query_as(awa::audited_sql(format!(
+            "SELECT queue, priority, enqueue_shard, enqueue_seq - claim_seq, claim_seq
+             FROM (
+                 SELECT c.queue, c.priority, c.enqueue_shard,
+                        {schema}.sequence_next_value(e.seq_name) AS enqueue_seq,
+                        {schema}.sequence_next_value(c.seq_name) AS claim_seq
+                 FROM {schema}.queue_claim_heads c
+                 JOIN {schema}.queue_enqueue_heads e
+                   ON e.queue = c.queue AND e.priority = c.priority AND e.enqueue_shard = c.enqueue_shard
+             ) AS lanes"
         )))
         .fetch_all(&self.pool)
         .await;
@@ -455,12 +477,24 @@ impl Oracle {
             }
         };
         let now = self.shared.now_ms();
+        let mut queues: std::collections::BTreeMap<String, (i64, i64)> = Default::default();
+        for (queue, priority, shard, backlog, cursor) in rows {
+            let totals = queues.entry(queue.clone()).or_default();
+            totals.0 += backlog;
+            totals.1 += cursor;
+            self.shared.progress.observe(
+                super::maintenance_checks::Lane::new(queue, priority, shard),
+                cursor,
+                now,
+            );
+        }
+        let mut answered = true;
         let mut window = self.shared.config.stall_window;
         if self.shared.chaos_active() {
             window += self.shared.chaos_slack();
         }
         let mut candidates = Vec::new();
-        for (queue_name, backlog, cursor) in rows {
+        for (queue_name, (backlog, cursor)) in queues {
             let entry = self
                 .stall
                 .cursors
@@ -468,7 +502,6 @@ impl Oracle {
                 .or_insert((cursor, now, false));
             if entry.0 != cursor {
                 *entry = (cursor, now, false);
-                self.shared.progress.moved(&queue_name, now);
                 continue;
             }
             let Some(queue) = self.shared.queues.get(&queue_name) else {
@@ -501,7 +534,8 @@ impl Oracle {
             let available = match exact {
                 Ok(available) => available,
                 Err(error) => {
-                    self.query_failed("stall_exact", &error);
+                    answered = false;
+                    self.query_failed("stall", &error);
                     continue;
                 }
             };
@@ -525,6 +559,9 @@ impl Oracle {
             } else if let Some(entry) = self.stall.cursors.get_mut(&queue_name) {
                 entry.1 = now;
             }
+        }
+        if answered {
+            self.shared.check_answered("stall");
         }
     }
 
@@ -717,7 +754,20 @@ impl Oracle {
         let mut sampled = 0i64;
         let mut confirmed = 0i64;
         let mut excluded = 0i64;
+        let mut cancelled_completed: Vec<String> = Vec::new();
         self.shared.ledger.for_each(|id, record| {
+            // The lifecycle check in `on_event` misses jobs without events;
+            // their terminal rows read from the store cover the same rule.
+            if record.operator_cancel_run_lease.is_some()
+                && record.operator_cancel_run_lease == record.terminal_run_lease
+                && record.has(flag::DB_SEEN_COMPLETED)
+                && cancelled_completed.len() < MAX_ROWS
+            {
+                cancelled_completed.push(format!(
+                    "{{\"job_id\":{id},\"run_lease\":{}}}",
+                    record.terminal_run_lease.unwrap_or_default()
+                ));
+            }
             if record.has(flag::OPERATOR_REMOVED) || record.has(flag::DLQ_PURGED) {
                 return;
             }
@@ -764,6 +814,16 @@ impl Oracle {
                 unresolved.push(id);
             }
         });
+        if !cancelled_completed.is_empty() {
+            self.shared.violation(
+                "cancelled_attempt_completed",
+                format!(
+                    "{} job(s) stored a completion for the attempt an operator cancel had closed",
+                    cancelled_completed.len()
+                ),
+                cancelled_completed,
+            );
+        }
         if !unexpected.is_empty() {
             self.shared.violation(
                 "unexpected_outcome",
@@ -1118,6 +1178,70 @@ mod tests {
         }
     }
 
+    fn cancel_fixture() -> Arc<Shared> {
+        let config = SoakConfig::for_test(
+            "postgres://postgres:test@localhost/awa_soak_cancel_lease".to_string(),
+        );
+        let info = db::ServerInfo::default();
+        let budget = Budget::new(&info, 0);
+        Shared::new(config, info, budget)
+    }
+
+    fn attempt(job_id: i64, run_lease: i64) -> awa::JobRow {
+        let now = chrono::Utc::now();
+        serde_json::from_value(serde_json::json!({
+            "id": job_id, "kind": "cancel_lease", "queue": "cancel_lease", "args": {},
+            "state": "running", "priority": 2, "attempt": run_lease, "run_lease": run_lease,
+            "max_attempts": 5, "run_at": now, "attempted_at": now,
+            "created_at": now, "metadata": {}, "tags": [],
+        }))
+        .expect("job row")
+    }
+
+    fn violations_of(shared: &Shared, kind: &str) -> usize {
+        shared
+            .violations
+            .lock()
+            .expect("violations")
+            .iter()
+            .filter(|violation| violation.kind == kind)
+            .count()
+    }
+
+    /// Cancellation of a running handler is cooperative, so the attempt the
+    /// operator cancelled may still start after the cancel committed: its
+    /// claim committed first and it was on its way to the handler. Only a
+    /// newer attempt, which a claim after the cancel would produce, shows
+    /// the cancel did not stop the job.
+    #[test]
+    fn handler_start_after_cancel_is_judged_by_run_lease() {
+        let shared = cancel_fixture();
+        // The ledger reads a cancel at 0 ms as none.
+        std::thread::sleep(Duration::from_millis(5));
+        shared.record_operator_cancel(Persona::Alex, 42, 3, false, 0);
+        std::thread::sleep(Duration::from_millis(5));
+
+        drop(shared.begin_execution(Persona::Tom, &attempt(42, 3), false));
+        assert_eq!(violations_of(&shared, "ran_after_cancel"), 0);
+
+        drop(shared.begin_execution(Persona::Tom, &attempt(42, 4), false));
+        assert_eq!(violations_of(&shared, "ran_after_cancel"), 1);
+    }
+
+    /// The cancelled attempt may start, but it must never be reported
+    /// completed: the cancel already ended it.
+    #[test]
+    fn completion_of_the_cancelled_attempt_is_a_violation() {
+        let shared = cancel_fixture();
+        shared.record_operator_cancel(Persona::Alex, 42, 3, false, 0);
+        drop(shared.begin_execution(Persona::Tom, &attempt(42, 3), false));
+        shared.on_event(&awa::UntypedJobEvent::Completed {
+            job: attempt(42, 3),
+            duration: Duration::ZERO,
+        });
+        assert_eq!(violations_of(&shared, "cancelled_attempt_completed"), 1);
+    }
+
     struct TestRun {
         shared: Arc<Shared>,
         pool: PgPool,
@@ -1132,11 +1256,20 @@ mod tests {
         }
 
         async fn create_with(no_events: bool, sampled: bool) -> Self {
+            Self::create_configured(no_events, sampled, |_| {}).await
+        }
+
+        async fn create_configured(
+            no_events: bool,
+            sampled: bool,
+            configure: impl FnOnce(&mut SoakConfig),
+        ) -> Self {
             let base = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
                 "postgres://postgres:test@localhost:15432/awa_test".to_string()
             });
             let name = format!("awa_soak_oracle_{}", uuid::Uuid::new_v4().simple());
-            let config = SoakConfig::for_test(replace_database_name(&base, &name));
+            let mut config = SoakConfig::for_test(replace_database_name(&base, &name));
+            configure(&mut config);
             db::recreate_database(&config)
                 .await
                 .expect("create isolated oracle database");
@@ -1573,6 +1706,108 @@ mod tests {
             .expect("violations")
             .iter()
             .any(|row| row.kind == "duplicate_completed_inserts"));
+        run.drop().await;
+    }
+
+    #[tokio::test]
+    async fn gate_completions_of_one_job_under_distinct_leases_are_fatal() {
+        let run = TestRun::create().await;
+        super::super::gate_proof::GateProof::install(&run.shared)
+            .await
+            .expect("install gate proof");
+        run.store
+            .complete_runtime_batch(&run.pool, std::slice::from_ref(&run.claim))
+            .await
+            .expect("complete");
+        // A stale attempt and its replacement both commit: one job, two run leases, each
+        // completed once.
+        sqlx::query("INSERT INTO public.awa_soak_completed_inserts(job_id,run_lease,attempt,queue,writer_shape)
+                     SELECT job_id,run_lease+1,attempt+1,queue,writer_shape FROM public.awa_soak_completed_inserts")
+            .execute(&run.pool).await.expect("inject a second attempt's completion");
+        super::super::gate_proof::reconcile(&run.shared).await;
+        assert_eq!(run.shared.run.get("gate_completed_insert_rows"), 2);
+        assert_eq!(run.shared.run.get("gate_completed_unique_pairs"), 2);
+        assert_eq!(run.shared.run.get("gate_completed_unique_jobs"), 1);
+        let violations = run.shared.violations.lock().expect("violations").clone();
+        let duplicate = violations
+            .iter()
+            .find(|row| row.kind == "duplicate_completed_jobs")
+            .expect("a job completed under two run leases is fatal");
+        let row: serde_json::Value =
+            serde_json::from_str(&duplicate.rows[0]).expect("violation row is JSON");
+        assert_eq!(duplicate.rows.len(), 1);
+        assert_eq!(row["job_id"], run.claim.job.id);
+        assert_eq!(
+            row["run_leases"],
+            serde_json::json!([run.claim.job.run_lease, run.claim.job.run_lease + 1])
+        );
+        assert!(!violations
+            .iter()
+            .any(|row| row.kind == "duplicate_completed_inserts"));
+        run.drop().await;
+    }
+
+    #[tokio::test]
+    async fn completion_stall_gives_up_on_a_held_lock_instead_of_hanging() {
+        let run = TestRun::create_configured(true, true, |config| {
+            config.load = Duration::ZERO;
+            config.completion_stall = Duration::from_secs(1);
+            config.completion_stall_acquire_timeout = Duration::from_millis(500);
+        })
+        .await;
+        let schema = schema(&run.shared);
+        let mut holder = run.pool.begin().await.expect("begin lock holder");
+        sqlx::query(awa::audited_sql(format!(
+            "LOCK TABLE {schema}.receipt_completion_batches IN ACCESS EXCLUSIVE MODE"
+        )))
+        .execute(&mut *holder)
+        .await
+        .expect("hold the completion table");
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            super::super::memory::stall_completions(run.shared.clone()),
+        )
+        .await
+        .expect("the stall gives up once its acquisition budget is spent");
+        holder
+            .rollback()
+            .await
+            .expect("release the completion table");
+        super::super::memory::evaluate(&run.shared, 0);
+        let violations = run.shared.violations.lock().expect("violations").clone();
+        let stall = violations
+            .iter()
+            .find(|row| row.kind == "memory_growth_under_stall")
+            .expect("a stall that could not start fails the gate");
+        assert!(
+            stall.summary.contains("could not start"),
+            "{}",
+            stall.summary
+        );
+        run.drop().await;
+    }
+
+    #[tokio::test]
+    async fn final_queue_ring_pin_is_read_from_storage() {
+        let run = TestRun::create().await;
+        let pinned =
+            super::super::maintenance_metrics::pinning_lanes_now(&run.pool, &schema(&run.shared))
+                .await
+                .expect("read the pin before any rotation");
+        assert_eq!(pinned, 0);
+        run.store
+            .enqueue_batch(&run.pool, "oracle_pinned", 2, 3)
+            .await
+            .expect("enqueue an unclaimed lane");
+        run.store
+            .rotate(&run.pool)
+            .await
+            .expect("rotate queue ring");
+        let pinned =
+            super::super::maintenance_metrics::pinning_lanes_now(&run.pool, &schema(&run.shared))
+                .await
+                .expect("read the pin after the lane's slot sealed");
+        assert_eq!(pinned, 1);
         run.drop().await;
     }
 

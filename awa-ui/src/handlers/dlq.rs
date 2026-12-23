@@ -1,8 +1,11 @@
 use axum::extract::{Path, RawQuery, State};
+use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use awa_model::dlq::{self, DlqRow, RetryFromDlqOpts};
+use awa_model::batch_operations::{self, BatchOperation, BatchOperationSpec, SubmitBatchOperation};
+use awa_model::dlq::{self, DlqReasonGroup, DlqRow, RetryFromDlqOpts};
+use awa_model::queue_storage::QueueStorage;
 use awa_model::{AwaError, DlqPage, JobFilter};
 
 use crate::error::ApiError;
@@ -15,6 +18,10 @@ pub async fn list_dlq(
     RawQuery(raw): RawQuery,
 ) -> Result<Json<Vec<DlqRow>>, ApiError> {
     let query = super::filter_params::parse(raw.as_deref())?;
+    if !dlq_storage_exists(&state).await? {
+        query.filter.validate()?;
+        return Ok(Json(Vec::new()));
+    }
     let page = DlqPage {
         before_dlq_at: query.before_dlq_at,
         before_id: query.before_id,
@@ -24,10 +31,18 @@ pub async fn list_dlq(
     Ok(Json(rows))
 }
 
+/// Whether a queue_storage backend is active; the DLQ cannot hold rows without one.
+async fn dlq_storage_exists(state: &AppState) -> Result<bool, ApiError> {
+    Ok(QueueStorage::active_schema(&state.pool).await?.is_some())
+}
+
 pub async fn get_dlq_job(
     State(state): State<AppState>,
     Path(job_id): Path<i64>,
 ) -> Result<Json<Option<DlqRow>>, ApiError> {
+    if !dlq_storage_exists(&state).await? {
+        return Ok(Json(None));
+    }
     let row = dlq::get_dlq_job(&state.pool, job_id).await?;
     Ok(Json(row))
 }
@@ -45,6 +60,12 @@ pub struct DlqDepthByQueue {
 }
 
 pub async fn dlq_depth(State(state): State<AppState>) -> Result<Json<DlqDepthResponse>, ApiError> {
+    if !dlq_storage_exists(&state).await? {
+        return Ok(Json(DlqDepthResponse {
+            total: 0,
+            by_queue: Vec::new(),
+        }));
+    }
     let total = dlq::dlq_depth(&state.pool, None).await?;
     let by_queue_raw = dlq::dlq_depth_by_queue(&state.pool).await?;
     let by_queue = by_queue_raw
@@ -52,6 +73,50 @@ pub async fn dlq_depth(State(state): State<AppState>) -> Result<Json<DlqDepthRes
         .map(|(queue, count)| DlqDepthByQueue { queue, count })
         .collect();
     Ok(Json(DlqDepthResponse { total, by_queue }))
+}
+
+/// Groups `GET /api/dlq/reasons` returns when no `limit` is given.
+const DEFAULT_DLQ_REASON_GROUPS: i64 = 20;
+
+/// `GET /api/dlq/reasons`: the DLQ grouped by reason, queue and kind,
+/// largest first. `queue` and `kind` narrow it; `limit` caps the groups.
+/// Unknown and empty parameters are refused, as on the listing endpoints.
+pub async fn dlq_reasons(
+    State(state): State<AppState>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Vec<DlqReasonGroup>>, ApiError> {
+    let mut queue = None;
+    let mut kind = None;
+    let mut limit = DEFAULT_DLQ_REASON_GROUPS;
+    for (name, value) in url::form_urlencoded::parse(raw.as_deref().unwrap_or("").as_bytes()) {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(validation(format!("`{name}` needs a value")));
+        }
+        match name.as_ref() {
+            "queue" => queue = Some(value.to_string()),
+            "kind" => kind = Some(value.to_string()),
+            "limit" => {
+                limit = value
+                    .parse()
+                    .map_err(|_| validation(format!("invalid value for `limit`: {value:?}")))?
+            }
+            other => {
+                return Err(validation(format!(
+                    "unknown parameter `{other}`; DLQ reasons take queue, kind and limit"
+                )))
+            }
+        }
+    }
+    if !dlq_storage_exists(&state).await? {
+        return Ok(Json(Vec::new()));
+    }
+    let groups = dlq::dlq_reasons(&state.pool, queue.as_deref(), kind.as_deref(), limit).await?;
+    Ok(Json(groups))
+}
+
+fn validation(message: String) -> ApiError {
+    ApiError::Awa(AwaError::Validation(message))
 }
 
 #[derive(Debug, Deserialize)]
@@ -161,11 +226,46 @@ pub async fn bulk_retry_dlq(
     retry_matching_filter(&state, &payload.filter(), payload.all).await
 }
 
+/// Submits a `retry_from_dlq` batch operation for the filter and answers
+/// `202 Accepted` with it; the maintenance leader applies it a chunk at a time.
 pub async fn retry_dlq_matching(
     State(state): State<AppState>,
     Json(payload): Json<MatchingPayload>,
-) -> Result<Json<CountResponse>, ApiError> {
-    retry_matching_filter(&state, payload.filter()?, payload.all).await
+) -> Result<(StatusCode, Json<BatchOperation>), ApiError> {
+    submit_matching(&state, BatchOperationSpec::RetryFromDlq, payload).await
+}
+
+/// Submits a `purge_dlq` batch operation for the filter and answers
+/// `202 Accepted` with it; the maintenance leader applies it a chunk at a time.
+pub async fn purge_dlq_matching(
+    State(state): State<AppState>,
+    Json(payload): Json<MatchingPayload>,
+) -> Result<(StatusCode, Json<BatchOperation>), ApiError> {
+    submit_matching(&state, BatchOperationSpec::PurgeDlq, payload).await
+}
+
+/// `submitted_by` of the batch operations the matching endpoints submit.
+const MATCHING_SUBMITTED_BY: &str = "http";
+
+async fn submit_matching(
+    state: &AppState,
+    spec: BatchOperationSpec,
+    payload: MatchingPayload,
+) -> Result<(StatusCode, Json<BatchOperation>), ApiError> {
+    state.require_writable()?;
+    let filter = payload.filter()?.clone();
+    let operation = batch_operations::submit_batch_operation(
+        &state.pool,
+        SubmitBatchOperation {
+            spec,
+            filter,
+            submitted_by: Some(MATCHING_SUBMITTED_BY.to_string()),
+            allow_all: payload.all,
+        },
+    )
+    .await?;
+    state.invalidate_dashboard_caches();
+    Ok((StatusCode::ACCEPTED, Json(operation)))
 }
 
 async fn retry_matching_filter(
@@ -208,13 +308,6 @@ pub async fn bulk_purge_dlq(
     Json(payload): Json<BulkFilterPayload>,
 ) -> Result<Json<CountResponse>, ApiError> {
     purge_matching_filter(&state, &payload.filter(), payload.all).await
-}
-
-pub async fn purge_dlq_matching(
-    State(state): State<AppState>,
-    Json(payload): Json<MatchingPayload>,
-) -> Result<Json<CountResponse>, ApiError> {
-    purge_matching_filter(&state, payload.filter()?, payload.all).await
 }
 
 async fn purge_matching_filter(

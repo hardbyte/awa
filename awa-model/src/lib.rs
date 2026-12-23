@@ -10,6 +10,7 @@ pub mod dlq;
 pub mod error;
 pub mod filter;
 pub mod insert;
+pub mod isolation;
 pub mod job;
 mod job_query;
 pub mod kind;
@@ -24,13 +25,17 @@ mod storage_footprint_sql;
 pub mod tag_index;
 pub mod trace;
 pub mod unique;
+mod wakeup;
+
+pub use wakeup::flush_wakeups;
 
 // Re-exports for ergonomics
 pub use adapter::postgres::{prepare_job_insert, prepare_raw_job_insert, PreparedJobInsert};
 pub use admin::{
-    CallbackConfig, DefaultAction, ExternalCompletion, JobKindDescriptor, JobKindOverview,
-    ListJobsFilter, QueueDescriptor, QueueOverview, QueueRuntimeConfigSnapshot, QueueRuntimeMode,
-    QueueRuntimeSnapshot, QueueRuntimeSummary, RateLimitSnapshot, ResolveOutcome,
+    AttentionCount, AttentionCounts, AttentionQuery, CallbackConfig, DefaultAction,
+    ExternalCompletion, JobKindDescriptor, JobKindOverview, JobOutcomes, ListJobsFilter,
+    OutcomeBucket, OutcomeQuery, QueueDescriptor, QueueOverview, QueueRuntimeConfigSnapshot,
+    QueueRuntimeMode, QueueRuntimeSnapshot, QueueRuntimeSummary, RateLimitSnapshot, ResolveOutcome,
     RetryFailedOutcome, RuntimeInstance, RuntimeOverview, RuntimeSnapshotInput,
     StateTimeseriesBucket, StorageCapability,
 };
@@ -47,7 +52,7 @@ pub use batch_operations::{
 pub type QueueStats = QueueOverview;
 pub use cron::{CronJobRow, CronMissedFirePolicy, PeriodicJob, PeriodicJobBuilder};
 pub use dlq::{DlqMetadata, DlqRow, ListDlqFilter, RetryFromDlqOpts};
-pub use error::{map_sqlx_error, AwaError};
+pub use error::{map_sqlx_error, sqlx_error_type, AwaError};
 pub use filter::{DlqPage, JobCount, JobFilter, JobPage};
 pub use insert::{
     insert, insert_many, insert_many_copy, insert_many_copy_from_pool,

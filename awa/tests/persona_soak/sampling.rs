@@ -5,6 +5,62 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+/// The last answered sample of each check whose misses are only skipped, not failures.
+#[derive(Default)]
+pub struct Evidence {
+    checks: Mutex<BTreeMap<String, CheckEvidence>>,
+}
+
+#[derive(Default)]
+struct CheckEvidence {
+    last_ok_ms: Option<i64>,
+    skips_since: u64,
+}
+
+impl Evidence {
+    /// Records an answered sample. Returns the length of the gap it closed when samples
+    /// were skipped for longer than `limit_ms`.
+    pub fn answered(
+        &self,
+        check: &str,
+        now_ms: i64,
+        started_ms: i64,
+        limit_ms: i64,
+    ) -> Option<i64> {
+        let mut checks = self.checks.lock().expect("evidence");
+        let entry = checks.entry(check.to_string()).or_default();
+        let gap = now_ms - entry.last_ok_ms.unwrap_or(started_ms);
+        let starved = entry.skips_since > 0 && gap > limit_ms;
+        entry.last_ok_ms = Some(now_ms);
+        entry.skips_since = 0;
+        starved.then_some(gap)
+    }
+
+    pub fn skipped(&self, check: &str) {
+        self.checks
+            .lock()
+            .expect("evidence")
+            .entry(check.to_string())
+            .or_default()
+            .skips_since += 1;
+    }
+
+    /// At the end of the run: the checks that were never answered, or whose last skipped
+    /// samples left more than `limit_ms` unwatched, with the length of that gap.
+    pub fn open_gaps(&self, now_ms: i64, started_ms: i64, limit_ms: i64) -> Vec<(String, i64)> {
+        self.checks
+            .lock()
+            .expect("evidence")
+            .iter()
+            .filter_map(|(check, entry)| {
+                let gap = now_ms - entry.last_ok_ms.unwrap_or(started_ms);
+                (entry.skips_since > 0 && (entry.last_ok_ms.is_none() || gap > limit_ms))
+                    .then(|| (check.clone(), gap))
+            })
+            .collect()
+    }
+}
+
 /// Why a query gave up without an answer, when it was one of the bounds the samplers set
 /// on purpose rather than a failure of the check.
 pub fn skip_reason(error: &sqlx::Error) -> Option<&'static str> {
@@ -72,6 +128,28 @@ impl SamplerLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_check_whose_samples_were_all_skipped_leaves_a_gap() {
+        let evidence = Evidence::default();
+        assert_eq!(evidence.answered("stall", 5_000, 0, 60_000), None);
+        evidence.skipped("stall");
+        assert_eq!(evidence.answered("stall", 20_000, 0, 60_000), None);
+        // A slow but answered check is no gap; skipped samples are.
+        assert_eq!(evidence.answered("stall", 100_000, 0, 60_000), None);
+        evidence.skipped("stall");
+        assert_eq!(evidence.answered("stall", 180_000, 0, 60_000), Some(80_000));
+
+        assert!(evidence.open_gaps(400_000, 0, 60_000).is_empty());
+        evidence.skipped("stall");
+        evidence.skipped("promotion");
+        assert_eq!(
+            evidence.open_gaps(200_000, 190_000, 60_000),
+            vec![("promotion".to_string(), 10_000)],
+            "a check never answered counts however short the run"
+        );
+        assert_eq!(evidence.open_gaps(400_000, 0, 60_000).len(), 2);
+    }
 
     #[test]
     fn skips_are_counted_by_reason() {

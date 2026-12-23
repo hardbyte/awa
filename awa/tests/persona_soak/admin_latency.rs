@@ -45,6 +45,8 @@ pub struct Sample {
     pub source: &'static str,
     pub at_ms: i64,
     pub latency_ms: i64,
+    /// The client gave up at `latency_ms` without an answer.
+    pub timed_out: bool,
 }
 
 #[derive(Default)]
@@ -53,7 +55,14 @@ pub struct AdminLatency {
 }
 
 impl AdminLatency {
-    pub fn observe(&self, read: &'static str, source: &'static str, at_ms: i64, latency_ms: i64) {
+    pub fn observe(
+        &self,
+        read: &'static str,
+        source: &'static str,
+        at_ms: i64,
+        latency_ms: i64,
+        timed_out: bool,
+    ) {
         let mut samples = self.samples.lock().expect("admin latency");
         if samples.len() < MAX_SAMPLES {
             samples.push(Sample {
@@ -61,6 +70,7 @@ impl AdminLatency {
                 source,
                 at_ms,
                 latency_ms,
+                timed_out,
             });
         }
     }
@@ -79,6 +89,8 @@ pub struct LatencyRow {
     pub excluded: usize,
     /// Judged samples taken while a disruption was declared.
     pub during_disruption: usize,
+    /// Judged samples the client gave up on, which count as over the budget.
+    pub timed_out: usize,
     pub p50_ms: i64,
     pub p99_ms: i64,
     pub max_ms: i64,
@@ -122,14 +134,20 @@ pub fn judge(
             if kept.is_empty() && excluded == 0 {
                 continue;
             }
-            let mut values: Vec<i64> = kept.iter().map(|sample| sample.latency_ms).collect();
-            values.sort_unstable();
             let budget_ms = source_budgets.get(read).copied().unwrap_or(i64::MAX);
+            // An answer would have taken longer than the wait, so a client timeout below
+            // the budget must not pass as a read that met it.
+            let latency = |sample: &Sample| match sample.timed_out {
+                true => sample.latency_ms.max(budget_ms.saturating_add(1)),
+                false => sample.latency_ms,
+            };
+            let mut values: Vec<i64> = kept.iter().map(|sample| latency(sample)).collect();
+            values.sort_unstable();
             let judged = values.len() >= min_samples;
             let p99_ms = percentile(&values, 0.99);
             let mut slowest: Vec<(f64, i64)> = kept
                 .iter()
-                .map(|sample| (sample.at_ms as f64 / 1000.0, sample.latency_ms))
+                .map(|sample| (sample.at_ms as f64 / 1000.0, latency(sample)))
                 .collect();
             slowest.sort_by_key(|sample| std::cmp::Reverse(sample.1));
             slowest.truncate(5);
@@ -139,6 +157,7 @@ pub fn judge(
                 samples: values.len(),
                 excluded,
                 during_disruption,
+                timed_out: kept.iter().filter(|sample| sample.timed_out).count(),
                 p50_ms: percentile(&values, 0.5),
                 p99_ms,
                 max_ms: values.last().copied().unwrap_or(0),
@@ -199,19 +218,20 @@ pub fn render(out: &mut String, rows: &[LatencyRow], shared: &Shared) {
     }
     let _ = writeln!(
         out,
-        "| read | source | n | in disruption | warm-up left out | p50 ms | p99 ms | max ms | budget ms | verdict |"
+        "| read | source | n | timed out | in disruption | warm-up left out | p50 ms | p99 ms | max ms | budget ms | verdict |"
     );
     let _ = writeln!(
         out,
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
     );
     for row in rows {
         let _ = writeln!(
             out,
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             row.read,
             row.source,
             row.samples,
+            row.timed_out,
             row.during_disruption,
             row.excluded,
             row.p50_ms,
@@ -246,6 +266,7 @@ mod tests {
                 source,
                 at_ms: at_s * 1000,
                 latency_ms,
+                timed_out: false,
             })
             .collect()
     }
@@ -281,6 +302,22 @@ mod tests {
         let find_jobs = rows.iter().find(|row| row.read == "find_jobs").unwrap();
         assert!(find_jobs.over_budget, "{find_jobs:?}");
         assert_eq!(find_jobs.p99_ms, 1_500);
+    }
+
+    #[test]
+    fn reads_that_never_answered_count_as_over_the_budget() {
+        let budgets_http = BTreeMap::from([("counts".to_string(), 15_000)]);
+        let budgets = BTreeMap::from([("http", &budgets_http)]);
+        let mut all = samples("counts", "http", (0..100).map(|at| (at, 20)));
+        assert!(!judge(&all, &[], 0, 20, &budgets)[0].over_budget);
+        // The client gave up after 5 s, below the budget.
+        for sample in all.iter_mut().take(5) {
+            sample.latency_ms = 5_000;
+            sample.timed_out = true;
+        }
+        let rows = judge(&all, &[], 0, 20, &budgets);
+        assert_eq!(rows[0].timed_out, 5);
+        assert!(rows[0].over_budget, "{rows:?}");
     }
 
     #[test]

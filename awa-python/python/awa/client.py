@@ -39,7 +39,16 @@ DEFAULT_QUEUE_STORAGE_LEASE_SLOT_COUNT = 8
 DEFAULT_QUEUE_STORAGE_CLAIM_SLOT_COUNT = 8
 DEFAULT_QUEUE_STORAGE_QUEUE_STRIPE_COUNT = 1
 
-BatchOperationKind = Literal["set_priority", "move_queue"]
+BatchOperationKind = Literal[
+    "set_priority",
+    "move_queue",
+    "retry",
+    "cancel",
+    "discard",
+    "move_to_dlq",
+    "retry_from_dlq",
+    "purge_dlq",
+]
 BatchOperationState = Literal[
     "pending",
     "scanning",
@@ -55,8 +64,10 @@ class JobFilter(TypedDict, total=False):
     """Which jobs (ADR-049): every key set narrows the population.
 
     ``tag`` takes one tag or a list, all of which a job must carry;
-    ``state`` takes one state or a list, any of which matches. An unknown
-    key is an error.
+    ``state`` takes one state or a list, any of which matches.
+    ``cron_name`` is the cron schedule that enqueued the job, and
+    ``dlq_reason`` the reason it was dead-lettered, which implies
+    ``dead_lettered``. An unknown key is an error.
     """
 
     kind: str
@@ -67,6 +78,8 @@ class JobFilter(TypedDict, total=False):
     dead_lettered: bool
     created_at_gte: dt.datetime | str
     created_at_lt: dt.datetime | str
+    cron_name: str
+    dlq_reason: str
 
 
 #: Batch operations take the shared job filter.
@@ -513,19 +526,19 @@ class AsyncClient:
         self,
         op_kind: BatchOperationKind,
         *,
-        spec: dict[str, Any],
+        spec: dict[str, Any] | None = None,
         filter: BatchOperationFilter | None = None,
     ) -> BatchOperationPreview:
         """Preview a durable batch operation without submitting it."""
         return await self._raw.preview_batch_operation(
-            op_kind, spec, filter=filter
+            op_kind, spec or {}, filter=filter
         )
 
     async def submit_batch_operation(
         self,
         op_kind: BatchOperationKind,
         *,
-        spec: dict[str, Any],
+        spec: dict[str, Any] | None = None,
         filter: BatchOperationFilter | None = None,
         submitted_by: str | None = None,
         allow_all: bool = False,
@@ -533,7 +546,7 @@ class AsyncClient:
         """Submit a durable batch operation for maintenance-led execution."""
         return await self._raw.submit_batch_operation(
             op_kind,
-            spec,
+            spec or {},
             filter=filter,
             submitted_by=submitted_by,
             allow_all=allow_all,
@@ -690,8 +703,9 @@ class AsyncClient:
         tag: str | None = None,
         filter: JobFilter | None = None,
         allow_all: bool = False,
-    ) -> int:
-        """Bulk-retry DLQ rows matching the filter. Returns revived count."""
+    ) -> BatchOperation:
+        """Submit a `retry_from_dlq` batch operation for the DLQ rows matching
+        the filter and return it; the maintenance leader applies it."""
         return await self._raw.bulk_retry_from_dlq(
             kind=kind, queue=queue, tag=tag, filter=filter, allow_all=allow_all
         )
@@ -726,12 +740,29 @@ class AsyncClient:
         queue: str | None = None,
         tag: str | None = None,
         filter: JobFilter | None = None,
+        allow_all: bool = False,
+    ) -> BatchOperation:
+        """Submit a `purge_dlq` batch operation for the DLQ rows matching the
+        filter and return it; the maintenance leader applies it."""
+        return await self._raw.purge_dlq(
+            kind=kind, queue=queue, tag=tag, filter=filter, allow_all=allow_all
+        )
+
+    async def purge_dlq_before(
+        self,
+        *,
+        kind: str | None = None,
+        queue: str | None = None,
+        tag: str | None = None,
+        filter: JobFilter | None = None,
         before_id: int | None = None,
         before_dlq_at: dt.datetime | None = None,
         allow_all: bool = False,
     ) -> int:
-        """Bulk-delete DLQ rows matching the filter."""
-        return await self._raw.purge_dlq(
+        """Delete, in one transaction, the DLQ rows matching the filter that
+        sort before the `(before_dlq_at, before_id)` cursor. Needs at least
+        one of `before_id` / `before_dlq_at`. Returns the deleted count."""
+        return await self._raw.purge_dlq_before(
             kind=kind,
             queue=queue,
             tag=tag,
@@ -1059,17 +1090,18 @@ class AsyncClient:
         taking 500-attempt batches and how many attempts it rescues; see the
         configuration guide's "Draining a backlog of abandoned claims".
 
-        ``queue_storage_prune_lock_timeout_ms`` sets the PostgreSQL
-        ``lock_timeout`` the maintenance leader uses when pruning the queue,
-        lease and claim rings (default 10 ms). Each lock acquisition gets its
-        own timeout; this does not bound the whole prune. Among queue prune's
-        initial partition locks, only ``ready_segments`` waits; the others use
-        ``NOWAIT``. Later reads and writes also run under the timeout. A lock
-        timeout rolls back the prune and counts it as ``blocked``; the
-        maintenance loop retries on a later tick. Raise it when ``blocked``
-        outcomes persist, keeping it well below the server's
-        ``deadlock_timeout`` and ``statement_timeout`` (a warning is logged at
-        start otherwise). Must be > 0.
+        ``queue_storage_prune_lock_timeout_ms`` sets the base lock wait for
+        ring prune (default 10 ms, must be positive). Queue prune doubles the
+        exclusive wait up to 310 ms and claim prune up to 320 ms. A longer
+        base takes precedence. If the base is below 310 ms, queue prune can
+        retry twice at the ceiling with reader gaps of 310 and 450 ms.
+        Queue prune waits on ``ready_segments`` and takes other partitions
+        with ``NOWAIT``. On a segment timeout or busy child during upgrade,
+        it releases the exclusive locks before retrying from the segment.
+        Claim prune can wait for four
+        partitions in one statement. Startup warns if one wait reaches
+        ``deadlock_timeout`` or the statement's lock waits can reach
+        ``statement_timeout``. Neither limit bounds the entire prune.
 
         Queue dicts also accept ``claimers`` and ``claim_batch_size`` for hot
         queue-storage queues. ``claimers`` adds dispatcher/claimer loops that
@@ -1428,17 +1460,17 @@ class Client:
         self,
         op_kind: BatchOperationKind,
         *,
-        spec: dict[str, Any],
+        spec: dict[str, Any] | None = None,
         filter: BatchOperationFilter | None = None,
     ) -> BatchOperationPreview:
         """Preview a durable batch operation without submitting it."""
-        return self._raw.preview_batch_operation_sync(op_kind, spec, filter=filter)
+        return self._raw.preview_batch_operation_sync(op_kind, spec or {}, filter=filter)
 
     def submit_batch_operation(
         self,
         op_kind: BatchOperationKind,
         *,
-        spec: dict[str, Any],
+        spec: dict[str, Any] | None = None,
         filter: BatchOperationFilter | None = None,
         submitted_by: str | None = None,
         allow_all: bool = False,
@@ -1446,7 +1478,7 @@ class Client:
         """Submit a durable batch operation for maintenance-led execution."""
         return self._raw.submit_batch_operation_sync(
             op_kind,
-            spec,
+            spec or {},
             filter=filter,
             submitted_by=submitted_by,
             allow_all=allow_all,
@@ -1649,8 +1681,9 @@ class Client:
         tag: str | None = None,
         filter: JobFilter | None = None,
         allow_all: bool = False,
-    ) -> int:
-        """Bulk-retry DLQ rows matching the filter."""
+    ) -> BatchOperation:
+        """Submit a `retry_from_dlq` batch operation for the DLQ rows matching
+        the filter and return it; the maintenance leader applies it."""
         return self._raw.bulk_retry_from_dlq_sync(
             kind=kind, queue=queue, tag=tag, filter=filter, allow_all=allow_all
         )
@@ -1683,12 +1716,29 @@ class Client:
         queue: str | None = None,
         tag: str | None = None,
         filter: JobFilter | None = None,
+        allow_all: bool = False,
+    ) -> BatchOperation:
+        """Submit a `purge_dlq` batch operation for the DLQ rows matching the
+        filter and return it; the maintenance leader applies it."""
+        return self._raw.purge_dlq_sync(
+            kind=kind, queue=queue, tag=tag, filter=filter, allow_all=allow_all
+        )
+
+    def purge_dlq_before(
+        self,
+        *,
+        kind: str | None = None,
+        queue: str | None = None,
+        tag: str | None = None,
+        filter: JobFilter | None = None,
         before_id: int | None = None,
         before_dlq_at: dt.datetime | None = None,
         allow_all: bool = False,
     ) -> int:
-        """Bulk-delete DLQ rows matching the filter."""
-        return self._raw.purge_dlq_sync(
+        """Delete, in one transaction, the DLQ rows matching the filter that
+        sort before the `(before_dlq_at, before_id)` cursor. Needs at least
+        one of `before_id` / `before_dlq_at`. Returns the deleted count."""
+        return self._raw.purge_dlq_before_sync(
             kind=kind,
             queue=queue,
             tag=tag,

@@ -49,6 +49,11 @@ jobs:
               - '**/*.sql'
               - '**/.sqlx/**'
               - 'scripts/ci-test-shard.sh'
+              - 'scripts/check-otel-range.sh'
+              - 'scripts/check-advisory-locks.py'
+              - 'scripts/tests/test_check_advisory_locks.py'
+              - 'scripts/check-transaction-isolation.py'
+              - 'scripts/tests/test_check_transaction_isolation.py'
               - '.github/workflows/ci.yml'
             python:
               - 'awa-python/**'
@@ -180,6 +185,16 @@ jobs:
             examples/rust-app-demo -> target
       - name: cargo fmt
         run: cargo fmt --all -- --check
+      # Session advisory locks must not outlive a cancel: in PL/pgSQL the
+      # unlock handler must name query_canceled, and from Rust they go through
+      # pg_session_lock::SessionAdvisoryLock. awa's own transactions name
+      # READ COMMITTED rather than inheriting the session default (#847).
+      - name: Advisory-lock and transaction-isolation lints
+        run: |
+          python3 -m unittest discover -s scripts/tests -p test_check_advisory_locks.py
+          python3 scripts/check-advisory-locks.py
+          python3 -m unittest discover -s scripts/tests -p test_check_transaction_isolation.py
+          python3 scripts/check-transaction-isolation.py
       # awa-python is a separate cargo workspace, so the root `cargo fmt --all`
       # and `cargo clippy --workspace` never reached it and its formatting had
       # drifted unnoticed. Build and test coverage for that crate stays in the
@@ -256,8 +271,8 @@ jobs:
     # Sharded per #335: the migration replay suite is partitioned per-test
     # across four shards with cargo-nextest, the other slow awa binaries form
     # `heavy`, every other awa test binary (including new test files,
-    # automatically) lands in `rest`, and the remaining workspace crates plus
-    # doctests run as `workspace`. Shard membership lives in
+    # automatically) lands in `rest`, awa-worker's tests run as `worker`, and
+    # the remaining workspace crates plus doctests run as `workspace`. Shard membership lives in
     # scripts/ci-test-shard.sh; the lint job runs its `check` mode so renames
     # can't silently drop coverage.
     timeout-minutes: 30
@@ -268,7 +283,7 @@ jobs:
         # planner behaviour the claim path depends on are all version-
         # sensitive, so the whole sharded suite runs on each major rather
         # than a smoke subset.
-        postgres: ["17", "18"]
+        postgres: ["17", "18", "19"]
         shard:
           - migrations-1
           - migrations-2
@@ -276,6 +291,7 @@ jobs:
           - migrations-4
           - heavy
           - rest
+          - worker
           - workspace
     services:
       postgres:
@@ -320,7 +336,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres: ["17", "18"]
+        postgres: ["17", "18", "19"]
     services:
       postgres:
         image: postgres:${{ matrix.postgres }}-alpine
@@ -427,6 +443,27 @@ jobs:
         run: cargo check --package awa --features tokio-postgres
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/awa_test
+
+  otel-range:
+    name: OpenTelemetry range (${{ matrix.end }})
+    needs: [changes, rust-lint]
+    if: ${{ !cancelled() && !failure() && (needs.changes.outputs.full == 'true' || needs.changes.outputs.rust == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        end: [lowest, highest]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: otel-range-${{ matrix.end }}
+      - name: Build an application on the ${{ matrix.end }} opentelemetry awa accepts and check awa's metrics reach it
+        run: scripts/check-otel-range.sh "${{ matrix.end }}"
 
   # ─── Python (awa-python) ────────────────────────────────
   python-build-test:

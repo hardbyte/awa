@@ -13,17 +13,19 @@ use super::stop::Stop;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Connections kept free of persona pools: oracle, resource sampler, final reconciliation,
+/// Connections kept free of persona pools: oracle, resource and ring samplers, final reconciliation,
 /// chaos sessions, admin probes.
-const HEADROOM: u32 = 17;
+const HEADROOM: u32 = 18;
 
 pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
     let worker_errors = super::worker_errors::install(false)?;
     super::gate_metrics::install("parent")?;
     // OTLP capture, when on, owns the global meter provider, and its collector also
     // receives the maintenance metrics, so the in-memory capture is only for runs without it.
-    let maintenance_metrics =
-        (!super::gate_metrics::active()).then(super::maintenance_metrics::install);
+    let maintenance_metrics = (!super::gate_metrics::active()).then(|| {
+        super::maintenance_metrics::install(&config.report_dir)
+            .map_err(|error| format!("could not create the maintenance metrics file: {error}"))
+    });
     eprintln!(
         "{}: preparing database {}",
         report::HEADER,
@@ -71,6 +73,7 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
             sampler_timeouts,
         ),
         ("soak_resources (resource sampler)", sampler_timeouts),
+        ("soak_rings (ring sampler)", sampler_timeouts),
         ("soak_oracle_final (final reconciliation)", final_timeouts),
     ] {
         shared
@@ -176,6 +179,19 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
         resource_pool.clone(),
         shared.drain_stop.clone(),
     ));
+    let ring_pool = db::connect_sampler_pool(
+        &shared.config.database_url,
+        "soak_rings",
+        1,
+        sampler_timeouts,
+    )
+    .await
+    .map_err(|error| format!("ring sampler connect: {error}"))?;
+    let ring_sampler = tokio::spawn(super::maintenance_checks::sample(
+        shared.clone(),
+        ring_pool.clone(),
+        shared.drain_stop.clone(),
+    ));
     let completion_stall = tokio::spawn(super::memory::stall_completions(shared.clone()));
 
     let load_deadline = Instant::now() + shared.config.load;
@@ -216,6 +232,7 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
     let mut oracle = oracle_task
         .await
         .map_err(|error| format!("oracle task: {error}"))?;
+    shared.close_evidence();
     let quiesced = oracle.wait_quiescent(shared.config.drain_grace).await;
     shared
         .quiesced
@@ -279,6 +296,10 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
         .await
         .map_err(|error| format!("resource sampler task: {error}"))?;
     resource_pool.close().await;
+    ring_sampler
+        .await
+        .map_err(|error| format!("ring sampler task: {error}"))?;
+    ring_pool.close().await;
     super::memory::evaluate(&shared, load_started_ms);
     super::resources::evaluate(&shared);
     for (persona, task) in tasks {
@@ -329,21 +350,42 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
         }
     }
     super::gate_metrics::reconcile(&shared);
-    let maintenance = match &maintenance_metrics {
-        Some(capture) => capture
-            .write(&shared.config.report_dir)
-            .map_err(|error| format!("could not write the maintenance metrics: {error}")),
-        None => Err("captured by the OTLP collector, not in process".to_string()),
+    let (maintenance, maintenance_rows) = match maintenance_metrics {
+        Some(Ok(capture)) => {
+            let summary = capture.finish();
+            let rows = summary
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|_| capture.rows());
+            (summary, rows)
+        }
+        Some(Err(error)) => (Err(error.clone()), Err(error)),
+        None => {
+            let reason = "captured by the OTLP collector, not in process".to_string();
+            (Err(reason.clone()), Err(reason))
+        }
     };
-    let maintenance_rows = maintenance_metrics.as_ref().map(|capture| capture.rows());
+    // The runtimes have stopped, and a leader zeroes the pinned-age gauge as it steps
+    // down, so the final pin state comes from storage rather than the last export.
+    let maintenance = match maintenance {
+        Ok(mut summary) => {
+            let schema = shared.info.queue_storage_schema.as_deref().unwrap_or("awa");
+            match super::maintenance_metrics::pinning_lanes_now(&oracle_pool, schema).await {
+                Ok(lanes) => summary.pinning_lanes_at_end = Some(lanes),
+                Err(error) => shared.note(
+                    "run",
+                    format!("could not read the final queue ring pin: {error}"),
+                ),
+            }
+            Ok(summary)
+        }
+        Err(reason) => Err(reason),
+    };
     let progress = super::maintenance_checks::evaluate(
         &shared,
-        match &maintenance_rows {
-            Some(rows) => Ok(rows.as_slice()),
-            None => {
-                Err("the maintenance metrics are captured by the OTLP collector, not in process")
-            }
-        },
+        maintenance_rows
+            .as_deref()
+            .map_err(|reason| reason.as_str()),
     );
     let admin_latency = super::admin_latency::evaluate(&shared);
     let outcome = Outcome {
@@ -374,7 +416,7 @@ fn spawn_persona(
     persona: Persona,
     shared: Arc<Shared>,
 ) -> tokio::task::JoinHandle<Result<(), String>> {
-    tokio::spawn(async move {
+    let run = async move {
         match persona {
             Persona::Mia => personas::mia::run(shared).await,
             Persona::Tom => personas::tom::run(shared).await,
@@ -391,7 +433,14 @@ fn spawn_persona(
             Persona::ShardOps => personas::shardops::run(shared).await,
             Persona::ClaimAbandon => personas::abandon::run(shared).await,
         }
-    })
+    };
+    // Migrating the bulk producer can leave a batch's worth of free pages
+    // in each executor thread's allocator arena. Workers own separate runtimes.
+    if persona == Persona::Priya {
+        tokio::task::spawn_local(run)
+    } else {
+        tokio::spawn(run)
+    }
 }
 
 fn progress(shared: &Arc<Shared>) {

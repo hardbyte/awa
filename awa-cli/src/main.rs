@@ -565,37 +565,84 @@ fn parse_batch_operation_state(
     }
 }
 
+/// `submitted_by` of the batch operations `awa dlq retry-bulk` and `purge` submit.
+const DLQ_SUBMITTED_BY: &str = "cli";
+
+/// How often `--wait` reads the operation back.
+const BATCH_OPERATION_WAIT_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Submits a DLQ batch operation for the maintenance leader to apply and,
+/// with `wait`, polls it until it is finalized.
+async fn submit_dlq_batch_operation(
+    pool: &sqlx::PgPool,
+    spec: awa_model::batch_operations::BatchOperationSpec,
+    filter: awa_model::JobFilter,
+    all: bool,
+    wait: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use awa_model::batch_operations::{self, BatchOperationState, SubmitBatchOperation};
+
+    let operation = batch_operations::submit_batch_operation(
+        pool,
+        SubmitBatchOperation {
+            spec,
+            filter,
+            submitted_by: Some(DLQ_SUBMITTED_BY.to_string()),
+            allow_all: all,
+        },
+    )
+    .await?;
+    let id = operation.id;
+    println!(
+        "Submitted {} batch operation {id} ({}).",
+        operation.op_kind.as_str(),
+        operation.state.as_str()
+    );
+    if !wait {
+        println!(
+            "The maintenance leader applies it while a worker runs; follow it with `awa batch-ops get {id}`."
+        );
+        return Ok(());
+    }
+    let operation = loop {
+        let operation = batch_operations::get_batch_operation(pool, id).await?;
+        if matches!(
+            operation.state,
+            BatchOperationState::Completed
+                | BatchOperationState::Cancelled
+                | BatchOperationState::Failed
+        ) {
+            break operation;
+        }
+        tokio::time::sleep(BATCH_OPERATION_WAIT_POLL).await;
+    };
+    println!(
+        "Batch operation {id} {}: {} processed, {} skipped, {} errored.",
+        operation.state.as_str(),
+        operation.processed,
+        operation.skipped,
+        operation.errored
+    );
+    if let Some(last_error) = operation.last_error.as_deref() {
+        println!("Last error: {last_error}");
+    }
+    if operation.state == BatchOperationState::Failed {
+        return Err(format!("batch operation {id} failed").into());
+    }
+    Ok(())
+}
+
 fn parse_batch_operation_spec(
     op_kind: &str,
     spec: &str,
 ) -> Result<awa_model::batch_operations::BatchOperationSpec, Box<dyn std::error::Error>> {
-    match op_kind {
-        "set_priority" => {
-            #[derive(serde::Deserialize)]
-            struct SetPrioritySpec {
-                priority: i16,
-            }
-            let spec: SetPrioritySpec = serde_json::from_str(spec)?;
-            Ok(
-                awa_model::batch_operations::BatchOperationSpec::SetPriority {
-                    priority: spec.priority,
-                },
-            )
-        }
-        "move_queue" => {
-            #[derive(serde::Deserialize)]
-            struct MoveQueueSpec {
-                queue: String,
-                priority: Option<i16>,
-            }
-            let spec: MoveQueueSpec = serde_json::from_str(spec)?;
-            Ok(awa_model::batch_operations::BatchOperationSpec::MoveQueue {
-                queue: spec.queue,
-                priority: spec.priority,
-            })
-        }
-        _ => Err(format!("unknown batch operation kind: {op_kind}").into()),
+    let kind = awa_model::batch_operations::BatchOperationKind::try_from(op_kind)?;
+    let mut spec: serde_json::Map<String, serde_json::Value> = serde_json::from_str(spec)?;
+    if spec.contains_key("op_kind") {
+        return Err("the spec must not repeat op_kind; pass it with --op-kind".into());
     }
+    spec.insert("op_kind".to_string(), kind.as_str().into());
+    Ok(serde_json::from_value(serde_json::Value::Object(spec))?)
 }
 
 #[derive(Subcommand)]
@@ -657,6 +704,12 @@ struct FilterArgs {
     /// RFC 3339 time; jobs created before it.
     #[arg(long)]
     created_at_lt: Option<DateTime<Utc>>,
+    /// Jobs enqueued by this cron schedule.
+    #[arg(long = "cron")]
+    cron_name: Option<String>,
+    /// Dead-lettered jobs with this DLQ reason; implies dead-lettered.
+    #[arg(long = "reason")]
+    dlq_reason: Option<String>,
 }
 
 impl FilterArgs {
@@ -671,6 +724,8 @@ impl FilterArgs {
             ids: (!self.ids.is_empty()).then(|| self.ids.clone()),
             created_at_gte: self.created_at_gte,
             created_at_lt: self.created_at_lt,
+            cron_name: self.cron_name.clone(),
+            dlq_reason: self.dlq_reason.clone(),
             ..Default::default()
         }
         .tags(self.tags.clone())
@@ -698,7 +753,7 @@ enum DlqCommands {
     },
     /// Retry a single DLQ'd job by id
     Retry { id: i64 },
-    /// Retry DLQ rows in bulk matching the filter
+    /// Submit a batch operation retrying the DLQ rows matching the filter
     RetryBulk {
         #[command(flatten)]
         filter: FilterArgs,
@@ -707,6 +762,9 @@ enum DlqCommands {
         /// the entire DLQ.
         #[arg(long)]
         all: bool,
+        /// Wait for the batch operation to finish and print its counters
+        #[arg(long)]
+        wait: bool,
     },
     /// Move existing failed terminal rows into the DLQ
     Move {
@@ -720,7 +778,7 @@ enum DlqCommands {
         #[arg(long)]
         all: bool,
     },
-    /// Purge (delete) DLQ rows matching the filter
+    /// Submit a batch operation purging (deleting) the DLQ rows matching the filter
     Purge {
         #[command(flatten)]
         filter: FilterArgs,
@@ -729,6 +787,9 @@ enum DlqCommands {
         /// the DLQ.
         #[arg(long)]
         all: bool,
+        /// Wait for the batch operation to finish and print its counters
+        #[arg(long)]
+        wait: bool,
     },
 }
 
@@ -745,11 +806,13 @@ enum BatchOpsCommands {
     Get { id: uuid::Uuid },
     /// Preview a batch operation without submitting it
     Preview {
-        /// Operation kind: set_priority or move_queue
+        /// Operation kind: set_priority, move_queue, retry, cancel, discard,
+        /// move_to_dlq, retry_from_dlq or purge_dlq
         #[arg(long)]
         op_kind: String,
-        /// JSON spec, e.g. '{"priority":1}' or '{"queue":"escalations"}'
-        #[arg(long)]
+        /// JSON spec, e.g. '{"priority":1}', '{"queue":"escalations"}' or
+        /// '{"reason":"triage"}' for move_to_dlq; '{}' for the other kinds
+        #[arg(long, default_value = "{}")]
         spec: String,
         /// JSON filter, e.g. '{"queue":"default"}'
         #[arg(long, default_value = "{}")]
@@ -757,11 +820,13 @@ enum BatchOpsCommands {
     },
     /// Submit a batch operation
     Submit {
-        /// Operation kind: set_priority or move_queue
+        /// Operation kind: set_priority, move_queue, retry, cancel, discard,
+        /// move_to_dlq, retry_from_dlq or purge_dlq
         #[arg(long)]
         op_kind: String,
-        /// JSON spec, e.g. '{"priority":1}' or '{"queue":"escalations"}'
-        #[arg(long)]
+        /// JSON spec, e.g. '{"priority":1}', '{"queue":"escalations"}' or
+        /// '{"reason":"triage"}' for move_to_dlq; '{}' for the other kinds
+        #[arg(long, default_value = "{}")]
         spec: String,
         /// JSON filter, e.g. '{"kind":"send_email"}'
         #[arg(long, default_value = "{}")]
@@ -1031,6 +1096,10 @@ async fn main() {
         std::process::exit(1);
     }
 }
+
+/// How long a CLI command waits for its pending queue wake-ups to be sent
+/// before the process exits.
+const CLI_WAKEUP_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -1440,6 +1509,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .connect(&db_url)
                 .await?;
 
+            // Run the command in a block so its queue wake-ups are sent
+            // whether it succeeds or fails after earlier work committed.
+            let outcome: Result<(), Box<dyn std::error::Error>> = async {
             match command {
                 Commands::Migrate { .. }
                 | Commands::Serve { .. }
@@ -1624,17 +1696,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 None => println!("No DLQ row with id {id}"),
                             }
                         }
-                        DlqCommands::RetryBulk { filter, all } => {
-                            let count = awa_model::dlq::bulk_retry_from_dlq_matching(
+                        DlqCommands::RetryBulk { filter, all, wait } => {
+                            submit_dlq_batch_operation(
                                 &pool,
-                                &filter.job_filter()?,
+                                awa_model::batch_operations::BatchOperationSpec::RetryFromDlq,
+                                filter.job_filter()?,
                                 all,
+                                wait,
                             )
                             .await?;
-                            if count > 0 {
-                                metrics.record_dlq_retried(filter.queue.as_deref(), count);
-                            }
-                            println!("Retried {count} DLQ rows.");
                         }
                         DlqCommands::Move {
                             kind,
@@ -1661,17 +1731,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             );
                             println!("Moved {count} failed jobs into the DLQ.");
                         }
-                        DlqCommands::Purge { filter, all } => {
-                            let count = awa_model::dlq::purge_dlq_matching(
+                        DlqCommands::Purge { filter, all, wait } => {
+                            submit_dlq_batch_operation(
                                 &pool,
-                                &filter.job_filter()?,
+                                awa_model::batch_operations::BatchOperationSpec::PurgeDlq,
+                                filter.job_filter()?,
                                 all,
+                                wait,
                             )
                             .await?;
-                            if count > 0 {
-                                metrics.record_dlq_purged(filter.queue.as_deref(), count);
-                            }
-                            println!("Purged {count} DLQ rows.");
                         }
                     }
                 }
@@ -1687,6 +1755,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             &awa_model::batch_operations::ListBatchOperationsFilter {
                                 state,
                                 limit: Some(limit),
+                                ..Default::default()
                             },
                         )
                         .await?;
@@ -2313,6 +2382,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 },
             }
+            Ok(())
+            }
+            .await;
+
+            // Retries and other commands commit and leave their queues'
+            // wake-ups to be sent in the background; send them before the
+            // process exits so running workers claim the jobs now.
+            awa_model::flush_wakeups(&pool, CLI_WAKEUP_FLUSH_TIMEOUT).await;
+            outcome?;
         }
     }
 
@@ -2350,6 +2428,52 @@ mod tests {
             ])
             .is_err(),
             "retry-failed must reject ambiguous filters"
+        );
+    }
+
+    #[test]
+    fn filter_flags_take_a_cron_schedule_and_a_dlq_reason() {
+        let cli = Cli::try_parse_from([
+            "awa", "job", "list", "--kind", "report", "--cron", "nightly",
+        ])
+        .expect("job list should take --cron");
+        let Commands::Job {
+            command: JobCommands::List { filter, .. },
+        } = cli.command
+        else {
+            panic!("expected job list");
+        };
+        assert_eq!(
+            filter.job_filter().unwrap(),
+            awa_model::JobFilter::new()
+                .kind("report")
+                .cron_name("nightly")
+        );
+        let cli = Cli::try_parse_from([
+            "awa",
+            "dlq",
+            "purge",
+            "--queue",
+            "billing",
+            "--reason",
+            "bad input",
+        ])
+        .expect("dlq purge should take --reason");
+        let Commands::Dlq {
+            command: DlqCommands::Purge { filter, .. },
+        } = cli.command
+        else {
+            panic!("expected dlq purge");
+        };
+        assert_eq!(
+            filter.job_filter().unwrap(),
+            awa_model::JobFilter::new()
+                .queue("billing")
+                .dlq_reason("bad input")
+        );
+        assert!(
+            Cli::try_parse_from(["awa", "dlq", "move", "--reason", "triage", "--all"]).is_ok(),
+            "dlq move keeps --reason for the reason it records"
         );
     }
 
@@ -2509,5 +2633,44 @@ mod tests {
             ]),
             Mutating
         );
+    }
+
+    #[test]
+    fn batch_operation_specs_parse_for_every_kind() {
+        use awa_model::batch_operations::BatchOperationSpec;
+        let parse = |kind: &str, spec: &str| parse_batch_operation_spec(kind, spec).unwrap();
+        assert_eq!(
+            parse("set_priority", r#"{"priority":1}"#),
+            BatchOperationSpec::SetPriority { priority: 1 }
+        );
+        assert_eq!(
+            parse("move_queue", r#"{"queue":"escalations"}"#),
+            BatchOperationSpec::MoveQueue {
+                queue: "escalations".into(),
+                priority: None
+            }
+        );
+        assert_eq!(parse("retry", "{}"), BatchOperationSpec::Retry);
+        assert_eq!(parse("cancel", "{}"), BatchOperationSpec::Cancel);
+        assert_eq!(parse("discard", "{}"), BatchOperationSpec::Discard);
+        assert_eq!(
+            parse("move_to_dlq", "{}"),
+            BatchOperationSpec::MoveToDlq { reason: None }
+        );
+        assert_eq!(
+            parse("move_to_dlq", r#"{"reason":"triage"}"#),
+            BatchOperationSpec::MoveToDlq {
+                reason: Some("triage".into())
+            }
+        );
+        assert_eq!(
+            parse("retry_from_dlq", "{}"),
+            BatchOperationSpec::RetryFromDlq
+        );
+        assert_eq!(parse("purge_dlq", "{}"), BatchOperationSpec::PurgeDlq);
+
+        assert!(parse_batch_operation_spec("bogus", "{}").is_err());
+        assert!(parse_batch_operation_spec("set_priority", "{}").is_err());
+        assert!(parse_batch_operation_spec("retry", r#"{"op_kind":"cancel"}"#).is_err());
     }
 }
