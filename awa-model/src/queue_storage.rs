@@ -90,6 +90,9 @@ const DRAIN_CLAIM_CHECK_ROWS: i64 = 64;
 /// How long a maintenance claim-cursor advance waits for any lock it does
 /// not take with `SKIP LOCKED` or `NOWAIT`.
 const CLAIM_CURSOR_ADVANCE_LOCK_TIMEOUT: Duration = Duration::from_millis(100);
+/// How long a time-budgeted claim-cursor advance may spend on the round that
+/// gives every lane its first window, when that is more than its budget.
+const SPENT_CLAIM_ADVANCE_FIRST_ROUND_LIMIT: Duration = Duration::from_secs(2);
 // Rescue cursor scans are estimated far above their real cost, enough to
 // JIT-compile them, which takes seconds against about 100 ms of execution.
 const RESCUE_TRANSACTION_BEGIN: &str =
@@ -784,8 +787,9 @@ pub struct SpentClaimHeadAdvance {
 }
 
 /// A lane [`QueueStorage::advance_spent_claim_heads`] could not advance
-/// because of an error other than lock contention or a failed connection;
-/// a failed connection fails the whole call.
+/// because of an error other than lock contention. A failed connection ends
+/// the call: it fails the call when no lane has advanced, and is recorded here
+/// when one has, because the advances before it are committed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SpentClaimHeadFailure {
@@ -805,9 +809,10 @@ pub struct SpentClaimHeadAdvances {
     /// Windows of [`DRAIN_BATCH_SIZE`] positions the call ran, one
     /// transaction each, including windows that moved nothing.
     pub windows: usize,
-    /// The call stopped at its time budget while a lane still had spent
-    /// rows to step over. Always `false` for a call bounded by a window
-    /// count.
+    /// The time budget kept the call from running another window, so spent
+    /// rows may remain at a lane's head: the last window moved a full batch
+    /// of positions, or a lane was not reached. The next row is not checked.
+    /// Always `false` for a call bounded by a window count.
     pub budget_exhausted: bool,
 }
 
@@ -11574,10 +11579,11 @@ impl QueueStorage {
     /// `budget` has elapsed. Lanes take one window each in turn, in
     /// (queue, priority, shard) order, so a lane with a long spent prefix
     /// does not keep the lanes after it waiting. Every lane gets its first
-    /// window whatever the budget, and the window in flight when the budget
-    /// elapses finishes, so a call can overrun the budget by up to one
-    /// window per lane. [`SpentClaimHeadAdvances::budget_exhausted`] says
-    /// whether spent rows remain.
+    /// window whatever the budget, unless those take more than two seconds,
+    /// and the window in flight when the budget elapses finishes, so a call
+    /// can overrun the budget.
+    /// [`SpentClaimHeadAdvances::budget_exhausted`] says whether spent rows
+    /// may remain.
     #[tracing::instrument(skip_all, name = "queue_storage.advance_spent_claim_heads_within")]
     pub async fn advance_spent_claim_heads_within(
         &self,
@@ -11600,7 +11606,10 @@ impl QueueStorage {
             SpentClaimAdvanceLimit::WindowsPerLane(max_windows) => max_windows,
             SpentClaimAdvanceLimit::Budget(_) => usize::MAX,
         };
-        let over_budget = || match limit {
+        let over_budget = |first_round: bool| match limit {
+            SpentClaimAdvanceLimit::Budget(budget) if first_round => {
+                started.elapsed() >= budget.max(SPENT_CLAIM_ADVANCE_FIRST_ROUND_LIMIT)
+            }
             SpentClaimAdvanceLimit::Budget(budget) => started.elapsed() >= budget,
             SpentClaimAdvanceLimit::WindowsPerLane(_) => false,
         };
@@ -11729,15 +11738,17 @@ impl QueueStorage {
         // Lanes take one window each in turn, and every lane gets its first
         // window before the budget is checked, so a lane with a long spent
         // prefix cannot hold the whole budget, call after call, while the
-        // lanes after it wait.
+        // lanes after it wait. That round has its own limit, because any
+        // number of lanes can pin the ring.
         let mut first_round = true;
+        let mut any_moved = false;
         'rounds: while lanes.iter().any(|lane| lane.active) {
             for lane in lanes.iter_mut().filter(|lane| lane.active) {
                 if lane.windows == max_windows {
                     lane.active = false;
                     continue;
                 }
-                if !first_round && over_budget() {
+                if outcome.windows > 0 && over_budget(first_round) {
                     outcome.budget_exhausted = true;
                     break 'rounds;
                 }
@@ -11767,7 +11778,16 @@ impl QueueStorage {
                         continue;
                     }
                     Err(AwaError::Database(err)) if is_connection_error(&err) => {
-                        return Err(AwaError::Database(err));
+                        if !any_moved {
+                            return Err(AwaError::Database(err));
+                        }
+                        outcome.failed.push(SpentClaimHeadFailure {
+                            queue: lane.queue.clone(),
+                            priority: lane.priority,
+                            enqueue_shard: lane.enqueue_shard,
+                            error: err.to_string(),
+                        });
+                        break 'rounds;
                     }
                     Err(err) => {
                         outcome.failed.push(SpentClaimHeadFailure {
@@ -11784,6 +11804,7 @@ impl QueueStorage {
                     lane.active = false;
                     continue;
                 };
+                any_moved = true;
                 match lane.moved.as_mut() {
                     Some(moved) => moved.to_seq = step.next_seq,
                     None => {
@@ -11815,6 +11836,12 @@ impl QueueStorage {
         &self,
         tx: &mut sqlx::Transaction<'_, Postgres>,
     ) -> Result<bool, AwaError> {
+        // `%I` quotes the schema under `quote_all_identifiers`, and the
+        // installed bodies name it unquoted.
+        sqlx::query("SET LOCAL quote_all_identifiers = off")
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
         let receipts: Option<bool> = sqlx::query_scalar(
             r#"
             SELECT $1 = 'awa'

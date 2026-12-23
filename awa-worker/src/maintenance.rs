@@ -1029,10 +1029,6 @@ const QUEUE_RING_PIN_WARN_INTERVAL: Duration = Duration::from_secs(300);
 /// often, on queue rotation ticks where prune is backed off.
 const QUEUE_RING_PIN_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 
-/// The most lanes pinning the queue ring whose spent head rows the leader
-/// advances past per pin read.
-const QUEUE_RING_PIN_ADVANCE_LANES: usize = 32;
-
 /// The longest one pin read keeps advancing lanes' claim cursors, in windows
 /// of at most 1,000 positions, each its own short transaction. A read that
 /// uses its whole budget and moved a cursor is followed by another on the
@@ -1060,8 +1056,9 @@ struct QueueRingPinReport {
     lanes: HashSet<ReadyLaneKey>,
     last_warned_at: Option<Instant>,
     last_observed_at: Option<Instant>,
-    /// The last advance used its whole budget and moved a cursor, so spent
-    /// rows remain at lane heads and the next read is due.
+    /// The last advance moved a cursor and either used its whole budget, so
+    /// spent rows may remain at lane heads, or could not be followed by a
+    /// fresh read of the pin. The next read is due.
     advance_pending: bool,
 }
 
@@ -4571,18 +4568,18 @@ impl MaintenanceService {
     /// Advances the claim cursors of `pin`'s lanes over spent head rows.
     /// Returns the pin as it stands afterwards, `None` once no lane pins the
     /// oldest sealed slot, whether an advanced lane stopped pinning the
-    /// slot `pin` names, which it logs, and whether the advance used its
-    /// whole budget and moved a cursor, so the next read should not wait.
+    /// slot `pin` names, which it logs, and whether the next read should not
+    /// wait: the advance moved a cursor, and used its whole budget or could not
+    /// read the pin again.
     async fn release_spent_pinning_lanes(
         &self,
         runtime: &QueueStorageRuntime,
         pin: QueueRingPin,
     ) -> (Option<QueueRingPin>, bool, bool) {
-        let lanes = &pin.lanes[..pin.lanes.len().min(QUEUE_RING_PIN_ADVANCE_LANES)];
         let store = &runtime.store;
         let budget = queue_ring_pin_advance_budget(runtime);
         let outcome = match store
-            .advance_spent_claim_heads_within(&self.pool, lanes, budget)
+            .advance_spent_claim_heads_within(&self.pool, &pin.lanes, budget)
             .await
         {
             Ok(outcome) => outcome,
@@ -4637,14 +4634,12 @@ impl MaintenanceService {
             Ok(after) => after,
             Err(err) => {
                 debug!(error = %err, "Failed to read the lanes pinning the queue ring");
-                // The advanced windows are committed, so a read that used
-                // its whole budget still makes the next read due.
-                return (Some(pin), false, advance_pending);
+                return (Some(pin), false, true);
             }
         };
         let still_pinning = |lane: &SpentClaimHeadAdvance| {
             after.as_ref().is_some_and(|after| {
-                after.slot == pin.slot
+                (after.slot, after.generation) == (pin.slot, pin.generation)
                     && after.lanes.iter().any(|pinning| {
                         pinning.queue == lane.queue
                             && pinning.priority == lane.priority
@@ -7900,6 +7895,111 @@ mod tests {
         );
     }
 
+    fn ring_pin_leader(
+        pool: &PgPool,
+        config: QueueStorageConfig,
+        budget: Option<Duration>,
+    ) -> MaintenanceService {
+        let mut runtime =
+            QueueStorageRuntime::new(config, Duration::from_secs(1), Duration::from_secs(1))
+                .expect("queue storage runtime");
+        if let Some(budget) = budget {
+            runtime = runtime.with_ring_pin_advance_budget(budget);
+        }
+        MaintenanceService::new(
+            pool.clone(),
+            metrics_for_test(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            CancellationToken::new(),
+            Arc::new(Vec::new()),
+            InFlightMap::default(),
+            RuntimeStorage::QueueStorage(runtime),
+            Arc::new(HashMap::new()),
+            Arc::new(HashMap::new()),
+        )
+    }
+
+    /// Lanes whose first row can still be claimed stay in the pin however long
+    /// they wait, so a spent lane is released no matter how many of them have
+    /// waited longer than it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn queue_ring_pin_advance_reaches_a_spent_lane_behind_many_live_ones() {
+        const LIVE_LANES: usize = 40;
+        let _guard = db_test_mutex().lock().await;
+        let pool = setup_pool(6).await;
+        reset_schema(&pool).await;
+        migrations::run(&pool).await.expect("migrations");
+        let config = QueueStorageConfig::default();
+        let store = QueueStorage::new(config.clone()).expect("queue storage");
+        store.install(&pool).await.expect("install");
+
+        let spent = "ring_pin_spent";
+        let queues = (0..LIVE_LANES)
+            .map(|n| format!("ring_pin_live_{n}"))
+            .chain([spent.to_string(), spent.to_string()]);
+        for queue in queues {
+            let job = awa_model::InsertParams {
+                kind: "ring_pin_spent_lane".into(),
+                args: serde_json::json!({}),
+                opts: awa_model::InsertOpts {
+                    queue,
+                    ..Default::default()
+                },
+            };
+            store
+                .enqueue_params_batch(&pool, &[job])
+                .await
+                .expect("enqueue");
+        }
+        let spent_jobs: Vec<i64> = sqlx::query_scalar(
+            "SELECT job_id FROM awa.ready_entries WHERE queue = $1 ORDER BY lane_seq DESC",
+        )
+        .bind(spent)
+        .fetch_all(&pool)
+        .await
+        .expect("read the spent lane's jobs");
+        let rotated = store.rotate(&pool).await.expect("rotate queue ring");
+        assert!(
+            matches!(rotated, RotateOutcome::Rotated { .. }),
+            "{rotated:?}"
+        );
+        for job_id in spent_jobs {
+            assert!(store
+                .move_queue(&pool, job_id, "ring_pin_moved", None)
+                .await
+                .expect("move queue"));
+        }
+        let pin = store
+            .queue_ring_pin(&pool)
+            .await
+            .expect("read queue ring pin")
+            .expect("the ring is pinned");
+        assert_eq!(pin.lanes.len(), LIVE_LANES + 1);
+        assert_eq!(
+            pin.lanes[LIVE_LANES].queue, spent,
+            "the spent lane is the newest"
+        );
+
+        let service = ring_pin_leader(&pool, config, None);
+        service
+            .control
+            .observe_pool(&pool)
+            .await
+            .expect("observe the runtime control");
+        service
+            .rotate_queue_storage_queue(&PruneBackoffTracker::new())
+            .await;
+
+        let pin = store
+            .queue_ring_pin(&pool)
+            .await
+            .expect("read queue ring pin")
+            .expect("the live lanes still pin the ring");
+        assert_eq!(pin.lanes.len(), LIVE_LANES);
+        assert!(pin.lanes.iter().all(|lane| lane.queue != spent));
+    }
+
     /// A lane that needs several budgets is released on consecutive rotation
     /// ticks: each read that uses its budget and moves a cursor makes the next
     /// read due on the next tick, instead of after
@@ -7964,22 +8064,7 @@ mod tests {
 
         // A zero budget runs one 1,000-position window per read, so the lane
         // needs one read per window.
-        let runtime =
-            QueueStorageRuntime::new(config, Duration::from_secs(1), Duration::from_secs(1))
-                .expect("queue storage runtime")
-                .with_ring_pin_advance_budget(Duration::ZERO);
-        let service = MaintenanceService::new(
-            pool.clone(),
-            metrics_for_test(),
-            Arc::new(AtomicBool::new(true)),
-            Arc::new(AtomicBool::new(true)),
-            CancellationToken::new(),
-            Arc::new(Vec::new()),
-            InFlightMap::default(),
-            RuntimeStorage::QueueStorage(runtime),
-            Arc::new(HashMap::new()),
-            Arc::new(HashMap::new()),
-        );
+        let service = ring_pin_leader(&pool, config, Some(Duration::ZERO));
         service
             .control
             .observe_pool(&pool)
