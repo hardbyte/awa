@@ -13,6 +13,8 @@ use awa_model::job::JobState;
 use awa_model::AwaError;
 use moka::future::Cache;
 
+use crate::handlers::runtime::RuntimeControls;
+
 /// Typed, TTL-based caches for the dashboard's hot endpoints.
 ///
 /// Each endpoint gets its own `moka::future::Cache` so values are
@@ -28,6 +30,7 @@ pub struct DashboardCache {
     pub runtime: FencedCache<admin::RuntimeOverview>,
     pub queue_runtime: FencedCache<Vec<admin::QueueRuntimeSummary>>,
     pub storage: FencedCache<awa_model::storage::StorageStatusReport>,
+    pub runtime_controls: FencedCache<RuntimeControls>,
     pub outcomes: FencedCache<admin::JobOutcomes, admin::OutcomeQuery>,
     pub attention: FencedCache<admin::AttentionCounts, admin::AttentionQuery>,
 }
@@ -200,6 +203,7 @@ impl DashboardCache {
             runtime: build_cache(ttl),
             queue_runtime: build_cache(ttl),
             storage: build_cache(ttl),
+            runtime_controls: build_cache(ttl),
             // Room for two generations of a handful of parameter sets.
             outcomes: FencedCache::with_capacity(ttl, 16),
             attention: FencedCache::with_capacity(ttl, 8),

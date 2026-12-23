@@ -91,7 +91,7 @@ export function QueueHubLayout() {
             <AdminButton
               intent="outline"
               size="sm"
-              className="text-danger"
+              className="text-danger-subtle-fg"
               onPress={() => setShowDrainConfirm(true)}
               isDisabled={actions.drain.isPending}
             >

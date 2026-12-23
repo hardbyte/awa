@@ -182,6 +182,11 @@ step.
 
 ### Added
 
+- **The admin UI shows the prune control.** Fleet says whether maintenance
+  pruning runs and, during a halt, its reason, who halted it, which workers
+  haven't confirmed it and how to resume; the Overview warns while a halt
+  stands. It reads the new `GET /api/runtime/controls`. Halt and resume stay
+  with `awa control`.
 - **`awa control`: halt and resume maintenance pruning** (#784, forward-ported from 0.6.16 and 0.6.20). `awa control halt --reason ..` durably stops every runtime that supports it from starting rotation, prune, rollups, cleanup and metadata refresh, while enqueue, dispatch, cron, promotion and rescue continue. `awa control status` reports whether each live runtime has observed the halt, and `awa control resume --halt <id>` lifts exactly that halt. The leader watches the control on its lock session about once a second, so it now also notices a lost session within seconds, and shutdown gives its maintenance branches up to five seconds to finish. See [runtime controls](docs/runtime-controls.md).
 
 - **`ClientBuilder::maintenance_leader(false)`, Python `maintenance_leader=False`** (#784, forward-ported from 0.6.17). Keeps a runtime out of leader election, so bulk or GPU workers never run maintenance. The runtime still syncs its own periodic job declarations. `awa control status`, the admin API and the admin UI show which runtimes may lead, and `awa.maintenance.leader_eligible` and `awa.maintenance.leader_eligible_runtimes` record it. See [leader election](docs/configuration.md#leader-election).
@@ -274,6 +279,13 @@ step.
 
 ### Changed
 
+- **The admin UI holds up with hundreds of queues.** The Overview shows one item
+  for a problem that more than three queues, schedules or workers share, linked
+  to the list of them, where it listed each. The Queues page can be filtered,
+  sorted by any figure and narrowed to queues needing attention or paused, all in
+  the URL; it says which queues have no live worker and shows 100 rows at a
+  time. The Overview uses two columns on wide screens. Tables and cards are
+  denser, dark-mode links are readable and the sidebar marks the current page.
 - **HTTP: `GET /api/batch-ops/{id}` answers an unknown id, or one that isn't a UUID, with 404** where it answered 400. The Rust `batch_operations::find_batch_operation` returns `None` for a missing operation; `get_batch_operation` still reports it as a validation error.
 
 - **Every function awa installs that sets a `search_path` now lists `pg_temp` last and leaves `public` out**, in `awa` and in every queue-storage schema. With `pg_temp` left out, PostgreSQL searches the session's temporary schema first for tables, so a function running with its owner's privileges below a `SECURITY DEFINER` function could have read a caller's temporary table in place of its own. No function did so in a release. Migrations and schema preparation rewrite the paths in place; a migration role that can neither act as a function's owner nor `SET ROLE` to it leaves that function as it was, with a warning naming the call to run as the owner.
