@@ -7000,19 +7000,24 @@ impl QueueStorage {
     /// Whether claims pass over `slot` unless its bounds name their lane.
     /// Until they do, every claim locks the slot's segments and holds up its
     /// prune.
+    ///
+    /// A directory that was turned off before it covered parked slots (v076)
+    /// has no row for them. No claim uses it until it is turned on, which adds
+    /// the rows, so there is nothing to wait for.
     async fn claim_route_covers_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         slot: i32,
     ) -> Result<bool, AwaError> {
         let schema = self.schema();
-        sqlx::query_scalar(audited_sql(format!(
+        let covered: Option<bool> = sqlx::query_scalar(audited_sql(format!(
             "SELECT covered FROM {schema}.route_slots WHERE slot = $1"
         )))
         .bind(slot)
-        .fetch_one(tx.as_mut())
+        .fetch_optional(tx.as_mut())
         .await
-        .map_err(map_sqlx_error)
+        .map_err(map_sqlx_error)?;
+        Ok(covered.unwrap_or(true))
     }
 
     /// Wait for the per-ring rotation advisory locks, in a fixed ring order.

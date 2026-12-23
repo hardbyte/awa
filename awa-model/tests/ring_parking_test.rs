@@ -490,6 +490,72 @@ async fn compact_routing_finds_parked_rows(pool: PgPool) -> TestResult {
     Ok(())
 }
 
+/// Routing that was turned off before its directory covered parked slots does
+/// not stop maintenance from emptying one.
+#[sqlx::test(migrations = false)]
+async fn an_older_routing_directory_does_not_stop_reclaim(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_older").await?;
+    configure_routes(&pool, &store, true).await?;
+    configure_routes(&pool, &store, false).await?;
+    sqlx::query("DELETE FROM parking_older.route_slots WHERE slot >= 1000")
+        .execute(&pool)
+        .await?;
+    enqueue(&pool, &store, LANE, 0..5).await?;
+    wrap_ring(&pool, &store).await?;
+    assert_eq!(park_all(&pool, &store, LANE, 0).await?, 5);
+    assert_eq!(work_off(&pool, &store, LANE).await?, [0, 1, 2, 3, 4]);
+    let outcome = store
+        .compact_parked_slots(&pool, Duration::ZERO, Duration::from_secs(5))
+        .await?
+        .prune;
+    assert!(
+        matches!(outcome, Some(PruneOutcome::Pruned { slot: 1000, .. })),
+        "{outcome:?}"
+    );
+    configure_routes(&pool, &store, true).await?;
+    store.rotate(&pool).await?;
+    assert_eq!(covered_slots(&pool, &store).await?, [1, 2, 3, 1000, 1001]);
+    Ok(())
+}
+
+/// A summary that scanned the source slot before a move would publish the old
+/// bound after it, so the move waits its turn.
+#[sqlx::test(migrations = false)]
+async fn a_move_gives_way_to_a_summary_of_its_slots(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_summary").await?;
+    configure_routes(&pool, &store, true).await?;
+    enqueue(&pool, &store, LANE, 0..5).await?;
+    wrap_ring(&pool, &store).await?;
+    for slot in [0, 1000] {
+        sqlx::query("UPDATE parking_summary.route_slots SET covered = false WHERE slot = $1")
+            .bind(slot)
+            .execute(&pool)
+            .await?;
+        let mut summary = pool.begin().await?;
+        sqlx::query("SELECT parking_summary.summarize_routes()")
+            .execute(summary.as_mut())
+            .await?;
+        assert_eq!(
+            park(&pool, &store, LANE, 0).await?,
+            LaneParkOutcome::Blocked
+        );
+        summary.commit().await?;
+    }
+    assert_eq!(park_all(&pool, &store, LANE, 0).await?, 5);
+    let ahead: Vec<i32> = sqlx::query_scalar(
+        "SELECT DISTINCT ready_slot FROM parking_summary.route_ends
+         WHERE queue = $1 AND next_lane_seq > (
+             SELECT parking_summary.sequence_next_value(seq_name)
+             FROM parking_summary.queue_claim_heads WHERE queue = $1)",
+    )
+    .bind(LANE)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(ahead, [1000], "only the parked slot is on the lane's route");
+    assert_eq!(work_off(&pool, &store, LANE).await?, [0, 1, 2, 3, 4]);
+    Ok(())
+}
+
 /// With both features on, a claim holds up neither the reclaim of a ring slot
 /// (#721) nor that of a parked slot, even on a lane whose rows were parked.
 #[sqlx::test(migrations = false)]
