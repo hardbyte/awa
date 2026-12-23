@@ -2299,6 +2299,8 @@ pub struct QueueOverview {
     pub descriptor_stale: bool,
     pub descriptor_mismatch: bool,
     /// All non-terminal jobs for the queue, including running and waiting_external.
+    /// Includes `available`, so it is an estimate while `available_is_estimate`
+    /// is set.
     pub total_queued: i64,
     pub scheduled: i64,
     pub available: i64,
@@ -7148,8 +7150,10 @@ mod open_claim_read_tests {
 #[cfg(test)]
 mod available_count_tests {
     use super::AVAILABLE_LANE_EXACT_COUNT_CAP;
-    use crate::queue_storage::{QueueStorage, QueueStorageConfig};
-    use crate::{audited_sql, migrations};
+    use crate::queue_storage::{
+        available_lane_rows_sql, LaneWalk, LaneWalkDirection, QueueStorage, QueueStorageConfig,
+    };
+    use crate::{audited_sql, migrations, InsertOpts, InsertParams};
     use sqlx::PgPool;
 
     /// Tombstone rows read by sequential scans, per relation. A scan of a
@@ -7219,6 +7223,123 @@ mod available_count_tests {
             scanned.is_empty(),
             "tombstones are read by sequential scans: {scanned:?}\n{explained:#}"
         );
+        Ok(())
+    }
+
+    /// Rows the plan reads from `ready_entries`, including those filtered out.
+    fn ready_rows_read(plan: &serde_json::Value) -> u64 {
+        let own = if plan["Relation Name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("ready_entries"))
+        {
+            let per_loop = plan["Actual Rows"].as_f64().unwrap_or(0.0)
+                + plan["Rows Removed by Filter"].as_f64().unwrap_or(0.0);
+            (plan["Actual Loops"].as_f64().unwrap_or(0.0) * per_loop).round() as u64
+        } else {
+            0
+        };
+        own + plan["Plans"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(ready_rows_read)
+            .sum::<u64>()
+    }
+
+    /// A lane's whole backlog can sit in one segment. Ordering the walk across
+    /// segments must not make Postgres read and sort all of it first.
+    #[sqlx::test(migrations = false)]
+    async fn bounded_walk_stops_inside_a_large_segment(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        migrations::run(&pool).await?;
+        let schema = "large_segment";
+        let store = QueueStorage::new(QueueStorageConfig {
+            schema: schema.into(),
+            queue_slot_count: 4,
+            lease_slot_count: 2,
+            claim_slot_count: 2,
+            ..Default::default()
+        })?;
+        store.install(&pool).await?;
+        let backlog = 4 * AVAILABLE_LANE_EXACT_COUNT_CAP;
+        // One bulk insert shares one `run_at`, so its jobs form one segment.
+        let jobs: Vec<InsertParams> = (0..backlog)
+            .map(|seq| InsertParams {
+                kind: "deep_job".into(),
+                args: serde_json::json!({ "seq": seq }),
+                opts: InsertOpts {
+                    queue: "deep".into(),
+                    priority: 1,
+                    ..Default::default()
+                },
+            })
+            .collect();
+        store.enqueue_params_batch(&pool, &jobs).await?;
+        // Tombstones at both ends: a bound that ignored them would come up
+        // short of the limit.
+        sqlx::raw_sql(audited_sql(format!(
+            "INSERT INTO {schema}.ready_tombstones
+                 (ready_slot, ready_generation, queue, priority, enqueue_shard, lane_seq, job_id)
+             SELECT ready_slot, ready_generation, queue, priority, enqueue_shard, lane_seq, job_id
+             FROM (
+                 SELECT *, row_number() OVER (ORDER BY lane_seq) AS position
+                 FROM {schema}.ready_entries
+             ) AS ready
+             WHERE position <= 100 OR position > {backlog} - 100;
+             ANALYZE {schema}.ready_entries;
+             ANALYZE {schema}.ready_segments;
+             ANALYZE {schema}.ready_tombstones;"
+        )))
+        .execute(&pool)
+        .await?;
+        let segments: i64 = sqlx::query_scalar(audited_sql(format!(
+            "SELECT count(*) FROM {schema}.ready_segments"
+        )))
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(segments, 1, "the backlog is in one segment");
+
+        let heads = format!(
+            "SELECT claims.queue, claims.priority, claims.enqueue_shard,
+                    {schema}.sequence_next_value(claims.seq_name) AS claim_seq,
+                    {schema}.sequence_next_value(enqueues.seq_name) AS next_seq
+             FROM {schema}.queue_claim_heads AS claims
+             JOIN {schema}.queue_enqueue_heads AS enqueues
+               USING (queue, priority, enqueue_shard)"
+        );
+        for direction in [
+            LaneWalkDirection::FromClaimCursor,
+            LaneWalkDirection::FromTail,
+        ] {
+            let limit = AVAILABLE_LANE_EXACT_COUNT_CAP;
+            let walk = available_lane_rows_sql(
+                schema,
+                "heads",
+                "count(*)::bigint AS walked, min(ready.lane_seq) AS first, \
+                 max(ready.lane_seq) AS last",
+                "TRUE",
+                Some(LaneWalk { direction, limit }),
+            );
+            let sql = format!(
+                "SELECT lane.* FROM ({heads}) AS heads CROSS JOIN LATERAL ({walk}) AS lane"
+            );
+            let (walked, first, last): (i64, i64, i64) = sqlx::query_as(audited_sql(sql.clone()))
+                .fetch_one(&pool)
+                .await?;
+            assert_eq!(walked, limit);
+            assert_eq!(last - first + 1, limit, "the walk skips no rows");
+
+            let explained: serde_json::Value =
+                sqlx::query_scalar(audited_sql(format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}")))
+                    .fetch_one(&pool)
+                    .await?;
+            let read = ready_rows_read(&explained[0]["Plan"]);
+            assert!(
+                (limit as u64..=limit as u64 + 200).contains(&read),
+                "{read} ready rows read for a walk of {limit}\n{explained:#}"
+            );
+        }
         Ok(())
     }
 }

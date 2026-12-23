@@ -4,9 +4,9 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ## [Unreleased]
 
-### Forward-ported from 0.6.18
+### Forward-ported from 0.6.17
 
-- **Admin queue views bound the cost of a deep backlog** (#720). The per-queue `available` count reads at most 5,000 unclaimed rows per lane (`admin::AVAILABLE_LANE_EXACT_COUNT_CAP`), and tombstone checks in the admin SQL are index probes per row. A deeper lane reports its head-sequence depth, as the worker queue-depth gauge does, and sets `QueueOverview::available_is_estimate`; the UI shows `≈N` and `awa queue stats` shows `~N`. While a queue's count is an estimate, its `lag_seconds` is a lower bound. The state timeseries reads each lane's newest 5,000 available rows, so a lane that gained more than that inside the window is undercounted there. `admin::state_counts` now returns `StateCounts { counts, available_is_estimate }`, and `/api/stats` returns `{ "counts": {...}, "available_is_estimate": bool }` instead of a bare state map. No schema change.
+- **Admin queue views bound the cost of a deep backlog** (#720). The per-queue `available` count reads at most about 5,000 unclaimed rows per lane (`admin::AVAILABLE_LANE_EXACT_COUNT_CAP`), however many jobs one bulk insert put in the lane; 0.6.17 to 0.6.20 read the whole of such a batch. Rows tombstoned by a cancel, move or priority change are passed over as well, at one index probe each, so a lane with many of them costs more. A deeper lane reports its head-sequence depth, as the worker queue-depth gauge does, and sets `QueueOverview::available_is_estimate`; the UI shows `≈N` and `awa queue stats` shows `~N`. While a queue's count is an estimate, its `lag_seconds` is a lower bound. The state timeseries reads each lane's newest 5,000 available rows, so a lane that gained more than that inside the window is undercounted there. `admin::state_counts` now returns `StateCounts { counts, available_is_estimate }`, and `/api/stats` returns `{ "counts": {...}, "available_is_estimate": bool }` instead of a bare state map. No schema change.
 
 ### Fixed
 

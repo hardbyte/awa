@@ -1511,7 +1511,8 @@ pub const AVAILABLE_LANE_EXACT_COUNT_CAP: i64 = 5_000;
 /// more to detect overflow. Within the cap its count is exact. Past it the
 /// lane contributes `next_seq - claim_seq`, the head-sequence depth the worker
 /// queue gauges publish, which also counts tombstoned rows, and the queue's
-/// `available_is_estimate` is set.
+/// `available_is_estimate` is set. Tombstoned rows don't count towards the
+/// cap, but passing each one costs an index probe.
 ///
 /// `oldest_run_at` is the earliest `run_at` among the rows walked, not the
 /// first row's: a queue move or priority aging appends an older job behind
@@ -1644,16 +1645,56 @@ fn lane_walk_sql(
     condition: &str,
     walk: Option<LaneWalk>,
 ) -> String {
-    let (direction, ready_order, limit) = match walk {
-        None => ("", String::new(), String::new()),
+    let from_seq = format!("GREATEST(segment.first_lane_seq, {heads}.claim_seq)");
+    let to_seq = format!("LEAST(segment.next_lane_seq, {heads}.next_seq)");
+    let (direction, bounded_from, bounded_to, limit) = match walk {
+        None => (
+            "",
+            "segment.from_seq".to_string(),
+            "segment.to_seq".to_string(),
+            String::new(),
+        ),
         Some(LaneWalk { direction, limit }) => {
-            let keyword = match direction {
-                LaneWalkDirection::FromClaimCursor => "ASC",
-                LaneWalkDirection::FromTail => "DESC",
+            // A segment holds every `lane_seq` in its range, and a row leaves
+            // it only by a tombstone, so this many positions from the walk's
+            // end hold `limit` unclaimed rows or the whole segment.
+            let window = format!(
+                "{limit} + (
+                    SELECT count(*) FROM {schema}.ready_tombstones AS tomb
+                    WHERE tomb.ready_slot = segment.ready_slot
+                      AND tomb.ready_generation = segment.ready_generation
+                      AND tomb.queue = {heads}.queue
+                      AND tomb.priority = {heads}.priority
+                      AND tomb.enqueue_shard = {heads}.enqueue_shard
+                      AND tomb.lane_seq >= segment.from_seq
+                      AND tomb.lane_seq < segment.to_seq
+                )"
+            );
+            let oversized = format!("segment.to_seq - segment.from_seq > {limit}");
+            let (keyword, bounded_from, bounded_to) = match direction {
+                LaneWalkDirection::FromClaimCursor => (
+                    "ASC",
+                    "segment.from_seq".to_string(),
+                    format!(
+                        "CASE WHEN {oversized} \
+                              THEN LEAST(segment.to_seq, segment.from_seq + {window}) \
+                              ELSE segment.to_seq END"
+                    ),
+                ),
+                LaneWalkDirection::FromTail => (
+                    "DESC",
+                    format!(
+                        "CASE WHEN {oversized} \
+                              THEN GREATEST(segment.from_seq, segment.to_seq - ({window})) \
+                              ELSE segment.from_seq END"
+                    ),
+                    "segment.to_seq".to_string(),
+                ),
             };
             (
                 keyword,
-                format!("ORDER BY ready.lane_seq {keyword}"),
+                bounded_from,
+                bounded_to,
                 format!("ORDER BY segment.next_lane_seq {keyword}, ready.lane_seq {keyword} LIMIT {limit}"),
             )
         }
@@ -1669,8 +1710,8 @@ fn lane_walk_sql(
                     segment.ready_slot,
                     segment.ready_generation,
                     segment.next_lane_seq,
-                    GREATEST(segment.first_lane_seq, {heads}.claim_seq) AS from_seq,
-                    LEAST(segment.next_lane_seq, {heads}.next_seq) AS to_seq
+                    {from_seq} AS from_seq,
+                    {to_seq} AS to_seq
                 FROM {schema}.ready_segments AS segment
                 WHERE segment.queue = {heads}.queue
                   AND segment.priority = {heads}.priority
@@ -1683,6 +1724,10 @@ fn lane_walk_sql(
             -- OFFSET 0 keeps this a per-segment probe: flattened into a
             -- join, a filter such as a creation bound can lead the planner
             -- to scan every retained ready row and match segments after.
+            -- Ordering the lane by segment and then row reads all the rows
+            -- this returns for a segment before the lane's LIMIT applies, and
+            -- one segment can hold the whole backlog, so a walk narrows the
+            -- range of a segment longer than its limit.
             CROSS JOIN LATERAL (
                 SELECT ready.*
                 FROM {schema}.ready_entries AS ready
@@ -1691,9 +1736,8 @@ fn lane_walk_sql(
                   AND ready.queue = {heads}.queue
                   AND ready.priority = {heads}.priority
                   AND ready.enqueue_shard = {heads}.enqueue_shard
-                  AND ready.lane_seq >= segment.from_seq
-                  AND ready.lane_seq < segment.to_seq
-                {ready_order}
+                  AND ready.lane_seq >= {bounded_from}
+                  AND ready.lane_seq < {bounded_to}
                 OFFSET 0
             ) AS ready
             WHERE ({condition})
