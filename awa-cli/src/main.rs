@@ -1,3 +1,5 @@
+mod control;
+use control::ControlCommands;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -37,6 +39,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Control automatic maintenance pruning across this database.
+    Control {
+        #[command(subcommand)]
+        command: ControlCommands,
+    },
     /// Run database migrations
     Migrate {
         /// Extract migration SQL to a directory instead of applying
@@ -328,6 +335,10 @@ fn access_for(command: &Commands) -> context::Access {
             | QueueCommands::Drain { .. }
             | QueueCommands::Overrides { .. } => Mutating,
         },
+        Commands::Control { command } => match command {
+            ControlCommands::Status => ReadOnly,
+            ControlCommands::Halt { .. } | ControlCommands::Resume { .. } => Mutating,
+        },
         Commands::Cron { command } => match command {
             CronCommands::List | CronCommands::Plan { .. } => ReadOnly,
             CronCommands::Adopt { options, .. }
@@ -346,6 +357,7 @@ fn access_for(command: &Commands) -> context::Access {
         Commands::Storage { command } => match command {
             StorageCommands::Status => ReadOnly,
             StorageCommands::LaneSequences { repair: false, .. } => ReadOnly,
+            StorageCommands::ReleaseUniqueClaims { dry_run: true } => ReadOnly,
             StorageCommands::Finalize { check: true, .. } => ReadOnly,
             StorageCommands::FlipRingAuthority { check: true, .. } => ReadOnly,
             StorageCommands::Prepare { .. }
@@ -357,6 +369,7 @@ fn access_for(command: &Commands) -> context::Access {
             | StorageCommands::EnterMixedTransition { .. }
             | StorageCommands::Finalize { .. }
             | StorageCommands::RebuildTerminalCounters
+            | StorageCommands::ReleaseUniqueClaims { .. }
             | StorageCommands::FlipRingAuthority { .. } => Mutating,
         },
         Commands::Dlq { command } => match command {
@@ -1000,6 +1013,19 @@ enum StorageCommands {
     /// on counter-fed reads for billing-grade accuracy. Wraps the rebuild in
     /// an advisory lock; best run on a quiesced fleet.
     RebuildTerminalCounters,
+    /// Delete unique-key claims whose job no longer exists, and claims held
+    /// for a period that has ended.
+    ///
+    /// Releases before the fix for #577 left a claim behind for each unique
+    /// job that queue pruning removed, which refuses the key to new jobs. The
+    /// maintenance leader removes these in the background; this does it now.
+    /// Safe on a live fleet. Exits non-zero, deleting nothing more, when it
+    /// can't read every queue-storage schema.
+    ReleaseUniqueClaims {
+        /// Count the stale claims without deleting any.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Flip the #371 ring-cursor authority `columns -> ledger` for a
     /// queue-storage schema (one-way, idempotent).
     ///
@@ -1235,7 +1261,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 (from.unwrap_or(0), to.unwrap_or(current_version))
             };
 
-            if range_from >= range_to {
+            // An up-to-date database still goes through the runner when applying:
+            // it repairs a deleted control row.
+            if range_from >= range_to && !(pending && applying) {
                 if pending {
                     println!("Schema is up to date (version {range_from}).");
                 } else {
@@ -1246,7 +1274,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
             let selected = awa_model::migrations::migration_sql_range(range_from, range_to);
 
-            if selected.is_empty() {
+            if selected.is_empty() && !applying {
                 println!("No migrations matched the selected range.");
                 return Ok(());
             }
@@ -1328,7 +1356,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     allow_live_runtimes,
                 };
                 awa_model::migrations::run_with_options(&pool, options).await?;
-                println!("Migrations applied successfully.");
+                if pending && selected.is_empty() {
+                    println!("Schema is up to date (version {range_from}).");
+                } else {
+                    println!("Migrations applied successfully.");
+                }
                 print_lane_sequence_leftovers(&pool).await?;
             }
         }
@@ -1520,6 +1552,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 | Commands::Context { .. } => {
                     unreachable!()
                 }
+
+                Commands::Control { command } => control::run(&pool, command).await?,
 
                 Commands::Job { command } => match command {
                     JobCommands::Dump { id } => {
@@ -2240,6 +2274,50 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                              pending deltas cleared"
                         );
                     }
+                    StorageCommands::ReleaseUniqueClaims { dry_run } => {
+                        let (mut scanned, mut orphaned, mut expired) = (0, 0, 0);
+                        let mut after: Option<Vec<u8>> = None;
+                        let mut lock_timeouts = 0;
+                        loop {
+                            let batch = match awa_model::unique_claims::release_stale_unique_claims(
+                                &pool,
+                                after.as_deref(),
+                                5_000,
+                                dry_run,
+                            )
+                            .await
+                            {
+                                Ok(batch) => batch,
+                                // A queue prune holds the job tables; it is
+                                // brief, so try the batch again.
+                                Err(awa_model::AwaError::Database(err))
+                                    if lock_timeouts < 20
+                                        && err.as_database_error().is_some_and(|db| {
+                                            db.code().as_deref() == Some("55P03")
+                                        }) =>
+                                {
+                                    lock_timeouts += 1;
+                                    tokio::time::sleep(std::time::Duration::from_millis(500))
+                                        .await;
+                                    continue;
+                                }
+                                Err(err) => return Err(err.into()),
+                            };
+                            lock_timeouts = 0;
+                            scanned += batch.scanned;
+                            orphaned += batch.orphaned;
+                            expired += batch.expired;
+                            after = batch.next;
+                            if after.is_none() {
+                                break;
+                            }
+                        }
+                        println!(
+                            "{} {orphaned} claim(s) whose job no longer exists and {expired} \
+                             claim(s) whose period has ended, of {scanned} checked",
+                            if dry_run { "found" } else { "deleted" }
+                        );
+                    }
                     StorageCommands::FlipRingAuthority {
                         schema,
                         check,
@@ -2368,7 +2446,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 println!(
                                     "{:<15} {:<10} {:<10} {:<10} {:<15} {:<10} {:<8}",
                                     stat.queue,
-                                    stat.available,
+                                    if stat.available_is_estimate {
+                                        format!("~{}", stat.available)
+                                    } else {
+                                        stat.available.to_string()
+                                    },
                                     stat.running,
                                     stat.failed,
                                     stat.completed_last_hour,

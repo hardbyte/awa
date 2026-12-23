@@ -160,7 +160,7 @@ export function BatchOpDetailPage() {
         status={<BatchStateBadge state={operation.state} tone={operation.state === "completed" && operation.processed === 0 && operation.skipped > 0 ? "retryable" : undefined} />}
         actions={
           isCancellable(operation.state) && (
-            <AdminButton intent="outline" size="sm" className="text-danger" onPress={() => setConfirmCancel(true)}>
+            <AdminButton intent="outline" size="sm" className="text-danger-subtle-fg" onPress={() => setConfirmCancel(true)}>
               Cancel operation…
             </AdminButton>
           )

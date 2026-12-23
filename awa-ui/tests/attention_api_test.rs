@@ -123,6 +123,7 @@ fn snapshot(heartbeat_interval_ms: Option<u64>) -> RuntimeSnapshotInput {
         maintenance_alive: true,
         shutting_down: false,
         leader: true,
+        maintenance_leader: true,
         global_max_workers: None,
         queues: vec![QueueRuntimeSnapshot {
             queue: "att_any".to_string(),

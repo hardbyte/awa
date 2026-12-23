@@ -15,6 +15,7 @@ use crate::error::{map_sqlx_error, AwaError};
 use crate::filter::{JobCount, JobFilter};
 use crate::job::{JobRow, JobState};
 use crate::queue_storage::QueueStorage;
+use crate::read_transaction::{read_until_untruncated, GuardedSnapshot, TruncationGuard};
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
@@ -55,6 +56,7 @@ pub(crate) enum Bind {
     Json(serde_json::Value),
 }
 
+#[derive(Clone)]
 struct Statement {
     sql: String,
     binds: Vec<Bind>,
@@ -397,7 +399,8 @@ fn ready_join(schema: &str, alias: &str, id: &str, run_lease: &str, lane_seq: &s
                    AND tomb.queue = rp.queue \
                    AND tomb.priority = rp.priority \
                    AND tomb.enqueue_shard = rp.enqueue_shard \
-                   AND tomb.lane_seq = rp.lane_seq) \
+                   AND tomb.lane_seq = rp.lane_seq \
+                 OFFSET 0) \
            OFFSET 0) AS r"
     )
 }
@@ -471,7 +474,8 @@ fn queue_storage_branches(schema: &str, filter: &JobFilter) -> Vec<Branch> {
                    AND tomb.ready_generation = r.ready_generation \
                    AND tomb.queue = r.queue AND tomb.priority = r.priority \
                    AND tomb.enqueue_shard = r.enqueue_shard \
-                   AND tomb.lane_seq = r.lane_seq)"
+                   AND tomb.lane_seq = r.lane_seq \
+                 OFFSET 0)"
         )],
         id: "r.job_id",
         kind: "r.kind",
@@ -896,20 +900,33 @@ async fn candidates(
     let Some(phases) = queue_storage_phases(store.schema(), filter, eligible, window) else {
         return Ok(None);
     };
-    let ids = merge_window(fetch_phases(pool, phases, timeout).await?, window);
+    let deadline = timeout.map(|timeout| std::time::Instant::now() + timeout);
+    let results = read_until_untruncated(|guard| {
+        let timeout =
+            deadline.map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
+        fetch_phases(pool, store.schema(), &phases, timeout, guard)
+    })
+    .await?;
+    let ids = merge_window(results, window);
     Ok(Some((store, ids)))
 }
 
 /// Run each candidate phase in one `REPEATABLE READ` snapshot, so a job that
 /// moves between branches mid-read is still seen in one of them. Rolling
 /// back to a savepoint after each phase releases the locks that phase took
-/// on its partitions while keeping the snapshot.
+/// on its partitions while keeping the snapshot. Also returns whether no ring
+/// partition was truncated while the snapshot was in use.
 async fn fetch_phases(
     pool: &PgPool,
-    phases: Vec<Statement>,
+    schema: &str,
+    phases: &[Statement],
     timeout: Option<std::time::Duration>,
-) -> Result<Vec<Vec<i64>>, AwaError> {
+    guard: TruncationGuard,
+) -> Result<(Vec<Vec<i64>>, bool), AwaError> {
     let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool)
+        .await
+        .map_err(map_sqlx_error)?;
+    let snapshot = GuardedSnapshot::before_begin(&mut begin_guard.connection, schema, guard)
         .await
         .map_err(map_sqlx_error)?;
     let mut tx = sqlx::Connection::begin_with(
@@ -923,6 +940,10 @@ async fn fetch_phases(
     if let Some(timeout) = timeout {
         set_statement_timeout(&mut tx, timeout).await?;
     }
+    snapshot
+        .after_begin(tx.as_mut(), schema)
+        .await
+        .map_err(map_sqlx_error)?;
     let mut results = Vec::with_capacity(phases.len());
     for phase in phases {
         sqlx::query("SAVEPOINT awa_job_query_phase")
@@ -931,6 +952,7 @@ async fn fetch_phases(
             .map_err(map_sqlx_error)?;
         results.push(
             phase
+                .clone()
                 .query_scalar()
                 .fetch_all(tx.as_mut())
                 .await
@@ -946,8 +968,12 @@ async fn fetch_phases(
             .map_err(map_sqlx_error)?;
     }
     tx.commit().await.map_err(map_sqlx_error)?;
+    let untruncated = snapshot
+        .untruncated(&mut begin_guard.connection, schema)
+        .await
+        .map_err(map_sqlx_error)?;
     drop(begin_guard);
-    Ok(results)
+    Ok((results, untruncated))
 }
 
 /// Run a count statement. Interactive reads pass the time left in their
@@ -960,9 +986,14 @@ async fn fetch_scalars(
     let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool)
         .await
         .map_err(map_sqlx_error)?;
-    let mut tx = sqlx::Connection::begin(&mut *begin_guard.connection)
-        .await
-        .map_err(map_sqlx_error)?;
+    // The statement locks its partitions before it takes a READ COMMITTED
+    // snapshot, so no truncation can fall between the two.
+    let mut tx = sqlx::Connection::begin_with(
+        &mut *begin_guard.connection,
+        "BEGIN ISOLATION LEVEL READ COMMITTED",
+    )
+    .await
+    .map_err(map_sqlx_error)?;
     begin_guard.begin_pending = false;
     plan_reads(&mut tx, false).await?;
     if let Some(timeout) = timeout {

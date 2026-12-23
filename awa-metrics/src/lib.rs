@@ -66,6 +66,9 @@ pub mod names {
     pub const DISPATCH_RATE_LIMITED: &str = "awa.dispatch.rate_limited";
     pub const DISPATCH_CLAIM_BATCH_SIZE: &str = "awa.dispatch.claim_batch_size";
     pub const DISPATCH_CLAIM_DURATION: &str = "awa.dispatch.claim_duration";
+    pub const DISPATCH_RING_PIN_ESCALATED_CLAIMS: &str = "awa.dispatch.ring_pin_escalated_claims";
+    pub const DISPATCH_RING_PIN_ESCALATION_OVERFLOWS: &str =
+        "awa.dispatch.ring_pin_escalation_overflows";
     pub const COMPLETION_FLUSHES: &str = "awa.completion.flushes";
     pub const COMPLETION_FLUSH_BATCH_SIZE: &str = "awa.completion.flush_batch_size";
     pub const COMPLETION_FLUSH_DURATION: &str = "awa.completion.flush_duration";
@@ -74,6 +77,9 @@ pub mod names {
     pub const MAINTENANCE_RESCUE_PASS_SIZE: &str = "awa.maintenance.rescue.pass_size";
     pub const MAINTENANCE_RESCUE_OLDEST_AGE: &str = "awa.maintenance.rescue.oldest_attempt_age";
     pub const MAINTENANCE_LEADER: &str = "awa.maintenance.leader";
+    pub const MAINTENANCE_LEADER_ELIGIBLE: &str = "awa.maintenance.leader_eligible";
+    pub const MAINTENANCE_LEADER_ELIGIBLE_RUNTIMES: &str =
+        "awa.maintenance.leader_eligible_runtimes";
     pub const MAINTENANCE_PROMOTE_BATCHES: &str = "awa.maintenance.promote_batches";
     pub const MAINTENANCE_PROMOTE_BATCH_SIZE: &str = "awa.maintenance.promote_batch_size";
     pub const MAINTENANCE_PROMOTE_DURATION: &str = "awa.maintenance.promote_duration";
@@ -86,6 +92,8 @@ pub mod names {
     pub const MAINTENANCE_PRUNE_SKIPPED_ROWS: &str = "awa.maintenance.prune.skipped_rows";
     pub const MAINTENANCE_PRUNE_PINNED_READY_AGE: &str = "awa.maintenance.prune.pinned_ready_age";
     pub const MAINTENANCE_PRUNE_DURATION: &str = "awa.maintenance.prune.duration";
+    pub const MAINTENANCE_PRUNE_CLAIM_CURSOR_ADVANCES: &str =
+        "awa.maintenance.prune.claim_cursor_advances";
     pub const STORAGE_TRANSITION_READY: &str = "awa.storage.transition_ready";
     pub const STORAGE_CANONICAL_LIVE_BACKLOG: &str = "awa.storage.canonical_live_backlog";
     pub const STORAGE_LIVE_RUNTIME_CAPABILITY: &str = "awa.storage.live_runtime_capability";
@@ -183,6 +191,13 @@ pub struct AwaMetrics {
     pub dispatch_unused_permits: Counter<u64>,
     /// Number of wakes that were blocked by rate limiting.
     pub dispatch_rate_limited: Counter<u64>,
+    /// Number of claims made with an aging interval shortened because a lane
+    /// of the queue pins the queue ring.
+    pub dispatch_ring_pin_escalated_claims: Counter<u64>,
+    /// Number of claims made with an escalated aging interval that failed on
+    /// a row older than the interval allows and were made again with the
+    /// configured interval.
+    pub dispatch_ring_pin_escalation_overflows: Counter<u64>,
     /// Claim batch size distribution.
     pub claim_batch_size: Histogram<u64>,
     /// Claim query duration.
@@ -226,6 +241,13 @@ pub struct AwaMetrics {
     /// 0 means no runtime runs promotion, rescue or prune, and more than 1
     /// for longer than a handover means two leaders.
     pub maintenance_leader: Gauge<i64>,
+    /// Whether this runtime contends for maintenance leadership (1) or was
+    /// started with `maintenance_leader(false)` (0).
+    pub maintenance_leader_eligible: Gauge<i64>,
+    /// Live runtimes, not shutting down, that may take maintenance
+    /// leadership, as seen by a runtime that has opted out. Only opted-out
+    /// runtimes record it; 0 means nothing visible will take leadership.
+    pub maintenance_leader_eligible_runtimes: Gauge<i64>,
     /// Total jobs parked for external callback.
     pub jobs_waiting_external: Counter<u64>,
     /// Current queue depth per state — how many jobs are in each state per queue.
@@ -316,6 +338,13 @@ pub struct AwaMetrics {
     /// Successful destructive prune phase latency, attributed by ring and
     /// phase (`lock`, `truncate`, `commit`).
     pub maintenance_prune_duration_seconds: Histogram<f64>,
+    /// Claim-cursor advances the maintenance leader made, or failed to make,
+    /// over the spent head rows (tombstoned or already claimed) of a lane
+    /// pinning the oldest sealed queue ring slot, by `awa.job.queue`,
+    /// `awa.job.priority`, `awa.queue.enqueue_shard` and `awa.ring.outcome`
+    /// (`advanced` or `failed`). One per lane per attempt, however many rows
+    /// it passed.
+    pub maintenance_prune_claim_cursor_advances: Counter<u64>,
     /// Per-branch wall-clock duration for the maintenance leader's main
     /// `tokio::select!` loop, attributed by `awa.maintenance.branch`. Records
     /// the time from the moment a select arm fires to the moment its body
@@ -483,6 +512,16 @@ impl AwaMetrics {
                 .with_description("Number of dispatcher wakes that could not claim because of rate limiting")
                 .with_unit("{wake}")
                 .build(),
+            dispatch_ring_pin_escalated_claims: meter
+                .u64_counter(names::DISPATCH_RING_PIN_ESCALATED_CLAIMS)
+                .with_description("Number of claims that returned jobs with an aging interval shortened because a lane of the queue pins the queue ring")
+                .with_unit("{claim}")
+                .build(),
+            dispatch_ring_pin_escalation_overflows: meter
+                .u64_counter(names::DISPATCH_RING_PIN_ESCALATION_OVERFLOWS)
+                .with_description("Number of claims with an escalated aging interval that overflowed on an old row and were made again with the configured interval")
+                .with_unit("{claim}")
+                .build(),
             claim_batch_size: meter
                 .u64_histogram(names::DISPATCH_CLAIM_BATCH_SIZE)
                 .with_description("Dispatcher claim batch size")
@@ -572,6 +611,19 @@ impl AwaMetrics {
                 .i64_gauge(names::MAINTENANCE_LEADER)
                 .with_description(
                     "Whether this runtime holds the maintenance leader lock (1) or not (0)",
+                )
+                .with_unit("{runtime}")
+                .build(),
+            maintenance_leader_eligible: meter
+                .i64_gauge(names::MAINTENANCE_LEADER_ELIGIBLE)
+                .with_description(
+                    "Whether this runtime contends for maintenance leadership (1) or not (0)",
+                )
+                .build(),
+            maintenance_leader_eligible_runtimes: meter
+                .i64_gauge(names::MAINTENANCE_LEADER_ELIGIBLE_RUNTIMES)
+                .with_description(
+                    "Live runtimes that may take maintenance leadership, seen by an opted-out runtime",
                 )
                 .with_unit("{runtime}")
                 .build(),
@@ -714,6 +766,13 @@ impl AwaMetrics {
                 )
                 .with_unit("s")
                 .with_boundaries(WAIT_DURATION_BUCKETS_SECONDS.to_vec())
+                .build(),
+            maintenance_prune_claim_cursor_advances: meter
+                .u64_counter(names::MAINTENANCE_PRUNE_CLAIM_CURSOR_ADVANCES)
+                .with_description(
+                    "Claim-cursor advances over the spent head rows of a lane pinning the oldest sealed queue ring slot",
+                )
+                .with_unit("{advance}")
                 .build(),
             maintenance_branch_duration_seconds: meter
                 .f64_histogram(names::MAINTENANCE_BRANCH_DURATION)
@@ -990,6 +1049,26 @@ impl AwaMetrics {
             opentelemetry::KeyValue::new("awa.dispatch.reason", reason.to_string()),
         ];
         self.dispatch_rate_limited.add(1, &attrs);
+    }
+
+    /// Record a claim made with an aging interval shortened because a lane of
+    /// the queue pins the queue ring.
+    pub fn record_dispatch_ring_pin_escalated_claim(&self, queue: &str) {
+        let attrs = [opentelemetry::KeyValue::new(
+            "awa.job.queue",
+            queue.to_string(),
+        )];
+        self.dispatch_ring_pin_escalated_claims.add(1, &attrs);
+    }
+
+    /// Record a claim with an escalated aging interval that overflowed on an
+    /// old row and was made again with the configured interval.
+    pub fn record_dispatch_ring_pin_escalation_overflow(&self, queue: &str) {
+        let attrs = [opentelemetry::KeyValue::new(
+            "awa.job.queue",
+            queue.to_string(),
+        )];
+        self.dispatch_ring_pin_escalation_overflows.add(1, &attrs);
     }
 
     /// Record a completion batch flush.
@@ -1328,6 +1407,23 @@ impl AwaMetrics {
         }
     }
 
+    /// Record whether the runtime `instance_id` contends for maintenance
+    /// leadership.
+    pub fn record_maintenance_leader_eligible(&self, instance_id: &str, eligible: bool) {
+        self.maintenance_leader_eligible.record(
+            i64::from(eligible),
+            &[opentelemetry::KeyValue::new(
+                "awa.runtime.instance_id",
+                instance_id.to_string(),
+            )],
+        );
+    }
+
+    /// Record how many live runtimes may take maintenance leadership.
+    pub fn record_maintenance_leader_eligible_runtimes(&self, count: i64) {
+        self.maintenance_leader_eligible_runtimes.record(count, &[]);
+    }
+
     /// Record the number of live runtimes reporting a given storage capability.
     pub fn record_storage_live_runtime_capability(&self, capability: &str, count: i64) {
         let attrs = [opentelemetry::KeyValue::new(
@@ -1527,6 +1623,26 @@ impl AwaMetrics {
         ];
         self.maintenance_prune_pinned_ready_age_seconds
             .record(age.as_secs_f64(), &attrs);
+    }
+
+    /// Record that the maintenance leader advanced (`outcome` `advanced`) or
+    /// failed to advance (`failed`) the claim cursor of a lane pinning the
+    /// oldest sealed queue ring slot over its spent head rows.
+    pub fn record_queue_ring_claim_cursor_advance(
+        &self,
+        queue: &str,
+        priority: i16,
+        enqueue_shard: i16,
+        outcome: &'static str,
+    ) {
+        let attrs = [
+            opentelemetry::KeyValue::new("awa.ring", "queue"),
+            opentelemetry::KeyValue::new("awa.ring.outcome", outcome),
+            opentelemetry::KeyValue::new("awa.job.queue", queue.to_string()),
+            opentelemetry::KeyValue::new("awa.job.priority", i64::from(priority)),
+            opentelemetry::KeyValue::new("awa.queue.enqueue_shard", i64::from(enqueue_shard)),
+        ];
+        self.maintenance_prune_claim_cursor_advances.add(1, &attrs);
     }
 
     /// Record a ring prune outcome.
@@ -1926,6 +2042,145 @@ mod tests {
             BTreeMap::from([
                 (lane("emails", "4", "0"), 120.0),
                 (lane("reports", "2", "3"), 0.0)
+            ])
+        );
+    }
+
+    #[test]
+    fn ring_pin_escalated_claims_count_per_queue() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let metrics = AwaMetrics::new(&provider.meter("awa-metrics-test"));
+
+        metrics.record_dispatch_ring_pin_escalated_claim("emails");
+        metrics.record_dispatch_ring_pin_escalated_claim("emails");
+        metrics.record_dispatch_ring_pin_escalated_claim("reports");
+        provider.force_flush().expect("flush metrics");
+
+        let mut claims = BTreeMap::new();
+        for resource in &exporter.get_finished_metrics().expect("read metrics") {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics() {
+                    let (
+                        names::DISPATCH_RING_PIN_ESCALATED_CLAIMS,
+                        AggregatedMetrics::U64(MetricData::Sum(sum)),
+                    ) = (metric.name(), metric.data())
+                    else {
+                        continue;
+                    };
+                    for point in sum.data_points() {
+                        let queue: Vec<String> = point
+                            .attributes()
+                            .map(|kv| format!("{}={}", kv.key, kv.value))
+                            .collect();
+                        claims.insert(queue, point.value());
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            claims,
+            BTreeMap::from([
+                (vec!["awa.job.queue=emails".to_string()], 2),
+                (vec!["awa.job.queue=reports".to_string()], 1),
+            ])
+        );
+    }
+
+    #[test]
+    fn ring_pin_escalation_overflows_count_per_queue() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let metrics = AwaMetrics::new(&provider.meter("awa-metrics-test"));
+
+        metrics.record_dispatch_ring_pin_escalation_overflow("emails");
+        metrics.record_dispatch_ring_pin_escalation_overflow("emails");
+        metrics.record_dispatch_ring_pin_escalation_overflow("reports");
+        provider.force_flush().expect("flush metrics");
+
+        let mut claims = BTreeMap::new();
+        for resource in &exporter.get_finished_metrics().expect("read metrics") {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics() {
+                    let (
+                        names::DISPATCH_RING_PIN_ESCALATION_OVERFLOWS,
+                        AggregatedMetrics::U64(MetricData::Sum(sum)),
+                    ) = (metric.name(), metric.data())
+                    else {
+                        continue;
+                    };
+                    for point in sum.data_points() {
+                        let queue: Vec<String> = point
+                            .attributes()
+                            .map(|kv| format!("{}={}", kv.key, kv.value))
+                            .collect();
+                        claims.insert(queue, point.value());
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            claims,
+            BTreeMap::from([
+                (vec!["awa.job.queue=emails".to_string()], 2),
+                (vec!["awa.job.queue=reports".to_string()], 1),
+            ])
+        );
+    }
+
+    #[test]
+    fn queue_ring_claim_cursor_advances_count_per_lane() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let metrics = AwaMetrics::new(&provider.meter("awa-metrics-test"));
+
+        metrics.record_queue_ring_claim_cursor_advance("emails", 4, 0, "advanced");
+        metrics.record_queue_ring_claim_cursor_advance("emails", 4, 0, "advanced");
+        metrics.record_queue_ring_claim_cursor_advance("reports", 2, 3, "failed");
+        provider.force_flush().expect("flush metrics");
+
+        let mut advances = BTreeMap::new();
+        for resource in &exporter.get_finished_metrics().expect("read metrics") {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics() {
+                    let (
+                        names::MAINTENANCE_PRUNE_CLAIM_CURSOR_ADVANCES,
+                        AggregatedMetrics::U64(MetricData::Sum(sum)),
+                    ) = (metric.name(), metric.data())
+                    else {
+                        continue;
+                    };
+                    assert!(sum.is_monotonic(), "advances are a counter");
+                    for point in sum.data_points() {
+                        let attrs: BTreeMap<String, String> = point
+                            .attributes()
+                            .map(|kv| (kv.key.to_string(), kv.value.to_string()))
+                            .collect();
+                        advances.insert(attrs, point.value());
+                    }
+                }
+            }
+        }
+        let lane = |queue: &str, priority: &str, shard: &str, outcome: &str| {
+            BTreeMap::from([
+                ("awa.ring".to_string(), "queue".to_string()),
+                ("awa.ring.outcome".to_string(), outcome.to_string()),
+                ("awa.job.queue".to_string(), queue.to_string()),
+                ("awa.job.priority".to_string(), priority.to_string()),
+                ("awa.queue.enqueue_shard".to_string(), shard.to_string()),
+            ])
+        };
+        assert_eq!(
+            advances,
+            BTreeMap::from([
+                (lane("emails", "4", "0", "advanced"), 2),
+                (lane("reports", "2", "3", "failed"), 1)
             ])
         );
     }

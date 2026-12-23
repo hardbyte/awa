@@ -518,6 +518,19 @@ jobs:
             rm -f release-notes.md
             exit 0
           fi
+          # GitHub rejects a release body over 125,000 characters.
+          python3 - "$tag" <<'PY'
+          import sys
+
+          limit = 120_000
+          with open("release-notes.md", encoding="utf-8") as f:
+              notes = f.read()
+          if len(notes) > limit:
+              kept = notes[: notes.rindex("\n- ", 0, limit) + 1]
+              url = f"https://github.com/hardbyte/awa/blob/{sys.argv[1]}/CHANGELOG.md"
+              with open("release-notes.md", "w", encoding="utf-8") as f:
+                  f.write(f"{kept}\nThese notes are cut short to fit. The rest is in [CHANGELOG.md]({url}).\n")
+          PY
           git fetch --tags --quiet
           previous=$(git tag --list | python3 scripts/previous-release-tag.py "$tag")
           if [ -n "$previous" ]; then

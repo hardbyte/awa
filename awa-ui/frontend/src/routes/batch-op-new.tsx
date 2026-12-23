@@ -176,7 +176,7 @@ export function BatchOpNewPage() {
           in the same filter are left alone.
         </p>
         {formFilterError && (
-          <p className="mt-2 text-sm text-danger" role="alert">
+          <p className="mt-2 text-sm text-danger-subtle-fg" role="alert">
             {formFilterError}
           </p>
         )}

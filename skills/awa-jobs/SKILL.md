@@ -37,6 +37,9 @@ set it explicitly.
 
 **Python** — define a `@dataclass` (or Pydantic model) and register a handler
 with `@client.task`. The kind defaults to the snake_cased class name.
+For Python client and schedule arguments and metadata, use strings for integer
+IDs outside `-2**63` through `2**64 - 1`. The serializer raises
+`awa.ValidationError` for integers outside that range.
 
 ```python
 @dataclass
@@ -163,9 +166,14 @@ cancel it by id. Scheduled and retryable jobs are found by key wherever they
 are.
 Args-based uniqueness relies on canonical (sorted-key) JSON, pinned by
 cross-language golden tests; the default state set includes `completed`, so a
-still-retained completed job suppresses a re-insert with the same args. Scope
-uniqueness with `by_period`, or drop `completed` from the state set, if that is
-not what you want.
+still-retained completed job suppresses a re-insert with the same args. Queue
+storage prunes completed jobs, on a busy queue within seconds, and pruning
+releases the key. To refuse duplicates for a set time, use
+`InsertOpts::default().unique_for_period(UniqueOpts::default(), period)` or Python
+`unique_opts={"period": seconds_or_timedelta}`: one job per fixed UTC window,
+held until the window ends even after the job is pruned. `by_period` only puts a
+bucket number in the key and holds nothing. Drop `completed` from the state set
+to allow a re-insert as soon as the job completes.
 A state set that leaves out `running`, or the state a job waits in, lets a
 newer job take the key. When the older job then snoozes, retries, falls due or
 is rescued into a state the set includes, it would need the key back, so it is
@@ -202,6 +210,16 @@ attempt past the queue's `deadline_duration`. A crash also ends every other
 attempt in that process, so keep `max_attempts` above one for work that must
 survive a node loss.
 
+**Stopping a running handler.** Admin cancel, shutdown and deadline rescue first
+set a flag: poll `ctx.is_cancelled()` (Rust) or `job.is_cancelled()` (Python) in
+long loops and return. If a Python handler is still running after the deadline
+grace, or when `shutdown(timeout_ms=)` expires, its task also gets one
+`asyncio.CancelledError`. Release resources in `finally` and let the error
+propagate: a handler that swallows it keeps running and can overlap the job's
+next attempt. Shutdown then waits up to one more second for that cleanup, and
+warns if handlers remain. Cancellation cannot stop blocking code, threads or
+separately spawned tasks, so keep side effects idempotent.
+
 ## Cron / Periodic Jobs
 
 Declare the schedule in code. It is UPSERT-synced to the database and evaluated
@@ -231,6 +249,22 @@ are independent. To purge in-flight cron work, pause the schedule, then
 bulk-cancel its jobs by schedule name: the `cron_name` filter field
 (`awa batch-ops submit --op-kind cancel --filter '{"cron_name":"nightly-report"}'`,
 or `cron:nightly-report` in the admin UI's search).
+
+### Schedules created at runtime (Python)
+
+For schedules the application creates while running, such as one per tenant or
+user, use `await client.upsert_cron_job(name, cron_expr, args, kind=..., timezone=...)`.
+It is idempotent by name and fires on the leader's next evaluation without a
+restart. `pause_cron_job`, `resume_cron_job`, `trigger_cron_job` and
+`delete_cron_job` manage it afterwards. To commit a schedule with rows the
+application writes on its own connection or ORM session, use
+`awa.bridge.upsert_cron_job` / `delete_cron_job` on that connection, as with
+`awa.bridge.insert_job`. Runtime schedules have no owner, so
+an authoritative owner's reconciliation never retires them. Upserting a name an
+owner holds raises `ValidationError`. A worker must still register a handler for
+the schedule's kind. `awa.cron_next_fire_times(expr, tz, count=n)` previews fire
+times with the leader's evaluation. When clocks go back, a repeated local time
+fires only on its first occurrence.
 
 ### Complete owned schedule sets (v045+)
 

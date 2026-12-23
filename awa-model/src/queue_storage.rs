@@ -67,6 +67,12 @@ const DRAIN_BATCH_SIZE: i64 = 1_000;
 const DRAIN_TRANSACTION_BEGIN: &str =
     crate::isolation::begin_read_committed_with!("SET LOCAL jit = off");
 const DRAIN_CLAIM_CHECK_ROWS: i64 = 64;
+/// How long a maintenance claim-cursor advance waits for any lock it does
+/// not take with `SKIP LOCKED` or `NOWAIT`.
+const CLAIM_CURSOR_ADVANCE_LOCK_TIMEOUT: Duration = Duration::from_millis(100);
+/// How long a time-budgeted claim-cursor advance may spend on the round that
+/// gives every lane its first window, when that is more than its budget.
+const SPENT_CLAIM_ADVANCE_FIRST_ROUND_LIMIT: Duration = Duration::from_secs(2);
 // Rescue cursor scans are estimated far above their real cost, enough to
 // JIT-compile them, which takes seconds against about 100 ms of execution.
 const RESCUE_TRANSACTION_BEGIN: &str =
@@ -927,6 +933,63 @@ pub struct PendingReadyLane {
     pub head_run_at: DateTime<Utc>,
     /// How long that row has been ready, by the database clock.
     pub head_age: Duration,
+    /// How long ago the lane's last ready segment in the slot was written, by
+    /// the database clock. Every row of the lane in the slot has `run_at` at
+    /// or before then: ready rows are due when written, and a promoted row
+    /// keeps the older `run_at` it had while deferred.
+    pub last_write_age: Duration,
+}
+
+/// What bounds one spent-claim-head advance call.
+#[derive(Debug, Clone, Copy)]
+enum SpentClaimAdvanceLimit {
+    WindowsPerLane(usize),
+    Budget(Duration),
+}
+
+/// A lane whose claim cursor [`QueueStorage::advance_spent_claim_heads`]
+/// moved over spent rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SpentClaimHeadAdvance {
+    pub queue: String,
+    pub priority: i16,
+    pub enqueue_shard: i16,
+    /// The lane's claim cursor before the advance.
+    pub from_seq: i64,
+    /// The lane's claim cursor after it: the lane's first unspent row, or
+    /// one past the last spent row the advance read.
+    pub to_seq: i64,
+}
+
+/// A lane [`QueueStorage::advance_spent_claim_heads`] could not advance
+/// because of an error other than lock contention. A failed connection ends
+/// the call: it fails the call when no lane has advanced, and is recorded here
+/// when one has, because the advances before it are committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SpentClaimHeadFailure {
+    pub queue: String,
+    pub priority: i16,
+    pub enqueue_shard: i16,
+    pub error: String,
+}
+
+/// What one [`QueueStorage::advance_spent_claim_heads`] call did, lane by
+/// lane. A lane skipped for lock contention appears in neither list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SpentClaimHeadAdvances {
+    pub advanced: Vec<SpentClaimHeadAdvance>,
+    pub failed: Vec<SpentClaimHeadFailure>,
+    /// Windows of [`DRAIN_BATCH_SIZE`] positions the call ran, one
+    /// transaction each, including windows that moved nothing.
+    pub windows: usize,
+    /// The time budget kept the call from running another window, so spent
+    /// rows may remain at a lane's head: the last window moved a full batch
+    /// of positions, or a lane was not reached. The next row is not checked.
+    /// Always `false` for a call bounded by a window count.
+    pub budget_exhausted: bool,
 }
 
 /// The oldest sealed queue ring slot and the lanes whose pending ready rows
@@ -939,6 +1002,20 @@ pub struct QueueRingPin {
     /// Oldest head first.
     pub lanes: Vec<PendingReadyLane>,
 }
+
+/// Whether a queue is paused and whether a live runtime on queue storage
+/// serves it. See [`QueueStorage::queue_serving_states`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct QueueServingState {
+    pub paused: bool,
+    pub served: bool,
+}
+
+/// One row of the [`QueueStorage::queue_ring_pin`] read: queue, priority,
+/// enqueue shard, head `lane_seq` and `run_at`, and the ages in seconds of the
+/// head and of the lane's last ready segment write in the slot.
+type PendingReadyLaneRow = (String, i16, i16, i64, DateTime<Utc>, f64, f64);
 
 fn map_sqlx_error(err: sqlx::Error) -> AwaError {
     if let sqlx::Error::Database(ref db_err) = err {
@@ -953,6 +1030,21 @@ fn map_sqlx_error(err: sqlx::Error) -> AwaError {
 
 fn is_lock_contention_error(err: &sqlx::Error) -> bool {
     pg_session_lock::is_lock_not_available(err)
+}
+
+/// A failure of the connection itself, after which whether the statement
+/// took effect is unknown: an I/O, TLS or protocol error, or SQLSTATE class 08.
+fn is_connection_error(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) => true,
+        sqlx::Error::Database(db_err) => db_err.code().is_some_and(|code| code.starts_with("08")),
+        _ => false,
+    }
+}
+
+/// A lock timeout, or a deadlock in which the advance was the victim.
+fn is_prune_contention_error(err: &sqlx::Error) -> bool {
+    pg_session_lock::is_lock_not_available(err) || pg_session_lock::is_deadlock(err)
 }
 
 async fn set_lock_timeout_tx(
@@ -1400,18 +1492,32 @@ fn receipt_evidence_sql(
     )
 }
 
-/// Each queue's available rows, exactly, and the oldest of them, as
-/// `(queue, available, oldest_run_at)`.
+/// The most unclaimed rows the admin queue views walk in one lane to count it
+/// exactly. A lane holding more is counted from its head sequences instead, so
+/// the cost of those views is bounded per lane rather than following the
+/// backlog.
+pub const AVAILABLE_LANE_EXACT_COUNT_CAP: i64 = 5_000;
+
+/// Each queue's available rows and the oldest of them, as
+/// `(queue, available, available_is_estimate, oldest_run_at)`.
 ///
 /// Each lane's unclaimed rows are found the way a claim finds them: through
 /// `ready_segments` from the lane's claim cursor, then along the ready
 /// primary key within each segment's ring slot. The ready key leads with the
 /// ring slot, so a lane range without it cannot use the index and would scan
-/// every retained ready row. The cost follows the backlog.
+/// every retained ready row.
 ///
-/// `oldest_run_at` is the earliest `run_at` among those rows, not the first
-/// row's: a queue move or priority aging appends an older job behind newer
-/// ones.
+/// A lane is walked for at most [`AVAILABLE_LANE_EXACT_COUNT_CAP`] rows, one
+/// more to detect overflow. Within the cap its count is exact. Past it the
+/// lane contributes `next_seq - claim_seq`, the head-sequence depth the worker
+/// queue gauges publish, which also counts tombstoned rows, and the queue's
+/// `available_is_estimate` is set. Tombstoned rows don't count towards the
+/// cap, but passing each one costs an index probe.
+///
+/// `oldest_run_at` is the earliest `run_at` among the rows walked, not the
+/// first row's: a queue move or priority aging appends an older job behind
+/// newer ones. Beyond the cap it is the oldest among the first rows in lane
+/// order.
 ///
 /// This form reads each lane's head sequences live; the admin reads bind
 /// heads captured earlier in their snapshot through
@@ -1458,7 +1564,13 @@ pub(crate) fn available_by_queue_sql_from(schema: &str, heads: &str) -> String {
         r#"
         SELECT
             heads.queue,
-            COALESCE(sum(lane.available), 0)::bigint AS available,
+            COALESCE(sum(
+                CASE WHEN lane.walked > {cap}
+                     THEN GREATEST(heads.next_seq - heads.claim_seq, 0)
+                     ELSE lane.walked
+                END
+            ), 0)::bigint AS available,
+            COALESCE(bool_or(lane.walked > {cap}), FALSE) AS available_is_estimate,
             min(lane.oldest_run_at) AS oldest_run_at
         FROM ({heads}) AS heads
         CROSS JOIN LATERAL (
@@ -1466,13 +1578,34 @@ pub(crate) fn available_by_queue_sql_from(schema: &str, heads: &str) -> String {
         ) AS lane
         GROUP BY heads.queue
         "#,
+        cap = AVAILABLE_LANE_EXACT_COUNT_CAP,
         lane_rows = available_lane_rows_sql(
             schema,
             "heads",
-            "count(*)::bigint AS available, min(ready.run_at) AS oldest_run_at",
+            "count(*)::bigint AS walked, min(ready.run_at) AS oldest_run_at",
             "TRUE",
+            Some(LaneWalk {
+                direction: LaneWalkDirection::FromClaimCursor,
+                limit: AVAILABLE_LANE_EXACT_COUNT_CAP + 1,
+            }),
         ),
     )
+}
+
+/// Which end of a lane's backlog a bounded walk starts from.
+#[derive(Clone, Copy)]
+pub(crate) enum LaneWalkDirection {
+    /// Oldest first, from the lane's claim cursor.
+    FromClaimCursor,
+    /// Newest first, from the lane's enqueue head.
+    FromTail,
+}
+
+/// A bound on how many unclaimed rows a lane walk reads.
+#[derive(Clone, Copy)]
+pub(crate) struct LaneWalk {
+    pub(crate) direction: LaneWalkDirection,
+    pub(crate) limit: i64,
 }
 
 /// A `SELECT {columns} FROM ready_segments JOIN ready_entries` over the
@@ -1480,12 +1613,92 @@ pub(crate) fn available_by_queue_sql_from(schema: &str, heads: &str) -> String {
 /// `queue`, `priority`, `enqueue_shard`, `claim_seq` and `next_seq`) that
 /// satisfy `condition` on `ready`. See [`available_by_queue_sql`] for why it
 /// walks segments.
+///
+/// With a `walk`, only the first `limit` rows from its end of the lane are
+/// read, and `condition` applies to those rows rather than choosing them.
 pub(crate) fn available_lane_rows_sql(
     schema: &str,
     heads: &str,
     columns: &str,
     condition: &str,
+    walk: Option<LaneWalk>,
 ) -> String {
+    match walk {
+        None => lane_walk_sql(schema, heads, columns, condition, None),
+        Some(walk) => {
+            let walked = lane_walk_sql(schema, heads, "ready.*", "TRUE", Some(walk));
+            format!(
+                r#"
+            SELECT {columns}
+            FROM ({walked}) AS ready
+            WHERE ({condition})
+            "#
+            )
+        }
+    }
+}
+
+fn lane_walk_sql(
+    schema: &str,
+    heads: &str,
+    columns: &str,
+    condition: &str,
+    walk: Option<LaneWalk>,
+) -> String {
+    let from_seq = format!("GREATEST(segment.first_lane_seq, {heads}.claim_seq)");
+    let to_seq = format!("LEAST(segment.next_lane_seq, {heads}.next_seq)");
+    let (direction, bounded_from, bounded_to, limit) = match walk {
+        None => (
+            "",
+            "segment.from_seq".to_string(),
+            "segment.to_seq".to_string(),
+            String::new(),
+        ),
+        Some(LaneWalk { direction, limit }) => {
+            // A segment holds every `lane_seq` in its range, and a row leaves
+            // it only by a tombstone, so this many positions from the walk's
+            // end hold `limit` unclaimed rows or the whole segment.
+            let window = format!(
+                "{limit} + (
+                    SELECT count(*) FROM {schema}.ready_tombstones AS tomb
+                    WHERE tomb.ready_slot = segment.ready_slot
+                      AND tomb.ready_generation = segment.ready_generation
+                      AND tomb.queue = {heads}.queue
+                      AND tomb.priority = {heads}.priority
+                      AND tomb.enqueue_shard = {heads}.enqueue_shard
+                      AND tomb.lane_seq >= segment.from_seq
+                      AND tomb.lane_seq < segment.to_seq
+                )"
+            );
+            let oversized = format!("segment.to_seq - segment.from_seq > {limit}");
+            let (keyword, bounded_from, bounded_to) = match direction {
+                LaneWalkDirection::FromClaimCursor => (
+                    "ASC",
+                    "segment.from_seq".to_string(),
+                    format!(
+                        "CASE WHEN {oversized} \
+                              THEN LEAST(segment.to_seq, segment.from_seq + {window}) \
+                              ELSE segment.to_seq END"
+                    ),
+                ),
+                LaneWalkDirection::FromTail => (
+                    "DESC",
+                    format!(
+                        "CASE WHEN {oversized} \
+                              THEN GREATEST(segment.from_seq, segment.to_seq - ({window})) \
+                              ELSE segment.from_seq END"
+                    ),
+                    "segment.to_seq".to_string(),
+                ),
+            };
+            (
+                keyword,
+                bounded_from,
+                bounded_to,
+                format!("ORDER BY segment.next_lane_seq {keyword}, ready.lane_seq {keyword} LIMIT {limit}"),
+            )
+        }
+    };
     format!(
         r#"
             SELECT {columns}
@@ -1496,20 +1709,25 @@ pub(crate) fn available_lane_rows_sql(
                 SELECT
                     segment.ready_slot,
                     segment.ready_generation,
-                    GREATEST(segment.first_lane_seq, {heads}.claim_seq) AS from_seq,
-                    LEAST(segment.next_lane_seq, {heads}.next_seq) AS to_seq
+                    segment.next_lane_seq,
+                    {from_seq} AS from_seq,
+                    {to_seq} AS to_seq
                 FROM {schema}.ready_segments AS segment
                 WHERE segment.queue = {heads}.queue
                   AND segment.priority = {heads}.priority
                   AND segment.enqueue_shard = {heads}.enqueue_shard
                   AND segment.next_lane_seq > {heads}.claim_seq
                   AND segment.first_lane_seq < {heads}.next_seq
-                ORDER BY segment.next_lane_seq
+                ORDER BY segment.next_lane_seq {direction}
             ) AS segment
             -- Each segment's rows along the ready key within its ring slot.
             -- OFFSET 0 keeps this a per-segment probe: flattened into a
             -- join, a filter such as a creation bound can lead the planner
             -- to scan every retained ready row and match segments after.
+            -- Ordering the lane by segment and then row reads all the rows
+            -- this returns for a segment before the lane's LIMIT applies, and
+            -- one segment can hold the whole backlog, so a walk narrows the
+            -- range of a segment longer than its limit.
             CROSS JOIN LATERAL (
                 SELECT ready.*
                 FROM {schema}.ready_entries AS ready
@@ -1518,11 +1736,15 @@ pub(crate) fn available_lane_rows_sql(
                   AND ready.queue = {heads}.queue
                   AND ready.priority = {heads}.priority
                   AND ready.enqueue_shard = {heads}.enqueue_shard
-                  AND ready.lane_seq >= segment.from_seq
-                  AND ready.lane_seq < segment.to_seq
+                  AND ready.lane_seq >= {bounded_from}
+                  AND ready.lane_seq < {bounded_to}
                 OFFSET 0
             ) AS ready
             WHERE ({condition})
+              -- OFFSET 0 keeps the tombstone check a probe per row checked.
+              -- Flattened into an anti join, Postgres can sort and merge
+              -- the whole tombstone table against each lane's rows, so the
+              -- cost follows the tombstones rather than the rows walked.
               AND NOT EXISTS (
                   SELECT 1 FROM {schema}.ready_tombstones AS tomb
                   WHERE tomb.ready_slot = ready.ready_slot
@@ -1531,7 +1753,9 @@ pub(crate) fn available_lane_rows_sql(
                     AND tomb.priority = ready.priority
                     AND tomb.enqueue_shard = ready.enqueue_shard
                     AND tomb.lane_seq = ready.lane_seq
+                    OFFSET 0
               )
+            {limit}
         "#
     )
 }
@@ -1543,7 +1767,8 @@ pub enum QueueSignalReads {
     /// locks never block it: `running` counts materialised leases only, and
     /// `completed_last_hour` is 0. For gauges polled by the maintenance loop.
     Gauge,
-    /// Counts available rows exactly, and also counts receipt-backed running
+    /// Counts available rows, exactly up to
+    /// [`AVAILABLE_LANE_EXACT_COUNT_CAP`] per lane, and also counts receipt-backed running
     /// claims and completions in the last hour from completion batches and
     /// `done_entries`. For the admin queue views.
     ///
@@ -1555,7 +1780,7 @@ pub enum QueueSignalReads {
 }
 
 /// Per-queue counts that never expand terminal history, ending in a
-/// `signals` CTE with `queue`, `available`, `running`, `waiting_external`,
+/// `signals` CTE with `queue`, `available`, `available_is_estimate`, `running`, `waiting_external`,
 /// `scheduled`, `retryable`, `failed_done`, `failed_dlq`, `lag_seconds`,
 /// `completed_last_hour`, and the due, unpromoted deferred jobs:
 /// `due_scheduled`, `due_retryable` and the age of the oldest of each,
@@ -1563,7 +1788,8 @@ pub enum QueueSignalReads {
 ///
 /// With [`QueueSignalReads::Gauge`], `available` is the sequence-head signal,
 /// an upper bound as in [`QueueStorage::queue_counts_fast`]; with
-/// [`QueueSignalReads::Admin`] it is exact. Nothing here reads `terminal_jobs`,
+/// [`QueueSignalReads::Admin`] it is exact up to a per-lane cap, past which
+/// `available_is_estimate` is set (see [`available_by_queue_sql`]). Nothing here reads `terminal_jobs`,
 /// whose completion batches expand and join back to `ready_entries`, so the
 /// cost follows live work rather than retained history.
 pub fn queue_signals_sql(schema: &str, reads: QueueSignalReads) -> String {
@@ -1592,7 +1818,8 @@ pub fn queue_signals_sql(schema: &str, reads: QueueSignalReads) -> String {
                 COALESCE(
                     sum(GREATEST(head_signal.next_seq - head_signal.claim_seq, 0)),
                     0
-                )::bigint AS available
+                )::bigint AS available,
+                TRUE AS available_is_estimate
             FROM head_signal
             GROUP BY head_signal.queue
             "#
@@ -1815,6 +2042,7 @@ pub fn queue_signals_sql(schema: &str, reads: QueueSignalReads) -> String {
             SELECT
                 queues.queue,
                 COALESCE(ready.available, 0)::bigint AS available,
+                COALESCE(ready.available_is_estimate, FALSE) AS available_is_estimate,
                 (COALESCE(leases.running, 0) + COALESCE(receipt_running.running, 0))::bigint
                     AS running,
                 COALESCE(leases.waiting_external, 0)::bigint AS waiting_external,
@@ -3495,6 +3723,18 @@ struct ReadyTransitionRow {
     unique_key: Option<Vec<u8>>,
     unique_states: Option<String>,
     payload: serde_json::Value,
+}
+
+/// A lane whose claim cursor a spent-prefix advance moved.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct SpentPrefixAdvance {
+    queue: String,
+    priority: i16,
+    enqueue_shard: i16,
+    claim_seq: i64,
+    next_seq: i64,
+    /// Every row in the window was spent and the lane has rows past it.
+    unfinished: bool,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -5199,7 +5439,8 @@ impl QueueStorage {
         self.next_stripe_probe.fetch_add(1, Ordering::Relaxed) % stripe_count
     }
 
-    fn logical_queue_name<'a>(&self, queue: &'a str) -> &'a str {
+    /// `queue` without the stripe suffix of a physical stripe queue.
+    pub fn logical_queue_name<'a>(&self, queue: &'a str) -> &'a str {
         if !self.uses_queue_striping() {
             return queue;
         }
@@ -12498,19 +12739,7 @@ impl QueueStorage {
     /// callers build the store with default configuration.
     fn ready_row_claimed_sql(&self, alias: &str) -> String {
         let schema = self.schema();
-        let mut sql = format!(
-            "EXISTS (
-                SELECT 1 FROM {schema}.ready_claim_attempt_batches AS attempts
-                WHERE attempts.ready_slot = {alias}.ready_slot
-                  AND attempts.ready_generation = {alias}.ready_generation
-                  AND attempts.queue = {alias}.queue
-                  AND attempts.priority = {alias}.priority
-                  AND attempts.enqueue_shard = {alias}.enqueue_shard
-                  AND attempts.first_lane_seq <= {alias}.lane_seq
-                  AND attempts.next_lane_seq > {alias}.lane_seq
-                  AND attempts.lane_ranges @> int8range({alias}.lane_seq, {alias}.lane_seq + 1, '[)')
-            )"
-        );
+        let mut sql = self.ready_row_attempt_batch_sql(alias);
         for table in [
             "leases",
             "done_entries",
@@ -12527,6 +12756,37 @@ impl QueueStorage {
             ));
         }
         sql
+    }
+
+    /// SQL true when the ready row `alias` is covered by a claim-attempt
+    /// batch, the only claim evidence `claim_ready_runtime` trusts in
+    /// receipts mode.
+    fn ready_row_attempt_batch_sql(&self, alias: &str) -> String {
+        let schema = self.schema();
+        format!(
+            "EXISTS (
+                SELECT 1 FROM {schema}.ready_claim_attempt_batches AS attempts
+                WHERE attempts.ready_slot = {alias}.ready_slot
+                  AND attempts.ready_generation = {alias}.ready_generation
+                  AND attempts.queue = {alias}.queue
+                  AND attempts.priority = {alias}.priority
+                  AND attempts.enqueue_shard = {alias}.enqueue_shard
+                  AND attempts.first_lane_seq <= {alias}.lane_seq
+                  AND attempts.next_lane_seq > {alias}.lane_seq
+                  AND attempts.lane_ranges @> int8range({alias}.lane_seq, {alias}.lane_seq + 1, '[)')
+            )"
+        )
+    }
+
+    /// SQL true when the ready row `alias` was claimed, by the evidence the
+    /// schema's claim function trusts: claim-attempt batches with receipts,
+    /// [`Self::ready_row_claimed_sql`] without.
+    fn ready_row_claimed_for_mode_sql(&self, alias: &str, receipts: bool) -> String {
+        if receipts {
+            self.ready_row_attempt_batch_sql(alias)
+        } else {
+            self.ready_row_claimed_sql(alias)
+        }
     }
 
     async fn cancel_job_tx<'a>(
@@ -13298,8 +13558,8 @@ impl QueueStorage {
         pool: &PgPool,
         lanes: &[DrainLane],
     ) -> Result<(), AwaError> {
-        let schema = self.schema();
         let claimed = self.ready_row_claimed_sql("ready");
+        let sql = self.spent_claim_prefix_advance_sql(&claimed);
         let mut lanes = lanes.to_vec();
         while !lanes.is_empty() {
             let mut tx = pool
@@ -13307,18 +13567,44 @@ impl QueueStorage {
                 .await
                 .map_err(map_sqlx_error)?;
             self.lock_claim_heads_tx(&mut tx, &lanes).await?;
-            // Each window is a range of positions, so a live row inside it is
-            // always seen. Untombstoned rows are checked for a claim only from
-            // the first, a few at a time: claims past the cursor are the few
-            // whose claimer has not yet moved it. The tombstone check is a
-            // column behind OFFSET 0, so it is not pushed down as a NOT EXISTS,
-            // for the reason given in `cancel_available_chunk_tx`. A gap before a visible row
-            // is an enqueue that rolled back: enqueues on a lane commit in
-            // position order. So each window starts at the lane's first
-            // visible row at or after the cursor, however many rolled-back
-            // positions lie before it.
-            let unfinished: Vec<(String, i16, i16)> = sqlx::query_as(audited_sql(format!(
-                r#"
+            let advanced = Self::advance_spent_claim_prefixes_tx(&mut tx, &sql, &lanes).await?;
+            tx.commit().await.map_err(map_sqlx_error)?;
+            lanes.retain(|lane| {
+                advanced.iter().any(|advance| {
+                    advance.unfinished
+                        && lane.queue == advance.queue
+                        && lane.priority == advance.priority
+                        && lane.enqueue_shard == advance.enqueue_shard
+                })
+            });
+        }
+        Ok(())
+    }
+
+    /// The statement behind [`Self::skip_spent_claim_prefixes`] and
+    /// [`Self::advance_spent_claim_heads`], for lanes whose claim heads the
+    /// transaction holds. `claimed` is the SQL predicate, over the ready row
+    /// `ready`, that the row's attempt was already claimed.
+    ///
+    /// Each window is a range of positions, so a live row inside it is
+    /// always seen. Untombstoned rows are checked for a claim only from the
+    /// first, a few at a time: claims past the cursor are the few whose
+    /// claimer has not yet moved it. The tombstone check is a column behind
+    /// OFFSET 0, so it is not pushed down as a NOT EXISTS, for the reason
+    /// given in `cancel_available_chunk_tx`. A gap before a visible row is an
+    /// enqueue that rolled back: enqueues on a lane commit in position order.
+    /// So each window starts at the lane's first visible row at or after the
+    /// cursor, however many rolled-back positions lie before it, and a lane
+    /// with no visible row there does not move. A lane's segments cover
+    /// disjoint position ranges, so that row is the first one in the first
+    /// segment, by `next_lane_seq`, that has a row at or after the cursor.
+    /// The cursor moves to the first unclaimed checked row, else one past the
+    /// last checked row when the check limit was reached, else one past the
+    /// last visible row, and never moves back.
+    fn spent_claim_prefix_advance_sql(&self, claimed: &str) -> String {
+        let schema = self.schema();
+        format!(
+            r#"
                 WITH cursors AS (
                     SELECT
                         lanes.queue,
@@ -13450,31 +13736,474 @@ impl QueueStorage {
                     FROM scanned
                     WHERE scanned.next_seq > scanned.claim_seq
                 )
-                SELECT queue, priority, enqueue_shard
+                SELECT queue, priority, enqueue_shard, claim_seq, next_seq,
+                       first_live IS NULL AND next_seq < to_seq AS unfinished
                 FROM advanced
-                WHERE first_live IS NULL
-                  AND next_seq < to_seq
                 "#
-            )))
-            .bind(lanes.iter().map(|lane| lane.queue.as_str()).collect::<Vec<_>>())
+        )
+    }
+
+    /// Run [`Self::spent_claim_prefix_advance_sql`] for `lanes`, binding
+    /// [`DRAIN_BATCH_SIZE`] as the window and [`DRAIN_CLAIM_CHECK_ROWS`] as
+    /// the claim-check limit. Returns the lanes whose cursor moved.
+    async fn advance_spent_claim_prefixes_tx(
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        sql: &str,
+        lanes: &[DrainLane],
+    ) -> Result<Vec<SpentPrefixAdvance>, AwaError> {
+        sqlx::query_as(audited_sql(sql))
+            .bind(
+                lanes
+                    .iter()
+                    .map(|lane| lane.queue.as_str())
+                    .collect::<Vec<_>>(),
+            )
             .bind(lanes.iter().map(|lane| lane.priority).collect::<Vec<_>>())
-            .bind(lanes.iter().map(|lane| lane.enqueue_shard).collect::<Vec<_>>())
+            .bind(
+                lanes
+                    .iter()
+                    .map(|lane| lane.enqueue_shard)
+                    .collect::<Vec<_>>(),
+            )
             .bind(lanes.iter().map(|lane| lane.to_seq).collect::<Vec<_>>())
             .bind(DRAIN_BATCH_SIZE)
             .bind(DRAIN_CLAIM_CHECK_ROWS)
             .fetch_all(tx.as_mut())
             .await
-            .map_err(map_sqlx_error)?;
-            tx.commit().await.map_err(map_sqlx_error)?;
-            lanes.retain(|lane| {
-                unfinished.iter().any(|(queue, priority, enqueue_shard)| {
-                    &lane.queue == queue
-                        && lane.priority == *priority
-                        && lane.enqueue_shard == *enqueue_shard
-                })
-            });
+            .map_err(map_sqlx_error)
+    }
+
+    /// Move the claim cursors of `lanes` over the spent rows at their heads,
+    /// outside any claim, so a lane whose head rows were cancelled, moved,
+    /// reprioritised, or claimed without the cursor following, stops keeping
+    /// queue prune from reclaiming the slot that holds them (#779).
+    ///
+    /// Only a lane whose head row, read without a row lock, is tombstoned or
+    /// claimed is advanced, so a lane that is merely behind is left alone.
+    /// Each such lane is advanced in its own transactions, at most
+    /// `max_windows` windows of [`DRAIN_BATCH_SIZE`] positions per call. A
+    /// transaction takes the lane's claim head with `SKIP LOCKED` and the
+    /// queue-slot tables it reads with `NOWAIT`, in queue prune's lock order,
+    /// under a short lock timeout: a lane a claim, cancel or move holds, or a
+    /// table prune holds, is skipped for this call instead of waited for.
+    ///
+    /// The cursor moves only over committed tombstones and committed claim
+    /// evidence of the kind the claim path trusts in this store's mode, and
+    /// never past a row that is or may become claimable: see
+    /// `correctness/storage/AwaMaintenanceCursorAdvance.tla`. Returns the
+    /// lanes whose cursor moved.
+    #[tracing::instrument(skip_all, name = "queue_storage.advance_spent_claim_heads")]
+    pub async fn advance_spent_claim_heads(
+        &self,
+        pool: &PgPool,
+        lanes: &[PendingReadyLane],
+        max_windows: usize,
+    ) -> Result<SpentClaimHeadAdvances, AwaError> {
+        self.advance_spent_claim_heads_limited(
+            pool,
+            lanes,
+            SpentClaimAdvanceLimit::WindowsPerLane(max_windows),
+        )
+        .await
+    }
+
+    /// Like [`Self::advance_spent_claim_heads`], bounded by time instead of a
+    /// window count: a lane keeps advancing, one transaction per window,
+    /// while each window moves a full [`DRAIN_BATCH_SIZE`] positions, until
+    /// `budget` has elapsed. Lanes take one window each in turn, in
+    /// (queue, priority, shard) order, so a lane with a long spent prefix
+    /// does not keep the lanes after it waiting. Every lane gets its first
+    /// window whatever the budget, unless those take more than two seconds,
+    /// and the window in flight when the budget elapses finishes, so a call
+    /// can overrun the budget.
+    /// [`SpentClaimHeadAdvances::budget_exhausted`] says whether spent rows
+    /// may remain.
+    #[tracing::instrument(skip_all, name = "queue_storage.advance_spent_claim_heads_within")]
+    pub async fn advance_spent_claim_heads_within(
+        &self,
+        pool: &PgPool,
+        lanes: &[PendingReadyLane],
+        budget: Duration,
+    ) -> Result<SpentClaimHeadAdvances, AwaError> {
+        self.advance_spent_claim_heads_limited(pool, lanes, SpentClaimAdvanceLimit::Budget(budget))
+            .await
+    }
+
+    async fn advance_spent_claim_heads_limited(
+        &self,
+        pool: &PgPool,
+        lanes: &[PendingReadyLane],
+        limit: SpentClaimAdvanceLimit,
+    ) -> Result<SpentClaimHeadAdvances, AwaError> {
+        let started = std::time::Instant::now();
+        let max_windows = match limit {
+            SpentClaimAdvanceLimit::WindowsPerLane(max_windows) => max_windows,
+            SpentClaimAdvanceLimit::Budget(_) => usize::MAX,
+        };
+        let over_budget = |first_round: bool| match limit {
+            SpentClaimAdvanceLimit::Budget(budget) if first_round => {
+                started.elapsed() >= budget.max(SPENT_CLAIM_ADVANCE_FIRST_ROUND_LIMIT)
+            }
+            SpentClaimAdvanceLimit::Budget(budget) => started.elapsed() >= budget,
+            SpentClaimAdvanceLimit::WindowsPerLane(_) => false,
+        };
+        let mut outcome = SpentClaimHeadAdvances::default();
+        if lanes.is_empty() || max_windows == 0 {
+            return Ok(outcome);
         }
-        Ok(())
+        let schema = self.schema();
+        let mut probe = pool
+            .begin_with(DRAIN_TRANSACTION_BEGIN)
+            .await
+            .map_err(map_sqlx_error)?;
+        set_lock_timeout_tx(&mut probe, CLAIM_CURSOR_ADVANCE_LOCK_TIMEOUT).await?;
+        let receipts = self.schema_uses_lease_claim_receipts_tx(&mut probe).await?;
+        let claimed = self.ready_row_claimed_for_mode_sql("ready", receipts);
+        let candidates: Result<Vec<(String, i16, i16)>, sqlx::Error> =
+            sqlx::query_as(audited_sql(format!(
+                r#"
+            WITH heads AS MATERIALIZED (
+                SELECT
+                    lanes.queue,
+                    lanes.priority,
+                    lanes.enqueue_shard,
+                    {schema}.sequence_next_value(claims.seq_name) AS claim_seq
+                FROM unnest($1::text[], $2::smallint[], $3::smallint[])
+                    AS lanes(queue, priority, enqueue_shard)
+                JOIN {schema}.queue_claim_heads AS claims
+                  ON claims.queue = lanes.queue
+                 AND claims.priority = lanes.priority
+                 AND claims.enqueue_shard = lanes.enqueue_shard
+            )
+            SELECT heads.queue, heads.priority, heads.enqueue_shard
+            FROM heads
+            CROSS JOIN LATERAL (
+                SELECT head.*
+                FROM {schema}.ready_segments AS segment
+                CROSS JOIN LATERAL (
+                    SELECT
+                        entry.ready_slot,
+                        entry.ready_generation,
+                        entry.queue,
+                        entry.priority,
+                        entry.enqueue_shard,
+                        entry.lane_seq,
+                        entry.job_id,
+                        entry.run_lease
+                    FROM {schema}.ready_entries AS entry
+                    WHERE entry.ready_slot = segment.ready_slot
+                      AND entry.ready_generation = segment.ready_generation
+                      AND entry.queue = heads.queue
+                      AND entry.priority = heads.priority
+                      AND entry.enqueue_shard = heads.enqueue_shard
+                      AND entry.lane_seq >= GREATEST(segment.first_lane_seq, heads.claim_seq)
+                      AND entry.lane_seq < segment.next_lane_seq
+                    ORDER BY entry.lane_seq
+                    LIMIT 1
+                ) AS head
+                WHERE segment.queue = heads.queue
+                  AND segment.priority = heads.priority
+                  AND segment.enqueue_shard = heads.enqueue_shard
+                  AND segment.next_lane_seq > heads.claim_seq
+                ORDER BY segment.next_lane_seq
+                LIMIT 1
+            ) AS ready
+            WHERE EXISTS (
+                    SELECT 1 FROM {schema}.ready_tombstones AS tomb
+                    WHERE tomb.ready_slot = ready.ready_slot
+                      AND tomb.ready_generation = ready.ready_generation
+                      AND tomb.queue = ready.queue
+                      AND tomb.priority = ready.priority
+                      AND tomb.enqueue_shard = ready.enqueue_shard
+                      AND tomb.lane_seq = ready.lane_seq
+                )
+               OR {claimed}
+            ORDER BY heads.queue COLLATE "C", heads.priority, heads.enqueue_shard
+            "#
+            )))
+            .bind(
+                lanes
+                    .iter()
+                    .map(|lane| lane.queue.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .bind(lanes.iter().map(|lane| lane.priority).collect::<Vec<_>>())
+            .bind(
+                lanes
+                    .iter()
+                    .map(|lane| lane.enqueue_shard)
+                    .collect::<Vec<_>>(),
+            )
+            .fetch_all(probe.as_mut())
+            .await;
+        let candidates = match candidates {
+            Ok(candidates) => candidates,
+            Err(err) if is_prune_contention_error(&err) => {
+                tracing::debug!(
+                    error = %err,
+                    "Skipped claim-cursor advances behind a locked queue-storage table"
+                );
+                return Ok(outcome);
+            }
+            Err(err) => return Err(map_sqlx_error(err)),
+        };
+        probe.commit().await.map_err(map_sqlx_error)?;
+
+        struct LaneProgress {
+            queue: String,
+            priority: i16,
+            enqueue_shard: i16,
+            moved: Option<SpentClaimHeadAdvance>,
+            windows: usize,
+            active: bool,
+        }
+
+        let sql = self.spent_claim_prefix_advance_sql(&claimed);
+        let mut lanes: Vec<LaneProgress> = candidates
+            .into_iter()
+            .map(|(queue, priority, enqueue_shard)| LaneProgress {
+                queue,
+                priority,
+                enqueue_shard,
+                moved: None,
+                windows: 0,
+                active: true,
+            })
+            .collect();
+        // Lanes take one window each in turn, and every lane gets its first
+        // window before the budget is checked, so a lane with a long spent
+        // prefix cannot hold the whole budget, call after call, while the
+        // lanes after it wait. That round has its own limit, because any
+        // number of lanes can pin the ring.
+        let mut first_round = true;
+        let mut any_moved = false;
+        'rounds: while lanes.iter().any(|lane| lane.active) {
+            for lane in lanes.iter_mut().filter(|lane| lane.active) {
+                if lane.windows == max_windows {
+                    lane.active = false;
+                    continue;
+                }
+                if outcome.windows > 0 && over_budget(first_round) {
+                    outcome.budget_exhausted = true;
+                    break 'rounds;
+                }
+                outcome.windows += 1;
+                lane.windows += 1;
+                let step = self
+                    .advance_spent_claim_head_window(
+                        pool,
+                        &sql,
+                        receipts,
+                        &lane.queue,
+                        lane.priority,
+                        lane.enqueue_shard,
+                    )
+                    .await;
+                let step = match step {
+                    Ok(step) => step,
+                    Err(AwaError::Database(err)) if is_prune_contention_error(&err) => {
+                        tracing::debug!(
+                            queue = %lane.queue,
+                            priority = lane.priority,
+                            enqueue_shard = lane.enqueue_shard,
+                            error = %err,
+                            "Skipped a claim-cursor advance on a locked queue-storage table"
+                        );
+                        lane.active = false;
+                        continue;
+                    }
+                    Err(AwaError::Database(err)) if is_connection_error(&err) => {
+                        if !any_moved {
+                            return Err(AwaError::Database(err));
+                        }
+                        outcome.failed.push(SpentClaimHeadFailure {
+                            queue: lane.queue.clone(),
+                            priority: lane.priority,
+                            enqueue_shard: lane.enqueue_shard,
+                            error: err.to_string(),
+                        });
+                        break 'rounds;
+                    }
+                    Err(err) => {
+                        outcome.failed.push(SpentClaimHeadFailure {
+                            queue: lane.queue.clone(),
+                            priority: lane.priority,
+                            enqueue_shard: lane.enqueue_shard,
+                            error: err.to_string(),
+                        });
+                        lane.active = false;
+                        continue;
+                    }
+                };
+                let Some(step) = step else {
+                    lane.active = false;
+                    continue;
+                };
+                any_moved = true;
+                match lane.moved.as_mut() {
+                    Some(moved) => moved.to_seq = step.next_seq,
+                    None => {
+                        lane.moved = Some(SpentClaimHeadAdvance {
+                            queue: lane.queue.clone(),
+                            priority: lane.priority,
+                            enqueue_shard: lane.enqueue_shard,
+                            from_seq: step.claim_seq,
+                            to_seq: step.next_seq,
+                        })
+                    }
+                }
+                if !step.unfinished {
+                    lane.active = false;
+                }
+            }
+            first_round = false;
+        }
+        outcome
+            .advanced
+            .extend(lanes.into_iter().filter_map(|lane| lane.moved));
+        Ok(outcome)
+    }
+
+    /// Whether this store's schema claims with lease-claim receipts, read from
+    /// its installed claim functions the way the schema migrations read it:
+    /// the claim allocator and its first per-slot function carry the mode
+    /// marker and the receipt inserts. Falls back to this store's
+    /// configuration when the allocator is missing.
+    async fn schema_uses_lease_claim_receipts_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+    ) -> Result<bool, AwaError> {
+        // `%I` quotes the schema under `quote_all_identifiers`, and the
+        // installed bodies name it unquoted.
+        sqlx::query("SET LOCAL quote_all_identifiers = off")
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        let receipts: Option<bool> = sqlx::query_scalar(
+            r#"
+            WITH definitions AS (
+                SELECT
+                    pg_get_functiondef(to_regprocedure(format(
+                        '%I.claim_ready_runtime(text,bigint,double precision,double precision)',
+                        $1::text
+                    ))) AS runtime,
+                    pg_get_functiondef(to_regprocedure(format(
+                        '%I.claim_ready_slot_0(text,int,bigint,smallint,smallint,bigint,bigint,double precision,timestamptz,timestamptz,double precision,bigint)',
+                        $1::text
+                    ))) AS slot
+            )
+            SELECT CASE
+                WHEN $1 = 'awa' THEN TRUE
+                WHEN runtime IS NULL THEN NULL
+                ELSE position(format('INSERT INTO %I.lease_claims', $1::text)
+                              IN runtime || COALESCE(slot, '')) > 0
+                  OR position(format('INSERT INTO %I.lease_claim_batches', $1::text)
+                              IN runtime || COALESCE(slot, '')) > 0
+            END
+            FROM definitions
+            "#,
+        )
+        .bind(self.schema())
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(receipts.unwrap_or_else(|| self.lease_claim_receipts()))
+    }
+
+    /// One window of [`Self::advance_spent_claim_heads`] for one lane, in its
+    /// own transaction. `None` when the lane's head is held by another
+    /// transaction or the cursor did not move.
+    async fn advance_spent_claim_head_window(
+        &self,
+        pool: &PgPool,
+        sql: &str,
+        receipts: bool,
+        queue: &str,
+        priority: i16,
+        enqueue_shard: i16,
+    ) -> Result<Option<SpentPrefixAdvance>, AwaError> {
+        let schema = self.schema();
+        let mut tx = pool
+            .begin_with(DRAIN_TRANSACTION_BEGIN)
+            .await
+            .map_err(map_sqlx_error)?;
+        set_lock_timeout_tx(&mut tx, CLAIM_CURSOR_ADVANCE_LOCK_TIMEOUT).await?;
+        let locked: Option<i32> = sqlx::query_scalar(audited_sql(format!(
+            r#"
+            SELECT 1
+            FROM {schema}.queue_claim_heads
+            WHERE queue = $1 AND priority = $2 AND enqueue_shard = $3
+            FOR UPDATE SKIP LOCKED
+            "#
+        )))
+        .bind(queue)
+        .bind(priority)
+        .bind(enqueue_shard)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        if locked.is_none() {
+            tx.rollback().await.map_err(map_sqlx_error)?;
+            return Ok(None);
+        }
+        // The tables the advance statement reads in the schema's claim mode,
+        // locked up front without waiting: a table another transaction holds
+        // exclusively ends this window instead of queueing behind it.
+        let tables: &[&str] = if receipts {
+            &[
+                "ready_segments",
+                "ready_entries",
+                "ready_claim_attempt_batches",
+                "ready_tombstones",
+            ]
+        } else {
+            &[
+                "leases",
+                "ready_segments",
+                "done_entries",
+                "ready_entries",
+                "ready_claim_attempt_batches",
+                "ready_tombstones",
+            ]
+        };
+        let tables = tables
+            .iter()
+            .map(|table| format!("{schema}.{table}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        sqlx::query(audited_sql(format!(
+            "LOCK TABLE {tables} IN ACCESS SHARE MODE NOWAIT"
+        )))
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        let to_seq: i64 = sqlx::query_scalar(audited_sql(format!(
+            r#"
+            SELECT {schema}.sequence_next_value(seq_name)
+            FROM {schema}.queue_enqueue_heads
+            WHERE queue = $1 AND priority = $2 AND enqueue_shard = $3
+            "#
+        )))
+        .bind(queue)
+        .bind(priority)
+        .bind(enqueue_shard)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        let lane = DrainLane {
+            queue: queue.to_string(),
+            priority,
+            enqueue_shard,
+            from_seq: 0,
+            to_seq,
+        };
+        let advance =
+            Self::advance_spent_claim_prefixes_tx(&mut tx, sql, std::slice::from_ref(&lane))
+                .await?
+                .into_iter()
+                .next();
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(advance)
     }
 
     pub async fn set_priority(
@@ -24216,6 +24945,21 @@ impl QueueStorage {
                 .await
                 .map_err(map_sqlx_error)?;
 
+            // Before the exclusive upgrade, so that waiting for a claim and
+            // deleting many of them never blocks this slot's readers.
+            let (released_claims, held_claims) =
+                crate::unique_claims::release_pruned_claims_tx(
+                    &mut tx,
+                    crate::unique_claims::PrunedSlot {
+                        ready: &ready_child,
+                        done: &done_child,
+                        receipt_batches: &receipt_batch_child,
+                        receipt_tombstones: &receipt_tomb_child,
+                    },
+                    failed_retention_secs,
+                )
+                .await?;
+
             let upgrade_started = Instant::now();
             acquire_prune_exclusive_tx(
                 &mut tx,
@@ -24288,6 +25032,13 @@ impl QueueStorage {
             .execute(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
+            tracing::debug!(
+                slot,
+                generation,
+                released_claims,
+                held_claims,
+                "Settled the unique claims of pruned jobs"
+            );
             Ok(PruneOutcome::Pruned {
                 slot,
                 generation,
@@ -24363,9 +25114,9 @@ impl QueueStorage {
         };
 
         let ready_child = ready_child_name(schema, slot as usize);
-        let rows: Vec<(String, i16, i16, i64, DateTime<Utc>, f64)> =
-            sqlx::query_as(audited_sql(format!(
-                r#"
+        let segment_child = ready_segment_child_name(schema, slot as usize);
+        let rows: Vec<PendingReadyLaneRow> = sqlx::query_as(audited_sql(format!(
+            r#"
             WITH claim_cursors AS MATERIALIZED (
                 SELECT
                     queue,
@@ -24380,7 +25131,8 @@ impl QueueStorage {
                 claims.enqueue_shard,
                 head.lane_seq,
                 head.run_at,
-                GREATEST(EXTRACT(EPOCH FROM (clock_timestamp() - head.run_at)), 0)::float8
+                GREATEST(EXTRACT(EPOCH FROM (clock_timestamp() - head.run_at)), 0)::float8,
+                GREATEST(EXTRACT(EPOCH FROM (clock_timestamp() - written.created_at)), 0)::float8
             FROM claim_cursors AS claims
             CROSS JOIN LATERAL (
                 SELECT ready.lane_seq, ready.run_at
@@ -24393,13 +25145,22 @@ impl QueueStorage {
                 ORDER BY ready.lane_seq ASC
                 LIMIT 1
             ) AS head
+            CROSS JOIN LATERAL (
+                SELECT segment.created_at
+                FROM {segment_child} AS segment
+                WHERE segment.queue = claims.queue
+                  AND segment.priority = claims.priority
+                  AND segment.enqueue_shard = claims.enqueue_shard
+                ORDER BY segment.next_lane_seq DESC
+                LIMIT 1
+            ) AS written
             ORDER BY head.run_at ASC, claims.queue, claims.priority, claims.enqueue_shard
             "#
-            )))
-            .bind(slot)
-            .fetch_all(tx.as_mut())
-            .await
-            .map_err(map_sqlx_error)?;
+        )))
+        .bind(slot)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
         tx.commit().await.map_err(map_sqlx_error)?;
 
         if rows.is_empty() {
@@ -24408,14 +25169,24 @@ impl QueueStorage {
         let lanes = rows
             .into_iter()
             .map(
-                |(queue, priority, enqueue_shard, head_lane_seq, head_run_at, age_secs)| {
+                |(
+                    queue,
+                    priority,
+                    enqueue_shard,
+                    head_lane_seq,
+                    head_run_at,
+                    head_age_secs,
+                    last_write_age_secs,
+                )| {
                     PendingReadyLane {
                         queue,
                         priority,
                         enqueue_shard,
                         head_lane_seq,
                         head_run_at,
-                        head_age: Duration::try_from_secs_f64(age_secs).unwrap_or_default(),
+                        head_age: Duration::try_from_secs_f64(head_age_secs).unwrap_or_default(),
+                        last_write_age: Duration::try_from_secs_f64(last_write_age_secs)
+                            .unwrap_or_default(),
                     }
                 },
             )
@@ -24425,6 +25196,167 @@ impl QueueStorage {
             generation,
             lanes,
         }))
+    }
+
+    /// Whether each of `lane_queues`, the queues of ready lanes such as those
+    /// in a [`QueueRingPin`], is paused and whether a live runtime serves it.
+    /// A runtime serves a queue it lists while its snapshot is fresh and it
+    /// reports queue storage as its storage capability, so one still on
+    /// canonical storage, or only draining it, does not. A stripe is read as
+    /// its logical queue. One query.
+    #[tracing::instrument(
+        skip(self, pool, lane_queues),
+        name = "queue_storage.queue_serving_states"
+    )]
+    pub async fn queue_serving_states(
+        &self,
+        pool: &PgPool,
+        lane_queues: &[String],
+    ) -> Result<HashMap<String, QueueServingState>, AwaError> {
+        if lane_queues.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let logical: Vec<String> = lane_queues
+            .iter()
+            .map(|queue| self.logical_queue_name(queue).to_string())
+            .collect();
+        let rows: Vec<(String, bool, bool)> = sqlx::query_as(
+            r#"
+            SELECT
+                wanted.queue,
+                EXISTS (
+                    SELECT 1
+                    FROM awa.queue_meta AS meta
+                    WHERE meta.queue = wanted.queue
+                      AND meta.paused = TRUE
+                ),
+                EXISTS (
+                    SELECT 1
+                    FROM awa.runtime_instances AS runtime
+                    WHERE NOT runtime.shutting_down
+                      AND runtime.storage_capability = 'queue_storage'
+                      AND runtime.last_seen_at + make_interval(
+                          secs => GREATEST(((GREATEST(runtime.snapshot_interval_ms, 1000) / 1000) * 3)::int, 30)
+                      ) >= now()
+                      AND runtime.queues @> jsonb_build_array(jsonb_build_object('queue', wanted.queue))
+                )
+            FROM unnest($1::text[]) AS wanted(queue)
+            "#,
+        )
+        .bind(&logical)
+        .fetch_all(pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        let by_logical: HashMap<String, QueueServingState> = rows
+            .into_iter()
+            .map(|(queue, paused, served)| (queue, QueueServingState { paused, served }))
+            .collect();
+        Ok(lane_queues
+            .iter()
+            .filter_map(|queue| {
+                by_logical
+                    .get(self.logical_queue_name(queue))
+                    .map(|state| (queue.clone(), *state))
+            })
+            .collect())
+    }
+
+    /// How long the oldest ready segment still pending in any lane of each
+    /// queue has been ready, by the database clock, keyed by queue without
+    /// stripe suffixes. A queue with nothing pending is absent.
+    ///
+    /// This is the age of the row the claim of the queue measures its aging
+    /// against, lane by lane: the first ready segment past the claim cursor.
+    /// An aging interval must keep it under 32,767 intervals, or the claim of
+    /// the queue fails. Probes each lane's segments by index, one lane after
+    /// another.
+    #[tracing::instrument(
+        skip(self, pool, lane_queues),
+        name = "queue_storage.oldest_pending_ready_ages"
+    )]
+    pub async fn oldest_pending_ready_ages(
+        &self,
+        pool: &PgPool,
+        lane_queues: &[String],
+    ) -> Result<HashMap<String, Duration>, AwaError> {
+        let mut logical: Vec<String> = lane_queues
+            .iter()
+            .map(|queue| self.logical_queue_name(queue).to_string())
+            .collect();
+        logical.sort_unstable();
+        logical.dedup();
+        if logical.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let (logical_names, physical_names): (Vec<String>, Vec<String>) = logical
+            .iter()
+            .flat_map(|queue| {
+                self.physical_queues_for_logical(queue)
+                    .into_iter()
+                    .map(|physical| (queue.clone(), physical))
+            })
+            .unzip();
+
+        let schema = self.schema();
+        // Bounded like `queue_ring_pin`: a probe must not queue behind the
+        // exclusive lock a prune is waiting for on a segment partition.
+        let mut tx = pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .await
+            .map_err(map_sqlx_error)?;
+        set_lock_timeout_tx(&mut tx, self.prune_lock_timeout).await?;
+        let rows: Vec<(String, f64)> = sqlx::query_as(audited_sql(format!(
+            r#"
+            WITH wanted AS (
+                SELECT logical_queue, physical_queue
+                FROM unnest($1::text[], $2::text[]) AS wanted(logical_queue, physical_queue)
+            ),
+            claim_cursors AS MATERIALIZED (
+                SELECT
+                    wanted.logical_queue,
+                    heads.queue,
+                    heads.priority,
+                    heads.enqueue_shard,
+                    {schema}.sequence_next_value(heads.seq_name) AS claim_seq
+                FROM wanted
+                JOIN {schema}.queue_claim_heads AS heads
+                  ON heads.queue = wanted.physical_queue
+            )
+            SELECT
+                claims.logical_queue,
+                MAX(GREATEST(
+                    EXTRACT(EPOCH FROM (clock_timestamp() - first_segment.first_run_at)),
+                    0
+                ))::float8
+            FROM claim_cursors AS claims
+            CROSS JOIN LATERAL (
+                SELECT segment.first_run_at
+                FROM {schema}.ready_segments AS segment
+                WHERE segment.queue = claims.queue
+                  AND segment.priority = claims.priority
+                  AND segment.enqueue_shard = claims.enqueue_shard
+                  AND segment.next_lane_seq > claims.claim_seq
+                ORDER BY segment.next_lane_seq ASC
+                LIMIT 1
+            ) AS first_segment
+            GROUP BY claims.logical_queue
+            "#
+        )))
+        .bind(&logical_names)
+        .bind(&physical_names)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|(queue, age_secs)| {
+                (
+                    queue,
+                    Duration::try_from_secs_f64(age_secs).unwrap_or_default(),
+                )
+            })
+            .collect())
     }
 
     #[tracing::instrument(

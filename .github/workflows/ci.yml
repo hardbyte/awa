@@ -54,6 +54,10 @@ jobs:
               - 'scripts/tests/test_check_advisory_locks.py'
               - 'scripts/check-transaction-isolation.py'
               - 'scripts/tests/test_check_transaction_isolation.py'
+              - 'scripts/check-package-layers.py'
+              - 'scripts/tests/test_check_package_layers.py'
+              - '**/pyproject.toml'
+              - 'docs/security/database-roles.md'
               - '.github/workflows/ci.yml'
             python:
               - 'awa-python/**'
@@ -100,6 +104,8 @@ jobs:
           frontend=$(only awa-ui/frontend | digest)
           # validate-grafana.sh checks the dashboards published under docs/grafana.
           telemetry=$({ except $not_code && only docs/grafana; } | digest)
+          # documented_roles_runtime_test runs the grants in this guide.
+          rust_test=$({ except $not_code && only docs/security/database-roles.md; } | digest)
 
           # A job with no key here never skips.
           declare -A inputs=([tla-storage]=$tla [agent-skills]=$skills [frontend-lint]=$frontend [telemetry-validation]=$telemetry)
@@ -109,6 +115,7 @@ jobs:
             cli-smoke chaos-smoke; do
             inputs[$job]=$code
           done
+          inputs[rust-test]=$rust_test
           keys=$(for job in "${!inputs[@]}"; do echo "$job ci-pass-v1-$job-${inputs[$job]}"; done |
             jq -cnR '[inputs | split(" ") | {(.[0]): .[1]}] | add')
           echo "keys=$keys" >> "$GITHUB_OUTPUT"
@@ -195,6 +202,12 @@ jobs:
           python3 scripts/check-advisory-locks.py
           python3 -m unittest discover -s scripts/tests -p test_check_transaction_isolation.py
           python3 scripts/check-transaction-isolation.py
+      # A package may depend only on packages in a lower layer. Cargo itself
+      # accepts a cycle that runs through a dev dependency.
+      - name: Package layers
+        run: |
+          python3 -m unittest discover -s scripts/tests -p test_check_package_layers.py
+          python3 scripts/check-package-layers.py
       # awa-python is a separate cargo workspace, so the root `cargo fmt --all`
       # and `cargo clippy --workspace` never reached it and its formatting had
       # drifted unnoticed. Build and test coverage for that crate stays in the

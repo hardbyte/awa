@@ -94,6 +94,11 @@ summary refresh in separate transactions after activation. Watch uncovered
 slots, rotation latency and vacuum progress on `route_ends`. Switching
 readers back leaves maintenance active for in-flight claims.
 
+From v067 a runtime role that cannot read `awa.runtime_controls` stops pruning.
+If the deployment has no default privileges for new `awa` tables, apply the
+[runtime control grants](../../docs/security/database-roles.md#runtime-control-privileges)
+with the migration, then check `awa control status`.
+
 Do not skip a major version. 0.5 → 0.7 is unsupported; step through 0.6.
 
 ## Restricted Database Roles
@@ -156,6 +161,20 @@ neither other queues' promotion nor rescue
 (`awa_maintenance_promote_lane_contention_total` counts the hand-offs). Every
 worker dispatches and heartbeats its own attempts. There is no `pg_cron` or
 external scheduler.
+
+To contain lock pressure or an incident in reclamation without stopping the
+fleet, `awa control halt --reason '..'` stops rotation, prune, rollups and
+cleanup while dispatch, promotion and rescue continue. Check `awa control
+status`: only `halted` means every live runtime has observed it and drained;
+`unconfirmed` or `degraded` names the runtimes that have not. Storage grows
+during a halt, so lift it soon with `awa control resume --halt <halt_id>`.
+Halt and resume need the operator grants in
+[runtime controls](../../docs/runtime-controls.md).
+
+`maintenance_leader(false)` (Python `maintenance_leader=False`) keeps a runtime
+out of leader election. Keep at least one live runtime without it, or
+promotion, rescue and prune stop: `leader_eligible_runtimes` in `awa control
+status` must be above 0.
 
 Late completions from a rescued attempt lose against the newer attempt via the
 `run_lease` guard, so rescue never double-commits. Set `heartbeat_staleness`
@@ -264,7 +283,7 @@ awa dlq purge --kind SendEmail --wait    # wait for the batch operation to finis
 - A DLQ row whose unique key's states include `failed` holds that key, so a new
   job with the same key is refused as a duplicate while the row exists. Purging
   the row, by `purge`, by ID or through DLQ retention, releases the key in the
-  same transaction. 0.6 before 0.6.19 and 0.7 up to 0.7.0-alpha.2 left the key
+  same transaction. 0.6 before 0.6.19 and 0.7 before 0.7.0-alpha.2 left the key
   claimed after a purge.
 - Enabling `dlq_enabled` does not retroactively move existing `failed` rows.
   Move them explicitly with `awa dlq move --reason ... [--all]`.
@@ -548,6 +567,16 @@ on `/api/queues`). Failed counts differ by view: a queue's `failed` includes
 its dead letters, so the UI subtracts the DLQ depth and shows "—" while that
 depth is unknown; a kind's `failed` on `/api/kinds` already excludes them and
 `dead_lettered` is reported beside it.
+
+Available counts are exact up to 5,000 unclaimed jobs per lane (queue, priority
+and enqueue shard). A deeper lane reports its head-sequence depth, which also
+counts jobs cancelled or moved out of it. `available_is_estimate` is then true
+on `/api/queues`, the UI shows `≈N` and `awa queue stats` shows `~N`;
+`total_queued` includes the estimate, and `lag_seconds` is a lower bound.
+`GET /api/stats` returns `{"counts": {<state>: n}, "available_is_estimate":
+bool}`; 0.6.16 and earlier, and 0.7.0-alpha.2, return the bare state map, so
+scripts must read `.counts`. Don't alert on small changes in an estimated count.
+
 See [admin observation](../../docs/admin-observation.md) for cache metadata and
 the remaining strict-read/server-deadline validation requirements.
 

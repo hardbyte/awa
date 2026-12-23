@@ -324,6 +324,36 @@ The admin UI shows the priority on the current job snapshot and, when `_awa_orig
 
 Under queue storage, strict priority on a queue whose higher priorities stay backlogged leaves its lower-priority rows unclaimed, and unclaimed rows keep queue prune from reclaiming the oldest ring slot for every queue. Keep aging on for queues that mix priorities under sustained backlog; see [queue ring stops wrapping behind an unclaimed lane](troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane).
 
+#### Escalation while a lane pins the queue ring
+
+Since 0.6.21 and 0.7.0, a queue claims with a shorter aging interval while one of its lanes is starved and keeps prune from reclaiming the oldest ring slot. This is on by default. A lane that is merely backlogged, and is being claimed, is never escalated.
+
+**When it starts.** A lane is escalated once a runtime reads it as `starved` on two consecutive reads. That needs all of:
+
+- the lane has pending rows in the oldest sealed ring slot, so it is in the pin that `awa.maintenance.prune.pinned_ready_age` reports
+- the queue is not paused and a live runtime on queue storage lists it
+- the lane's claim cursor did not move between two reads of the same slot at least five seconds apart
+
+Every runtime with escalation enabled reads the pin every 10 seconds, and the maintenance leader's own reads count too, so escalation starts about 10 to 20 seconds after the pin is first seen at the defaults. A lane above priority 1 is the only kind that can be escalated. A lane whose cursor moves between two reads is `advancing` and is left alone.
+
+`starved` means only that the cursor did not move. It also covers a queue that is rate limited or out of workers, where no lane's cursor moves because nothing is claimed. Escalation then changes which lane is claimed first as capacity frees: the queue is served oldest-first across priorities, instead of strictly by priority, until the lane has drained.
+
+**What interval it uses.** How long ago the lane's last ready segment in the pinned slot was written, divided by the lane's priority minus one, rounded down to a millisecond and at least one second. No row of the lane in the slot is younger than that write: a ready row is due when written, and a row promoted from deferred keeps the older `run_at` it had then. Every row of the lane in the slot is therefore at least that old, so each reaches effective priority 1 and the slot drains in consecutive claims instead of one row per read. The age is of the write, not of the last row's `run_at`, so a retry promoted late behind younger rows does not lengthen the interval. With several escalated lanes in a queue the shortest interval applies.
+
+The interval is raised, if needed, to the age of the queue's oldest pending ready segment divided by 16,384, rounded up to a whole second. The claim computes `priority - floor(age / interval)` as a `smallint` for the first segment of every lane of the queue and for every row it claims, and it fails if that passes 32,767. The floor covers the first pending segment of each lane as of the last read, which keeps those at half of that limit. It cannot see a row far older than the rest of its lane, such as a retry promoted after a long outage, until a claim reaches it, nor a head that changes after the read.
+
+When a claim made with an escalated interval fails with `numeric_value_out_of_range`, the dispatcher makes the same claim again at once with the configured interval and leaves the queue unescalated until the pin is next read. The failed claim moved no cursor, so nothing is lost. The queue is then escalated again no shorter than twice the interval that overflowed, and each further overflow doubles that, for as long as the pin stays in the same slot, so escalation gets past an old row in a few readings, about 10 seconds apart. If the interval reaches the configured one, the queue stays unescalated. Each overflow is counted in `awa.dispatch.ring_pin_escalation_overflows`, by `awa_job_queue`, and logged as `A claim with the escalated aging interval overflowed on an old row`, at most once a minute for each queue.
+
+The escalated interval is used only when it is shorter than the configured `priority_aging_interval`, or the configured interval is zero. If the floor is at or above the configured interval, the queue is not escalated.
+
+**When it stops.** The lane is escalated until it no longer pins that slot, whether or not claims have since moved its cursor, so a slot drains once started. It also stops when the queue is paused or no runtime on queue storage lists it, when the pin moves to another slot or clears, and, on a runtime that cannot read the pin, 45 seconds after its last read. The configured interval then applies again. A lane that pins a new slot has to be read as `starved` again.
+
+**What it costs.** While escalated, rows of the queue older than the lane's last write are served oldest-first across priorities, a bounded priority inversion that strict-priority queues may not want. It helps only when the starved rows are older than the heads of the lanes above them; if a higher lane's head is older, that lane is claimed first, as under strict priority. It does nothing for a paused or unserved queue, and rate limits, permits and `max_workers` apply as before. Each runtime that serves a queue with escalation enabled reads the pin every 10 seconds. While a lane pins the ring, the read is three queries: the pin itself, which probes each lane's rows in the slot by index (about 17 ms warm for 256 lanes over 2 million ready rows), whether the pinned queues are served, and the age of each queue's oldest pending segment, an index probe per lane (about 4 ms for the same lanes). `awa.dispatch.ring_pin_escalated_claims` counts the claims that returned jobs with an escalated interval, by `awa_job_queue`.
+
+No schema change. Runtimes on 0.6 before 0.6.21, or on 0.7 before 0.7.0-alpha.2, do not escalate.
+
+To turn escalation off for a queue, call `ClientBuilder::queue_ring_pin_aging_escalation(queue, false)` (Rust), or set `"ring_pin_aging_escalation": False` in a Python queue dict or pass `ring_pin_aging_escalation=False` to `PartitionedQueue.queue_configs`. The queue then always claims with `priority_aging_interval`. See [queue ring stops wrapping behind an unclaimed lane](troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane).
+
 There is a separate top-level `ClientBuilder::priority_aging_interval` that controls the legacy canonical-storage maintenance pass that physically rewrites stored priorities. With queue storage (the 0.6 default) it is a no-op; the per-queue setting above is the one to tune.
 
 ### Changing priority after enqueue
@@ -456,6 +486,38 @@ await client.start([("email", 8)])
 
 Both surfaces must be called before `start()` / `build()`. Declaring a descriptor for a queue the client doesn't run is an error, so dead references show up at startup instead of silently producing stale rows.
 
+## Maintenance leader election { #leader-election }
+
+One runtime at a time is the maintenance leader. It promotes scheduled and retryable jobs, rescues stale heartbeats and expired deadlines and callbacks, rotates and prunes queue storage, cleans up retained rows and evaluates cron schedules. Leadership is a PostgreSQL session advisory lock: every runtime tries to take it, the one that does leads until its session ends, and the others retry.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `ClientBuilder::leader_election_interval` (Rust) / `leader_election_interval_ms` (Python) | `10s` | How often a runtime that does not lead retries the lock. Lower values fail over faster. |
+| `ClientBuilder::leader_check_interval` (Rust) | `30s` | How long the leader goes without a successful read on its lock session before it probes it. The leader reads the [prune control](runtime-controls.md) there about every second and gives up leadership at once if the connection is gone; after three failed probes it gives up too. |
+| `ClientBuilder::maintenance_leader` (Rust) / `maintenance_leader` (Python) | `true` | Whether the runtime contends for leadership at all. |
+
+The intervals change how quickly leadership moves, not where it lands: any runtime can win the lock. To keep leadership off some deployments, such as GPU or bulk workers whose pools are sized for their jobs, start them with `maintenance_leader(false)`:
+
+```rust
+let client = Client::builder(pool)
+    .queue("bulk", QueueConfig::default())
+    .register::<BulkExport, _, _>(handle_bulk_export)
+    .maintenance_leader(false)
+    .build()?;
+```
+
+```python
+await client.start([("bulk", 8)], maintenance_leader=False)
+```
+
+A runtime started this way never tries the lock, even when it is the only runtime. Everything else it does is unchanged: it claims and executes jobs, heartbeats them, publishes runtime snapshots, reports runtime-control observations and syncs its own periodic job declarations to `awa.cron_jobs`, where whichever runtime leads evaluates them.
+
+- **Keep at least one runtime that may lead.** With none live, nothing promotes scheduled or retryable jobs, rescues abandoned attempts or rotates queue storage; jobs that are already available still run. An opted-out runtime logs a warning when it sees no other live runtime that may lead, and records the count it sees as `awa.maintenance.leader_eligible_runtimes`. Every runtime records `awa.maintenance.leader_eligible` (`1` or `0`).
+- **Register rescue follow-ups on the runtimes that may lead.** Rescue runs on the leader, so `Rescued` lifecycle hooks and `Rescued` enqueue specs fire from the leader's registrations. One registered only on an opted-out runtime never fires. This already holds for any runtime that is not leading; opting out makes it permanent.
+- **Keep periodic job declarations identical across runtimes that declare the same name.** Every opted-out runtime writes its own declarations each `cron_sync_interval`, as the leader does. An unchanged declaration writes nothing, but two runtimes that declare one name differently, as during a rolling deploy that changes a schedule, overwrite each other until the old runtimes are gone.
+- **Configure maintenance on the runtimes that may lead.** Settings that only the leader uses, such as retention, rescue intervals, per-queue retention overrides and the queue-storage prune lock timeout, have no effect on an opted-out runtime.
+- **Reporting needs access to `awa.runtime_maintenance_eligibility`.** Migration v067 adds the table, which opted-out runtimes write to and `awa control status`, the admin API (`leader_eligible_instances`, and `maintenance_leader` per instance) and the admin UI read. The runtime role needs `SELECT, INSERT, DELETE` on it, which the default privileges in [Database roles](security/database-roles.md#runtime-grants) grant. Without the grants, an opted-out runtime still never leads but is shown as eligible, and it logs a warning at startup. Runtimes from before the option always contend and are shown as eligible.
+
 ## Reliability timings: heartbeat, deadline, rescue
 
 These knobs control **how fast a stuck or crashed handler is noticed and rescued**. They live on `ClientBuilder` (Rust) and `client.start()` kwargs (Python). All of them have `_ms`-suffixed kwargs on the Python side (e.g. `heartbeat_interval_ms=15000`).
@@ -546,6 +608,8 @@ Ready rows are not deleted for unclaimed cancellation, priority aging, or SQL co
 `failed_retention` is a retention floor for non-DLQ `failed` terminal rows in **both** storage engines: a failed terminal row stays retryable for at least `failed_retention` past the moment it failed. On the canonical compatibility path the floor is enforced by row cleanup leaving recent `failed` rows in place. In queue storage the floor is enforced by carry-forward at prune time: when a queue slot is reclaimed, `failed` rows still inside the floor are widened into self-contained terminal rows and re-inserted into the live segment before the old slot is truncated, so they survive rotation regardless of how fast the ring turns over. Failed rows that have aged past the floor are pruned; their count is recorded in `queue_terminal_rollups.pruned_failed_count` and surfaced as `QueueCounts.pruned_failed`, a cumulative, monotonic count of failed rows no longer retryable. See [ADR-032](adr/032-failed-terminal-retention.md). `cancelled` rows are not held by the floor — cancellation is an explicit decision and cancelled rows are reclaimed with their segment.
 
 `completed_retention` is canonical-only: it bounds how long completed jobs stay queryable on the compatibility path. Queue storage keeps ordinary completed terminal history in the rotating ring and reclaims it by queue-ring prune; use the queue-ring sizing and rotation knobs below to control how much remains queryable.
+
+Retention also decides how long a unique key stays claimed. A job holds its key while it is retained in a state its `unique_states` names, so on queue storage the default options refuse a duplicate of a completed job only until prune reclaims it, on a busy queue within seconds. To refuse duplicates for a set time, use `InsertOpts::default().unique_for_period(UniqueOpts::default(), Duration::from_secs(3600))` in Rust or `unique_opts={"period": 3600}` in Python (seconds, or a `timedelta`). The key then stays claimed until the current window ends, even after the job is pruned. Windows are fixed and count from the Unix epoch: an hour runs from one UTC hour to the next. `by_period` only puts a number of your choosing in the key and holds nothing. See [ADR-057](adr/057-unique-claim-lifetime.md).
 
 DLQ rows are different: `dlq_entries` is a separate hold table and the maintenance leader deletes rows older than `dlq_retention` in bounded cleanup passes.
 
@@ -706,7 +770,7 @@ $ awa queue overrides show email
 $ awa queue overrides clear email
 ```
 
-Overridable: `poll_interval`, `claim_batch_size`, `rate_limit` (retunes a queue built with a rate limit; enabling limiting live is not supported), and `deadline_duration` (must stay on the same side of zero — the claim mode is fixed at startup). Semantics: the builder value is the default, a set override wins, clearing reverts. `set` replaces the whole override state, so `show` first when adjusting a single knob. Workers apply changes within their refresh cadence (10s by default; `AWA_OVERRIDE_REFRESH_MS` tunes it).
+Overridable: `poll_interval`, `claim_batch_size`, `rate_limit` (retunes a queue built with a rate limit; enabling limiting live is not supported), and `deadline_duration` (must stay on the same side of zero — the claim mode is fixed at startup). Semantics: the builder value is the default, a set override wins, clearing reverts. `set` replaces the whole override state, so `show` first when adjusting a single knob. Each worker reads the overrides of all its queues in one query every 10s (`AWA_OVERRIDE_REFRESH_MS` tunes it) and applies changes as soon as it reads them.
 
 ## Worker health listener
 

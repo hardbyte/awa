@@ -34,6 +34,7 @@ fn snapshot(instance_id: Uuid) -> RuntimeSnapshotInput {
         maintenance_alive: true,
         shutting_down: false,
         leader: false,
+        maintenance_leader: true,
         global_max_workers: None,
         queues: Vec::<admin::QueueRuntimeSnapshot>::new(),
         queue_descriptor_hashes: HashMap::new(),

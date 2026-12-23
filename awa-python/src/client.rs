@@ -370,6 +370,8 @@ pub struct PyQueueStat {
     #[pyo3(get)]
     pub available: i64,
     #[pyo3(get)]
+    pub available_is_estimate: bool,
+    #[pyo3(get)]
     pub retryable: i64,
     #[pyo3(get)]
     pub running: i64,
@@ -458,6 +460,7 @@ enum RuntimeLifecycle {
     Idle,
     InstallingQueueStorage,
     Running,
+    ShuttingDown,
 }
 
 fn set_runtime_lifecycle(lifecycle: &Mutex<RuntimeLifecycle>, state: RuntimeLifecycle) {
@@ -477,6 +480,9 @@ fn begin_queue_storage_install(lifecycle: &Mutex<RuntimeLifecycle>) -> PyResult<
         RuntimeLifecycle::Running => Err(state_error(
             "cannot install queue storage while the worker runtime is running",
         )),
+        RuntimeLifecycle::ShuttingDown => Err(state_error(
+            "cannot install queue storage while the worker runtime is shutting down",
+        )),
     }
 }
 
@@ -491,6 +497,21 @@ fn begin_runtime_start(lifecycle: &Mutex<RuntimeLifecycle>) -> PyResult<()> {
             "cannot start the worker runtime while queue storage installation is in progress",
         )),
         RuntimeLifecycle::Running => Err(state_error("worker runtime is already running")),
+        RuntimeLifecycle::ShuttingDown => Err(state_error("worker runtime is shutting down")),
+    }
+}
+
+fn begin_runtime_shutdown(lifecycle: &Mutex<RuntimeLifecycle>) -> PyResult<()> {
+    let mut guard = lifecycle.lock().expect("runtime lifecycle mutex poisoned");
+    match *guard {
+        RuntimeLifecycle::Idle | RuntimeLifecycle::Running => {
+            *guard = RuntimeLifecycle::ShuttingDown;
+            Ok(())
+        }
+        RuntimeLifecycle::InstallingQueueStorage => Err(state_error(
+            "cannot shut down the worker runtime while queue storage installation is in progress",
+        )),
+        RuntimeLifecycle::ShuttingDown => Err(state_error("worker runtime is shutting down")),
     }
 }
 
@@ -505,11 +526,158 @@ pub struct PyClient {
     job_kind_descriptors: Arc<Mutex<HashMap<String, JobKindDescriptor>>>,
     lifecycle: Arc<Mutex<RuntimeLifecycle>>,
     runtime: Arc<Mutex<Option<Arc<awa_worker::Client>>>>,
+    handler_registry: Py<PyAny>,
+    runtime_lock: Arc<tokio::sync::Mutex<()>>,
     /// Cached `AwaMetrics` handle. `AwaMetrics::from_global()` builds the
     /// full instrument set on every call; on hot paths (per-batch
     /// `enqueue_many_copy` recording in particular) we keep one instance
     /// and reuse it.
     metrics: awa_worker::AwaMetrics,
+}
+
+/// Validated inputs for a cron schedule, shared by `periodic()` and the
+/// runtime `upsert_cron_job` bindings (client and transaction).
+pub(crate) struct PeriodicJobSpec {
+    pub name: String,
+    pub cron_expr: String,
+    pub kind: String,
+    pub timezone: String,
+    pub queue: String,
+    pub priority: i16,
+    pub max_attempts: i16,
+    pub tags: Vec<String>,
+    pub missed_fire_policy: String,
+}
+
+/// Build a `PeriodicJob`, validating the cron expression, timezone, priority,
+/// attempts and missed-fire policy.
+pub(crate) fn build_periodic_job(
+    py: Python<'_>,
+    spec: PeriodicJobSpec,
+    args: &Bound<'_, PyAny>,
+    metadata: Option<&Py<PyAny>>,
+) -> PyResult<PeriodicJob> {
+    let args_json = serialize_args(py, args)?;
+    let metadata_json = metadata
+        .map(|value| py_to_json(py, value.bind(py)))
+        .transpose()?
+        .unwrap_or(serde_json::json!({}));
+    let missed_fire_policy =
+        CronMissedFirePolicy::parse(&spec.missed_fire_policy).map_err(map_awa_error)?;
+
+    PeriodicJob::builder(&spec.name, &spec.cron_expr)
+        .timezone(&spec.timezone)
+        .queue(&spec.queue)
+        .priority(spec.priority)
+        .max_attempts(spec.max_attempts)
+        .tags(spec.tags)
+        .metadata(metadata_json)
+        .missed_fire_policy(missed_fire_policy)
+        .build_raw(spec.kind, args_json)
+        .map_err(map_awa_error)
+}
+
+/// Kind for a runtime schedule: explicit, else derived from the args class
+/// name exactly as `insert` does.
+pub(crate) fn schedule_kind(args: &Bound<'_, PyAny>, kind: Option<String>) -> PyResult<String> {
+    match kind {
+        Some(kind) => Ok(kind),
+        None => Ok(derive_kind(&get_type_class_name(args.get_type().as_any())?)),
+    }
+}
+
+/// Bind values `$1`..`$11` of `UPSERT_CRON_JOB_SQL` for a runtime schedule,
+/// validated and serialized as `Client.upsert_cron_job` does, so `awa.bridge`
+/// can write the schedule on the caller's own connection.
+#[pyfunction]
+#[pyo3(signature = (name, cron_expr, args, *, kind=None, timezone="UTC".to_string(), queue="default".to_string(), priority=2, max_attempts=25, tags=vec![], metadata=None, missed_fire_policy="coalesce".to_string()))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn cron_job_bind_values(
+    py: Python<'_>,
+    name: String,
+    cron_expr: String,
+    args: Py<PyAny>,
+    kind: Option<String>,
+    timezone: String,
+    queue: String,
+    priority: i16,
+    max_attempts: i16,
+    tags: Vec<String>,
+    metadata: Option<Py<PyAny>>,
+    missed_fire_policy: String,
+) -> PyResult<(
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i16,
+    i16,
+    Vec<String>,
+    String,
+    String,
+)> {
+    let kind = schedule_kind(args.bind(py), kind)?;
+    let job = build_periodic_job(
+        py,
+        PeriodicJobSpec {
+            name,
+            cron_expr,
+            kind,
+            timezone,
+            queue,
+            priority,
+            max_attempts,
+            tags,
+            missed_fire_policy,
+        },
+        args.bind(py),
+        metadata.as_ref(),
+    )?;
+    Ok((
+        job.name,
+        job.cron_expr,
+        job.timezone,
+        job.kind,
+        job.queue,
+        job.args.to_string(),
+        job.priority,
+        job.max_attempts,
+        job.tags,
+        job.metadata.to_string(),
+        job.missed_fire_policy.as_str().to_string(),
+    ))
+}
+
+/// Upper bound on `count` for `cron_next_fire_times`.
+const MAX_CRON_NEXT_FIRE_TIMES: usize = 1000;
+
+/// Next `count` fire times of a cron expression, strictly after `after`
+/// (default now), evaluated like the maintenance leader.
+#[pyfunction]
+#[pyo3(signature = (cron_expr, timezone="UTC".to_string(), *, after=None, count=1))]
+pub fn cron_next_fire_times(
+    py: Python<'_>,
+    cron_expr: String,
+    timezone: String,
+    after: Option<Py<PyAny>>,
+    count: i64,
+) -> PyResult<Vec<chrono::DateTime<chrono::Utc>>> {
+    let count = usize::try_from(count)
+        .ok()
+        .filter(|count| (1..=MAX_CRON_NEXT_FIRE_TIMES).contains(count))
+        .ok_or_else(|| {
+            validation_error(format!(
+                "count must be between 1 and {MAX_CRON_NEXT_FIRE_TIMES}, got {count}"
+            ))
+        })?;
+    let after = match after {
+        Some(value) => crate::transaction::parse_run_at(py, value.bind(py))?,
+        None => chrono::Utc::now(),
+    };
+    py.detach(|| awa_model::cron::next_fire_times_after(&cron_expr, &timezone, after, count))
+        .map_err(map_awa_error)
 }
 
 #[pymethods]
@@ -554,6 +722,12 @@ impl PyClient {
             job_kind_descriptors: Arc::new(Mutex::new(HashMap::new())),
             lifecycle: Arc::new(Mutex::new(RuntimeLifecycle::Idle)),
             runtime: Arc::new(Mutex::new(None)),
+            handler_registry: py
+                .import("awa._handler_task")?
+                .getattr("HandlerRegistry")?
+                .call0()?
+                .unbind(),
+            runtime_lock: Arc::new(tokio::sync::Mutex::new(())),
             metrics: awa_worker::AwaMetrics::from_global(),
         })
     }
@@ -587,7 +761,7 @@ impl PyClient {
                             derive_kind(&class_name)
                         }
                     };
-                    let metadata_json = metadata
+                    let mut metadata_json = metadata
                         .as_ref()
                         .map(|value| py_to_json(py, value.bind(py)))
                         .transpose()?
@@ -598,7 +772,7 @@ impl PyClient {
                         .transpose()?;
                     let unique = unique_opts
                         .as_ref()
-                        .map(|value| parse_unique_opts(py, value.bind(py)))
+                        .map(|value| parse_unique_opts(value.bind(py), &mut metadata_json))
                         .transpose()?;
                     let ordering_key = ordering_key
                         .as_ref()
@@ -928,30 +1102,26 @@ impl PyClient {
         metadata: Option<Py<PyAny>>,
         missed_fire_policy: String,
     ) -> PyResult<()> {
-        let args_bound = args.bind(py);
         let kind = {
             let class_name = get_type_class_name(args_type.bind(py).as_any())?;
             derive_kind(&class_name)
         };
-        let args_json = serialize_args(py, args_bound)?;
-        let metadata_json = metadata
-            .as_ref()
-            .map(|value| py_to_json(py, value.bind(py)))
-            .transpose()?
-            .unwrap_or(serde_json::json!({}));
-        let missed_fire_policy =
-            CronMissedFirePolicy::parse(&missed_fire_policy).map_err(map_awa_error)?;
-
-        let periodic_job = PeriodicJob::builder(&name, &cron_expr)
-            .timezone(&timezone)
-            .queue(&queue)
-            .priority(priority)
-            .max_attempts(max_attempts)
-            .tags(tags)
-            .metadata(metadata_json)
-            .missed_fire_policy(missed_fire_policy)
-            .build_raw(kind, args_json)
-            .map_err(map_awa_error)?;
+        let periodic_job = build_periodic_job(
+            py,
+            PeriodicJobSpec {
+                name,
+                cron_expr,
+                kind,
+                timezone,
+                queue,
+                priority,
+                max_attempts,
+                tags,
+                missed_fire_policy,
+            },
+            args.bind(py),
+            metadata.as_ref(),
+        )?;
 
         self.periodic_jobs
             .lock()
@@ -1359,6 +1529,166 @@ impl PyClient {
         })
     }
 
+    #[pyo3(signature = (name, cron_expr, args, *, kind=None, timezone="UTC".to_string(), queue="default".to_string(), priority=2, max_attempts=25, tags=vec![], metadata=None, missed_fire_policy="coalesce".to_string()))]
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_cron_job<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        cron_expr: String,
+        args: Py<PyAny>,
+        kind: Option<String>,
+        timezone: String,
+        queue: String,
+        priority: i16,
+        max_attempts: i16,
+        tags: Vec<String>,
+        metadata: Option<Py<PyAny>>,
+        missed_fire_policy: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let kind = schedule_kind(args.bind(py), kind)?;
+        let job = build_periodic_job(
+            py,
+            PeriodicJobSpec {
+                name,
+                cron_expr,
+                kind,
+                timezone,
+                queue,
+                priority,
+                max_attempts,
+                tags,
+                missed_fire_policy,
+            },
+            args.bind(py),
+            metadata.as_ref(),
+        )?;
+        let pool = self.pool.clone();
+        crate::async_bridge::future_into_py(py, async move {
+            awa_model::cron::upsert_runtime_cron_job(&pool, &job)
+                .await
+                .map_err(map_awa_error)
+        })
+    }
+
+    #[pyo3(signature = (name, cron_expr, args, *, kind=None, timezone="UTC".to_string(), queue="default".to_string(), priority=2, max_attempts=25, tags=vec![], metadata=None, missed_fire_policy="coalesce".to_string()))]
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_cron_job_sync(
+        &self,
+        py: Python<'_>,
+        name: String,
+        cron_expr: String,
+        args: Py<PyAny>,
+        kind: Option<String>,
+        timezone: String,
+        queue: String,
+        priority: i16,
+        max_attempts: i16,
+        tags: Vec<String>,
+        metadata: Option<Py<PyAny>>,
+        missed_fire_policy: String,
+    ) -> PyResult<()> {
+        let kind = schedule_kind(args.bind(py), kind)?;
+        let job = build_periodic_job(
+            py,
+            PeriodicJobSpec {
+                name,
+                cron_expr,
+                kind,
+                timezone,
+                queue,
+                priority,
+                max_attempts,
+                tags,
+                missed_fire_policy,
+            },
+            args.bind(py),
+            metadata.as_ref(),
+        )?;
+        let pool = self.pool.clone();
+        py.detach(|| {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+                awa_model::cron::upsert_runtime_cron_job(&pool, &job)
+                    .await
+                    .map_err(map_awa_error)
+            })
+        })
+    }
+
+    #[pyo3(signature = (name, *, paused_by=None))]
+    fn pause_cron_job<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        paused_by: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let pool = self.pool.clone();
+        crate::async_bridge::future_into_py(py, async move {
+            awa_model::cron::pause_cron_job(&pool, &name, paused_by.as_deref())
+                .await
+                .map_err(map_awa_error)
+        })
+    }
+
+    #[pyo3(signature = (name, *, paused_by=None))]
+    fn pause_cron_job_sync(
+        &self,
+        py: Python<'_>,
+        name: String,
+        paused_by: Option<String>,
+    ) -> PyResult<bool> {
+        let pool = self.pool.clone();
+        py.detach(|| {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+                awa_model::cron::pause_cron_job(&pool, &name, paused_by.as_deref())
+                    .await
+                    .map_err(map_awa_error)
+            })
+        })
+    }
+
+    fn resume_cron_job<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
+        let pool = self.pool.clone();
+        crate::async_bridge::future_into_py(py, async move {
+            awa_model::cron::resume_cron_job(&pool, &name)
+                .await
+                .map_err(map_awa_error)
+        })
+    }
+
+    fn resume_cron_job_sync(&self, py: Python<'_>, name: String) -> PyResult<bool> {
+        let pool = self.pool.clone();
+        py.detach(|| {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+                awa_model::cron::resume_cron_job(&pool, &name)
+                    .await
+                    .map_err(map_awa_error)
+            })
+        })
+    }
+
+    fn trigger_cron_job<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
+        let pool = self.pool.clone();
+        crate::async_bridge::future_into_py(py, async move {
+            let row = awa_model::cron::trigger_cron_job(&pool, &name)
+                .await
+                .map_err(map_awa_error)?;
+            Ok(PyJob::from(row))
+        })
+    }
+
+    fn trigger_cron_job_sync(&self, py: Python<'_>, name: String) -> PyResult<PyJob> {
+        let pool = self.pool.clone();
+        py.detach(|| {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+                let row = awa_model::cron::trigger_cron_job(&pool, &name)
+                    .await
+                    .map_err(map_awa_error)?;
+                Ok(PyJob::from(row))
+            })
+        })
+    }
+
     fn queue_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let pool = self.pool.clone();
         crate::async_bridge::future_into_py(py, async move {
@@ -1375,6 +1705,7 @@ impl PyClient {
                             total_queued: stat.total_queued,
                             scheduled: stat.scheduled,
                             available: stat.available,
+                            available_is_estimate: stat.available_is_estimate,
                             retryable: stat.retryable,
                             running: stat.running,
                             failed: stat.failed,
@@ -1935,7 +2266,7 @@ impl PyClient {
         })
     }
 
-    #[pyo3(signature = (queues=None, *, poll_interval_ms=200, global_max_workers=None, completed_retention_hours=None, failed_retention_hours=None, descriptor_retention_days=None, cleanup_batch_size=None, leader_election_interval_ms=None, heartbeat_interval_ms=None, promote_interval_ms=None, heartbeat_rescue_interval_ms=None, heartbeat_staleness_ms=None, deadline_rescue_interval_ms=None, callback_rescue_interval_ms=None, rescue_pass_budget_ms=None, rescue_pass_max_rows=None, terminal_count_rollup_interval_ms=None, queue_storage_schema=None, queue_storage_queue_slot_count=16, queue_storage_lease_slot_count=8, queue_storage_claim_slot_count=8, queue_storage_queue_stripe_count=1, queue_storage_queue_rotate_interval_ms=1000, queue_storage_lease_rotate_interval_ms=1000, queue_storage_claim_rotate_interval_ms=None, queue_storage_prune_lock_timeout_ms=None, queue_storage_rotate_min_slot_age_ms=None, queue_storage_rotate_target_slot_bytes=None, queue_storage_rotate_min_slot_rows=None, queue_storage_rotate_max_slot_age_ms=None, storage_transition_role=None))]
+    #[pyo3(signature = (queues=None, *, poll_interval_ms=200, global_max_workers=None, completed_retention_hours=None, failed_retention_hours=None, descriptor_retention_days=None, cleanup_batch_size=None, leader_election_interval_ms=None, maintenance_leader=true, heartbeat_interval_ms=None, promote_interval_ms=None, heartbeat_rescue_interval_ms=None, heartbeat_staleness_ms=None, deadline_rescue_interval_ms=None, callback_rescue_interval_ms=None, rescue_pass_budget_ms=None, rescue_pass_max_rows=None, terminal_count_rollup_interval_ms=None, queue_storage_schema=None, queue_storage_queue_slot_count=16, queue_storage_lease_slot_count=8, queue_storage_claim_slot_count=8, queue_storage_queue_stripe_count=1, queue_storage_queue_rotate_interval_ms=1000, queue_storage_lease_rotate_interval_ms=1000, queue_storage_claim_rotate_interval_ms=None, queue_storage_prune_lock_timeout_ms=None, queue_storage_rotate_min_slot_age_ms=None, queue_storage_rotate_target_slot_bytes=None, queue_storage_rotate_min_slot_rows=None, queue_storage_rotate_max_slot_age_ms=None, storage_transition_role=None))]
     #[allow(clippy::too_many_arguments)]
     fn start<'py>(
         &self,
@@ -1948,6 +2279,7 @@ impl PyClient {
         descriptor_retention_days: Option<f64>,
         cleanup_batch_size: Option<i64>,
         leader_election_interval_ms: Option<u64>,
+        maintenance_leader: bool,
         heartbeat_interval_ms: Option<u64>,
         promote_interval_ms: Option<u64>,
         heartbeat_rescue_interval_ms: Option<u64>,
@@ -2015,6 +2347,9 @@ impl PyClient {
                 queue_config.claim_batch_size = claim_batch_size;
             }
             builder = builder.queue(config.name.clone(), queue_config);
+            if let Some(enabled) = config.ring_pin_aging_escalation {
+                builder = builder.queue_ring_pin_aging_escalation(config.name.clone(), enabled);
+            }
         }
         if let Some(global_max) = global_max_workers {
             builder = builder.global_max_workers(global_max);
@@ -2061,6 +2396,7 @@ impl PyClient {
         if let Some(ms) = leader_election_interval_ms {
             builder = builder.leader_election_interval(Duration::from_millis(ms));
         }
+        builder = builder.maintenance_leader(maintenance_leader);
         if let Some(ms) = heartbeat_interval_ms {
             if ms == 0 {
                 return Err(pyo3::exceptions::PyValueError::new_err(
@@ -2195,7 +2531,8 @@ impl PyClient {
         )?);
 
         for entry in &entries {
-            builder = builder.register_worker(PythonWorker::from_entry(entry));
+            builder =
+                builder.register_worker(PythonWorker::from_entry(entry, &self.handler_registry));
         }
 
         if let Some(config) = self
@@ -2246,8 +2583,19 @@ impl PyClient {
 
         let runtime_store = self.runtime.clone();
         let lifecycle = self.lifecycle.clone();
+        let runtime_lock = self.runtime_lock.clone();
+        let handler_registry = self.handler_registry.clone_ref(py);
         crate::async_bridge::future_into_py(py, async move {
+            let _operation = runtime_lock
+                .try_lock()
+                .map_err(|_| state_error("worker runtime is already running or shutting down"))?;
             begin_runtime_start(&lifecycle)?;
+            if let Err(err) =
+                Python::attach(|py| handler_registry.call_method0(py, "reopen").map(|_| ()))
+            {
+                set_runtime_lifecycle(&lifecycle, RuntimeLifecycle::Idle);
+                return Err(err);
+            }
             let runtime = match builder.build() {
                 Ok(runtime) => Arc::new(runtime),
                 Err(err) => {
@@ -2271,14 +2619,30 @@ impl PyClient {
     fn shutdown<'py>(&self, py: Python<'py>, timeout_ms: u64) -> PyResult<Bound<'py, PyAny>> {
         let runtime_store = self.runtime.clone();
         let lifecycle = self.lifecycle.clone();
-        crate::async_bridge::future_into_py(py, async move {
+        let handler_registry = self.handler_registry.clone_ref(py);
+        let runtime_lock = self.runtime_lock.clone();
+        let locals = crate::async_bridge::get_current_locals(py)?;
+        let shutdown = crate::async_bridge::future_into_py(py, async move {
+            let _operation = runtime_lock.lock().await;
+            begin_runtime_shutdown(&lifecycle)?;
             let runtime = runtime_store.lock().expect("runtime mutex poisoned").take();
             if let Some(runtime) = runtime {
                 runtime.shutdown(Duration::from_millis(timeout_ms)).await;
             }
+            let cleanup = Python::attach(|py| {
+                let drain = handler_registry.call_method0(py, "drain")?;
+                pyo3_async_runtimes::into_future_with_locals(&locals, drain.into_bound(py))
+            });
+            let result = match cleanup {
+                Ok(cleanup) => cleanup.await.map(|_| ()),
+                Err(err) => Err(err),
+            };
             set_runtime_lifecycle(&lifecycle, RuntimeLifecycle::Idle);
-            Ok(())
-        })
+            result
+        })?;
+        // Once accepted, shutdown owns cleanup even if its Python waiter is
+        // cancelled. The tracked native bridge still owns interpreter safety.
+        py.import("asyncio")?.call_method1("shield", (shutdown,))
     }
 
     // ── External callback completion (async + sync) ─────────────────
@@ -2813,7 +3177,7 @@ impl PyClient {
                 derive_kind(&class_name)
             }
         };
-        let metadata_json = metadata
+        let mut metadata_json = metadata
             .as_ref()
             .map(|value| py_to_json(py, value.bind(py)))
             .transpose()?
@@ -2825,7 +3189,7 @@ impl PyClient {
         let args_json = serialize_args(py, args_bound)?;
         let unique = unique_opts
             .as_ref()
-            .map(|value| parse_unique_opts(py, value.bind(py)))
+            .map(|value| parse_unique_opts(value.bind(py), &mut metadata_json))
             .transpose()?;
         let ordering_key = ordering_key
             .as_ref()
@@ -3103,6 +3467,7 @@ impl PyClient {
                         total_queued: s.total_queued,
                         scheduled: s.scheduled,
                         available: s.available,
+                        available_is_estimate: s.available_is_estimate,
                         retryable: s.retryable,
                         running: s.running,
                         failed: s.failed,
@@ -3681,7 +4046,7 @@ fn prepare_insert_many_params(
     ordering_key: Option<&Py<PyAny>>,
     opts: Option<&[Py<PyAny>]>,
 ) -> PyResult<Vec<InsertParams>> {
-    let metadata_json = metadata
+    let mut metadata_json = metadata
         .map(|value| py_to_json(py, value.bind(py)))
         .transpose()?
         .unwrap_or(serde_json::json!({}));
@@ -3689,7 +4054,7 @@ fn prepare_insert_many_params(
         .map(|value| parse_run_at(py, value.bind(py)))
         .transpose()?;
     let unique = unique_opts
-        .map(|value| parse_unique_opts(py, value.bind(py)))
+        .map(|value| parse_unique_opts(value.bind(py), &mut metadata_json))
         .transpose()?;
     let ordering_key = ordering_key
         .map(|value| parse_ordering_key(py, value.bind(py)))
@@ -3831,6 +4196,10 @@ struct ParsedQueueConfig {
     /// Maximum jobs claimed per dispatcher round-trip. `None` keeps the
     /// Rust `QueueConfig` default.
     claim_batch_size: Option<usize>,
+    /// Whether the queue claims with a shorter aging interval while one of
+    /// its lanes is starved and keeps the queue ring from being reclaimed.
+    /// `None` keeps the client default (on).
+    ring_pin_aging_escalation: Option<bool>,
 }
 
 /// Parse queue configs from Python input (list of tuples or dicts).
@@ -3873,6 +4242,7 @@ fn parse_queue_configs(
                 deadline_duration_ms: None,
                 claimers: None,
                 claim_batch_size: None,
+                ring_pin_aging_escalation: None,
             });
             continue;
         }
@@ -3959,6 +4329,10 @@ fn parse_queue_configs(
             .get_item("claim_batch_size")?
             .map(|v| v.extract())
             .transpose()?;
+        let ring_pin_aging_escalation: Option<bool> = dict
+            .get_item("ring_pin_aging_escalation")?
+            .map(|v| v.extract())
+            .transpose()?;
         if claimers == Some(0) {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "claimers must be > 0",
@@ -3980,6 +4354,7 @@ fn parse_queue_configs(
             deadline_duration_ms,
             claimers,
             claim_batch_size,
+            ring_pin_aging_escalation,
         });
     }
 
@@ -4010,6 +4385,7 @@ fn normalize_queue_configs(
                     deadline_duration_ms: None,
                     claimers: None,
                     claim_batch_size: None,
+                    ring_pin_aging_escalation: None,
                 });
             }
         }

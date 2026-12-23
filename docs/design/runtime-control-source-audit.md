@@ -2,7 +2,7 @@
 
 Evidence supporting proposed [ADR-052](../adr/052-runtime-halt.md). No controls or parameter choices described by the ADR have been implemented or tested by this audit.
 
-The audit is pinned to the commits below. Since then, 0.6.16 added a schema patch registry to the 0.6 migration runner and shipped the `maintenance.prune` control as its `prune_controls` patch; 0.6.17 moved promotion and rescue into their own maintenance loop (ADR-051); and `main` gained migrations v053 to v059. Line references describe the pinned commits.
+The audit is pinned to the commits below. Since then, 0.6.16 added a schema patch registry to the 0.6 migration runner and shipped the `maintenance.prune` control as its `prune_controls` patch; 0.6.17 moved promotion and rescue into their own maintenance loop (ADR-051); and `main` gained migrations v053 to v067, the last of which installs the same control. Line references describe the pinned commits.
 
 A check of a plain control table inside `claim_ready_runtime` is a plausible enforcement point for queue-storage runtime claims, but is not a complete dispatch halt. Canonical dispatch bypasses that function on both audited branches; main also has callable per-slot claim functions. A database read can avoid a client polling interval, but does not establish a barrier against claims already in progress or handler launches after the halt commits.
 

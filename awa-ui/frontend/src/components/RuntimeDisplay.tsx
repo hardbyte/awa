@@ -32,7 +32,7 @@ export function DlqOnBadge({ config }: { config?: QueueRuntimeConfigSnapshot | n
   return config?.dlq_enabled === true ? <Badge intent="secondary">DLQ on</Badge> : null;
 }
 
-export function instanceLabel(instance: RuntimeInstance): string {
+export function instanceLabel(instance: Pick<RuntimeInstance, "hostname" | "pid">): string {
   return instance.hostname ?? `pid ${instance.pid}`;
 }
 

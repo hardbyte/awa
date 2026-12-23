@@ -5,10 +5,12 @@ import {
   effectiveEngine,
   fetchQueueRuntime,
   fetchRuntime,
+  fetchRuntimeControls,
   fetchStorage,
 } from "@/lib/api";
 import type {
   QueueRuntimeSummary,
+  RuntimeControls,
   RuntimeInstance,
   RuntimeOverview,
   StorageStatusReport,
@@ -17,6 +19,11 @@ import {
   shouldShowStorageTransitionCard,
   StorageTransitionCard,
 } from "@/components/StorageTransition";
+import { pruneSummary } from "@/lib/controls";
+import { plural } from "@/lib/number";
+import { CopyButton } from "@/components/CopyButton";
+import { Segmented } from "@/components/Segmented";
+import { ShowMore, useSteppedList } from "@/components/ShowMore";
 import { Page, PageHeader } from "@/components/Page";
 import { InstanceLink } from "@/components/links";
 import { Badge } from "@/components/ui/badge";
@@ -74,6 +81,83 @@ function EngineCaption({
   );
 }
 
+/** One figure of the strip at the top of the page. */
+function FleetFigure({
+  label,
+  value,
+  note,
+  warn = false,
+  testId,
+  className = "",
+}: {
+  label: string;
+  value: React.ReactNode;
+  note?: React.ReactNode;
+  warn?: boolean;
+  testId: string;
+  className?: string;
+}) {
+  return (
+    <div className={`min-w-0 bg-bg px-4 py-3 ${className}`} data-testid={testId}>
+      <dt className="text-xs font-medium text-muted-fg">{label}</dt>
+      <dd className={`mt-0.5 truncate text-lg font-semibold tabular-nums ${warn ? "text-warning-subtle-fg" : ""}`}>
+        {value}
+      </dd>
+      {note && <dd className="text-xs text-muted-fg">{note}</dd>}
+    </div>
+  );
+}
+
+/** Who halted pruning and why, which workers haven't confirmed it, and how to resume. */
+function PruneHaltCard({ controls }: { controls: RuntimeControls }) {
+  const summary = pruneSummary(controls);
+  const { prune } = controls;
+  if (!prune || !summary?.halted) return null;
+  const { requested, unobserving_runtimes: unobserving } = prune;
+  const resume = `awa control resume --scope maintenance.prune --halt ${requested.halt_id}`;
+  return (
+    <Card data-testid="prune-halt">
+      <CardHeader
+        title="Pruning is halted"
+        description="Finished jobs are not reclaimed and storage grows until an operator resumes it. Jobs keep running."
+      />
+      <CardContent className="space-y-3 text-sm">
+        <dl className="grid gap-x-6 gap-y-1 sm:grid-cols-[max-content_1fr]">
+          <dt className="text-muted-fg">Reason</dt>
+          <dd className="break-words">{requested.reason ?? "—"}</dd>
+          <dt className="text-muted-fg">Halted</dt>
+          <dd>
+            <Time value={requested.updated_at} />
+            {requested.actor && ` by ${requested.actor}`}
+          </dd>
+          <dt className="text-muted-fg">Status</dt>
+          <dd className={prune.state === "halted" ? undefined : "text-warning-subtle-fg"}>
+            {summary.label}
+            {summary.note && `: ${summary.note}`}
+          </dd>
+          {unobserving.length > 0 && (
+            <>
+              <dt className="text-muted-fg">Not confirmed by</dt>
+              <dd>
+                {unobserving
+                  .slice(0, 5)
+                  .map((r) => `${instanceLabel(r)} (${r.version}, ${r.observation_status.replace(/_/g, " ")})`)
+                  .join(", ")}
+                {unobserving.length > 5 && ` and ${unobserving.length - 5} more`}
+              </dd>
+            </>
+          )}
+          <dt className="text-muted-fg">Resume with</dt>
+          <dd className="group flex min-w-0 items-start gap-2">
+            <code className="min-w-0 break-all rounded bg-muted px-1.5 py-0.5 text-xs">{resume}</code>
+            <CopyButton value={resume} />
+          </dd>
+        </dl>
+      </CardContent>
+    </Card>
+  );
+}
+
 export function RuntimePage() {
   const navigate = useNavigate();
   const search = useSearch({ strict: false }) as { lifecycle?: string };
@@ -114,6 +198,12 @@ export function RuntimePage() {
     retry: false,
   });
 
+  const controlsQuery = useManagedQuery<RuntimeControls | null>({
+    queryKey: ["runtime-controls"],
+    queryFn: fetchRuntimeControls,
+  });
+  const pruning = pruneSummary(controlsQuery.data);
+
   const runtime = runtimeQuery.data;
   const queues = queueRuntimeQuery.data ?? [];
   const allInstances = runtime?.instances ?? [];
@@ -124,8 +214,8 @@ export function RuntimePage() {
   const mismatchQueues = queues.filter((queue) => queue.config_mismatch);
   // Stale instances alone don't warrant attention — they're expected during
   // rolling deploys and pod reschedules, and the runtime-instances GC ages
-  // them out on the normal cleanup cycle. Surface them in the Cluster
-  // Summary stats and the Live/All filter below instead. The actionable
+  // them out on the normal cleanup cycle. Surface them in the strip of
+  // figures and the Live/All filter below instead. The actionable
   // conditions are: zero live workers (no one is processing jobs), leader
   // drift (maintenance not running on exactly one node), degraded instances
   // (alive but with an unhealthy loop), and queue config mismatch.
@@ -146,6 +236,12 @@ export function RuntimePage() {
   const hiddenStoppedCount =
     lifecycle === "all" ? 0 : staleInstances.length;
 
+  const instanceList = useSteppedList(visibleInstances, lifecycle);
+  // A config mismatch needs a decision, so it is never past the first step.
+  const queueList = useSteppedList([...mismatchQueues, ...queues.filter((queue) => !queue.config_mismatch)]);
+  const leader = liveInstances.find((instance) => instance.leader);
+  const unhealthy = degradedInstances.length;
+
   const navigateToInstance = (instanceId: string) => {
     void navigate({
       to: "/runtime/$instanceId",
@@ -154,8 +250,46 @@ export function RuntimePage() {
   };
 
   return (
-    <Page>
+    <Page className="space-y-4">
       <PageHeader title="Fleet" />
+
+      <dl
+        aria-label="Fleet summary"
+        className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border bg-border shadow-xs sm:grid-cols-3 xl:grid-cols-5"
+      >
+        <FleetFigure testId="fleet-live" label="Live" value={runtime?.live_instances ?? "—"} />
+        <FleetFigure
+          testId="fleet-healthy"
+          label="Healthy"
+          value={runtime?.healthy_instances ?? "—"}
+          note={unhealthy > 0 ? `${unhealthy} unhealthy` : undefined}
+          warn={unhealthy > 0}
+        />
+        <FleetFigure
+          testId="fleet-leader"
+          label="Maintenance leader"
+          value={!runtime ? "—" : leader ? instanceLabel(leader) : "None"}
+          note={
+            runtime && runtime.leader_instances > 1
+              ? `${runtime.leader_instances} instances claim to lead`
+              : controlsQuery.data?.prune
+                ? `${plural(controlsQuery.data.prune.leader_eligible_runtimes, "worker")} can lead`
+                : undefined
+          }
+          warn={runtime !== undefined && runtime.leader_instances !== 1}
+        />
+        <FleetFigure testId="fleet-stale" label="Recently stopped" value={runtime?.stale_instances ?? "—"} />
+        <FleetFigure
+          testId="fleet-pruning"
+          className="col-span-2 xl:col-span-1"
+          label="Pruning"
+          value={pruning?.label ?? "—"}
+          note={controlsQuery.isError ? "Failed to load" : pruning?.note}
+          warn={pruning?.tone === "warning"}
+        />
+      </dl>
+
+      {controlsQuery.data && <PruneHaltCard controls={controlsQuery.data} />}
 
       {hasAttention && (
         <Card>
@@ -183,6 +317,8 @@ export function RuntimePage() {
                 </div>
                 <div className="mt-1 text-warning-subtle-fg/80">
                   Expected exactly one maintenance leader, found {runtime?.leader_instances ?? 0}.
+                  {liveInstances.every((instance) => instance.maintenance_leader === false) &&
+                    " Every live runtime opted out of maintenance leadership, so none will take it until a runtime that may lead starts."}
                 </div>
               </div>
             )}
@@ -205,15 +341,17 @@ export function RuntimePage() {
                   Queue config mismatch detected
                 </div>
                 <div className="mt-1 flex flex-wrap gap-2 text-warning-subtle-fg/80">
-                  {mismatchQueues.map((queue) => (
+                  {mismatchQueues.slice(0, 10).map((queue) => (
                     <Link
                       key={queue.queue}
-                      to="/queues"
-                      className="text-primary no-underline hover:underline"
+                      to="/queues/$name/config"
+                      params={{ name: queue.queue }}
+                      className="text-link no-underline hover:underline"
                     >
                       {queue.queue}
                     </Link>
                   ))}
+                  {mismatchQueues.length > 10 && <span>and {mismatchQueues.length - 10} more</span>}
                 </div>
               </div>
             )}
@@ -249,88 +387,19 @@ export function RuntimePage() {
 
       <Card>
         <CardHeader
-          title="Cluster Summary"
-          description="Leader election, worker liveness, and queue configuration snapshots"
-        />
-        <CardContent>
-          <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
-            <div className="rounded-lg border p-3">
-              <div className="text-xs uppercase tracking-wide text-muted-fg">Instances</div>
-              <div className="mt-1 text-2xl font-semibold tabular-nums">
-                {runtime?.total_instances ?? "—"}
-              </div>
-            </div>
-            <div className="rounded-lg border p-3">
-              <div className="text-xs uppercase tracking-wide text-muted-fg">Live</div>
-              <div className="mt-1 text-2xl font-semibold tabular-nums">
-                {runtime?.live_instances ?? "—"}
-              </div>
-            </div>
-            <div className="rounded-lg border p-3">
-              <div className="text-xs uppercase tracking-wide text-muted-fg">Healthy</div>
-              <div className="mt-1 text-2xl font-semibold tabular-nums">
-                {runtime?.healthy_instances ?? "—"}
-              </div>
-            </div>
-            <div className="rounded-lg border p-3">
-              <div className="text-xs uppercase tracking-wide text-muted-fg">Leader</div>
-              <div className="mt-1 text-2xl font-semibold tabular-nums">
-                {runtime?.leader_instances ?? "—"}
-              </div>
-            </div>
-            <div className="rounded-lg border p-3">
-              <div className="text-xs uppercase tracking-wide text-muted-fg">Stale</div>
-              <div className="mt-1 text-2xl font-semibold tabular-nums">
-                {runtime?.stale_instances ?? "—"}
-              </div>
-            </div>
-          </div>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader
           title="Instances"
           description="Per-worker loop health and leadership status"
         >
           <CardAction>
-            {/* Segmented toggle, not a tablist — there are no tab panels to
-                switch, just a filter for the list below. `aria-pressed` is
-                the correct semantic for a two-way button. */}
-            <div
-              role="group"
-              aria-label="Instance lifecycle filter"
-              className="inline-flex rounded-md border p-0.5 text-xs"
-            >
-              <button
-                type="button"
-                aria-pressed={lifecycle === "live"}
-                onClick={() => setLifecycle("live")}
-                className={`rounded px-2.5 py-1 transition ${
-                  lifecycle === "live"
-                    ? "bg-primary-subtle text-primary-subtle-fg"
-                    : "text-muted-fg hover:text-fg"
-                }`}
-              >
-                Live {liveInstances.length > 0 && (
-                  <span className="ml-1 tabular-nums">{liveInstances.length}</span>
-                )}
-              </button>
-              <button
-                type="button"
-                aria-pressed={lifecycle === "all"}
-                onClick={() => setLifecycle("all")}
-                className={`rounded px-2.5 py-1 transition ${
-                  lifecycle === "all"
-                    ? "bg-primary-subtle text-primary-subtle-fg"
-                    : "text-muted-fg hover:text-fg"
-                }`}
-              >
-                All {allInstances.length > 0 && (
-                  <span className="ml-1 tabular-nums">{allInstances.length}</span>
-                )}
-              </button>
-            </div>
+            <Segmented
+              label="Instance lifecycle filter"
+              value={lifecycle}
+              onChange={setLifecycle}
+              options={[
+                { value: "live", label: "Live", count: liveInstances.length },
+                { value: "all", label: "All", count: allInstances.length },
+              ]}
+            />
           </CardAction>
         </CardHeader>
         <CardContent>
@@ -348,7 +417,7 @@ export function RuntimePage() {
             </div>
           ) : (
             <div className="space-y-3 sm:hidden">
-              {visibleInstances.map((instance) => (
+              {instanceList.shown.map((instance) => (
                 <Link
                   key={instance.instance_id}
                   to="/runtime/$instanceId"
@@ -368,6 +437,9 @@ export function RuntimePage() {
                     <div className="flex flex-wrap gap-1">
                       <RuntimeHealthBadge instance={instance} />
                       {instance.leader && <Badge intent="primary">Leader</Badge>}
+                      {instance.maintenance_leader === false && (
+                        <Badge intent="secondary">Never leads</Badge>
+                      )}
                       <PostgresBadge connected={instance.postgres_connected} />
                       <ShutdownBadge shuttingDown={instance.shutting_down} />
                     </div>
@@ -432,7 +504,7 @@ export function RuntimePage() {
                 );
               }}
             >
-              {visibleInstances.map((instance) => (
+              {instanceList.shown.map((instance) => (
                     <TableRow
                       key={instance.instance_id}
                       id={instance.instance_id}
@@ -441,11 +513,9 @@ export function RuntimePage() {
                     >
                       <TableCell className="font-medium">
                         <InstanceLink instanceId={instance.instance_id}>{instanceLabel(instance)}</InstanceLink>
-                        <div className="text-xs text-muted-fg">
-                          {instance.version} · pid {instance.pid}
-                        </div>
-                      <div className="text-xs text-muted-fg">
-                        instance {shortInstanceId(instance.instance_id)}
+                      <div className="text-xs font-normal text-muted-fg">
+                        {instance.version} · pid {instance.pid} ·{" "}
+                        <span>instance {shortInstanceId(instance.instance_id)}</span>
                       </div>
                     </TableCell>
                     <TableCell>
@@ -463,7 +533,11 @@ export function RuntimePage() {
                         {instance.leader ? (
                           <Badge intent="primary" className="w-fit">Leader</Badge>
                         ) : (
-                          <span className="text-sm text-muted-fg">Worker</span>
+                          <span className="text-sm text-muted-fg">
+                            {instance.maintenance_leader === false
+                              ? "Worker · never leads"
+                              : "Worker"}
+                          </span>
                         )}
                         <EngineCaption
                           instance={instance}
@@ -505,6 +579,7 @@ export function RuntimePage() {
                 ))}
             </TableBody>
           </Table>
+          <ShowMore list={instanceList} noun="instances" />
           {hiddenStoppedCount > 0 && (
             <div className="mt-3 flex items-center justify-between rounded-md border border-dashed bg-secondary/30 px-4 py-2 text-sm text-muted-fg">
               <span>
@@ -514,7 +589,7 @@ export function RuntimePage() {
               <button
                 type="button"
                 onClick={() => setLifecycle("all")}
-                className="text-primary no-underline hover:underline"
+                className="text-link no-underline hover:underline"
               >
                 Show all
               </button>
@@ -529,7 +604,7 @@ export function RuntimePage() {
           description="Configured capacity model, rate limits, and per-queue node coverage"
         >
           <CardAction>
-            <Link to="/queues" className="text-sm text-primary no-underline hover:underline">
+            <Link to="/queues" className="text-sm text-link no-underline hover:underline">
               Queue controls
             </Link>
           </CardAction>
@@ -547,13 +622,13 @@ export function RuntimePage() {
             </div>
           ) : (
             <div className="space-y-3 sm:hidden">
-              {queues.map((queue) => (
-                <div key={queue.queue} className="rounded-lg border p-4">
+              {queueList.shown.map((queue) => (
+                <div key={queue.queue} className="rounded-lg border bg-bg p-4">
                   <div className="flex items-center justify-between gap-3">
                     <Link
                       to="/queues/$name"
                       params={{ name: queue.queue }}
-                      className="font-medium text-primary no-underline hover:underline"
+                      className="font-medium text-link no-underline hover:underline"
                     >
                       {queue.queue}
                     </Link>
@@ -627,13 +702,13 @@ export function RuntimePage() {
                 </div>
               )}
             >
-              {queues.map((queue) => (
+              {queueList.shown.map((queue) => (
                   <TableRow key={queue.queue} id={queue.queue}>
                     <TableCell className="font-medium">
                       <Link
                         to="/queues/$name"
                         params={{ name: queue.queue }}
-                        className="text-primary no-underline hover:underline"
+                        className="text-link no-underline hover:underline"
                       >
                         {queue.queue}
                       </Link>
@@ -688,6 +763,7 @@ export function RuntimePage() {
                 ))}
             </TableBody>
           </Table>
+          <ShowMore list={queueList} noun="queues" />
         </CardContent>
       </Card>
     </Page>

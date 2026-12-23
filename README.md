@@ -63,6 +63,17 @@ Core concurrency invariants — no duplicate processing after rescue, stale comp
 - **No lost work under failure** takes priority over clever fast paths. If a design weakens crash/restart safety, it loses even if the benchmark looks better.
 - **Strict FIFO per `(queue, priority)` by default.** Operators can opt a contended queue into **partitioned FIFO** by raising `awa.queue_meta.enqueue_shards` — the same kind of trade as choosing SQS Standard over SQS FIFO, or raising Kafka partition count. Producers pin related jobs to one shard with `ordering_key`. See [ADR-025](docs/adr/025-sharded-enqueue-heads.md).
 
+## Known Limitation: Storage Reclamation Is Shared
+
+Every queue in a database shares one set of rotating partitions, and Awa frees disk space by truncating the oldest partition once nothing in it is still needed. One job that stays put can therefore stop reclamation for **every** queue. Two cases do this:
+
+- **A backlog nobody claims.** Ready jobs in a paused queue, in a queue no worker serves, or in a low priority that a busier one starves.
+- **A long-running attempt.** A handler that runs for a long time, or a job parked on `wait_for_callback()`, until that attempt ends.
+
+Jobs keep flowing and nothing is lost, but tables grow at the write rate of all your queues until the lane is claimed or the attempt ends, and claims slow down as they grow. The oldest partition is reused after about 80 seconds on a busy system with the defaults, so "long" means minutes, not hours.
+
+Until [#779](https://github.com/hardbyte/awa/issues/779) contains this: put paused, batch and long-running queues in [their own database](https://github.com/hardbyte/awa/blob/main/docs/deployment.md#storage-isolation), or split long work into shorter jobs (a follow-up job instead of a long callback wait). Alert on `awa.ring.generation` standing still. [Troubleshooting](https://github.com/hardbyte/awa/blob/main/docs/troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane) shows how to find what is holding the ring.
+
 ## Benchmarks
 
 The north-star benchmark is not enqueue-only speed. Awa is judged by end-to-end completion throughput, p99 end-to-end latency, queue depth under oversupply, WAL bytes per completed job, transaction commits per completed job, and dead tuples / prune lag. Enqueue-only rates are reported separately for producer-path regressions.
@@ -302,6 +313,7 @@ Cancellation is cooperative for running handlers:
 - Rust handlers can poll `ctx.is_cancelled()`.
 - Python handlers can poll `job.is_cancelled()`.
 - Shutdown and runtime rescue paths flip that flag.
+- When the runtime abandons an attempt past its deadline grace, or shutdown runs past its timeout, a Python handler also gets `asyncio.CancelledError`. Release resources in `finally` and let the error propagate.
 - Admin cancel (`awa::admin::cancel`, `client.cancel`) updates job state in storage and signals the matching in-flight handler, when that exact running attempt is still alive on a worker process.
 - If a handler ignores the signal or returns too late, stale completion/retry results remain no-ops because the job is already cancelled in storage.
 

@@ -22,7 +22,7 @@ import json
 import operator
 import os
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Generic, TypeVar
 
 import pytest_asyncio
@@ -221,6 +221,20 @@ def _check_unique_opts(unique_opts: Any) -> None:
         isinstance(by_period, int) and -(2**63) <= by_period < 2**63
     ):
         raise awa.StagingError("unique_opts['by_period'] must be a 64-bit int")
+    if "period" in unique_opts:
+        period = unique_opts["period"]
+        if by_period is not None:
+            raise awa.StagingError(
+                "unique_opts takes 'period' or 'by_period', not both"
+            )
+        if isinstance(period, timedelta):
+            whole, period = period.microseconds == 0, period.total_seconds()
+        else:
+            whole = isinstance(period, int)
+        if not (whole and 1 <= period < 2**63):
+            raise awa.StagingError(
+                "unique_opts['period'] must be a whole number of seconds, at least 1"
+            )
     states = unique_opts.get("states")
     if states is not None and not (isinstance(states, int) and 0 <= states <= 255):
         raise awa.StagingError("unique_opts['states'] must be an int in 0..=255")

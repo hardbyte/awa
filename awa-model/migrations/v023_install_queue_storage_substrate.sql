@@ -5491,8 +5491,12 @@ $routes$ ELSE $standard$
             spent_prefix AS (
                 SELECT
                     selected_with_spent.lane_seq,
-                    count(*) FILTER (WHERE NOT selected_with_spent.attempt_spent)
-                        OVER (ORDER BY selected_with_spent.lane_seq) AS unspent_through
+                    -- bool_and, not a count compared with zero: PostgreSQL 15
+                    -- and 16 push that comparison into the WindowAgg as a run
+                    -- condition and then fail to plan the statement when the
+                    -- argument holds a subquery.
+                    bool_and(selected_with_spent.attempt_spent)
+                        OVER (ORDER BY selected_with_spent.lane_seq) AS spent_through
                 FROM selected_with_spent
             )
             SELECT LEAST(
@@ -5511,7 +5515,7 @@ $routes$ ELSE $standard$
             )
             INTO v_spent_next_seq
             FROM spent_prefix
-            WHERE unspent_through = 0;
+            WHERE spent_through;
 $standard$ END || $create_runtime$
                 IF v_spent_next_seq IS NOT NULL THEN
                     -- Safe in-transaction sequence movement: only skip the
