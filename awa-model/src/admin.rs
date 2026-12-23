@@ -4,6 +4,7 @@ use crate::error::AwaError;
 use crate::isolation::BeginReadCommitted;
 use crate::job::{JobRow, JobState};
 use crate::queue_storage::{QueueStorage, CAPTURED_LANE_HEADS_SQL};
+use crate::read_transaction::{read_until_untruncated, GuardedSnapshot, TruncationGuard};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
@@ -4158,7 +4159,8 @@ type OpenClaimsRead<'t, T> =
 /// first, which takes the snapshot (see [`CAPTURED_LANE_HEADS_SQL`]), then the
 /// claims slot by slot (see [`queue_storage_open_claims`]). `read` gets both
 /// to bind, so its own statement neither reads a head sequence live nor
-/// touches the claim-ring partitions.
+/// touches the claim-ring partitions. If a ring partition is truncated while
+/// the snapshot is in use, everything is read again in a new one.
 async fn queue_storage_read_with_open_claims<T, F>(
     store: &QueueStorage,
     pool: &PgPool,
@@ -4171,13 +4173,37 @@ where
         &'t OpenClaims,
     ) -> OpenClaimsRead<'t, T>,
 {
+    read_until_untruncated(|guard| {
+        queue_storage_read_with_open_claims_once(store, pool, &read, guard)
+    })
+    .await
+}
+
+/// One run of [`queue_storage_read_with_open_claims`], and whether no ring
+/// partition was truncated while its snapshot was in use.
+async fn queue_storage_read_with_open_claims_once<T, F>(
+    store: &QueueStorage,
+    pool: &PgPool,
+    read: &F,
+    guard: TruncationGuard,
+) -> Result<(T, bool), AwaError>
+where
+    F: for<'t> Fn(
+        &'t mut sqlx::PgConnection,
+        &'t LaneHeads,
+        &'t OpenClaims,
+    ) -> OpenClaimsRead<'t, T>,
+{
     let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool).await?;
+    let snapshot =
+        GuardedSnapshot::before_begin(&mut begin_guard.connection, store.schema(), guard).await?;
     let mut tx = sqlx::Connection::begin_with(
         &mut *begin_guard.connection,
         "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
     )
     .await?;
     begin_guard.begin_pending = false;
+    snapshot.after_begin(tx.as_mut(), store.schema()).await?;
     // JIT compiles these statements for longer than they run (about 1.2 s
     // against 0.35 s for `queue_overviews` with 100k retained completions).
     sqlx::query("SET LOCAL jit = off")
@@ -4187,8 +4213,11 @@ where
     let open = queue_storage_open_claims(&mut tx, store).await?;
     let value = read(tx.as_mut(), &heads, &open).await?;
     tx.commit().await?;
+    let untruncated = snapshot
+        .untruncated(&mut begin_guard.connection, store.schema())
+        .await?;
     drop(begin_guard);
-    Ok(value)
+    Ok((value, untruncated))
 }
 
 // Keep only per-kind, per-queue aggregates in Rust, not every claim identity.
@@ -4231,6 +4260,79 @@ async fn queue_storage_running_kind_counts(
         counts.extend(rows);
     }
     Ok(counts)
+}
+
+/// Kind overviews read from one snapshot, and whether no ring partition was
+/// truncated while that snapshot was in use.
+async fn queue_storage_job_kind_overviews(
+    store: &QueueStorage,
+    pool: &PgPool,
+    sql: &str,
+    guard: TruncationGuard,
+) -> Result<(Vec<JobKindOverview>, bool), AwaError> {
+    let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool).await?;
+    let snapshot =
+        GuardedSnapshot::before_begin(&mut begin_guard.connection, store.schema(), guard).await?;
+    let mut tx = sqlx::Connection::begin_with(
+        &mut *begin_guard.connection,
+        "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+    )
+    .await?;
+    begin_guard.begin_pending = false;
+    snapshot.after_begin(tx.as_mut(), store.schema()).await?;
+    // As in `queue_overviews`: compiling costs more than running.
+    sqlx::query("SET LOCAL jit = off")
+        .execute(tx.as_mut())
+        .await?;
+    let heads = queue_storage_lane_heads(&mut tx, store).await?;
+    let mut sources = queue_storage_base_kind_counts(&mut tx, store, heads.into()).await?;
+    sources.extend(
+        queue_storage_running_kind_counts(&mut tx, store)
+            .await?
+            .into_iter()
+            .map(|(kind, queue, n)| KindQueueCounts {
+                kind,
+                queue,
+                n,
+                n_recent: 0,
+                available: 0,
+                retryable: 0,
+                running: n,
+                failed: 0,
+                dead_lettered: 0,
+            }),
+    );
+    let mut columns: [Vec<i64>; 7] = Default::default();
+    let mut kinds = Vec::with_capacity(sources.len());
+    let mut queues = Vec::with_capacity(sources.len());
+    for source in sources {
+        kinds.push(source.kind);
+        queues.push(source.queue);
+        for (column, value) in columns.iter_mut().zip([
+            source.n,
+            source.n_recent,
+            source.available,
+            source.retryable,
+            source.running,
+            source.failed,
+            source.dead_lettered,
+        ]) {
+            column.push(value);
+        }
+    }
+    let mut query = sqlx::query_as::<_, JobKindOverview>(audited_sql(sql.to_owned()))
+        .bind(kinds)
+        .bind(queues);
+    for column in columns {
+        query = query.bind(column);
+    }
+    let rows = query.fetch_all(tx.as_mut()).await?;
+    tx.commit().await?;
+    let untruncated = snapshot
+        .untruncated(&mut begin_guard.connection, store.schema())
+        .await?;
+    drop(begin_guard);
+    Ok((rows, untruncated))
 }
 
 /// Get job-kind overviews for all known kinds.
@@ -4294,63 +4396,10 @@ pub async fn job_kind_overviews(pool: &PgPool) -> Result<Vec<JobKindOverview>, A
             kind_counts_cte = queue_storage_kind_counts_cte()
         );
 
-        // As in `queue_overviews`: compiling costs more than running.
-        let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool).await?;
-        let mut tx = sqlx::Connection::begin_with(
-            &mut *begin_guard.connection,
-            "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
-        )
-        .await?;
-        begin_guard.begin_pending = false;
-        sqlx::query("SET LOCAL jit = off")
-            .execute(tx.as_mut())
-            .await?;
-        let heads = queue_storage_lane_heads(&mut tx, &store).await?;
-        let mut sources = queue_storage_base_kind_counts(&mut tx, &store, heads.into()).await?;
-        sources.extend(
-            queue_storage_running_kind_counts(&mut tx, &store)
-                .await?
-                .into_iter()
-                .map(|(kind, queue, n)| KindQueueCounts {
-                    kind,
-                    queue,
-                    n,
-                    n_recent: 0,
-                    available: 0,
-                    retryable: 0,
-                    running: n,
-                    failed: 0,
-                    dead_lettered: 0,
-                }),
-        );
-        let mut columns: [Vec<i64>; 7] = Default::default();
-        let mut kinds = Vec::with_capacity(sources.len());
-        let mut queues = Vec::with_capacity(sources.len());
-        for source in sources {
-            kinds.push(source.kind);
-            queues.push(source.queue);
-            for (column, value) in columns.iter_mut().zip([
-                source.n,
-                source.n_recent,
-                source.available,
-                source.retryable,
-                source.running,
-                source.failed,
-                source.dead_lettered,
-            ]) {
-                column.push(value);
-            }
-        }
-        let mut query = sqlx::query_as::<_, JobKindOverview>(audited_sql(sql))
-            .bind(kinds)
-            .bind(queues);
-        for column in columns {
-            query = query.bind(column);
-        }
-        let rows = query.fetch_all(tx.as_mut()).await?;
-        tx.commit().await?;
-        drop(begin_guard);
-        return Ok(rows);
+        return read_until_untruncated(|guard| {
+            queue_storage_job_kind_overviews(&store, pool, &sql, guard)
+        })
+        .await;
     }
 
     let rows = sqlx::query_as::<_, JobKindOverview>(
@@ -5328,20 +5377,25 @@ fn queue_storage_claim_attention_live(schema: &str, slot: usize) -> String {
 /// an open claim, in one repeatable-read snapshot so an attempt that
 /// materialises between the two is read once. Each statement runs in a
 /// savepoint that is rolled back, releasing its ring partitions' locks
-/// before the next, as [`queue_storage_open_claims`] does.
+/// before the next, as [`queue_storage_open_claims`] does. Also returns
+/// whether no ring partition was truncated while the snapshot was in use.
 async fn queue_storage_attention(
     store: &QueueStorage,
     pool: &PgPool,
     query: &AttentionQuery,
-) -> Result<(AttentionBounds, Vec<AttentionRow>), AwaError> {
+    guard: TruncationGuard,
+) -> Result<((AttentionBounds, Vec<AttentionRow>), bool), AwaError> {
     let schema = store.schema();
     let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool).await?;
+    let snapshot =
+        GuardedSnapshot::before_begin(&mut begin_guard.connection, schema, guard).await?;
     let mut tx = sqlx::Connection::begin_with(
         &mut *begin_guard.connection,
         "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
     )
     .await?;
     begin_guard.begin_pending = false;
+    snapshot.after_begin(tx.as_mut(), schema).await?;
     sqlx::query("SET LOCAL jit = off")
         .execute(tx.as_mut())
         .await?;
@@ -5373,8 +5427,11 @@ async fn queue_storage_attention(
             .await?;
     }
     tx.commit().await?;
+    let untruncated = snapshot
+        .untruncated(&mut begin_guard.connection, schema)
+        .await?;
     drop(begin_guard);
-    Ok((bounds, rows))
+    Ok(((bounds, rows), untruncated))
 }
 
 /// Running and waiting jobs that need an operator, counted on whichever
@@ -5414,7 +5471,10 @@ pub async fn attention_counts(
 ) -> Result<AttentionCounts, AwaError> {
     query.validate()?;
     let (bounds, rows) = match active_queue_storage(pool).await? {
-        Some(store) => queue_storage_attention(&store, pool, query).await?,
+        Some(store) => {
+            read_until_untruncated(|guard| queue_storage_attention(&store, pool, query, guard))
+                .await?
+        }
         None => {
             let bounds = attention_bounds(pool, query).await?;
             let rows = bind_attention(attention_sql(CANONICAL_ATTENTION_LIVE), &bounds)
