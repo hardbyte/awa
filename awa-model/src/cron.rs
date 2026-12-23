@@ -380,13 +380,23 @@ pub fn next_fire_time_after(
 }
 
 /// Load all cron job rows from `awa.cron_jobs`.
+///
+/// The columns are listed so that a later migration can add one while this
+/// binary runs. With `SELECT *`, PostgreSQL rejects the plan of every
+/// connection that prepared it before the column was added, and the maintenance
+/// leader stops loading schedules on those connections.
 pub async fn list_cron_jobs<'e, E>(executor: E) -> Result<Vec<CronJobRow>, AwaError>
 where
     E: PgExecutor<'e>,
 {
-    let rows = sqlx::query_as::<_, CronJobRow>("SELECT * FROM awa.cron_jobs ORDER BY name")
-        .fetch_all(executor)
-        .await?;
+    let rows = sqlx::query_as::<_, CronJobRow>(
+        "SELECT name, cron_expr, timezone, kind, queue, args, priority, max_attempts, \
+                tags, metadata, missed_fire_policy, last_enqueued_at, created_at, \
+                updated_at, paused_at, paused_by \
+         FROM awa.cron_jobs ORDER BY name",
+    )
+    .fetch_all(executor)
+    .await?;
     Ok(rows)
 }
 
