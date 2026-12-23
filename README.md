@@ -319,6 +319,8 @@ Cancellation is cooperative for running handlers:
 
 ## Installation
 
+Awa needs PostgreSQL 15 or newer.
+
 ### Python
 
 ```bash

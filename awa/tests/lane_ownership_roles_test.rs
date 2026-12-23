@@ -768,6 +768,14 @@ async fn migration_repairs_lanes_it_may_and_reports_the_rest() -> TestResult {
 #[tokio::test]
 async fn set_only_schema_owner_membership_repairs_legacy_lanes_and_restores_role() -> TestResult {
     let cluster = Cluster::new(Schema::BeforeProvisioning, false).await?;
+    let server_version: i32 =
+        sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+            .fetch_one(&cluster.owner)
+            .await?;
+    // SET-only membership needs the per-grant options PostgreSQL 16 added.
+    if server_version < 160_000 {
+        return cluster.teardown().await;
+    }
     let queue = "set_only_owner_lane";
     assert_eq!(enqueue(&cluster.migrator, queue, 1, 1).await?, 1);
     let sequences = cluster.lane_sequence_owners(queue).await?;

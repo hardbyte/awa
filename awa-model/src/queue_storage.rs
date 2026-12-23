@@ -86,7 +86,7 @@ const QUEUE_PRUNE_RETRY_GAPS: [Duration; 2] =
 const PRUNE_UPGRADE_CEILING: Duration = Duration::from_millis(320);
 const CLAIM_PRUNE_PARTITIONS: u32 = 4;
 
-// Physical bytes above empty-index overhead on PostgreSQL 17 to 19. Installed
+// Physical bytes above empty-index overhead on PostgreSQL 15 to 19. Installed
 // btree/GiST main forks retain one page; GIN (tag and claim-batch job indexes) retains its
 // metapage and root; BRIN retains three main
 // and three FSM pages (four below 4 KiB block size) when empty. Unknown

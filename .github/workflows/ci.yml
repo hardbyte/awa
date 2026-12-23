@@ -292,10 +292,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Postgres majors we support. The schema, its partitioning, and the
-        # planner behaviour the claim path depends on are all version-
-        # sensitive, so the whole sharded suite runs on each major rather
-        # than a smoke subset.
+        # The schema, its partitioning, and the planner behaviour the claim
+        # path depends on are all version-sensitive, so the whole sharded
+        # suite runs on each of these majors rather than a smoke subset.
         postgres: ["17", "18", "19"]
         shard:
           - migrations-1
@@ -306,6 +305,12 @@ jobs:
           - rest
           - worker
           - workspace
+        # PostgreSQL 16 is supported too, and plans some claim queries
+        # differently from 17 and later. The shard that runs the claim path
+        # covers it without a full extra set of runners.
+        include:
+          - postgres: "16"
+            shard: heavy
     services:
       postgres:
         image: postgres:${{ matrix.postgres }}-alpine
