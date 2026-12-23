@@ -46,7 +46,17 @@ GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA awa TO awa_runtime;
 REVOKE EXECUTE ON FUNCTION
   awa.install_queue_storage_substrate(TEXT, INT, INT, INT, BOOLEAN)
   FROM awa_runtime;
+
+-- Halting and resuming maintenance is for operators, not runtimes.
+REVOKE ALL ON awa.runtime_controls FROM awa_runtime;
+GRANT SELECT ON awa.runtime_controls TO awa_runtime;
+REVOKE EXECUTE ON FUNCTION
+  awa.halt_runtime_scope(TEXT, TEXT, TEXT),
+  awa.resume_runtime_scope(TEXT, UUID)
+  FROM awa_runtime;
 ```
+
+Run the last three statements again after any later grant on all tables or functions; see [Runtime control privileges](#runtime-control-privileges).
 
 The runtime needs `TRUNCATE` for guarded ring-partition reclamation. Compatibility COPY through `InsertOpts::copy()` also needs `TEMP` on the database; direct queue-storage COPY does not use that temporary staging table.
 
@@ -62,6 +72,39 @@ ALTER DEFAULT PRIVILEGES FOR ROLE awa_owner IN SCHEMA awa
 ```
 
 If an existing installation created objects as `awa_migrator` without first setting the owner role, transfer every existing schema object to `awa_owner` before relying on owner-scoped defaults. New migrations should use the effective-role command above.
+
+### Optional claim routing
+
+For [compact routing](../upgrade-0.6-to-0.7.md#optional-compact-claim-routing-v066),
+keep producer-only roles off `route_ends`. The late-write trigger runs as
+the schema owner with a pinned search path and no public execute grant.
+Only maintenance needs to replace directory rows. Maintenance uses the
+schema owner's `sync_route_guards(boolean)` function for trigger DDL.
+Keep table ownership and `TRIGGER` with the owner.
+
+## Runtime control privileges
+
+From schema v067 an operator can [halt maintenance pruning](../runtime-controls.md). Only a role granted `EXECUTE` on `awa.halt_runtime_scope` and `awa.resume_runtime_scope`, the schema owner or a superuser can. The migration takes both functions, and every privilege but `SELECT` on `awa.runtime_controls`, away from `PUBLIC` and from the roles that default privileges gave them to, and it keeps grants an operator role already holds. Grant an operator role as in [Runtime controls](../runtime-controls.md#privileges).
+
+A runtime role needs these, which the default privileges above give it:
+
+| Object | Privileges | Without them |
+| --- | --- | --- |
+| `awa.runtime_controls` | `SELECT` | The runtime stops pruning and cleanup within five seconds, and logs a warning. |
+| `awa.runtime_control_observations` | `SELECT, INSERT, UPDATE, DELETE` | `awa control status` cannot confirm the runtime saw a halt. |
+| `awa.runtime_maintenance_eligibility` | `SELECT, INSERT, DELETE` | A runtime started with `maintenance_leader(false)` still never leads, but reads as eligible. |
+
+An installation without default privileges must grant them together with v067:
+
+```sql
+GRANT SELECT ON awa.runtime_controls TO awa_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE
+  ON awa.runtime_control_observations TO awa_runtime;
+GRANT SELECT, INSERT, DELETE
+  ON awa.runtime_maintenance_eligibility TO awa_runtime;
+```
+
+This protects the requested halt, not the reported confirmation. A holder of the runtime credentials can write any runtime's observation or delete its `awa.runtime_instances` row, so `halted` is not proof against a compromised runtime.
 
 ## Lane sequences
 

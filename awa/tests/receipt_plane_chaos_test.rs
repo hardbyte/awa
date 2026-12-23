@@ -388,15 +388,9 @@ async fn test_prune_skips_active_under_concurrent_traffic() {
 }
 
 // ────────────────────────────────────────────────────────────────────
-// Test 3: prune's ACCESS EXCLUSIVE fails fast against a concurrent reader
+// Test 3: a reader outlasts the exclusive lock retries
 // ────────────────────────────────────────────────────────────────────
 
-/// `prune_oldest_claims` takes `LOCK TABLE ACCESS EXCLUSIVE NOWAIT` on
-/// both child partitions. If a concurrent transaction holds
-/// `ACCESS SHARE` on the same partition, prune must return `Blocked`
-/// immediately rather than queueing behind the reader. Mirrors
-/// `test_queue_storage_prune_oldest_blocks_on_reader_lock` for the
-/// queue ring, applied to the claim ring.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
 async fn test_prune_claims_blocked_by_concurrent_reader() {
@@ -442,7 +436,7 @@ async fn test_prune_claims_blocked_by_concurrent_reader() {
         .expect("prune while reader holds ACCESS SHARE");
     assert!(
         matches!(blocked, PruneOutcome::Blocked { slot: 0 }),
-        "prune must fail fast (Blocked) while ACCESS SHARE is held, got {blocked:?}"
+        "prune must return Blocked while ACCESS SHARE is held, got {blocked:?}"
     );
 
     reader_tx.rollback().await.expect("release reader lock");

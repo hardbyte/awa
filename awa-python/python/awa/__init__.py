@@ -27,6 +27,7 @@ from awa._awa import (
     Cancel,
     # Functions
     derive_kind,
+    cron_next_fire_times,
     migrate,
     migrations,
     migrations_range,
@@ -105,6 +106,7 @@ __all__ = [
     "Cancel",
     # Functions
     "derive_kind",
+    "cron_next_fire_times",
     "migrate",
     "migrations",
     "migrations_range",

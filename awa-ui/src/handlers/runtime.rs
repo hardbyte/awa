@@ -1,9 +1,11 @@
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use awa_model::admin;
+use awa_model::runtime_control::{self, RuntimeControlStatus};
 use awa_model::storage;
+use awa_model::AwaError;
 
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -30,6 +32,66 @@ pub async fn get_runtime(State(state): State<AppState>) -> Result<Response, ApiE
         .get(|| admin::runtime_overview(&pool))
         .await?;
     Ok(overview.into_response())
+}
+
+/// Why `GET /api/runtime/controls` has no control status to report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlsUnavailable {
+    /// The schema predates v067, so there is no control to read.
+    NotInstalled,
+    /// The server's database role cannot read the control tables.
+    NotPermitted,
+    /// The control row was deleted, which keeps every runtime from pruning.
+    RowMissing,
+}
+
+/// Body of `GET /api/runtime/controls`. Exactly one field is set.
+#[derive(Debug, Clone, Serialize)]
+pub struct RuntimeControls {
+    pub prune: Option<RuntimeControlStatus>,
+    pub unavailable: Option<ControlsUnavailable>,
+}
+
+/// The reason a status read failed, when it is a state of the installation
+/// that repeating the read won't change.
+fn controls_unavailable(error: &AwaError) -> Option<ControlsUnavailable> {
+    match error {
+        AwaError::Database(sqlx::Error::RowNotFound) => Some(ControlsUnavailable::RowMissing),
+        AwaError::Database(sqlx::Error::Database(database)) => match database.code().as_deref() {
+            Some("42P01") => Some(ControlsUnavailable::NotInstalled),
+            Some("42501") => Some(ControlsUnavailable::NotPermitted),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The maintenance prune control and whether the fleet has confirmed it. Halt
+/// and resume stay with `awa control`, whose operator role this server's
+/// database role need not hold.
+pub async fn get_runtime_controls(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let pool = state.pool.clone();
+    let controls = state
+        .cache
+        .runtime_controls
+        .get(|| async {
+            match runtime_control::status(&pool).await {
+                Ok(status) => Ok(RuntimeControls {
+                    prune: Some(status),
+                    unavailable: None,
+                }),
+                Err(error) => match controls_unavailable(&error) {
+                    Some(reason) => Ok(RuntimeControls {
+                        prune: None,
+                        unavailable: Some(reason),
+                    }),
+                    None => Err(error),
+                },
+            }
+        })
+        .await?;
+    Ok(controls.into_response())
 }
 
 pub async fn list_queue_runtime(State(state): State<AppState>) -> Result<Response, ApiError> {

@@ -1,3 +1,4 @@
+import { twMerge } from "tailwind-merge";
 import { Breadcrumbs, BreadcrumbsItem } from "@/components/ui/breadcrumbs";
 import { Heading } from "@/components/ui/heading";
 
@@ -17,7 +18,7 @@ interface PageProps {
 export function Page({ width = "full", className = "", children }: PageProps) {
   return (
     <div
-      className={`space-y-6 ${width === "readable" ? "w-full max-w-5xl" : "w-full"} ${className}`}
+      className={twMerge("w-full space-y-6", width === "readable" && "max-w-5xl", className)}
       data-slot="page"
     >
       {children}

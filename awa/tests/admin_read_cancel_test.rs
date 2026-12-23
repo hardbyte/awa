@@ -124,6 +124,11 @@ async fn relay(
     gate: Arc<BeginGate>,
 ) -> io::Result<()> {
     let mut server = TcpStream::connect((upstream.0.as_str(), upstream.1)).await?;
+    // `forward` writes each frame in small pieces. With Nagle's algorithm every
+    // round trip waits for a delayed ACK, and a read of many statements runs
+    // past the test's bound.
+    client.set_nodelay(true)?;
+    server.set_nodelay(true)?;
     // Startup packets precede the normal tagged PostgreSQL messages.
     let length = client.read_u32().await?;
     if !(8..=64 * 1024).contains(&length) {
@@ -296,8 +301,8 @@ async fn public_read(which: Read, store: &QueueStorage, pool: &PgPool, job_id: i
             assert_eq!((job.id, job.state), (job_id, JobState::Available));
         }
         Read::Counts => assert_eq!(
-            admin::state_counts(pool).await?.get(&JobState::Available),
-            Some(&1)
+            admin::state_counts(pool).await?.count(JobState::Available),
+            1
         ),
         Read::Queue => assert_eq!(
             admin::queue_overview(pool, "admin_read_cancel")

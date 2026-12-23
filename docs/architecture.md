@@ -213,7 +213,7 @@ Queue storage has three independent rings, each advanced by the elected maintena
 
 | Ring | Partitions | Default tick | Rotate requires | Prune requires |
 | --- | --- | --: | --- | --- |
-| Queue | `ready_entries_*`, `ready_claim_attempt_batches_*`, `ready_tombstones_*`, `ready_segments_*`, `done_entries_*`, `receipt_completion_batches_*`, `receipt_completion_tombstones_*`, `queue_terminal_count_deltas_*` | `1000ms` | incoming ready/attempt/terminal/tombstone/segment/delta slot is empty | oldest non-current slot has no active leases, no retained ready rows at or ahead of their lane claim cursors, and no receipt claims without closure evidence; pending-ready, active-lease, and closure gates are checked before and after the bounded exclusive-lock path; terminal rows, compact completion batches, compact tombstones, emitted-attempt evidence, ready tombstones, ready-segment metadata, and pending `done_entries` count deltas in that ready segment are reclaimed with their retained ready bodies |
+| Queue | `ready_entries_*`, `ready_claim_attempt_batches_*`, `ready_tombstones_*`, `ready_segments_*`, `done_entries_*`, `receipt_completion_batches_*`, `receipt_completion_tombstones_*`, `queue_terminal_count_deltas_*` | `1000ms` | incoming ready/attempt/terminal/tombstone/segment/delta slot is empty | oldest non-current slot has no active leases, no retained ready rows at or ahead of their lane claim cursors, and no receipt claims without closure evidence; all three gates are checked before and during the writer freeze, then pending work and active leases are checked once more under exclusive locks; terminal rows, compact completion batches, compact tombstones, emitted-attempt evidence, ready tombstones, ready-segment metadata, and pending `done_entries` count deltas in that ready segment are reclaimed with their retained ready bodies |
 | Lease | `leases_*` | `1000ms` | incoming lease slot is empty | oldest initialized non-current lease slot is empty |
 | Claim | `lease_claims_*`, `lease_claim_batches_*`, `lease_claim_closures_*`, `lease_claim_closure_batches_*` | matches queue ring | incoming claim-row/claim-batch/closure/closure-batch slot is empty | every row claim or compact claim-batch item in the oldest non-current slot has durable closure evidence; count proofs use compact closure-batch ready-segment metadata and skip conservatively when counts do not prove closure, and the open-claim proof is repeated after the bounded exclusive-lock path; stale-rescue cursors are reset when the slot is truncated |
 
@@ -221,11 +221,13 @@ The maintenance tick for each ring is deliberately small: attempt one rotate, th
 
 The maintenance tick decides whether to seal the current slot. `ClientBuilder::ring_rotation_cadence` configures `RingRotationCadence`: a non-empty slot becomes eligible after `min_slot_age` since the maintenance store first observed rows (default 5 s) once it holds at least `min_slot_rows` (default 256, sampled with a bounded probe), when total physical storage reaches `target_slot_bytes` (default 2 MiB), or after `max_slot_age` (default 60 s) regardless of rows. At a trickle of writes a slot therefore seals about once a minute instead of every window. The minimum age uses a local monotonic clock: an empty observation clears the timer, and a newly elected leader starts a fresh window. `max_slot_age` also counts from the slot's `rotated_at` in the rotation ledger, on the database clock, so frequent leader changes cannot keep a trickle slot open past it. Under compat (pre-flip) authority an older rotator can leave the current generation without a ledger row; the ceiling then relies on the local observation, which a leader change restarts. The size measurement includes heap, indexes, TOAST, free-space maps and visibility maps. `RingRotationCadence::EAGER` restores eligibility on every tick.
 
-Queue pruning queues a bounded exclusive-lock request on routing metadata first, then acquires every other child with `NOWAIT`. Contention rolls back the attempt and retries next tick; active-data skip gates retain their backoff. This lets segment-first claim readers and entry-first producers finish without a prune lock cycle. It does not guarantee progress under perpetual contention.
+Queue prune takes `SHARE ROW EXCLUSIVE` on the sealed slot. Readers can continue while prune checks closure evidence, carries failed rows forward and computes terminal counts. Prune then upgrades to `ACCESS EXCLUSIVE`. In both phases it waits on `ready_segments` first and takes the other seven children with `NOWAIT`. A conflict during the freeze ends the transaction. A segment timeout or a busy child during the upgrade rolls back the entire exclusive request to a savepoint. Readers can run between [bounded retries](configuration.md#what-the-knobs-mean). The writer freeze lasts until commit or rollback. Sustained contention can still prevent progress.
 
 The cadence does not delay a logically empty slot, including a lease heap whose rows were deleted but whose pages or indexes still need reclamation. Existing busy-slot, whole-ring idle and closure checks still determine whether rotation and prune are safe. A filling skip leaves the current slot open and maintenance still attempts prune. This reduces repeated `TRUNCATE` operations and their catalog writes under steady traffic; a stalled logical slot can retain those catalog versions through `catalog_xmin`.
 
 The byte value is a rotation trigger, not a storage bound. A batch can overshoot it between decisions, a busy next slot can prevent reuse while producers continue writing, and completions can add data to a sealed slot. Total retained storage and history visibility therefore depend on workload, tick delays, pruning and in-flight jobs as well as this setting. Benchmark evidence must cover warmed rings: with 16 queue slots and a five-second fill window, allow at least two complete wraps before measuring steady turnover.
+
+Operators can durably halt this reclamation with the `maintenance.prune` control (`awa control halt`). A leader that observes the halt stops admitting rotation, prune, terminal count rollup, cleanup, admin metadata refresh and descriptor publication, while enqueue, dispatch, promotion and rescue continue; the rings stay where they are until `awa control resume`. See [runtime controls](runtime-controls.md).
 
 Rotation is also gated on the entire ring having something left to seal or prune. Queue and claim rotation report `skipped_idle` only when their parent-table probes find no rows across any slot; lease rotation skips only when the whole lease ring has no reclaimable physical storage above bounded empty-index overhead. An empty current slot can still rotate while other slots retain rows or reclaimable lease storage, subject to the usual target-slot safety gates. A fully drained ring therefore stops rotating entirely — the cursor's slot and generation freeze until the next write lands — which keeps the ring bookkeeping free of dead-tuple churn under a pinned MVCC horizon. Once the oldest sealed generation has been pruned at that cursor, later idle ticks report `already_pruned` without repeating `TRUNCATE`; a new maintenance leader may conservatively repeat the prune, and because a prune truncates children with reclaimable heap, auxiliary-fork, index or TOAST storage, that repeat swaps no relfilenode after physical reclamation. Lease rotation also continues while a lease child holds storage above bounded empty-index overhead, so delete-emptied active children can seal and reclaim. A lease child can have a zero-byte heap after completion and ordinary VACUUM while expanded indexes remain; rotation and prune still reclaim it. The probe ignores only empty btree/GiST metadata (one block each) and BRIN metadata (three main-fork blocks and three FSM blocks, or four FSM blocks below a 4 KiB server block size) on supported PostgreSQL 17 to 19, and conservatively reclaims allocated storage for other index methods. While a ring keeps reporting `skipped_idle`, the maintenance leader checks it less often: each consecutive idle outcome doubles the gap between checks, up to the largest whole multiple of the rotate interval that fits in 4 seconds (4 seconds at the default 1-second interval), and any other outcome restores the configured rotate interval. A rotate interval above 2 seconds gets no backoff. The first rows written into an idle ring can be observed up to that gap later, which only shifts when its first slot can seal. A ring that has never rotated (generation 0) has no sealed slot, so its idle ticks skip the prune pass as well. A frozen generation on a quiet queue is expected and healthy; a frozen generation **with** rows accumulating (`skipped_busy` outcomes) is the pinned-ring condition to alert on.
 
@@ -239,9 +241,9 @@ The common safety pattern is:
 
 1. Take the per-ring rotation advisory lock (`pg_try_advisory_xact_lock`) so a periodic tick skips under contention rather than queueing. This replaces the pre-ledger `FOR UPDATE` on the ring-state singleton for rotate ↔ prune ↔ delta-rollup serialization.
 2. Choose the incoming or oldest initialized slot (from the ledger cursor).
-3. Prove cheap skip gates before the exclusive-lock path. Queue prune checks active leases and pending ready lanes before receipt-closure proof; claim prune proves open-claim closure before child locks.
-4. Take child-table `ACCESS EXCLUSIVE` locks with a short transaction-local `lock_timeout` so maintenance gives up promptly under contention.
-5. Recheck the skip gates after acquiring the partition locks so rows that committed while the lock waited are visible before truncate.
+3. Check for live work before requesting exclusive locks. Queue prune checks active leases and pending ready lanes before receipt closures and repeats all three checks under the writer freeze. Claim prune checks for open claims.
+4. Take child-table `ACCESS EXCLUSIVE` locks with a per-acquisition `lock_timeout`. Claim prune and receipt rescue take row-local claims before compact batches and acquire partition locks before the rescue cursor.
+5. Under exclusive locks, queue prune rechecks leases and pending work. A direct lease can commit while the upgrade waits. Receipt publication requires a write to a frozen child. Claim prune repeats its closure proof. A failed recheck rolls back the transaction, including any failed-row carry.
 6. `TRUNCATE` only partitions that are proven inactive; rotation appends the new cursor row to the ledger.
 
 This is why queue storage's hot-path reclamation is a rotation-and-prune discipline, not ordinary row-by-row vacuum cleanup. Ordinary retention cleanup still exists for DLQ rows, stale descriptors, stale runtime snapshots, and the canonical compatibility path.
@@ -325,16 +327,23 @@ The storage model-to-code correspondence is maintained in [`correctness/storage/
 
 ## Crate Structure
 
-```text
-awa (workspace)
-├── awa-macros        proc macro: #[derive(JobArgs)]
-├── awa-model         types, SQL, migrations, insert/admin/cron APIs
-├── awa-worker        runtime: client, dispatcher, executor, heartbeat, maintenance
-├── awa               facade crate re-exporting model + worker APIs
-├── awa-testing       integration-test helpers
-├── awa-ui            axum API + embedded React dashboard
-├── awa-cli           migrations, admin, storage, and web UI CLI
-└── awa-python        PyO3 Python bindings
-```
+Packages sit in layers, listed here from the top down. A package may depend only on packages in a lower layer, never on one above or beside it. Dev, build and optional dependencies follow the same rule.
+
+| Layer | Package | Purpose |
+|---|---|---|
+| 8 | `examples/` | Rust and Python demo apps |
+| 7 | `awa-python` | PyO3 Python bindings, published as `awa-pg` |
+| 6 | `awa-cli` | migrations, admin, storage, and web UI CLI |
+| 6 | `awa-seaorm` | SeaORM integration helpers |
+| 5 | `awa` | facade crate re-exporting model + worker APIs |
+| 5 | `awa-ui` | axum API + embedded React dashboard |
+| 4 | `awa-testing` | integration-test helpers |
+| 3 | `awa-worker` | runtime: client, dispatcher, executor, heartbeat, maintenance |
+| 2 | `awa-metrics` | OpenTelemetry metric definitions |
+| 1 | `awa-model` | types, SQL, migrations, insert/admin/cron APIs |
+| 0 | `awa-macros` | proc macro: `#[derive(JobArgs)]` |
+| 0 | `pg-session-lock` | session advisory locks for sqlx pools |
+
+`awa-python` sits above `awa-cli` because the optional `awa-pg[ui]` extra installs it. CI enforces the layers with [`scripts/check-package-layers.py`](https://github.com/hardbyte/awa/blob/main/scripts/check-package-layers.py). A new package needs a layer there and a row here.
 
 `awa-model` owns schema and storage APIs. `awa-worker` owns runtime behavior. `awa` is the normal Rust facade. `awa-python` embeds the same worker runtime behind Python bindings, so mixed Rust/Python fleets share storage semantics.

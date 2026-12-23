@@ -5,7 +5,7 @@ const Card = ({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) => 
     <div
       data-slot="card"
       className={twMerge(
-        "group/card flex flex-col gap-(--gutter) rounded-lg border py-(--gutter) text-fg shadow-xs [--gutter:--spacing(6)] has-[table]:overflow-hidden has-[table]:not-has-data-[slot=card-footer]:pb-0 **:data-[slot=table-header]:bg-muted/50 has-[table]:**:data-[slot=card-footer]:border-t **:[table]:overflow-hidden",
+        "group/card flex flex-col gap-(--gutter) rounded-lg border bg-bg py-(--gutter) text-fg shadow-xs [--gutter:--spacing(4)] has-[table]:overflow-hidden has-[table]:not-has-data-[slot=card-footer]:pb-0 **:data-[slot=table-header]:bg-muted/50 has-[table]:**:data-[slot=card-footer]:border-t **:[table]:overflow-hidden",
         className,
       )}
       {...props}
@@ -22,7 +22,7 @@ const CardHeader = ({ className, title, description, children, ...props }: Heade
   <div
     data-slot="card-header"
     className={twMerge(
-      "grid auto-rows-min grid-rows-[auto_auto] items-start gap-1 px-(--gutter) has-data-[slot=card-action]:grid-cols-[1fr_auto]",
+      "grid auto-rows-min grid-rows-[auto_auto] items-start gap-0.5 px-(--gutter) has-data-[slot=card-action]:grid-cols-[1fr_auto]",
       className,
     )}
     {...props}
@@ -37,7 +37,7 @@ const CardTitle = ({ className, ...props }: React.ComponentProps<"div">) => {
   return (
     <div
       data-slot="card-title"
-      className={twMerge("text-balance font-semibold text-base/6", className)}
+      className={twMerge("text-balance font-semibold text-sm/6", className)}
       {...props}
     />
   )
@@ -48,7 +48,7 @@ const CardDescription = ({ className, ...props }: React.HTMLAttributes<HTMLDivEl
     <div
       {...props}
       data-slot="card-description"
-      className={twMerge("row-start-2 text-pretty text-muted-fg text-sm/6", className)}
+      className={twMerge("row-start-2 text-pretty text-muted-fg text-xs/5", className)}
       {...props}
     />
   )

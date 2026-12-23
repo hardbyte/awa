@@ -13,8 +13,9 @@ use super::stop::Stop;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Connections kept free of persona pools: oracle, chaos sessions, admin probes.
-const HEADROOM: u32 = 14;
+/// Connections kept free of persona pools: oracle, resource and ring samplers, final reconciliation,
+/// chaos sessions, admin probes.
+const HEADROOM: u32 = 18;
 
 pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
     let worker_errors = super::worker_errors::install(false)?;
@@ -31,9 +32,11 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
         config.database_name()
     );
     db::recreate_database(&config).await?;
-    let oracle_pool = db::connect_pool(&config.database_url, "soak_oracle", 4)
-        .await
-        .map_err(|error| format!("oracle connect: {error}"))?;
+    let sampler_timeouts = config.checks.sampler_timeouts();
+    let oracle_pool =
+        db::connect_sampler_pool(&config.database_url, "soak_oracle", 4, sampler_timeouts)
+            .await
+            .map_err(|error| format!("oracle connect: {error}"))?;
     let info = db::server_info(&oracle_pool)
         .await
         .map_err(|error| format!("server info: {error}"))?;
@@ -63,6 +66,20 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
         ));
     }
     let shared = Shared::new(config, info, budget);
+    let final_timeouts = shared.config.checks.final_timeouts();
+    for (pool, timeouts) in [
+        (
+            "soak_oracle (periodic checks, terminal observer)",
+            sampler_timeouts,
+        ),
+        ("soak_resources (resource sampler)", sampler_timeouts),
+        ("soak_rings (ring sampler)", sampler_timeouts),
+        ("soak_oracle_final (final reconciliation)", final_timeouts),
+    ] {
+        shared
+            .samplers
+            .register_pool(pool, describe_timeouts(timeouts));
+    }
     if super::gate_proof::enabled_from_env()? {
         super::gate_proof::GateProof::install(&shared).await?;
     }
@@ -149,6 +166,32 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
         shared.clone(),
         shared.drain_stop.clone(),
     ));
+    let resource_pool = db::connect_sampler_pool(
+        &shared.config.database_url,
+        "soak_resources",
+        1,
+        sampler_timeouts,
+    )
+    .await
+    .map_err(|error| format!("resource sampler connect: {error}"))?;
+    let resource_sampler = tokio::spawn(super::resources::sample(
+        shared.clone(),
+        resource_pool.clone(),
+        shared.drain_stop.clone(),
+    ));
+    let ring_pool = db::connect_sampler_pool(
+        &shared.config.database_url,
+        "soak_rings",
+        1,
+        sampler_timeouts,
+    )
+    .await
+    .map_err(|error| format!("ring sampler connect: {error}"))?;
+    let ring_sampler = tokio::spawn(super::maintenance_checks::sample(
+        shared.clone(),
+        ring_pool.clone(),
+        shared.drain_stop.clone(),
+    ));
     let completion_stall = tokio::spawn(super::memory::stall_completions(shared.clone()));
 
     let load_deadline = Instant::now() + shared.config.load;
@@ -189,13 +232,40 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
     let mut oracle = oracle_task
         .await
         .map_err(|error| format!("oracle task: {error}"))?;
+    shared.close_evidence();
     let quiesced = oracle.wait_quiescent(shared.config.drain_grace).await;
     shared
         .quiesced
         .store(quiesced, std::sync::atomic::Ordering::Relaxed);
     shared.note("run", format!("quiesced: {quiesced}"));
     super::terminal_proof::observe(&shared, &oracle_pool).await;
+    let final_pool = db::connect_sampler_pool(
+        &shared.config.database_url,
+        "soak_oracle_final",
+        2,
+        final_timeouts,
+    )
+    .await
+    .map_err(|error| format!("final reconciliation connect: {error}"))?;
+    oracle.begin_final_phase(final_pool.clone());
     oracle.final_check(quiesced).await;
+    final_pool.close().await;
+    let idle = shared.config.checks.idle;
+    if quiesced && !idle.is_zero() {
+        // The runtimes stay up with no work: what they still cost is the idle check's subject.
+        let from_ms = shared.now_ms();
+        shared.note(
+            "run",
+            format!(
+                "idle phase: {}s with the runtimes up and no load",
+                idle.as_secs()
+            ),
+        );
+        tokio::time::sleep(idle).await;
+        shared.resources.set_idle_window(from_ms, shared.now_ms());
+    } else if !idle.is_zero() {
+        shared.note("run", "idle phase skipped: the run did not quiesce");
+    }
     let excerpts = oracle.crash_scan();
     for excerpt in &excerpts {
         shared.violation(
@@ -222,7 +292,18 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
     memory_sampler
         .await
         .map_err(|error| format!("memory sampler task: {error}"))?;
+    resource_sampler
+        .await
+        .map_err(|error| format!("resource sampler task: {error}"))?;
+    resource_pool.close().await;
+    ring_sampler
+        .await
+        .map_err(|error| format!("ring sampler task: {error}"))?;
+    ring_pool.close().await;
+    // The ring sampler kept answering its checks after the load ended.
+    shared.close_evidence();
     super::memory::evaluate(&shared, load_started_ms);
+    super::resources::evaluate(&shared);
     for (persona, task) in tasks {
         match tokio::time::timeout(
             crate::ci_timing::scaled_timeout(Duration::from_secs(180)),
@@ -271,10 +352,20 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
         }
     }
     super::gate_metrics::reconcile(&shared);
-    let maintenance = match maintenance_metrics {
-        Some(Ok(capture)) => capture.finish(),
-        Some(Err(error)) => Err(error),
-        None => Err("captured by the OTLP collector, not in process".to_string()),
+    let (maintenance, maintenance_rows) = match maintenance_metrics {
+        Some(Ok(capture)) => {
+            let summary = capture.finish();
+            let rows = summary
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|_| capture.rows());
+            (summary, rows)
+        }
+        Some(Err(error)) => (Err(error.clone()), Err(error)),
+        None => {
+            let reason = "captured by the OTLP collector, not in process".to_string();
+            (Err(reason.clone()), Err(reason))
+        }
     };
     // The runtimes have stopped, and a leader zeroes the pinned-age gauge as it steps
     // down, so the final pin state comes from storage rather than the last export.
@@ -292,12 +383,21 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
         }
         Err(reason) => Err(reason),
     };
+    let progress = super::maintenance_checks::evaluate(
+        &shared,
+        maintenance_rows
+            .as_deref()
+            .map_err(|reason| reason.as_str()),
+    );
+    let admin_latency = super::admin_latency::evaluate(&shared);
     let outcome = Outcome {
         quiesced,
         elapsed_seconds: shared.started.elapsed().as_secs_f64(),
         crash_excerpts: excerpts,
         log_tail,
         maintenance,
+        progress,
+        admin_latency,
     };
     if let Err(error) = report::write(&shared, &outcome) {
         eprintln!("could not write the report: {error}");
@@ -306,11 +406,19 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
     Ok(shared)
 }
 
+fn describe_timeouts(timeouts: db::SamplerTimeouts) -> String {
+    format!(
+        "statement_timeout {} ms, lock_timeout {} ms",
+        timeouts.statement.as_millis(),
+        timeouts.lock.as_millis()
+    )
+}
+
 fn spawn_persona(
     persona: Persona,
     shared: Arc<Shared>,
 ) -> tokio::task::JoinHandle<Result<(), String>> {
-    tokio::spawn(async move {
+    let run = async move {
         match persona {
             Persona::Mia => personas::mia::run(shared).await,
             Persona::Tom => personas::tom::run(shared).await,
@@ -327,7 +435,14 @@ fn spawn_persona(
             Persona::ShardOps => personas::shardops::run(shared).await,
             Persona::ClaimAbandon => personas::abandon::run(shared).await,
         }
-    })
+    };
+    // Migrating the bulk producer can leave a batch's worth of free pages
+    // in each executor thread's allocator arena. Workers own separate runtimes.
+    if persona == Persona::Priya {
+        tokio::task::spawn_local(run)
+    } else {
+        tokio::spawn(run)
+    }
 }
 
 fn progress(shared: &Arc<Shared>) {

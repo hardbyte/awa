@@ -51,12 +51,14 @@ async fn seed_runtime_snapshot(pool: &sqlx::PgPool, queue: &str, hostname: &str)
             maintenance_alive: true,
             shutting_down: false,
             leader: true,
+            maintenance_leader: true,
             global_max_workers: Some(16),
             queues: vec![QueueRuntimeSnapshot {
                 queue: queue.to_string(),
                 in_flight: 4,
                 overflow_held: Some(1),
                 config: weighted_config(3),
+                rate_control: None,
             }],
             queue_descriptor_hashes: HashMap::new(),
             job_kind_descriptor_hashes: HashMap::new(),
@@ -100,6 +102,7 @@ fn weighted_config(weight: u32) -> QueueRuntimeConfigSnapshot {
             burst: 10,
         }),
         heartbeat_interval_ms: Some(30_000),
+        fleet_rate_limit: None,
     }
 }
 
@@ -146,6 +149,78 @@ async fn test_get_runtime_endpoint_returns_runtime_overview() {
 }
 
 #[tokio::test]
+async fn test_runtime_endpoint_reports_runtimes_that_never_lead() {
+    let _guard = runtime_api_test_guard().await;
+    let pool = setup_pool().await;
+    let queue = "ui_runtime_api_never_leads";
+    clean_runtime_snapshots_for_queue(&pool, queue).await;
+    let snapshot = RuntimeSnapshotInput {
+        instance_id: Uuid::new_v4(),
+        hostname: Some("runtime-api-never-leads".to_string()),
+        pid: 4321,
+        version: "0.6.16-test".to_string(),
+        storage_capability: StorageCapability::Canonical,
+        transition_role: TransitionRole::Auto,
+        started_at: Utc::now(),
+        snapshot_interval_ms: 10_000,
+        healthy: true,
+        postgres_connected: true,
+        poll_loop_alive: true,
+        heartbeat_alive: true,
+        maintenance_alive: true,
+        shutting_down: false,
+        leader: false,
+        maintenance_leader: false,
+        global_max_workers: None,
+        queues: vec![QueueRuntimeSnapshot {
+            queue: queue.to_string(),
+            in_flight: 0,
+            overflow_held: None,
+            config: weighted_config(1),
+            rate_control: None,
+        }],
+        queue_descriptor_hashes: HashMap::new(),
+        job_kind_descriptor_hashes: HashMap::new(),
+    };
+    let instance_id = seed_runtime_snapshot_with(&pool, snapshot).await;
+    let app = awa_ui::router(pool.clone(), std::time::Duration::ZERO)
+        .await
+        .expect("router should initialize");
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/runtime")
+                .body(Body::empty())
+                .expect("request should build"),
+        )
+        .await
+        .expect("runtime request should succeed");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body should read");
+    let overview: RuntimeOverview =
+        serde_json::from_slice(&body).expect("runtime overview should deserialize");
+
+    let instance = overview
+        .instances
+        .iter()
+        .find(|instance| instance.instance_id == instance_id)
+        .expect("seeded runtime instance should be present");
+    assert!(!instance.maintenance_leader);
+    assert!(!instance.can_take_leadership());
+    assert_eq!(
+        overview.leader_eligible_instances,
+        overview
+            .instances
+            .iter()
+            .filter(|instance| instance.can_take_leadership())
+            .count()
+    );
+}
+
+#[tokio::test]
 async fn test_runtime_endpoint_marks_stale_instances_and_excludes_them_from_live_counts() {
     let _guard = runtime_api_test_guard().await;
     let pool = setup_pool().await;
@@ -169,12 +244,14 @@ async fn test_runtime_endpoint_marks_stale_instances_and_excludes_them_from_live
             maintenance_alive: true,
             shutting_down: false,
             leader: true,
+            maintenance_leader: true,
             global_max_workers: Some(16),
             queues: vec![QueueRuntimeSnapshot {
                 queue: queue.to_string(),
                 in_flight: 9,
                 overflow_held: Some(4),
                 config: weighted_config(5),
+                rate_control: None,
             }],
             queue_descriptor_hashes: HashMap::new(),
             job_kind_descriptor_hashes: HashMap::new(),
@@ -199,12 +276,14 @@ async fn test_runtime_endpoint_marks_stale_instances_and_excludes_them_from_live
             maintenance_alive: true,
             shutting_down: false,
             leader: true,
+            maintenance_leader: true,
             global_max_workers: Some(16),
             queues: vec![QueueRuntimeSnapshot {
                 queue: queue.to_string(),
                 in_flight: 4,
                 overflow_held: Some(1),
                 config: weighted_config(3),
+                rate_control: None,
             }],
             queue_descriptor_hashes: HashMap::new(),
             job_kind_descriptor_hashes: HashMap::new(),
@@ -353,12 +432,14 @@ async fn test_queue_runtime_endpoint_treats_unknown_dlq_policy_as_rollout_compat
             maintenance_alive: true,
             shutting_down: false,
             leader: true,
+            maintenance_leader: true,
             global_max_workers: Some(16),
             queues: vec![QueueRuntimeSnapshot {
                 queue: queue.to_string(),
                 in_flight: 1,
                 overflow_held: Some(0),
                 config: legacy_config,
+                rate_control: None,
             }],
             queue_descriptor_hashes: HashMap::new(),
             job_kind_descriptor_hashes: HashMap::new(),
@@ -384,12 +465,14 @@ async fn test_queue_runtime_endpoint_treats_unknown_dlq_policy_as_rollout_compat
             maintenance_alive: true,
             shutting_down: false,
             leader: false,
+            maintenance_leader: true,
             global_max_workers: Some(16),
             queues: vec![QueueRuntimeSnapshot {
                 queue: queue.to_string(),
                 in_flight: 2,
                 overflow_held: Some(0),
                 config: weighted_config(3),
+                rate_control: None,
             }],
             queue_descriptor_hashes: HashMap::new(),
             job_kind_descriptor_hashes: HashMap::new(),
@@ -461,12 +544,14 @@ async fn test_queue_runtime_endpoint_aggregates_live_instances_and_flags_config_
             maintenance_alive: true,
             shutting_down: false,
             leader: true,
+            maintenance_leader: true,
             global_max_workers: Some(16),
             queues: vec![QueueRuntimeSnapshot {
                 queue: queue.to_string(),
                 in_flight: 4,
                 overflow_held: Some(1),
                 config: weighted_config(3),
+                rate_control: None,
             }],
             queue_descriptor_hashes: HashMap::new(),
             job_kind_descriptor_hashes: HashMap::new(),
@@ -492,12 +577,14 @@ async fn test_queue_runtime_endpoint_aggregates_live_instances_and_flags_config_
             maintenance_alive: true,
             shutting_down: false,
             leader: false,
+            maintenance_leader: true,
             global_max_workers: Some(16),
             queues: vec![QueueRuntimeSnapshot {
                 queue: queue.to_string(),
                 in_flight: 6,
                 overflow_held: Some(2),
                 config: weighted_config(5),
+                rate_control: None,
             }],
             queue_descriptor_hashes: HashMap::new(),
             job_kind_descriptor_hashes: HashMap::new(),
@@ -523,12 +610,14 @@ async fn test_queue_runtime_endpoint_aggregates_live_instances_and_flags_config_
             maintenance_alive: true,
             shutting_down: false,
             leader: false,
+            maintenance_leader: true,
             global_max_workers: Some(16),
             queues: vec![QueueRuntimeSnapshot {
                 queue: queue.to_string(),
                 in_flight: 99,
                 overflow_held: Some(50),
                 config: weighted_config(9),
+                rate_control: None,
             }],
             queue_descriptor_hashes: HashMap::new(),
             job_kind_descriptor_hashes: HashMap::new(),
@@ -759,4 +848,91 @@ async fn test_storage_endpoint_returns_history_field_when_requested() {
         serde_json::from_slice(&body).expect("storage report should deserialize");
     assert!(report.history.is_some());
     assert!(report.history.as_ref().unwrap().is_empty());
+}
+
+async fn get_controls(pool: &sqlx::PgPool) -> Value {
+    let app = awa_ui::router(pool.clone(), std::time::Duration::ZERO)
+        .await
+        .expect("router should initialize");
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/runtime/controls")
+                .body(Body::empty())
+                .expect("request should build"),
+        )
+        .await
+        .expect("controls request should succeed");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body should read");
+    serde_json::from_slice(&body).expect("controls should be JSON")
+}
+
+#[tokio::test]
+async fn test_runtime_controls_endpoint_reports_a_prune_halt() {
+    use awa_model::runtime_control::{halt, resume, PRUNE_SCOPE};
+
+    let _guard = runtime_api_test_guard().await;
+    let pool = setup_pool().await;
+    let queue = "ui_runtime_api_controls";
+    // A runtime that has reported no observation of the control.
+    let instance_id = seed_runtime_snapshot(&pool, queue, "runtime-api-controls").await;
+
+    let halted = halt(&pool, PRUNE_SCOPE, "lock pressure", "drain")
+        .await
+        .expect("halt should succeed");
+    let halt_id = halted.halt_id.expect("a halt has an id");
+    let body = get_controls(&pool).await;
+    resume(&pool, PRUNE_SCOPE, halt_id)
+        .await
+        .expect("resume should succeed");
+
+    assert_eq!(body["unavailable"], Value::Null);
+    let prune = &body["prune"];
+    assert_eq!(prune["requested"]["halt_id"], halt_id.to_string());
+    assert_eq!(prune["requested"]["reason"], "lock pressure");
+    assert_eq!(prune["state"], "unconfirmed");
+    assert!(prune["unobserving_runtimes"]
+        .as_array()
+        .expect("unobserving runtimes should be a list")
+        .iter()
+        .any(|runtime| runtime["instance_id"] == instance_id.to_string()
+            && runtime["observation_status"] == "missing"));
+
+    let body = get_controls(&pool).await;
+    assert_eq!(body["prune"]["requested"]["halt_id"], Value::Null);
+    clean_runtime_snapshots_for_queue(&pool, queue).await;
+}
+
+/// The page keeps polling this read, so a role or schema that can't serve it
+/// gets an answer rather than an error on every poll.
+#[tokio::test]
+async fn test_runtime_controls_endpoint_says_why_it_has_no_status() {
+    let _guard = runtime_api_test_guard().await;
+    let pool = setup_pool().await;
+
+    sqlx::query("DELETE FROM awa.runtime_controls")
+        .execute(&pool)
+        .await
+        .expect("control row should delete");
+    let body = get_controls(&pool).await;
+    sqlx::query("INSERT INTO awa.runtime_controls (scope) VALUES ('maintenance.prune')")
+        .execute(&pool)
+        .await
+        .expect("control row should restore");
+    assert_eq!(body["unavailable"], "row_missing", "{body}");
+    assert_eq!(body["prune"], Value::Null);
+
+    sqlx::query("ALTER TABLE awa.runtime_controls RENAME TO runtime_controls_hidden")
+        .execute(&pool)
+        .await
+        .expect("table should rename");
+    let body = get_controls(&pool).await;
+    sqlx::query("ALTER TABLE awa.runtime_controls_hidden RENAME TO runtime_controls")
+        .execute(&pool)
+        .await
+        .expect("table should rename back");
+    assert_eq!(body["unavailable"], "not_installed", "{body}");
 }

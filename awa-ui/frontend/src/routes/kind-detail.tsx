@@ -62,7 +62,7 @@ function CountStat({
       ? "…"
       : `${formatNumber(count.value)}${count.kind === "at_least" ? "+" : ""}`;
   return (
-    <div className="rounded-lg border p-3" data-testid={`kind-${state}-count`}>
+    <div className="rounded-lg border bg-bg p-3" data-testid={`kind-${state}-count`}>
       <div className="text-xs text-muted-fg">{label}</div>
       <FilterLink filter={{ kind }} state={state} className="mt-1 block text-2xl font-semibold tabular-nums">
         {text}
@@ -161,11 +161,11 @@ export function KindDetailPage() {
       />
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <div className="rounded-lg border p-3">
+        <div className="rounded-lg border bg-bg p-3">
           <div className="text-xs text-muted-fg">Retained jobs</div>
           <div className="mt-1 text-2xl font-semibold tabular-nums">{formatNumber(kind.job_count)}</div>
         </div>
-        <div className="rounded-lg border p-3">
+        <div className="rounded-lg border bg-bg p-3">
           <div className="text-xs text-muted-fg">Completed in the last hour</div>
           <div className="mt-1 text-2xl font-semibold tabular-nums">{formatNumber(kind.completed_last_hour)}</div>
         </div>
@@ -186,7 +186,7 @@ export function KindDetailPage() {
             <DescriptionTerm>Docs</DescriptionTerm>
             <DescriptionDetails>
               {kind.docs_url ? (
-                <a href={kind.docs_url} target="_blank" rel="noreferrer" className="text-primary no-underline hover:underline">
+                <a href={kind.docs_url} target="_blank" rel="noreferrer" className="text-link no-underline hover:underline">
                   {kind.docs_url}
                 </a>
               ) : (

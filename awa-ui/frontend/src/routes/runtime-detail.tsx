@@ -5,6 +5,7 @@ import { fetchRuntime } from "@/lib/api";
 import type { RuntimeInstance, RuntimeOverview } from "@/lib/api";
 import { Copyable } from "@/components/CopyButton";
 import { ResourceLoadError, ResourceNotFound } from "@/components/ResourceNotFound";
+import { ShowMore, useSteppedList } from "@/components/ShowMore";
 import { Page, PageHeader } from "@/components/Page";
 import { SECTION_LABELS } from "@/lib/sections";
 import { Badge } from "@/components/ui/badge";
@@ -59,6 +60,11 @@ export function RuntimeInstancePage() {
     queryFn: fetchRuntime,
   });
 
+  const instance = runtimeQuery.data?.instances.find(
+    (candidate) => candidate.instance_id === instanceId
+  );
+  const queueList = useSteppedList(instance?.queues ?? [], instanceId);
+
   if (runtimeQuery.isLoading) {
     return <p className="text-sm text-muted-fg">Loading runtime instance…</p>;
   }
@@ -73,10 +79,6 @@ export function RuntimeInstancePage() {
       />
     );
   }
-
-  const instance = runtimeQuery.data?.instances.find(
-    (candidate) => candidate.instance_id === instanceId
-  );
 
   if (!instance) {
     return (
@@ -100,6 +102,9 @@ export function RuntimeInstancePage() {
           <>
             <RuntimeHealthBadge instance={instance} />
             {instance.leader && <Badge intent="primary">Leader</Badge>}
+            {instance.maintenance_leader === false && (
+              <Badge intent="secondary">Never leads</Badge>
+            )}
             <PostgresBadge connected={instance.postgres_connected} />
             <ShutdownBadge shuttingDown={instance.shutting_down} />
           </>
@@ -188,19 +193,19 @@ export function RuntimeInstancePage() {
         />
         <CardContent>
           <div className="grid gap-3 md:grid-cols-3">
-            <div className="rounded-lg border p-4">
+            <div className="rounded-lg border bg-bg p-4">
               <div className="text-xs uppercase tracking-wide text-muted-fg">Poll</div>
               <div className="mt-2">
                 <LoopBadge healthy={instance.poll_loop_alive} />
               </div>
             </div>
-            <div className="rounded-lg border p-4">
+            <div className="rounded-lg border bg-bg p-4">
               <div className="text-xs uppercase tracking-wide text-muted-fg">Heartbeat</div>
               <div className="mt-2">
                 <LoopBadge healthy={instance.heartbeat_alive} />
               </div>
             </div>
-            <div className="rounded-lg border p-4">
+            <div className="rounded-lg border bg-bg p-4">
               <div className="text-xs uppercase tracking-wide text-muted-fg">Maintenance</div>
               <div className="mt-2">
                 <LoopBadge healthy={instance.maintenance_alive} />
@@ -222,13 +227,13 @@ export function RuntimeInstancePage() {
             </div>
           ) : (
             <div className="space-y-3 sm:hidden">
-              {instance.queues.map((queue) => (
-                <div key={queue.queue} className="rounded-lg border p-4">
+              {queueList.shown.map((queue) => (
+                <div key={queue.queue} className="rounded-lg border bg-bg p-4">
                     <div className="flex items-center justify-between gap-3">
                       <Link
                         to="/queues/$name"
                         params={{ name: queue.queue }}
-                        className="font-medium text-primary no-underline hover:underline"
+                        className="font-medium text-link no-underline hover:underline"
                       >
                         {queue.queue}
                       </Link>
@@ -276,13 +281,13 @@ export function RuntimeInstancePage() {
                 </div>
               )}
             >
-              {instance.queues.map((queue) => (
+              {queueList.shown.map((queue) => (
                     <TableRow key={queue.queue} id={queue.queue}>
                       <TableCell className="font-medium">
                         <Link
                           to="/queues/$name"
                           params={{ name: queue.queue }}
-                          className="text-primary no-underline hover:underline"
+                          className="text-link no-underline hover:underline"
                         >
                           {queue.queue}
                         </Link>
@@ -318,6 +323,7 @@ export function RuntimeInstancePage() {
                   ))}
             </TableBody>
           </Table>
+          <ShowMore list={queueList} noun="queues" />
         </CardContent>
       </Card>
     </Page>

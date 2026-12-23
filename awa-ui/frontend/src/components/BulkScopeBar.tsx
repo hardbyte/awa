@@ -107,7 +107,7 @@ export function BulkScopeBar({ target, filter, count, selection, formPrefill, un
                 key={kind}
                 size="sm"
                 intent="outline"
-                className={DANGER.has(kind) ? "text-danger" : undefined}
+                className={DANGER.has(kind) ? "text-danger-subtle-fg" : undefined}
                 isDisabled={reason !== null}
                 disabledReason={reason ?? undefined}
                 onPress={() => {

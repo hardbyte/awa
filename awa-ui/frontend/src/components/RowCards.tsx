@@ -44,7 +44,7 @@ export function RowCards({ items, label, placeholder, className = "sm:hidden" }:
       {items.map((item) => (
         <li
           key={item.key}
-          className="relative rounded-lg border p-3 transition-colors focus-within:ring-2 focus-within:ring-ring has-[input:checked]:border-primary has-[input:checked]:bg-primary-subtle/30 hover:bg-muted/40"
+          className="relative rounded-lg border bg-bg p-3 transition-colors focus-within:ring-2 focus-within:ring-ring has-[input:checked]:border-primary has-[input:checked]:bg-primary-subtle/30 hover:bg-muted/40"
           data-testid="row-card"
         >
           <div className="flex items-start gap-3">

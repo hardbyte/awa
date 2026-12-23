@@ -170,7 +170,9 @@ test.describe("Runtime page", () => {
 
     await page.goto("/runtime");
 
-    await expect(page.getByText("Cluster Summary")).toBeVisible();
+    await expect(page.getByTestId("fleet-live")).toContainText("2");
+    await expect(page.getByTestId("fleet-healthy")).toContainText("1 unhealthy");
+    await expect(page.getByTestId("fleet-leader")).toContainText("worker-a");
     const instancesGrid = page.getByRole("grid", { name: "Runtime instances" });
     await expect(instancesGrid).toBeVisible();
     await expect(instancesGrid.getByRole("rowheader", { name: /worker-a/ })).toBeVisible();
@@ -188,6 +190,51 @@ test.describe("Runtime page", () => {
     await expect(queueGrid.getByText("DLQ on", { exact: true })).toBeVisible();
     await expect(queueGrid.getByText("poll 200ms · deadline 300s · aging 60s · DLQ on")).toBeVisible();
     await expect(queueGrid.getByRole("gridcell", { name: "overflow held 1" })).toBeVisible();
+  });
+
+  test("a prune halt shows who, why and how to resume, and nothing shows without one", async ({ page }) => {
+    const halt = "33333333-3333-4333-8333-333333333333";
+    let haltId: string | null = halt;
+    await page.route("**/api/runtime/controls", (route) =>
+      route.fulfill({
+        json: {
+          prune: {
+            requested: {
+              halt_id: haltId,
+              reason: haltId && "lock pressure",
+              actor: "ops",
+              updated_at: new Date(Date.now() - 25 * 60_000).toISOString(),
+            },
+            state: haltId ? "unconfirmed" : "running",
+            runtimes: [],
+            unobserving_runtimes: haltId
+              ? [{ instance_id: "i", hostname: "old-worker", pid: 7, version: "0.6.1", live: true, observation_status: "missing" }]
+              : [],
+            leader_eligible_runtimes: 2,
+          },
+          unavailable: null,
+        },
+      })
+    );
+    await page.goto("/runtime");
+    await expect(page.getByTestId("fleet-pruning")).toContainText("Halt unconfirmed");
+    const card = page.getByTestId("prune-halt");
+    await expect(card).toContainText("lock pressure");
+    await expect(card).toContainText("25m ago by ops");
+    await expect(card).toContainText("old-worker (0.6.1, missing)");
+    await expect(card).toContainText(`awa control resume --scope maintenance.prune --halt ${halt}`);
+
+    haltId = null;
+    await page.reload();
+    await expect(page.getByTestId("fleet-pruning")).toContainText("Running");
+    await expect(page.getByTestId("prune-halt")).toHaveCount(0);
+  });
+
+  test("an older server without the control endpoint leaves pruning a dash", async ({ page }) => {
+    await page.route("**/api/runtime/controls", (route) => route.fulfill({ status: 404, json: { error: "not found" } }));
+    await page.goto("/runtime");
+    await expect(page.getByTestId("fleet-pruning")).toContainText("—");
+    await expect(page.getByTestId("prune-halt")).toHaveCount(0);
   });
 
   test("navigates to runtime instance drilldown", async ({ page }) => {

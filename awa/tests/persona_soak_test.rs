@@ -22,7 +22,8 @@ use persona_soak::config::SoakConfig;
 #[ignore = "drops and recreates an awa_soak* database; see the module docs"]
 async fn persona_soak() {
     let config = SoakConfig::from_env().unwrap_or_else(|error| panic!("{error}"));
-    let shared = persona_soak::run::run_soak(config)
+    let shared = tokio::task::LocalSet::new()
+        .run_until(persona_soak::run::run_soak(config))
         .await
         .unwrap_or_else(|error| panic!("soak setup failed: {error}"));
     let violations = shared.violations.lock().expect("violations").len();

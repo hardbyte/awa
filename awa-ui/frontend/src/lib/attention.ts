@@ -11,6 +11,7 @@ import type {
   JobRow,
   QueueOverview,
   QueueRuntimeSummary,
+  RuntimeControls,
   RuntimeInstance,
   RuntimeOverview,
 } from "@/lib/api";
@@ -19,6 +20,7 @@ import { isOverdue } from "@/lib/cron";
 import { ACTIVE_BATCH_STATES } from "@/lib/shared-queries";
 import {
   ATTENTION_FAILURE_GROUPS,
+  ATTENTION_FAMILY_LIMIT,
   BATCH_FAILURE_WINDOW_MS,
   FAILURE_RATE_ATTENTION,
   LAG_ATTENTION_SECONDS,
@@ -26,7 +28,8 @@ import {
   OVERVIEW_RUNNING_SAMPLE,
   STUCK_HEARTBEAT_MS,
 } from "@/lib/constants";
-import { formatDuration } from "@/lib/time";
+import { pruneSummary } from "@/lib/controls";
+import { formatDuration, formatRelative } from "@/lib/time";
 import { pausedLabel } from "@/lib/pause";
 import { formatNumber, formatPercent, plural } from "@/lib/number";
 
@@ -41,6 +44,10 @@ export type AttentionTarget =
   | { to: "/queues/$name/jobs"; params: { name: string }; search: { state?: string } }
   | { to: "/queues/$name/dlq"; params: { name: string } }
   | { to: "/queues/$name/config"; params: { name: string } }
+  | { to: "/queues"; search: { view?: "attention" | "paused"; sort?: string } }
+  | { to: "/dlq" }
+  | { to: "/cron" }
+  | { to: "/batch-ops" }
   | { to: "/runtime" }
   | { to: "/runtime/$instanceId"; params: { instanceId: string } }
   | { to: "/batch-ops/$id"; params: { id: string } }
@@ -63,6 +70,8 @@ export interface AttentionInput {
   dlqDepth?: DlqDepthResponse;
   batchOps?: BatchOperation[];
   cron?: CronJobRow[];
+  /** Null from a server without the endpoint. */
+  controls?: RuntimeControls | null;
   /** The newest failed jobs, at most `OVERVIEW_FAILED_SAMPLE`. */
   failedJobs?: JobRow[];
   /** Stuck jobs and callbacks nearing their timeout, counted by the
@@ -193,21 +202,91 @@ export function liveVersions(runtime: RuntimeOverview): string[] {
   return [...new Set(runtime.instances.filter((i) => !i.stale).map((i) => i.version))].sort();
 }
 
+/** Problems that many queues, schedules or workers can have at once. */
+type AttentionFamily =
+  | "fleet:degraded"
+  | "batch:failed"
+  | "batch:active"
+  | "queue:paused"
+  | "queue:lag"
+  | "queue:drift"
+  | "dlq"
+  | "cron:overdue"
+  | "cron:paused";
+
+interface RankedItem extends AttentionItem {
+  order: number;
+  weight: number;
+  /** The family, and what the item is about, for when it is rolled up. */
+  member?: { family: AttentionFamily; name: string };
+}
+
+/** The one item that stands for a whole family: its title and its list. */
+const FAMILY_SUMMARY: Record<AttentionFamily, { title: (count: number, weight: number) => string; target: AttentionTarget }> = {
+  "fleet:degraded": { title: (n) => `${formatNumber(n)} instances are unhealthy`, target: { to: "/runtime" } },
+  "batch:failed": { title: (n) => `${formatNumber(n)} bulk operations failed`, target: { to: "/batch-ops" } },
+  "batch:active": { title: (n) => `${formatNumber(n)} bulk operations in progress`, target: { to: "/batch-ops" } },
+  "queue:paused": {
+    title: (n, jobs) => `${formatNumber(n)} paused queues hold ${plural(jobs, "ready job")}`,
+    target: { to: "/queues", search: { view: "paused", sort: "-ready" } },
+  },
+  "queue:lag": {
+    title: (n) => `${formatNumber(n)} queues have jobs waiting over ${formatDuration(LAG_ATTENTION_SECONDS)}`,
+    target: { to: "/queues", search: { view: "attention", sort: "-oldest" } },
+  },
+  "queue:drift": {
+    title: (n) => `Workers declare different descriptors for ${formatNumber(n)} queues`,
+    target: { to: "/queues", search: { view: "attention" } },
+  },
+  dlq: { title: (n, jobs) => `${plural(jobs, "dead letter")} across ${formatNumber(n)} queues`, target: { to: "/dlq" } },
+  "cron:overdue": { title: (n) => `${formatNumber(n)} schedules are overdue`, target: { to: "/cron" } },
+  "cron:paused": { title: (n) => `${formatNumber(n)} schedules are paused`, target: { to: "/cron" } },
+};
+
+/** Replaces each family of more than `ATTENTION_FAMILY_LIMIT` items with one
+ * item, so a problem across hundreds of queues doesn't bury the others. */
+function rollUp(items: RankedItem[]): RankedItem[] {
+  const families = new Map<AttentionFamily, RankedItem[]>();
+  for (const item of items) {
+    if (item.member) families.set(item.member.family, [...(families.get(item.member.family) ?? []), item]);
+  }
+  const summaries: RankedItem[] = [];
+  for (const [family, members] of families) {
+    if (members.length <= ATTENTION_FAMILY_LIMIT) continue;
+    const worst = [...members].sort((a, b) => b.weight - a.weight).slice(0, ATTENTION_FAMILY_LIMIT);
+    const weight = members.reduce((sum, item) => sum + item.weight, 0);
+    const { title, target } = FAMILY_SUMMARY[family];
+    summaries.push({
+      id: family,
+      severity: members[0]!.severity,
+      title: title(members.length, weight),
+      detail: `${worst.map((item) => item.member!.name).join(", ")} and ${formatNumber(members.length - worst.length)} more`,
+      target,
+      order: members[0]!.order,
+      weight,
+    });
+  }
+  const rolledUp = new Set(summaries.map((item) => item.id));
+  return [...items.filter((item) => !item.member || !rolledUp.has(item.member.family)), ...summaries];
+}
+
 /** Ranked problems, most urgent first. Inputs that failed to load are skipped. */
 export function attentionItems(input: AttentionInput): AttentionItem[] {
   const { now, queues, queueRuntime, runtime, dlqDepth, batchOps, cron, failedJobs, runningJobs } = input;
   const trends = outcomeTrends(input.outcomes, input.outcomeBucketSeconds ?? 60);
-  const items: (AttentionItem & { order: number; weight: number })[] = [];
-  const push = (order: number, weight: number, item: AttentionItem) => items.push({ ...item, order, weight });
+  const items: RankedItem[] = [];
+  const push = (order: number, weight: number, item: AttentionItem, family?: AttentionFamily, name = "") =>
+    items.push({ ...item, order, weight, member: family && { family, name } });
 
   if (runtime) {
-    const ready = queues?.reduce((sum, q) => sum + (q.paused ? 0 : q.available), 0) ?? 0;
+    const claimable = readyIn((queues ?? []).filter((q) => !q.paused));
+    const ready = claimable.jobs;
     if (runtime.live_instances === 0) {
       push(0, ready, {
         id: "fleet:none-live",
         severity: ready > 0 ? "action" : "warning",
         title: "No live workers",
-        detail: ready > 0 ? `${plural(ready, "ready job")} waiting and nothing is claiming them` : "Nothing is claiming jobs",
+        detail: ready > 0 ? `${pluralReady(ready, claimable.isEstimate)} waiting and nothing is claiming them` : "Nothing is claiming jobs",
         target: { to: "/runtime" },
       });
     } else {
@@ -226,7 +305,7 @@ export function attentionItems(input: AttentionInput): AttentionItem[] {
             .filter(Boolean)
             .join(", ") || undefined,
           target: { to: "/runtime/$instanceId", params: { instanceId: instance.instance_id } },
-        });
+        }, "fleet:degraded", instanceLabel(instance));
       }
       if (runtime.leader_instances !== 1) {
         push(6, 1, {
@@ -248,6 +327,32 @@ export function attentionItems(input: AttentionInput): AttentionItem[] {
         });
       }
     }
+  }
+
+  const prune = input.controls?.prune;
+  const pruning = pruneSummary(input.controls);
+  if (prune && pruning?.halted) {
+    push(6, 2, {
+      id: "control:prune",
+      severity: "warning",
+      title: "Pruning is halted, so storage keeps growing",
+      detail: [
+        prune.requested.reason,
+        `halted ${formatRelative(prune.requested.updated_at, now)}${prune.requested.actor ? ` by ${prune.requested.actor}` : ""}`,
+        prune.state !== "halted" && `${pruning.label.toLowerCase()}: ${pruning.note}`,
+      ]
+        .filter(Boolean)
+        .join(" · "),
+      target: { to: "/runtime" },
+    });
+  } else if (input.controls?.unavailable === "row_missing") {
+    push(6, 2, {
+      id: "control:prune",
+      severity: "warning",
+      title: "Pruning is off, so storage keeps growing",
+      detail: "The control row that allows it is missing from awa.runtime_controls",
+      target: { to: "/runtime" },
+    });
   }
 
   const { attention } = input;
@@ -337,7 +442,7 @@ export function attentionItems(input: AttentionInput): AttentionItem[] {
           title: `Bulk ${op.op_kind.replace(/_/g, " ")} failed`,
           detail: op.last_error ?? undefined,
           target: { to: "/batch-ops/$id", params: { id: op.id } },
-        });
+        }, "batch:failed", op.op_kind.replace(/_/g, " "));
       } else if (ACTIVE_BATCH_STATES.has(op.state)) {
         push(13, 1, {
           id: `batch:active:${op.id}`,
@@ -345,7 +450,7 @@ export function attentionItems(input: AttentionInput): AttentionItem[] {
           title: `Bulk ${op.op_kind.replace(/_/g, " ")} ${op.state}`,
           detail: op.total_matched !== null ? `${formatNumber(op.processed + op.skipped + op.errored)} of ${formatNumber(op.total_matched)} done` : undefined,
           target: { to: "/batch-ops/$id", params: { id: op.id } },
-        });
+        }, "batch:active", op.op_kind.replace(/_/g, " "));
       }
     }
   }
@@ -356,21 +461,21 @@ export function attentionItems(input: AttentionInput): AttentionItem[] {
         push(5, q.available, {
           id: `queue:paused:${q.queue}`,
           severity: "warning",
-          title: `${queueName(queues, q.queue)} is paused with ${plural(q.available, "ready job")}`,
+          title: `${queueName(queues, q.queue)} is paused with ${pluralReady(q.available, q.available_is_estimate)}`,
           detail: [
             (q.paused_at || q.paused_by) && pausedLabel(q, now),
             q.lag_seconds !== null && `Oldest has waited ${formatDuration(q.lag_seconds)}`,
           ].filter(Boolean).join(" · ") || undefined,
           target: { to: "/queues/$name", params: { name: q.queue } },
-        });
+        }, "queue:paused", queueName(queues, q.queue));
       } else if (!q.paused && q.lag_seconds !== null && q.lag_seconds >= LAG_ATTENTION_SECONDS) {
         push(7, q.lag_seconds, {
           id: `queue:lag:${q.queue}`,
           severity: "warning",
           title: `${queueName(queues, q.queue)}: oldest ready job has waited ${formatDuration(q.lag_seconds)}`,
-          detail: `${plural(q.available, "ready job")}`,
+          detail: pluralReady(q.available, q.available_is_estimate),
           target: { to: "/queues/$name/jobs", params: { name: q.queue }, search: { state: "available" } },
-        });
+        }, "queue:lag", queueName(queues, q.queue));
       }
       if (q.descriptor_mismatch) {
         push(11, 1, {
@@ -378,7 +483,7 @@ export function attentionItems(input: AttentionInput): AttentionItem[] {
           severity: "notice",
           title: `${queueName(queues, q.queue)}: workers declare different descriptors`,
           target: { to: "/queues/$name", params: { name: q.queue } },
-        });
+        }, "queue:drift", queueName(queues, q.queue));
       }
     }
   }
@@ -391,7 +496,7 @@ export function attentionItems(input: AttentionInput): AttentionItem[] {
         severity: "warning",
         title: `${plural(row.count, "dead letter")} in ${queueName(queues, row.queue)}`,
         target: { to: "/queues/$name/dlq", params: { name: row.queue } },
-      });
+      }, "dlq", queueName(queues, row.queue));
     }
   }
 
@@ -426,7 +531,7 @@ export function attentionItems(input: AttentionInput): AttentionItem[] {
           title: `Schedule ${schedule.name} is overdue`,
           detail: "Its next fire has passed without an enqueue; check the maintenance leader",
           target: { to: "/cron/$name", params: { name: schedule.name } },
-        });
+        }, "cron:overdue", schedule.name);
       } else if (schedule.paused_at) {
         push(14, 1, {
           id: `cron:paused:${schedule.name}`,
@@ -434,27 +539,44 @@ export function attentionItems(input: AttentionInput): AttentionItem[] {
           title: `Schedule ${schedule.name} is paused`,
           detail: schedule.paused_by ? `By ${schedule.paused_by}` : undefined,
           target: { to: "/cron/$name", params: { name: schedule.name } },
-        });
+        }, "cron:paused", schedule.name);
       }
     }
   }
 
-  return items
+  return rollUp(items)
     .sort(
       (a, b) =>
         SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity] || a.order - b.order || b.weight - a.weight
     )
-    .map(({ order: _order, weight: _weight, ...item }) => item);
+    .map(({ order: _order, weight: _weight, member: _member, ...item }) => item);
+}
+
+/** Ready jobs over some queues; an estimate when any queue's count is one. */
+export interface ReadyCount {
+  jobs: number;
+  isEstimate: boolean;
+}
+
+function readyIn(queues: QueueOverview[]): ReadyCount {
+  return {
+    jobs: queues.reduce((sum, q) => sum + q.available, 0),
+    isEstimate: queues.some((q) => q.available > 0 && q.available_is_estimate === true),
+  };
+}
+
+function pluralReady(jobs: number, isEstimate?: boolean): string {
+  return `${isEstimate ? "≈" : ""}${plural(jobs, "ready job")}`;
 }
 
 /** One figure of the health strip and the line under it; null where unknown. */
 export interface HealthFigures {
   /** Ready jobs in unpaused queues. */
-  ready: number | null;
+  ready: ReadyCount | null;
   /** The longest wait among unpaused queues' ready jobs. */
   oldestReady: { seconds: number; queue: string } | null;
   /** Ready jobs held in paused queues, and how many such queues. */
-  pausedReady: { jobs: number; queues: number } | null;
+  pausedReady: (ReadyCount & { queues: number }) | null;
   /** The queue with the most retryable jobs. */
   topRetrying: { queue: string; count: number } | null;
   /** Jobs completed in the last hour across queues. */
@@ -498,10 +620,10 @@ export function healthFigures(input: AttentionInput): HealthFigures {
     .filter((op) => op.state === "failed" && now - new Date(op.finalized_at ?? op.updated_at).getTime() < BATCH_FAILURE_WINDOW_MS)
     .sort((a, b) => (b.finalized_at ?? b.updated_at).localeCompare(a.finalized_at ?? a.updated_at));
   return {
-    ready: queues ? queues.reduce((sum, q) => sum + (q.paused ? 0 : q.available), 0) : null,
+    ready: queues ? readyIn(queues.filter((q) => !q.paused)) : null,
     oldestReady,
     pausedReady: queues
-      ? { jobs: pausedQueues.reduce((sum, q) => sum + q.available, 0), queues: pausedQueues.length }
+      ? { ...readyIn(pausedQueues), queues: pausedQueues.length }
       : null,
     topRetrying,
     completedLastHour: queues ? queues.reduce((sum, q) => sum + q.completed_last_hour, 0) : null,
@@ -532,6 +654,21 @@ export function liveFailedCount(failed: number, deadLetters: number | null | und
 }
 
 /**
+ * How pressing a queue's figures are, and 0 for a queue with nothing to look
+ * at. `deadLetters` is null when their depth is unknown, which leaves a queue
+ * ranked by all its failed jobs.
+ */
+export function queueAttentionScore(q: QueueOverview, deadLetters: number | null): number {
+  return (
+    liveFailedCount(q.failed, deadLetters) * 3 +
+    (deadLetters ?? 0) * 2 +
+    q.retryable +
+    (q.paused && q.available > 0 ? q.available : 0) +
+    (!q.paused && (q.lag_seconds ?? 0) >= LAG_ATTENTION_SECONDS ? q.available : 0)
+  );
+}
+
+/**
  * Queues with something to look at, most pressing first. `liveFailed` is the
  * queue's failed jobs less its dead letters, and null when the dead-letter
  * depth is unknown, since the server's `failed` includes dead letters. Such a
@@ -543,18 +680,12 @@ export function queuesNeedingAttention(
   limit: number
 ): (QueueOverview & { deadLetters: number | null; liveFailed: number | null })[] {
   const dlq = new Map((dlqDepth?.by_queue ?? []).map((row) => [row.queue, row.count]));
-  const score = (q: QueueOverview) =>
-    liveFailedCount(q.failed, dlq.get(q.queue)) * 3 +
-    (dlq.get(q.queue) ?? 0) * 2 +
-    q.retryable +
-    (q.paused && q.available > 0 ? q.available : 0) +
-    (!q.paused && (q.lag_seconds ?? 0) >= LAG_ATTENTION_SECONDS ? q.available : 0);
   return queues
     .map((q) => ({
       ...q,
       deadLetters: dlqDepth ? dlq.get(q.queue) ?? 0 : null,
       liveFailed: dlqDepth ? liveFailedCount(q.failed, dlq.get(q.queue)) : null,
-      score: score(q),
+      score: queueAttentionScore(q, dlqDepth ? dlq.get(q.queue) ?? 0 : null),
     }))
     .filter((q) => q.score > 0)
     .sort((a, b) => b.score - a.score)

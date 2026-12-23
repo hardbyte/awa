@@ -1,7 +1,7 @@
 import { useSearch } from "@tanstack/react-router";
 import { useManagedQuery } from "@/hooks/use-managed-query";
 import { fetchStats, type StateCounts } from "@/lib/api";
-import { formatNumber } from "@/lib/number";
+import { formatCount } from "@/lib/number";
 import { parseSearch } from "@/components/SearchBar";
 import { JobsList } from "@/components/JobsList";
 import { QueueLink } from "@/components/links";
@@ -16,7 +16,7 @@ export function JobsPage() {
     queryFn: fetchStats,
   });
   const total = statsQuery.data
-    ? Object.values(statsQuery.data).reduce((a, b) => a + b, 0)
+    ? Object.values(statsQuery.data.counts).reduce((a, b) => a + b, 0)
     : undefined;
 
   return (
@@ -24,7 +24,7 @@ export function JobsPage() {
       <PageHeader
         title="Jobs"
         status={
-          total !== undefined && <span className="text-sm text-muted-fg">{formatNumber(total)} total</span>
+          total !== undefined && <span className="text-sm text-muted-fg">{formatCount(total, statsQuery.data?.available_is_estimate)} total</span>
         }
         actions={
           queue && (

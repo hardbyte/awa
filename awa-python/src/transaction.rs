@@ -1,4 +1,5 @@
 use crate::args::{derive_kind, get_type_class_name, serialize_args};
+use crate::client::{build_periodic_job, schedule_kind, PeriodicJobSpec};
 use crate::errors::{map_awa_error, map_sqlx_error, state_error, validation_error};
 use crate::job::{json_to_py, py_to_json, PyJob};
 use awa_model::unique::compute_unique_key;
@@ -182,13 +183,13 @@ impl PyTransaction {
         ordering_key: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let tx = self.tx.clone();
-        let prepared = Python::attach(|py| {
+        let mut prepared = Python::attach(|py| {
             prepare_insert(py, args.bind(py), kind, metadata.as_ref(), run_at.as_ref())
         })?;
         let unique = Python::attach(|py| {
             unique_opts
                 .as_ref()
-                .map(|value| parse_unique_opts(py, value.bind(py)))
+                .map(|value| parse_unique_opts(value.bind(py), &mut prepared.metadata_json))
                 .transpose()
         })?;
         let ordering_key = Python::attach(|py| {
@@ -220,6 +221,50 @@ impl PyTransaction {
             .await
             .map_err(map_awa_error)?;
             Ok(PyJob::from(row))
+        })
+    }
+
+    #[pyo3(signature = (name, cron_expr, args, *, kind=None, timezone="UTC".to_string(), queue="default".to_string(), priority=2, max_attempts=25, tags=vec![], metadata=None, missed_fire_policy="coalesce".to_string()))]
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_cron_job<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        cron_expr: String,
+        args: Py<PyAny>,
+        kind: Option<String>,
+        timezone: String,
+        queue: String,
+        priority: i16,
+        max_attempts: i16,
+        tags: Vec<String>,
+        metadata: Option<Py<PyAny>>,
+        missed_fire_policy: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let kind = schedule_kind(args.bind(py), kind)?;
+        let job = build_periodic_job(
+            py,
+            PeriodicJobSpec {
+                name,
+                cron_expr,
+                kind,
+                timezone,
+                queue,
+                priority,
+                max_attempts,
+                tags,
+                missed_fire_policy,
+            },
+            args.bind(py),
+            metadata.as_ref(),
+        )?;
+        let tx = self.tx.clone();
+        crate::async_bridge::future_into_py(py, async move {
+            let mut guard = tx.lock().await;
+            let tx_ref = tx_ref(&mut guard)?;
+            awa_model::cron::upsert_runtime_cron_job(&mut **tx_ref, &job)
+                .await
+                .map_err(map_awa_error)
         })
     }
 
@@ -461,9 +506,14 @@ fn parse_datetime_str(value: &str) -> PyResult<DateTime<Utc>> {
 
 /// Parse a Python dict into UniqueOpts.
 ///
-/// Accepted keys: by_queue (bool), by_args (bool), by_period (int), states (int bitmask).
-/// All keys are optional and default to UniqueOpts::default().
-pub fn parse_unique_opts(_py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<UniqueOpts> {
+/// Accepted keys: by_queue (bool), by_args (bool), by_period (int), states
+/// (int bitmask), period (seconds, or a timedelta). All keys are optional and
+/// default to UniqueOpts::default(). `period` also records when it ends in
+/// `metadata`, the job's metadata.
+pub fn parse_unique_opts(
+    value: &Bound<'_, PyAny>,
+    metadata: &mut serde_json::Value,
+) -> PyResult<UniqueOpts> {
     let dict = value
         .cast::<PyDict>()
         .map_err(|_| validation_error("unique_opts must be a dict"))?;
@@ -482,8 +532,43 @@ pub fn parse_unique_opts(_py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<
     if let Some(val) = dict.get_item("states")? {
         opts.states = val.extract::<u8>()?;
     }
+    let Some(period) = dict.get_item("period")? else {
+        return Ok(opts);
+    };
+    if opts.by_period.is_some() {
+        return Err(validation_error(
+            "unique_opts takes 'period' or 'by_period', not both",
+        ));
+    }
+    if !metadata.is_object() {
+        return Err(validation_error(
+            "unique_opts['period'] needs metadata to be a dict",
+        ));
+    }
+    let insert = InsertOpts {
+        metadata: metadata.take(),
+        ..Default::default()
+    }
+    .unique_for_period(opts, parse_period(&period)?);
+    *metadata = insert.metadata;
+    Ok(insert.unique.unwrap_or_default())
+}
 
-    Ok(opts)
+/// A whole number of seconds, at least one, from an int or a timedelta.
+fn parse_period(value: &Bound<'_, PyAny>) -> PyResult<std::time::Duration> {
+    let seconds = match value.extract::<chrono::Duration>() {
+        Ok(delta) if delta.subsec_nanos() == 0 => delta.num_seconds(),
+        Ok(_) => 0,
+        Err(_) => value.extract::<i64>().map_err(|_| {
+            validation_error("unique_opts['period'] must be an int of seconds or a timedelta")
+        })?,
+    };
+    match u64::try_from(seconds) {
+        Ok(seconds) if seconds > 0 => Ok(std::time::Duration::from_secs(seconds)),
+        _ => Err(validation_error(
+            "unique_opts['period'] must be a whole number of seconds, at least 1",
+        )),
+    }
 }
 
 pub fn parse_ordering_key(_py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
@@ -742,10 +827,11 @@ impl PySyncTransaction {
         unique_opts: Option<Py<PyAny>>,
         ordering_key: Option<Py<PyAny>>,
     ) -> PyResult<PyJob> {
-        let prepared = prepare_insert(py, args.bind(py), kind, metadata.as_ref(), run_at.as_ref())?;
+        let mut prepared =
+            prepare_insert(py, args.bind(py), kind, metadata.as_ref(), run_at.as_ref())?;
         let unique = unique_opts
             .as_ref()
-            .map(|value| parse_unique_opts(py, value.bind(py)))
+            .map(|value| parse_unique_opts(value.bind(py), &mut prepared.metadata_json))
             .transpose()?;
         let ordering_key = ordering_key
             .as_ref()
@@ -775,6 +861,52 @@ impl PySyncTransaction {
                 .await
                 .map_err(map_awa_error)?;
                 Ok(PyJob::from(row))
+            })
+        })
+    }
+
+    #[pyo3(signature = (name, cron_expr, args, *, kind=None, timezone="UTC".to_string(), queue="default".to_string(), priority=2, max_attempts=25, tags=vec![], metadata=None, missed_fire_policy="coalesce".to_string()))]
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_cron_job(
+        &self,
+        py: Python<'_>,
+        name: String,
+        cron_expr: String,
+        args: Py<PyAny>,
+        kind: Option<String>,
+        timezone: String,
+        queue: String,
+        priority: i16,
+        max_attempts: i16,
+        tags: Vec<String>,
+        metadata: Option<Py<PyAny>>,
+        missed_fire_policy: String,
+    ) -> PyResult<()> {
+        let kind = schedule_kind(args.bind(py), kind)?;
+        let job = build_periodic_job(
+            py,
+            PeriodicJobSpec {
+                name,
+                cron_expr,
+                kind,
+                timezone,
+                queue,
+                priority,
+                max_attempts,
+                tags,
+                missed_fire_policy,
+            },
+            args.bind(py),
+            metadata.as_ref(),
+        )?;
+        let tx = self.tx.clone();
+        py.detach(|| {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+                let mut guard = tx.lock().await;
+                let tx_ref = sync_tx_ref(&mut guard)?;
+                awa_model::cron::upsert_runtime_cron_job(&mut **tx_ref, &job)
+                    .await
+                    .map_err(map_awa_error)
             })
         })
     }

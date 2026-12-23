@@ -3,6 +3,141 @@
 The 0.6 → 0.7 upgrade is short: **the storage step is "be finalized."** Everything else in
 0.7 is additive.
 
+## Optional parked slots (v071)
+
+No change is required during rollout. v071 installs functions and leaves
+partitions, claim functions and plans as they are.
+
+With parking enabled, a backlog nobody claims and an attempt that runs or
+waits on a callback for a long time no longer stop storage reclamation for the
+other queues. Once a ring is full, the maintenance leader moves what holds it
+to slots outside it. Stalled jobs keep their order and are claimed as usual
+when the queue is served again. Attempts go on running and end as usual. See
+[ADR-058](adr/058-parked-slots.md) for when and how.
+
+Run as the schema owner once every runtime is on 0.7.0 or later, with your
+storage schema in place of `awa`:
+
+```sql
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT awa.configure_ring_parking('awa', true);
+COMMIT;
+```
+
+It refuses while a runtime seen in the last 90 seconds is older than 0.7.0, a
+prerelease, or of unknown version, and while compact claim routing is on. It
+adds two partitions to each queue-ring table and one to `leases` while claims and enqueues go on,
+and copies the grants of the existing ones. A role you grant access to later
+needs it on the `_1000` and `_1001` partitions (`leases` has only `_1000`),
+`parked_slots` and
+`ring_parking_state` too.
+
+An older runtime that joins later can still claim and complete jobs. While it
+is live, long attempts stay in the rings.
+
+To stop further moves:
+
+```sql
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT awa.configure_ring_parking('awa', false);
+COMMIT;
+```
+
+Rows already parked are still claimed, attempts already parked end as usual, and
+their slots are still emptied.
+
+`awa.maintenance.prune.parked_rows` counts the jobs moved, by lane, and
+`awa.maintenance.prune.parked_attempts` the attempts.
+
+## Optional compact claim routing (v066)
+
+No change is required during rollout. Both the built-in and exported v066
+migration install the configuration functions. They leave every existing
+claim function and writer on its current path. Keep already-applied files
+unchanged in checksum-based migration systems. Apply the new bundle as
+a unit, including its discovery bootstrap and search-path epilogue.
+
+This is an opt-in for receipt-mode schemas. The directory helps claims
+avoid unrelated sealed queue partitions during prune. It covers neither
+legacy leases nor lifecycle queries. Ready segments remain authoritative.
+Claims read any slot without a summary directly. Ordinary writes to the
+active slot need no directory access. Rehearse with your largest slot
+and normal rotation frequency before opting in.
+
+Run as the schema owner after completing the fleet rollout. The function
+checks all runtime heartbeats from the last 90 seconds. A missing version
+on a live row, a prerelease, malformed version or version below
+`awa.claim_routes_min_version()` (0.7.0) blocks activation. An empty
+fleet can initialize a fresh database. Runtime registration and snapshot
+updates are excluded briefly at cutover. The normal job and lease
+heartbeat tables are independent.
+
+Activation changes the claim functions without scanning or locking the
+segment map against writers. Use the actual storage schema in place of
+`awa`. Grant runtime roles access in the same transaction. Omit the
+grants in a single-role deployment. Producer-only roles, including
+returning older producers, need no directory grants. A trigger owned by
+the schema owner publishes late inserts on their behalf.
+
+```sql
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT awa.configure_claim_routes('awa', true);
+GRANT SELECT, INSERT, DELETE ON awa.route_ends TO awa_runtime;
+GRANT SELECT, UPDATE ON awa.route_slots TO awa_runtime;
+GRANT EXECUTE ON FUNCTION awa.sync_route_guards(boolean) TO awa_runtime;
+COMMIT;
+```
+
+The rotator takes care of setup after rotation. To warm the directory
+sooner, run the following between rotations, each statement in **its own
+autocommit transaction** at `READ COMMITTED`. The first
+tries to install a trigger on each inactive segment child with a nonwaiting
+writer lock. It skips busy children. Committing before the second statement
+releases those locks before the scan. The second records a maximum segment
+end per lane and slot. A late writer adds a bound in its own transaction.
+A trigger can remain on a newly opened slot if disabling it conflicts with
+a writer or a summary holds the slot row. Writes remain safe but pay
+for a marker until maintenance retries after commit or on the next
+queue tick, even if the cursor stays in place.
+
+```sql
+SELECT awa.sync_route_guards();
+SELECT awa.summarize_routes();
+```
+
+Check `SELECT enabled FROM awa.claim_route_state`. The table is absent
+before first activation. Inspect progress with the following query.
+
+```sql
+SELECT s.slot, s.guarded, s.covered, s.slot = c.slot AS current
+FROM awa.route_slots s CROSS JOIN awa.ring_cursor('queue') c
+ORDER BY s.slot;
+```
+
+Normally only the current slot is unguarded and uncovered. Retry both
+statements separately if other slots stay uncovered. Check for long-lived
+transactions writing to those slots. Avoid changing the slot count or
+manually altering the directory or its triggers.
+
+Each refresh replaces the previous summary for the same physical slot
+outside the prune lock. Budget for scanning the rotated segment child,
+the number of distinct lanes per slot and any late writes. Monitor rotation
+duration, `pg_total_relation_size('awa.route_ends')` and the table's
+`n_dead_tup` in `pg_stat_user_tables`. Long snapshots delay vacuum.
+Once the oldest snapshot ends, vacuum can make space reusable while the
+allocated size stays high.
+
+To switch readers back as owner, run
+`SELECT awa.configure_claim_routes('awa', false)`. Maintenance and late
+write capture continue for in-flight claims. Keep the grants in place.
+Re-enabling uses the same directory.
+
+The [released-artifact rehearsal](https://github.com/hardbyte/awa/blob/main/awa/tests/rolling_upgrade_rehearsal_test.rs)
+covers the mixed fleet on the default read path. Its separate producer
+case uses the released Python client before activation, after rotation
+with compact reads, and after reader rollback. It exercises compatibility
+of the old insert path, not mixed maintenance leadership with routing enabled.
+
 ## Restricted runtime roles and v049
 
 v049 refreshes lane-sequence helpers in the default and existing custom
@@ -361,6 +496,12 @@ When the first ready row at or after a lane's claim cursor is spent (cancelled, 
 
 v061 rewrites `<schema>.claim_ready_runtime` in the default and every discovered custom queue-storage schema from its own definition, so its signature, owner, privileges and settings are unchanged; the per-slot claim functions carry no spent prefix and are not touched. A function that already carries the change is left alone, so a replay and a fresh install are no-ops. On a database coming from 0.6.19, whose `claim_spent_prefix_gaps` schema patch crosses the gaps without the generation bound, v061 adds the bound. It reinstalls no table or trigger and takes no lock on any `awa` or queue-storage table; a claim in flight finishes on the old body.
 
+0.6.19 and 0.6.20 find the leading spent rows with a query PostgreSQL 15 and 16 cannot plan: a claim that meets a spent head row there fails with `WindowFunc not found in subplan target lists`, and so does every other claim on that queue, until the maintenance leader moves the lane's cursor. v061 replaces the query. Builds of `main` before 0.7.0-alpha.2 installed the same query, and a database they migrated past v061 keeps it, because applied versions are not replayed. To refresh it, replay v061 as the owner of the claim functions; it is safe on a live database and changes nothing else:
+
+```bash
+awa migrate --sql --from 60 --to 61 | psql "$DATABASE_URL" -v ON_ERROR_STOP=1
+```
+
 v061 changes only the function's body: its name, arguments and results are unchanged, so binaries before v061 call it the same way before and after the migration. The release gate's compat matrix and rolling-upgrade rehearsal run released 0.6.19 workers, and the compat matrix also 0.6.2 workers, against the migrated schema, but none of their workloads leaves rolled-back reservations at a lane's head; `claim_spent_prefix_gaps_test` checks that the rewrite keeps the function in place and matches the installer. External migration runners apply the complete `awa migrate --sql --from 60 --to 61` bundle as the owner of the claim functions, or as a role that can `SET ROLE` to it.
 
 ## v062: ring generation floor
@@ -391,6 +532,40 @@ v063 widens the `op_kind` check constraint on `awa.batch_operations` to the new 
 v064 rewrites `<schema>.claim_ready_runtime` and each `<schema>.claim_ready_slot_<n>` in the default and every discovered custom queue-storage schema from their own definitions, so signatures, owners, privileges and settings are unchanged. A claim now resolves its target slot again after taking the lane's head lock and reads the slot only below the first segment of another slot, looking at the nearest two segments for the first row and the nearest `max_batch + 1` for the batch ([ADR-054](adr/054-claim-target-bound.md)). A function that already carries the change is left alone, so a replay and a fresh install are no-ops; a function whose body does not match the released text is left exactly as it is, and the migration raises a warning naming it. A function is rewritten only when every one of its changes applies. It reinstalls no table or trigger and takes no lock on any `awa` or queue-storage table; a claim in flight finishes on the old body.
 
 The old read was wrong for any lane whose unclaimed rows in its target slot were not one contiguous run. That is the layout behind [#847](https://github.com/hardbyte/awa/issues/847), where a producer above `READ COMMITTED` wrote a row into an older ring generation behind rows of a newer one and claims skipped it. v062 stops current binaries writing it, but binaries before v062 still can in a mixed fleet, and the bound is the claim-side fix for that layout. It is also a prerequisite for moving rows between slots (#779), which would produce the layout too. Binaries before v064 call the functions with the same arguments and results, so they run before or after the migration and rolling back binaries needs no schema change. An older `prepare_schema` can reinstall an older claim body and remove the bound, so anything that moves rows between slots must check that the installed functions carry it. `claim_target_bound_test` checks the rewrite against the installer's text and replays it. External migration runners apply the complete `awa migrate --sql --from 63 --to 64` bundle as the owner of the claim functions, or as a role that can `SET ROLE` to it.
+
+## v065: runtime attempt lists
+
+v065 creates `awa.runtime_attempts`, where each runtime will publish the long-running attempts it holds ([ADR-055](adr/055-attempt-instance.md)), and adds a nullable `attempts_unpublished_since` column to `awa.runtime_instances`. The table is new, with no foreign key and no trigger. The column has no default, so adding it is a catalog change; it takes an `ACCESS EXCLUSIVE` lock on `runtime_instances` for that moment, which waits only for snapshot writes and admin reads of a table with one row per instance. Nothing is scanned or rewritten, and no job, queue-storage or claim function is touched. Binaries before v065 never read or write either, and their snapshot upserts name their columns, so they run before or after the migration and rolling back binaries needs no schema change. Admin reads treat a missing table or column as "not reported". The runtime role needs `SELECT, INSERT, UPDATE, DELETE` on the new table: the [default privileges](security/database-roles.md#runtime-grants) granted to `awa_runtime` cover it; if you granted on `ALL TABLES` once instead, run that grant again after migrating. External migration runners apply `awa migrate --sql --from 64 --to 65`.
+
+## v067: runtime controls
+
+v067 adds the `maintenance.prune` control, so an operator can [halt maintenance pruning](runtime-controls.md) with `awa control halt`, and `awa.runtime_maintenance_eligibility`, where runtimes started with [`maintenance_leader(false)`](configuration.md#leader-election) record it. These are the objects that 0.6.16 and 0.6.17 installed as the `prune_controls` and `runtime_maintenance_eligibility` schema patches. On a database that has them, v067 keeps a current halt, recorded opt-outs and operator grants, and changes nothing else. Without them it creates three tables and three functions. It locks no table that existed before and takes milliseconds.
+
+**Check the runtime role's grants before you roll out.** A runtime that cannot read `awa.runtime_controls` does not prune, so storage grows. The default privileges in [Database roles](security/database-roles.md#runtime-grants) cover it. Without them, run the grants in [Runtime control privileges](security/database-roles.md#runtime-control-privileges) in the same change as the migration. A single-role deployment needs nothing. `awa control status` reports `running` once every live runtime can read the control.
+
+A pruning halt that is in force when you upgrade stays in force. 0.6.16 and later runtimes honour it, so a mixed fleet from those versions does too.
+
+If you grant privileges on all tables or all functions in `awa` after this migration, run the last three statements in [Database roles](security/database-roles.md#runtime-grants) again, or runtimes can halt and resume pruning. Run all three: the `REVOKE` on `awa.runtime_controls` also removes the `SELECT` that the next statement restores, and a runtime without it does not prune.
+
+Rolling back binaries needs no schema change. Runtimes without `maintenance_leader(false)` contend for leadership again.
+
+## v068: aged running jobs in `awa.jobs`
+
+v068 replaces the function behind the `awa.jobs` view, so a job claimed at an aged priority is listed as `running` instead of missing until it finishes. It changes no table and no claim or completion function, so 0.7 binaries from before it run against it unchanged.
+
+## v069: fleet rate limit overrides
+
+v069 adds `override_fleet_rate_limit`, `override_fleet_rate_burst`, `override_rate_burst`, `overrides_revision`, `overrides_updated_by` and `overrides_reason` to `awa.queue_meta` ([ADR-056](adr/056-fleet-rate-limits.md)). It takes an `ACCESS EXCLUSIVE` lock on `awa.queue_meta`, a small control table, until the migration commits, waiting at most 2 s when no `lock_timeout` is set; `overrides_revision` has a constant default, so the table is not rewritten. Binaries before v069 read and write the ADR-038 override columns by name, so they can run before or after it; their writes leave the new columns alone and do not advance the revision. Binaries from this release read the ADR-038 columns when the new ones are missing, so they can run before the migration, but setting a fleet limit or a burst needs it.
+
+A runtime before this release ignores fleet limits and reports no applied revision. While it serves a queue, the other runtimes count its worker capacity in their shares, so the fleet stays nearer the limit, but its own starts are not limited. `awa queue overrides show` lists it as reporting no rate control. External migration runners apply `awa migrate --sql --from 68 --to 69`.
+
+## v070: repeat installs beside a live fleet
+
+v070 replaces `awa.install_queue_storage_substrate` and `awa.apply_receipt_plane_fillfactor`. It replaces functions only: no schema is reinstalled, no table is locked, and the schema an install produces is the same.
+
+Before v070, preparing a schema that was already current locked nearly every table in it against writes, and could deadlock with producers and workers. From v070 it runs beside them: it locks a table only to make a change that is missing. Preparing a schema that does have changes to make, such as a custom schema that a migration did not discover, still locks the tables it changes until it commits, so do that in a quiet period and retry on `40P01`.
+
+Binaries before v070 can run before or after it. External migration runners apply `awa migrate --sql --from 69 --to 70`.
 
 ## Tag indexes (ADR-049)
 
@@ -423,6 +598,14 @@ A batch operation now needs a kind, queue, tag, ids or created bound, as a
 DLQ purge does, unless it sets `allow_all`. A script that submits one with
 only a state, such as `{"state": "available"}`, changed every job in that
 state on 0.6 and is refused on 0.7.
+
+## Unique keys are released with their jobs
+
+From 0.7.0-alpha.2, queue prune releases the unique key of each job it removes (ADR-057, [#577](https://github.com/hardbyte/awa/issues/577)). Before, the key of a pruned job stayed claimed for ever. There is no migration.
+
+If you rely on a completed job blocking duplicates for longer than it is retained, including with `by_period`, switch those inserts to `unique_for_period` (Rust) or `unique_opts={"period": ...}` (Python) before you upgrade the workers. A window that is open during the rollout can still accept a duplicate: jobs already enqueued with `by_period` carry no end time, a key that had no `by_period` before is a different key once it has a period, and a hold is only recorded when the maintenance leader that prunes the job runs 0.7.0-alpha.2 or later. From the first window that starts after every worker is upgraded, the key is held to the end. [0.6.21](https://github.com/hardbyte/awa/releases/tag/v0.6.21) has the same option. A job enqueued with `by_period` alone keeps its key only until it is pruned, which on a busy queue can be seconds after it finishes.
+
+The maintenance leader deletes the claims left by earlier releases in the background. `awa storage release-unique-claims` deletes them at once, and `--dry-run` counts them.
 
 ## The one gate
 
@@ -709,6 +892,41 @@ time. Foreign ownership still fails startup and requires explicit transfer.
 During mixed-manifest rollouts, existing definitions retain their last agreed
 value; new names can be inserted immediately. Definition updates wait for fresh
 capable fleet agreement, while removals additionally wait through grace.
+
+### Cron on 0.6 runtimes still running after v045
+
+v045 adds columns to `awa.cron_jobs`. A 0.6 runtime up to 0.6.20 that is still
+running loads its schedules with a prepared `SELECT *`, which PostgreSQL then
+rejects on every connection that ran it before the migration:
+
+```
+Failed to load cron jobs for evaluation error=... cached plan must not change result type
+```
+
+The connection keeps failing until the pool replaces it, by default within 30
+minutes. While that runtime leads maintenance, schedules fire late, and a
+schedule that comes due more than once in the gap follows its missed-fire
+policy. Jobs, claims and the other maintenance work are not affected.
+
+If a 0.6 runtime will stay up after `awa migrate` and you rely on cron, close
+the idle connections of the runtime role once, right after the migration:
+
+```sql
+SELECT count(pg_terminate_backend(pid))
+FROM pg_stat_activity
+WHERE datname = current_database()
+  AND usename = 'awa_runtime'  -- your runtime role
+  AND state = 'idle'
+  AND pid <> pg_backend_pid();
+```
+
+This needs membership in the runtime role or `pg_signal_backend`. The pools
+reconnect and the maintenance leader may be re-elected. It closes idle
+connections of anything else that uses the role, so run it where a reconnect
+is acceptable. A connection that was busy at that moment keeps its old plan
+until it is replaced, so check the log and run it again if the error continues.
+Only replacing the 0.6 runtimes removes the problem for certain; do that if
+cron must stay on time.
 
 ### v048 claim cursor compatibility
 

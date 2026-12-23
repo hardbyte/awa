@@ -4,7 +4,9 @@
 
 Accepted — Tier 1 implemented for 0.7 ([#396](https://github.com/hardbyte/awa/issues/396),
 from [#385](https://github.com/hardbyte/awa/issues/385)); Tier 2 tracked in
-[#397](https://github.com/hardbyte/awa/issues/397).
+[#397](https://github.com/hardbyte/awa/issues/397). [ADR-056](056-fleet-rate-limits.md) adds
+fleet rate limits, burst overrides, an override revision and audit fields, and removes the first
+guard rail: rate limits can be enabled, retuned and cleared live.
 
 ## Context
 
@@ -26,8 +28,10 @@ Semantics:
 
 - The **builder value is the default**; a non-NULL override wins; NULL (or clearing)
   reverts to the builder value. Whole-state writes: `set` replaces the full override row.
-- Dispatchers refresh overrides on a **slow cadence (10s)** — one single-row read per
-  claimer per cadence, not a per-poll control query — and apply them in the dispatch loop.
+- Each runtime refreshes overrides on a **slow cadence (10s)** — one read covering all its
+  queues per cadence, not a per-poll control query — and publishes changes to its
+  dispatchers, which apply them in the dispatch loop. One read per dispatcher made idle
+  load grow with the queue count ([#957](https://github.com/hardbyte/awa/issues/957)).
   A change is fleet-consistent within roughly one cadence.
 - Mutation surfaces: `awa_model::admin::{set,clear,queue}_runtime_overrides` and
   `awa queue overrides set|clear|show`.

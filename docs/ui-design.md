@@ -53,7 +53,7 @@ The frontend is a React 19 SPA built with Vite and embedded into the binary via 
 ### API Endpoints
 
 ```
-GET  /api/stats                         Job counts by state
+GET  /api/stats                         Job counts by state (`{counts, available_is_estimate}`)
 GET  /api/stats/outcomes?minutes=60&bucket=60s
                                         Optional `queue=<name>` and `kind=<kind>` narrow it.
                                         { covered_since, dead_lettered_covered_since, buckets: [{ bucket,
@@ -116,6 +116,9 @@ GET  /api/kinds                         Job kinds with descriptor metadata, `job
                                         queue storage)
 
 GET  /api/runtime                       Worker instances and health
+GET  /api/runtime/controls              Prune control: the request (halt id, reason, actor), its fleet
+                                        `state` and the runtimes that can't confirm it; or `unavailable`
+                                        (`not_installed`, `not_permitted` or `row_missing`)
 GET  /api/storage                       Storage transition status
 GET  /api/stats/kinds                   Distinct job kinds
 GET  /api/stats/queues                  Distinct queues
@@ -158,12 +161,12 @@ A health strip and a ranked list of what needs attention, built from reads the o
 
 - **Health strip**: ready jobs in unpaused queues with the oldest one's wait (jobs held in paused queues are counted apart), retrying jobs and the queue with the most, failed jobs with the completions of the last hour (the share of finished jobs that failed in the last hour and the hour before replaces it once the server reports terminal coverage), dead letters with how many from the last hour are still in the DLQ and the queue with the most, stuck running jobs (past their deadline or without a heartbeat for three heartbeat intervals) with how many are each, linking to the jobs stuck longest, and bulk operations in flight with the latest failure. Each figure links to the jobs behind it. A figure whose read failed shows "—" and the error, never 0.
 - **Fleet and deferred work** each get one line: how many live instances are healthy, which one leads and how many are stale; and how many jobs are scheduled or waiting for a callback, with the next schedule fire. Work that isn't due yet is not counted as backlog.
-- **Needs attention** ranks problems, each linking to a scoped view: unhealthy instances, no live workers, stuck running jobs, callbacks timing out within 10 minutes (red once one has passed its timeout, which means rescue isn't reaching it), failure groups (kind and error class across the 50 newest failed jobs, dead letters left out), recently failed bulk operations, a failure rate that rose sharply over the hour before (at least 20 failed jobs, 5% of finished jobs and twice the previous hour's rate, only once the server reports terminal coverage), paused queues holding ready jobs (saying when and by whom they were paused), more or fewer than one maintenance leader, queues whose oldest ready job has waited a minute, dead letters per queue, queue config drift between workers, overdue and paused schedules, descriptor drift, mixed worker versions and running bulk operations. Red marks what needs an operator now, amber what needs one soon, grey what's worth knowing. With nothing to report it says "Nothing needs attention" and when it last checked; checks whose reads failed are named.
-- **Queues needing attention** lists up to five queues with failures, dead letters, retries or held work, with a link to every queue. While the dead-letter count fails to load, their Failed shows "—" with the error rather than a count that includes dead letters.
+- **Needs attention** ranks problems, each linking to a scoped view: unhealthy instances, no live workers, stuck running jobs, callbacks timing out within 10 minutes (red once one has passed its timeout, which means rescue isn't reaching it), failure groups (kind and error class across the 50 newest failed jobs, dead letters left out), recently failed bulk operations, a failure rate that rose sharply over the hour before (at least 20 failed jobs, 5% of finished jobs and twice the previous hour's rate, only once the server reports terminal coverage), paused queues holding ready jobs (saying when and by whom they were paused), more or fewer than one maintenance leader, a halt of maintenance pruning (with its reason, who and since when), queues whose oldest ready job has waited a minute, dead letters per queue, queue config drift between workers, overdue and paused schedules, descriptor drift, mixed worker versions and running bulk operations. Red marks what needs an operator now, amber what needs one soon, grey what's worth knowing. With nothing to report it says "Nothing needs attention" and when it last checked; checks whose reads failed are named. When more than three queues, schedules, instances or bulk operations have the same problem, one item stands for them ("252 queues have jobs waiting over 1m", naming the three worst) and opens the list of them.
+- **Queues needing attention** lists up to ten queues with failures, dead letters, retries or held work, with a link to every queue. While the dead-letter count fails to load, their Failed shows "—" with the error rather than a count that includes dead letters.
 
 The dead letters from the last hour come from `GET /api/stats/outcomes` over the last two hours in one-minute buckets; the hours end with the current minute. The failure rate would come from the same read, but uses an hour only when `covered_since` reaches back to its start, and no server reports terminal coverage yet, so the Failed tile shows the completions of the last hour and the failure-rate item never fires. Dead letters stay out of the failure rate. Retrying or purging one lowers the count, which is why the tile says "still in the DLQ". A server without the endpoint answers 404: the strip stays as it was and the endpoint is not read again.
 
-Stuck jobs and callbacks about to time out come from `GET /api/stats/attention`, counted over every running and waiting job; each links to the job itself when there is one, or to the jobs list filtered to the (up to five) longest-affected ids. A server without the endpoint answers 404: the Overview stops asking and looks for stuck jobs among the 100 newest running jobs instead, as before, saying so when that sample is full, and has no callback item. The Overview registers 11 observation keys against the limit of 16, or 12 against a server without the attention counts, which also reads the running sample.
+Stuck jobs and callbacks about to time out come from `GET /api/stats/attention`, counted over every running and waiting job; each links to the job itself when there is one, or to the jobs list filtered to the (up to five) longest-affected ids. A server without the endpoint answers 404: the Overview stops asking and looks for stuck jobs among the 100 newest running jobs instead, as before, saying so when that sample is full, and has no callback item. On screens 1800px and wider the two lists sit side by side. The Overview registers 12 observation keys against the limit of 16, or 13 against a server without the attention counts, which also reads the running sample.
 
 ### Jobs (`/jobs`)
 
@@ -179,7 +182,9 @@ Full inspection of a single job. A line under the title says where it stands: ho
 
 ### Queues (`/queues`)
 
-Per-queue table: ready jobs with the oldest one's wait, running, retrying, failed, dead letters, deferred (scheduled, plus jobs waiting for a callback), completions per hour and capacity, with Pause, Resume and Drain in each row's Actions menu. Badges beside the name mark exceptions only: Paused (with when and by whom, "Paused 25m ago by ops", when the server reports them), DLQ on, a stale or drifted descriptor and config mismatch between workers. Declared-but-empty queues appear alongside active ones because the descriptor catalog is authoritative. The server's failed counts include dead letters, so a queue's Failed shows "—" and the error while the dead-letter count fails to load.
+Per-queue table: ready jobs, the oldest one's wait, running, retrying, failed, dead letters, deferred (scheduled, plus jobs waiting for a callback), completions per hour and capacity (or "No live worker"), with Pause, Resume and Drain in each row's Actions menu. Badges beside the name mark exceptions only: Paused (with when and by whom, "Paused 25m ago by ops", when the server reports them), DLQ on, a stale or drifted descriptor and config mismatch between workers. Declared-but-empty queues appear alongside active ones because the descriptor catalog is authoritative. The server's failed counts include dead letters, so a queue's Failed shows "—" and the error while the dead-letter count fails to load.
+
+The table sorts by any figure, biggest first. A text filter matches the name, key, description, owner or a tag, and a toggle keeps the queues needing attention or the paused ones, with a count of each. All three are in the URL (`/queues?view=attention&sort=-oldest&q=billing`). The table shows 100 queues at a time.
 
 ### Queue hub (`/queues/:name`)
 
@@ -191,7 +196,7 @@ Catalog of every declared job kind, with job and queue counts, failed jobs (dead
 
 ### Fleet (`/runtime`, `/runtime/:instanceId`)
 
-Cluster overview: instance count, liveness, leader status, and an attention panel for unexpected states (no live workers, a missing or extra leader, unhealthy instances, queue config mismatch). Healthy instances carry no badge; a stale or unhealthy one does, and each worker loop shows its state in words. An instance's page shows its summary, loop health and the queues it serves.
+Cluster overview: live, healthy and recently stopped instances, the maintenance leader and how many workers can lead, whether maintenance pruning runs, and an attention panel for unexpected states (no live workers, a missing or extra leader, unhealthy instances, queue config mismatch). Healthy instances carry no badge; a stale or unhealthy one does, and each worker loop shows its state in words. While an operator halts pruning, a card shows the reason, who halted it and when, whether every worker confirmed it and the `awa control resume` command. The page never halts or resumes, because that takes the operator role (see [runtime controls](runtime-controls.md)). An instance's page shows its summary, loop health and the queues it serves.
 
 ### Schedules (`/cron`, `/cron/:name`)
 

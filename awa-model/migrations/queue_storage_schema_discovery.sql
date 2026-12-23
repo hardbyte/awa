@@ -4,7 +4,7 @@
 CREATE OR REPLACE FUNCTION awa.queue_storage_canonical_triggers(p_schema TEXT)
 RETURNS SETOF TEXT
 LANGUAGE sql
-IMMUTABLE
+STABLE
 SET search_path = pg_catalog, pg_temp
 SET quote_all_identifiers = off
 AS $canonical$
@@ -16,6 +16,10 @@ AS $canonical$
         ($def$CREATE TRIGGER reject_compat_ring_cursor_update_after_flip BEFORE UPDATE OF current_slot, generation ON %1$I.lease_ring_state FOR EACH ROW EXECUTE FUNCTION %1$I.reject_compat_ring_cursor_update_after_flip()$def$),
         ($def$CREATE TRIGGER reject_compat_ring_cursor_update_after_flip BEFORE UPDATE OF current_slot, generation ON %1$I.queue_ring_state FOR EACH ROW EXECUTE FUNCTION %1$I.reject_compat_ring_cursor_update_after_flip()$def$)
     ) AS template(definition)
+    UNION ALL
+    SELECT format($def$CREATE TRIGGER record_late_segment AFTER INSERT OR UPDATE ON %1$I.%2$I FOR EACH ROW EXECUTE FUNCTION %1$I.record_late_segment()$def$, p_schema, child.relname)
+    FROM pg_class child JOIN pg_namespace n ON n.oid = child.relnamespace
+    WHERE n.nspname = p_schema AND child.relname ~ '^ready_segments_(0|[1-9][0-9]*)$'
     UNION ALL
     SELECT canonical.definition
     FROM (VALUES
@@ -123,7 +127,7 @@ AS $violations$
     JOIN pg_trigger AS trigger ON trigger.tgrelid = relation.oid
     WHERE NOT trigger.tgisinternal
       AND pg_get_triggerdef(trigger.oid) NOT IN (
-          SELECT awa.queue_storage_canonical_triggers(target.nspname)
+          SELECT awa.queue_storage_canonical_triggers(p_schema)
       )
 $violations$;
 

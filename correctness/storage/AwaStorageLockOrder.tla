@@ -476,7 +476,6 @@ CloseReceiptPlan(claimSlot) ==
 \* rescue_stale_receipt_claims_tx
 \*   plain SELECT of the claim_ring_rotations cursor to prefer the
 \*     oldest initialized slot
-\*   SELECT ... FROM claim_ring_slots[slot] FOR UPDATE
 \*   SELECT ... FROM lease_claims / lease_claim_batches claims LEFT JOIN
 \*     attempt_state ...
 \*     WHERE NOT EXISTS (closures) AND NOT EXISTS (leases)
@@ -486,30 +485,19 @@ CloseReceiptPlan(claimSlot) ==
 \*   UPDATE claim_ring_slots[slot] rescue cursor
 \* The leases anti-join takes AccessShare on the leases
 \* parent so rescue can race against prune_oldest_leases.
+\* Rescue locks the row-local partition before its compact batch bound.
+\* PostgreSQL takes relation locks before executing the cursor's FOR UPDATE.
 RescueReceiptsPlan(claimSlot) ==
-    << Step(ClaimRingSlotResource(claimSlot), ModeExclusive),
-       Step(ClaimChildResource(claimSlot), ModeShared),
+    << Step(ClaimChildResource(claimSlot), ModeShared),
        Step(ClaimBatchChildResource(claimSlot), ModeShared),
        Step(LeasesParentResource, ModeShared),
        Step(ClosureChildResource(claimSlot), ModeShared),
-       Step(ClosureBatchChildResource(claimSlot), ModeShared) >>
+       Step(ClosureBatchChildResource(claimSlot), ModeShared),
+       Step(ClaimRingSlotResource(claimSlot), ModeExclusive) >>
 
-\* rescue_expired_receipt_deadlines_tx
-\*   SELECT ... FROM claim_ring_slots[slot] FOR UPDATE
-\*   bounded scan of lease_claims_<slot> ordered by deadline_at
-\*   anti-join lease_claim_closures_<slot> and leases parent
-\*   pg_try_advisory_xact_lock per (job_id, run_lease)
-\*   FOR UPDATE OF expired claim rows SKIP LOCKED
-\*   INSERT INTO lease_claim_closures ... deadline_expired
-\*   UPDATE claim_ring_slots[slot] deadline cursor
-\* Same resource order as stale receipt rescue; only the index order and
-\* advancement predicate differ.
-RescueReceiptDeadlinesPlan(claimSlot) ==
-    << Step(ClaimRingSlotResource(claimSlot), ModeExclusive),
-       Step(ClaimChildResource(claimSlot), ModeShared),
-       Step(LeasesParentResource, ModeShared),
-       Step(ClosureChildResource(claimSlot), ModeShared),
-       Step(ClosureBatchChildResource(claimSlot), ModeShared) >>
+\* Deadline rescue takes ACCESS SHARE on row-local claims before its
+\* compact scan. Both scans run in the same transaction.
+RescueReceiptDeadlinesPlan(claimSlot) == RescueReceiptsPlan(claimSlot)
 
 \* The whole maintenance rescue transaction around those receipt sweeps
 \* (rescue_stale_heartbeats / rescue_expired_deadlines):
@@ -617,6 +605,34 @@ BatchReadyLaneMovePlan(srcQ, srcP, dstQ, dstP, readySlot) ==
        Step(LaneResource(dstQ, dstP), ModeExclusive),
        Step(ReadyChildResource(readySlot), ModeShared) >>
 
+\* Maintenance claim-cursor advance over a pinning lane's spent prefix
+\* (#779; `AwaMaintenanceCursorAdvance.tla`)
+\*   SELECT ... FROM queue_claim_heads FOR UPDATE SKIP LOCKED (lane row)
+\*   LOCK TABLE leases, ready_segments, done_entries, ready_entries,
+\*     ready_claim_attempt_batches, ready_tombstones IN ACCESS SHARE MODE
+\*     NOWAIT, in that order, which is prune's child exclusive-lock order
+\*     (with lease-claim receipts it leaves out leases and done_entries,
+\*     which its scan does not read)
+\*   one statement over those tables that finds the lane's first unspent
+\*     row and raises the lane cursor with set_sequence_next
+\* The plan names one slot's children. The real LOCK TABLE covers every
+\* child of every slot; the statement also reads deferred_jobs,
+\* dlq_entries, queue_enqueue_heads and queue_claim_heads under a short
+\* transaction-local lock_timeout, and set_sequence_next takes a blocking
+\* session advisory lock on the lane cursor that is held only around its
+\* setval. Those omissions are safe because the advance never waits on a
+\* lock prune or rotation holds: the head is SKIP LOCKED, the queue-slot
+\* families are NOWAIT, and the remaining waits are bounded. Modelling
+\* the steps as blocking acquires over-approximates it.
+MaintenanceCursorAdvancePlan(q, p, readySlot) ==
+    << Step(LaneResource(q, p), ModeExclusive),
+       Step(LeasesParentResource, ModeShared),
+       Step(ReadySegmentChildResource(readySlot), ModeShared),
+       Step(DoneChildResource(readySlot), ModeShared),
+       Step(ReadyChildResource(readySlot), ModeShared),
+       Step(ReadyClaimAttemptBatchChildResource(readySlot), ModeShared),
+       Step(ReadyTombstoneChildResource(readySlot), ModeShared) >>
+
 \* rotate_leases (ledger authority; see BeginRingTx for the compat head)
 \*   pg_try_advisory_xact_lock on the lease-ring rotation lock
 \*   SELECT EXISTS FROM lease_child[next_slot] (AccessShare on child)
@@ -656,10 +672,15 @@ RotateReadyPlan(nextSlot) ==
 \*     active leases (leases parent), unclosed receipt claims
 \*     (claim/closure proof resources), and pending retained ready rows
 \*     at or beyond the lane cursor
-\*   bounded ACCESS EXCLUSIVE wait on the routing segment child
-\*   NOWAIT ACCESS EXCLUSIVE on every other child; rollback on contention
-\*   repeat the active/pending/unclosed proofs after the exclusive child
-\*     locks before TRUNCATE
+\*   freeze child writes, recheck proofs, carry failed rows and roll up
+\*   totals. ModeShared captures the freeze's conflict with schema-wide
+\*   exclusive locks. AwaQueuePruneTwoPhase models its effect on writers.
+\*   delete or hold the pruned jobs' unique claims, locked in key order. A
+\*   transition that revives a retained job locks its claim before it deletes
+\*   the terminal row prune has frozen, so prune waits for a claim only up
+\*   to its lock_timeout and then rolls back; TryStep models giving up
+\*   bounded ACCESS EXCLUSIVE upgrade on segments, NOWAIT on the tail
+\*   recheck active leases and pending rows before TRUNCATE
 PruneReadyPlan(slot) ==
     << Step(QueueRingRotationLockResource, ModeExclusive),
        Step(QueueRingSlotResource(slot), ModeExclusive),
@@ -668,6 +689,17 @@ PruneReadyPlan(slot) ==
        Step(ClosureProofResource, ModeShared),
        Step(ClosureBatchProofResource, ModeShared),
        Step(ReadyChildResource(slot), ModeShared),
+       Step(ReadySegmentChildResource(slot), ModeShared),
+       TryStep(ReadyClaimAttemptBatchChildResource(slot), ModeShared),
+       TryStep(DoneChildResource(slot), ModeShared),
+       TryStep(ReadyTombstoneChildResource(slot), ModeShared),
+       TryStep(ReceiptBatchChildResource(slot), ModeShared),
+       TryStep(ReceiptTombstoneChildResource(slot), ModeShared),
+       TryStep(TerminalDeltaChildResource(slot), ModeShared),
+       Step(DoneParentResource, ModeShared),
+       Step(TerminalDeltaParentResource, ModeShared),
+       TryStep(UniqueClaimResource(1), ModeExclusive),
+       TryStep(UniqueClaimResource(2), ModeExclusive),
        Step(ReadySegmentChildResource(slot), ModeExclusive),
        TryStep(ReadyChildResource(slot), ModeExclusive),
        TryStep(ReadyClaimAttemptBatchChildResource(slot), ModeExclusive),
@@ -677,12 +709,7 @@ PruneReadyPlan(slot) ==
        TryStep(ReceiptTombstoneChildResource(slot), ModeExclusive),
        TryStep(TerminalDeltaChildResource(slot), ModeExclusive),
        Step(LeasesParentResource, ModeShared),
-       Step(ClaimProofResource, ModeShared),
-       Step(ClosureProofResource, ModeShared),
-       Step(ClosureBatchProofResource, ModeShared),
        Step(ReadyChildResource(slot), ModeShared),
-       Step(DoneParentResource, ModeShared),
-       Step(TerminalDeltaParentResource, ModeShared),
        Step(TerminalLiveCountsResource, ModeShared) >>
 
 \* Historical body-first blocking tail, retained as a negative witness.
@@ -749,7 +776,6 @@ RotateClaimsPlan(nextSlot) ==
 
 \* prune_oldest_claims (ADR-023)
 \*   pg_try_advisory_xact_lock on the claim-ring rotation lock
-\*   SELECT ... FROM claim_ring_slots[slot] FOR UPDATE
 \*   prove every claim in the sealed slot has durable closure evidence
 \*     with plain SELECT / AccessShare on the claim children. The Rust
 \*     implementation uses an exact count proof; if counts do not prove
@@ -761,11 +787,11 @@ RotateClaimsPlan(nextSlot) ==
 \*   LOCK TABLE closure_batch_child[slot] ACCESS EXCLUSIVE with bounded lock_timeout
 \*   open-claim slots skip before the exclusive lock path; the plan below
 \*     models the successful truncate path after the proof has passed
+\*   SELECT ... FROM claim_ring_slots[slot] FOR UPDATE after locking children
 \*   TRUNCATE claim_child[slot] + claim_batch_child[slot] +
 \*     closure_child[slot] + closure_batch_child[slot]
 PruneClaimsPlan(slot) ==
     << Step(ClaimRingRotationLockResource, ModeExclusive),
-       Step(ClaimRingSlotResource(slot), ModeExclusive),
        Step(ClaimChildResource(slot), ModeShared),
        Step(ClaimBatchChildResource(slot), ModeShared),
        Step(ClosureChildResource(slot), ModeShared),
@@ -773,7 +799,8 @@ PruneClaimsPlan(slot) ==
        Step(ClaimChildResource(slot), ModeExclusive),
        Step(ClaimBatchChildResource(slot), ModeExclusive),
        Step(ClosureChildResource(slot), ModeExclusive),
-       Step(ClosureBatchChildResource(slot), ModeExclusive) >>
+       Step(ClosureBatchChildResource(slot), ModeExclusive),
+       Step(ClaimRingSlotResource(slot), ModeExclusive) >>
 
 \* ---- #371 staged upgrade: compat-authority plans + the flip ----
 \*
@@ -825,12 +852,8 @@ CompatPruneLeasesPlan(slot) ==
        Step(LeaseChildResource(slot), ModeExclusive) >>
 
 CompatPruneClaimsPlan(slot) ==
-    << Step(ClaimRingStateResource, ModeExclusive),
-       Step(ClaimRingSlotResource(slot), ModeExclusive),
-       Step(ClaimChildResource(slot), ModeExclusive),
-       Step(ClaimBatchChildResource(slot), ModeExclusive),
-       Step(ClosureChildResource(slot), ModeExclusive),
-       Step(ClosureBatchChildResource(slot), ModeExclusive) >>
+    << Step(ClaimRingStateResource, ModeExclusive) >>
+    \o SubSeq(PruneClaimsPlan(slot), 2, Len(PruneClaimsPlan(slot)))
 
 CompatRollupTerminalDeltasPlan(slot) ==
     << Step(QueueRingStateResource, ModeExclusive),
@@ -1045,6 +1068,17 @@ BeginRingTx(t, singletonRes, plan) ==
                 ![singletonRes] = heldLocks[singletonRes] \cup {<<t, ModeExclusive>>}]
     /\ UNCHANGED authority
 
+StartMaintenanceCursorAdvance(t, q, p, readySlot) ==
+    /\ t \in TxIds
+    /\ txState[t] = "idle"
+    /\ q \in Queues
+    /\ p \in Priorities
+    /\ readySlot \in ReadySlots
+    /\ txState' = [txState EXCEPT ![t] = "running"]
+    /\ txPlan' = [txPlan EXCEPT ![t] = MaintenanceCursorAdvancePlan(q, p, readySlot)]
+    /\ txNextStep' = [txNextStep EXCEPT ![t] = 1]
+    /\ UNCHANGED <<heldLocks, authority, txMode>>
+
 StartRotateLeases(t, nextSlot) ==
     /\ t \in TxIds /\ nextSlot \in LeaseSlots
     /\ BeginRingTx(t, LeaseRingStateResource,
@@ -1205,8 +1239,26 @@ AcquireNext(t) ==
        /\ txNextStep' = [txNextStep EXCEPT ![t] = txNextStep[t] + 1]
     /\ UNCHANGED <<txState, txPlan, authority, txMode>>
 
-\* NOWAIT failure rolls the entire prune transaction back, including
-\* its segment lock and all previously acquired tail locks.
+\* Roll back just the exclusive upgrade to the savepoint. Retain the
+\* writer freeze and all locks preceding the segment upgrade.
+RetryQueueUpgrade(t) ==
+    /\ txState[t] = "running"
+    /\ txNextStep[t] \in 1..Len(txPlan[t])
+    /\ LET step == txPlan[t][txNextStep[t]]
+       IN /\ ~step.wait
+          /\ step.mode = ModeExclusive
+          /\ Blocked(t, step.res, step.mode)
+    /\ \E start \in 1..(txNextStep[t] - 1) :
+        /\ txPlan[t][start].res \in ReadySegmentChildResources
+        /\ txPlan[t][start].mode = ModeExclusive
+        /\ LET upgraded == {txPlan[t][i].res : i \in start..(txNextStep[t] - 1)}
+           IN heldLocks' = [r \in Resources |->
+                IF r \in upgraded THEN heldLocks[r] \ {<<t, ModeExclusive>>}
+                ELSE heldLocks[r]]
+        /\ txNextStep' = [txNextStep EXCEPT ![t] = start]
+    /\ UNCHANGED <<txState, txPlan, authority, txMode>>
+
+\* A freeze conflict or exhausted retry budget releases every lock.
 AbortUnavailable(t) ==
     /\ txState[t] = "running"
     /\ txNextStep[t] > 0
@@ -1292,6 +1344,8 @@ Next ==
           StartBatchReadyLaneMove(t, srcQ, srcP, dstQ, dstP, rs)
     \/ \E t \in TxIds : StartFlipAuthority(t)
     \/ \E t \in TxIds : AbortUnavailable(t)
+    \/ \E t \in TxIds, q \in Queues, p \in Priorities, rs \in ReadySlots :
+          StartMaintenanceCursorAdvance(t, q, p, rs)
     \/ \E t \in TxIds : AcquireNext(t)
     \/ \E t \in TxIds : Commit(t)
     \/ \E t \in TxIds : Recycle(t)
@@ -1622,6 +1676,7 @@ NextQueuePrune(blocking) ==
     \/ \E t \in TxIds, rs \in ReadySlots :
          IF blocking THEN StartPruneReadyBlocking(t, rs) ELSE StartPruneReady(t, rs)
     \/ \E t \in TxIds : AcquireNext(t)
+    \/ \E t \in TxIds : RetryQueueUpgrade(t)
     \/ \E t \in TxIds : AbortUnavailable(t)
     \/ \E t \in TxIds : Commit(t)
     \/ \E t \in TxIds : Recycle(t)
@@ -1629,6 +1684,41 @@ NextQueuePrune(blocking) ==
 
 SpecQueuePrune == ConfigOK /\ Init /\ [][NextQueuePrune(FALSE)]_vars
 SpecQueuePruneBlocking == ConfigOK /\ Init /\ [][NextQueuePrune(TRUE)]_vars
+
+\* The old cursor-first prune can deadlock with rescue's relation locks.
+StartCursorFirstPrune(t, slot) ==
+    LET plan == IF authority = "ledger" THEN PruneClaimsPlan(slot)
+                ELSE CompatPruneClaimsPlan(slot)
+    IN BeginRingTx(t, ClaimRingStateResource,
+         <<plan[1], plan[Len(plan)]>> \o SubSeq(plan, 2, Len(plan)-1))
+
+\* Without the row-local prelock the batch bound in the rescue query
+\* acquires the compact relation before the row-local one.
+StartBatchFirstRescue(t, slot) ==
+    LET plan == RescueReceiptsPlan(slot)
+    IN /\ txState[t] = "idle"
+       /\ txState' = [txState EXCEPT ![t] = "running"]
+       /\ txPlan' = [txPlan EXCEPT ![t] =
+             <<plan[2], plan[1]>> \o SubSeq(plan, 3, Len(plan))]
+       /\ txNextStep' = [txNextStep EXCEPT ![t] = 1]
+       /\ UNCHANGED <<heldLocks, authority, txMode>>
+
+NextClaimPrune(cursorFirst, batchFirst) ==
+    \/ \E t \in TxIds : StartFlipAuthority(t)
+    \/ \E t \in TxIds, ls \in LeaseSlots, cs \in ClaimSlots, rs \in ReadySlots :
+         IF batchFirst THEN StartBatchFirstRescue(t, cs)
+         ELSE StartRescueReceipts(t, ls, cs, cs, rs, FALSE)
+    \/ \E t \in TxIds, cs \in ClaimSlots :
+         IF cursorFirst THEN StartCursorFirstPrune(t, cs) ELSE StartPruneClaims(t, cs)
+    \/ \E t \in TxIds : AcquireNext(t)
+    \/ \E t \in TxIds : AbortUnavailable(t)
+    \/ \E t \in TxIds : Commit(t)
+    \/ \E t \in TxIds : Recycle(t)
+    \/ Stutter
+
+SpecClaimPrune == ConfigOK /\ Init /\ [][NextClaimPrune(FALSE, FALSE)]_vars
+SpecClaimPruneCursorFirst == ConfigOK /\ Init /\ [][NextClaimPrune(TRUE, FALSE)]_vars
+SpecClaimPruneBatchFirst == ConfigOK /\ Init /\ [][NextClaimPrune(FALSE, TRUE)]_vars
 
 \* ---- Whole-schema operations: counter rebuild and reset ----
 \*
@@ -1638,7 +1728,7 @@ SpecQueuePruneBlocking == ConfigOK /\ Init /\ [][NextQueuePrune(TRUE)]_vars
 \* rotation lock is the only thing a rotate, prune or rollup holds before
 \* its child locks, so a whole-schema operation must queue on it rather
 \* than interleave table locks with an in-flight tick: a ledger prune holds
-\* a done child exclusively and then inserts its carry-forward through the
+\* a writer freeze on a done child and inserts its carry-forward through the
 \* done parent, while LOCK TABLE / TRUNCATE on the parent takes the parent
 \* first and then each child. The `ordered = FALSE` plans drop the rotation
 \* locks and are the negative witness for that cycle.

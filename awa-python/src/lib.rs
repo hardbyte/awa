@@ -119,6 +119,10 @@ fn _awa(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // Functions
     m.add_function(wrap_pyfunction!(derive_kind, m)?)?;
+    m.add_function(wrap_pyfunction!(client::cron_next_fire_times, m)?)?;
+    m.add_function(wrap_pyfunction!(client::cron_job_bind_values, m)?)?;
+    m.add("CRON_UPSERT_SQL", awa_model::cron::UPSERT_CRON_JOB_SQL)?;
+    m.add("CRON_DELETE_SQL", awa_model::cron::DELETE_CRON_JOB_SQL)?;
     m.add_function(wrap_pyfunction!(transaction::check_run_at, m)?)?;
     m.add_function(wrap_pyfunction!(migrate, m)?)?;
     m.add_function(wrap_pyfunction!(migrations, m)?)?;

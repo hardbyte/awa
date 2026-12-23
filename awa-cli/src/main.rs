@@ -1,3 +1,5 @@
+mod control;
+use control::ControlCommands;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -37,6 +39,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Control automatic maintenance pruning across this database.
+    Control {
+        #[command(subcommand)]
+        command: ControlCommands,
+    },
     /// Run database migrations
     Migrate {
         /// Extract migration SQL to a directory instead of applying
@@ -328,6 +335,10 @@ fn access_for(command: &Commands) -> context::Access {
             | QueueCommands::Drain { .. }
             | QueueCommands::Overrides { .. } => Mutating,
         },
+        Commands::Control { command } => match command {
+            ControlCommands::Status => ReadOnly,
+            ControlCommands::Halt { .. } | ControlCommands::Resume { .. } => Mutating,
+        },
         Commands::Cron { command } => match command {
             CronCommands::List | CronCommands::Plan { .. } => ReadOnly,
             CronCommands::Adopt { options, .. }
@@ -346,6 +357,7 @@ fn access_for(command: &Commands) -> context::Access {
         Commands::Storage { command } => match command {
             StorageCommands::Status => ReadOnly,
             StorageCommands::LaneSequences { repair: false, .. } => ReadOnly,
+            StorageCommands::ReleaseUniqueClaims { dry_run: true } => ReadOnly,
             StorageCommands::Finalize { check: true, .. } => ReadOnly,
             StorageCommands::FlipRingAuthority { check: true, .. } => ReadOnly,
             StorageCommands::Prepare { .. }
@@ -357,6 +369,7 @@ fn access_for(command: &Commands) -> context::Access {
             | StorageCommands::EnterMixedTransition { .. }
             | StorageCommands::Finalize { .. }
             | StorageCommands::RebuildTerminalCounters
+            | StorageCommands::ReleaseUniqueClaims { .. }
             | StorageCommands::FlipRingAuthority { .. } => Mutating,
         },
         Commands::Dlq { command } => match command {
@@ -1000,6 +1013,19 @@ enum StorageCommands {
     /// on counter-fed reads for billing-grade accuracy. Wraps the rebuild in
     /// an advisory lock; best run on a quiesced fleet.
     RebuildTerminalCounters,
+    /// Delete unique-key claims whose job no longer exists, and claims held
+    /// for a period that has ended.
+    ///
+    /// Releases before the fix for #577 left a claim behind for each unique
+    /// job that queue pruning removed, which refuses the key to new jobs. The
+    /// maintenance leader removes these in the background; this does it now.
+    /// Safe on a live fleet. Exits non-zero, deleting nothing more, when it
+    /// can't read every queue-storage schema.
+    ReleaseUniqueClaims {
+        /// Count the stale claims without deleting any.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Flip the #371 ring-cursor authority `columns -> ledger` for a
     /// queue-storage schema (one-way, idempotent).
     ///
@@ -1058,17 +1084,42 @@ enum OverrideCommands {
         /// Override the claim batch size
         #[arg(long)]
         claim_batch_size: Option<i32>,
-        /// Override the sustained rate limit (jobs/second; only retunes a
-        /// queue built with a rate limit)
+        /// Override the rate limit each runtime enforces on its own
+        /// (jobs/second). Enables one on a queue built without it.
         #[arg(long)]
         rate_limit: Option<f64>,
+        /// Override the burst for the per-runtime rate limit (default
+        /// ceil(rate))
+        #[arg(long)]
+        rate_burst: Option<i32>,
+        /// Override the rate limit across every live runtime serving the
+        /// queue (jobs/second). Each runtime enforces its share.
+        #[arg(long)]
+        fleet_rate_limit: Option<f64>,
+        /// Override the burst for the fleet rate limit (default ceil(rate))
+        #[arg(long)]
+        fleet_rate_burst: Option<i32>,
         /// Override the per-attempt deadline, in milliseconds (cannot cross
         /// the zero boundary — claim mode is fixed at startup)
         #[arg(long)]
         deadline_ms: Option<i64>,
+        /// Why the overrides changed, recorded with them
+        #[arg(long)]
+        reason: Option<String>,
+        /// Who changed them, recorded with them (default "cli")
+        #[arg(long)]
+        by: Option<String>,
     },
     /// Clear every override — workers revert to builder-configured values
-    Clear { queue: String },
+    Clear {
+        queue: String,
+        /// Why the overrides were cleared, recorded with the change
+        #[arg(long)]
+        reason: Option<String>,
+        /// Who cleared them (default "cli")
+        #[arg(long)]
+        by: Option<String>,
+    },
     /// Show the current override state
     Show {
         queue: String,
@@ -1235,7 +1286,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 (from.unwrap_or(0), to.unwrap_or(current_version))
             };
 
-            if range_from >= range_to {
+            // An up-to-date database still goes through the runner when applying:
+            // it repairs a deleted control row.
+            if range_from >= range_to && !(pending && applying) {
                 if pending {
                     println!("Schema is up to date (version {range_from}).");
                 } else {
@@ -1246,7 +1299,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
             let selected = awa_model::migrations::migration_sql_range(range_from, range_to);
 
-            if selected.is_empty() {
+            if selected.is_empty() && !applying {
                 println!("No migrations matched the selected range.");
                 return Ok(());
             }
@@ -1328,7 +1381,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     allow_live_runtimes,
                 };
                 awa_model::migrations::run_with_options(&pool, options).await?;
-                println!("Migrations applied successfully.");
+                if pending && selected.is_empty() {
+                    println!("Schema is up to date (version {range_from}).");
+                } else {
+                    println!("Migrations applied successfully.");
+                }
                 print_lane_sequence_leftovers(&pool).await?;
             }
         }
@@ -1520,6 +1577,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 | Commands::Context { .. } => {
                     unreachable!()
                 }
+
+                Commands::Control { command } => control::run(&pool, command).await?,
 
                 Commands::Job { command } => match command {
                     JobCommands::Dump { id } => {
@@ -2240,6 +2299,50 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                              pending deltas cleared"
                         );
                     }
+                    StorageCommands::ReleaseUniqueClaims { dry_run } => {
+                        let (mut scanned, mut orphaned, mut expired) = (0, 0, 0);
+                        let mut after: Option<Vec<u8>> = None;
+                        let mut lock_timeouts = 0;
+                        loop {
+                            let batch = match awa_model::unique_claims::release_stale_unique_claims(
+                                &pool,
+                                after.as_deref(),
+                                5_000,
+                                dry_run,
+                            )
+                            .await
+                            {
+                                Ok(batch) => batch,
+                                // A queue prune holds the job tables; it is
+                                // brief, so try the batch again.
+                                Err(awa_model::AwaError::Database(err))
+                                    if lock_timeouts < 20
+                                        && err.as_database_error().is_some_and(|db| {
+                                            db.code().as_deref() == Some("55P03")
+                                        }) =>
+                                {
+                                    lock_timeouts += 1;
+                                    tokio::time::sleep(std::time::Duration::from_millis(500))
+                                        .await;
+                                    continue;
+                                }
+                                Err(err) => return Err(err.into()),
+                            };
+                            lock_timeouts = 0;
+                            scanned += batch.scanned;
+                            orphaned += batch.orphaned;
+                            expired += batch.expired;
+                            after = batch.next;
+                            if after.is_none() {
+                                break;
+                            }
+                        }
+                        println!(
+                            "{} {orphaned} claim(s) whose job no longer exists and {expired} \
+                             claim(s) whose period has ended, of {scanned} checked",
+                            if dry_run { "found" } else { "deleted" }
+                        );
+                    }
                     StorageCommands::FlipRingAuthority {
                         schema,
                         check,
@@ -2300,52 +2403,74 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             poll_interval_ms,
                             claim_batch_size,
                             rate_limit,
+                            rate_burst,
+                            fleet_rate_limit,
+                            fleet_rate_burst,
                             deadline_ms,
+                            reason,
+                            by,
                         } => {
                             let overrides = awa_model::admin::QueueRuntimeOverrides {
                                 poll_interval_ms,
                                 claim_batch_size,
                                 rate_limit,
                                 deadline_ms,
+                                rate_burst,
+                                fleet_rate_limit,
+                                fleet_rate_burst,
                             };
-                            awa_model::admin::set_queue_runtime_overrides(
-                                &pool, &queue, &overrides,
+                            let audit = awa_model::admin::QueueRuntimeOverrideAudit {
+                                updated_by: Some(by.unwrap_or_else(|| "cli".to_string())),
+                                reason,
+                            };
+                            let revision = awa_model::admin::set_queue_runtime_overrides_audited(
+                                &pool, &queue, &overrides, &audit,
                             )
                             .await?;
                             println!(
-                                "Overrides set for queue '{queue}': {}",
+                                "Overrides set for queue '{queue}' (revision {revision}): {}",
                                 serde_json::to_string(&overrides)?
                             );
-                            println!("Workers apply them within their refresh cadence (~10s).");
+                            println!(
+                                "Workers apply them within their refresh cadence (~10s); \
+                                 `awa queue overrides show {queue}` reports which have."
+                            );
                         }
-                        OverrideCommands::Clear { queue } => {
-                            awa_model::admin::clear_queue_runtime_overrides(&pool, &queue).await?;
-                            println!("Overrides cleared for queue '{queue}' — workers revert to builder values.");
+                        OverrideCommands::Clear { queue, reason, by } => {
+                            let audit = awa_model::admin::QueueRuntimeOverrideAudit {
+                                updated_by: Some(by.unwrap_or_else(|| "cli".to_string())),
+                                reason,
+                            };
+                            let revision =
+                                awa_model::admin::clear_queue_runtime_overrides_audited(
+                                    &pool, &queue, &audit,
+                                )
+                                .await?;
+                            println!(
+                                "Overrides cleared for queue '{queue}' (revision {revision}) \
+                                 — workers revert to builder values."
+                            );
                         }
                         OverrideCommands::Show { queue, json } => {
-                            let overrides =
-                                awa_model::admin::queue_runtime_overrides(&pool, &queue).await?;
-                            match overrides {
-                                Some(overrides) if json => {
-                                    println!("{}", serde_json::to_string_pretty(&overrides)?)
-                                }
-                                Some(overrides) => {
-                                    println!("queue '{queue}' overrides:");
-                                    println!(
-                                        "  poll_interval_ms:  {:?}",
-                                        overrides.poll_interval_ms
-                                    );
-                                    println!(
-                                        "  claim_batch_size:  {:?}",
-                                        overrides.claim_batch_size
-                                    );
-                                    println!("  rate_limit:        {:?}", overrides.rate_limit);
-                                    println!("  deadline_ms:       {:?}", overrides.deadline_ms);
-                                }
-                                None if json => println!("null"),
-                                None => println!(
-                                    "queue '{queue}' has no control-plane row (no overrides)."
-                                ),
+                            let state =
+                                awa_model::admin::queue_runtime_override_state(&pool, &queue)
+                                    .await?;
+                            let application = awa_model::admin::queue_override_application(
+                                &pool,
+                                &queue,
+                                state.as_ref().map_or(0, |state| state.revision),
+                            )
+                            .await?;
+                            if json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&serde_json::json!({
+                                        "state": state,
+                                        "application": application,
+                                    }))?
+                                );
+                            } else {
+                                print_queue_overrides(&queue, state.as_ref(), &application);
                             }
                         }
                     },
@@ -2368,7 +2493,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 println!(
                                     "{:<15} {:<10} {:<10} {:<10} {:<15} {:<10} {:<8}",
                                     stat.queue,
-                                    stat.available,
+                                    if stat.available_is_estimate {
+                                        format!("~{}", stat.available)
+                                    } else {
+                                        stat.available.to_string()
+                                    },
                                     stat.running,
                                     stat.failed,
                                     stat.completed_last_hour,
@@ -2395,6 +2524,60 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+fn print_queue_overrides(
+    queue: &str,
+    state: Option<&awa_model::admin::QueueRuntimeOverrideState>,
+    application: &awa_model::admin::QueueOverrideApplication,
+) {
+    match state {
+        None => println!("queue '{queue}' has no control-plane row (no overrides)."),
+        Some(state) => {
+            let overrides = &state.overrides;
+            println!("queue '{queue}' overrides (revision {}):", state.revision);
+            println!("  poll_interval_ms:  {:?}", overrides.poll_interval_ms);
+            println!("  claim_batch_size:  {:?}", overrides.claim_batch_size);
+            println!("  rate_limit:        {:?}", overrides.rate_limit);
+            println!("  rate_burst:        {:?}", overrides.rate_burst);
+            println!("  fleet_rate_limit:  {:?}", overrides.fleet_rate_limit);
+            println!("  fleet_rate_burst:  {:?}", overrides.fleet_rate_burst);
+            println!("  deadline_ms:       {:?}", overrides.deadline_ms);
+            if let Some(updated_at) = state.updated_at {
+                println!(
+                    "  updated:           {updated_at} by {} ({})",
+                    state.updated_by.as_deref().unwrap_or("unknown"),
+                    state.reason.as_deref().unwrap_or("no reason given"),
+                );
+            }
+        }
+    }
+    println!(
+        "applied by {} of {} live runtimes",
+        application.applied_current, application.live_runtimes
+    );
+    for runtime in &application.runtimes {
+        let host = runtime.hostname.as_deref().unwrap_or("?");
+        match &runtime.rate_control {
+            None => println!(
+                "  {} ({host}): reports no rate control (older version)",
+                runtime.instance_id
+            ),
+            Some(control) => {
+                let effective = control.effective_rate_limit.as_ref().map_or_else(
+                    || "unlimited".to_string(),
+                    |limit| format!("{:.3}/s burst {}", limit.max_rate, limit.burst),
+                );
+                let share = control
+                    .fleet_share
+                    .map_or_else(|| "-".to_string(), |share| format!("{:.1}%", share * 100.0));
+                println!(
+                    "  {} ({host}): revision {}, weight {}, fleet share {share}, enforces {effective}",
+                    runtime.instance_id, control.applied_overrides_revision, control.weight
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

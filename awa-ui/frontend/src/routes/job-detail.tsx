@@ -190,7 +190,7 @@ export function JobDetailPage() {
           <AdminButton
             intent="outline"
             size="sm"
-            className="text-danger"
+            className="text-danger-subtle-fg"
             onPress={() => confirm("cancel")}
             isDisabled={cancelMutation.isPending}
           >
@@ -310,7 +310,7 @@ export function JobDetailPage() {
                 href={job.kind_descriptor.docs_url}
                 target="_blank"
                 rel="noreferrer"
-                className="text-primary no-underline hover:underline"
+                className="text-link no-underline hover:underline"
               >
                 {job.kind_descriptor.docs_url}
               </a>
@@ -319,7 +319,7 @@ export function JobDetailPage() {
         )}
       </DescriptionList>
 
-      <details className="rounded-lg border px-4 py-2 text-sm" data-testid="job-technical">
+      <details className="rounded-lg border bg-bg px-4 py-2 text-sm" data-testid="job-technical">
         <summary className="cursor-pointer text-muted-fg">Technical details</summary>
         <DescriptionList className="mt-2">
           {job.run_lease != null && (

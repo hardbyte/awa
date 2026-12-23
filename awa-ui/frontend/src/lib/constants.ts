@@ -28,7 +28,14 @@ export const PAGE_SIZES = [20, 50, 100] as const;
 export const MAX_SUGGESTIONS = 8;
 
 /** Queues the Overview lists under "Queues needing attention". */
-export const OVERVIEW_QUEUE_LIMIT = 5;
+export const OVERVIEW_QUEUE_LIMIT = 10;
+
+/** Attention items of one kind, such as lagging queues, shown one by one;
+ * more than this become a single item that links to the list of them. */
+export const ATTENTION_FAMILY_LIMIT = 3;
+
+/** Rows a long client-side list shows at first, and adds each time. */
+export const LIST_STEP = 100;
 
 /** Newest failed jobs the Overview groups by kind and error. */
 export const OVERVIEW_FAILED_SAMPLE = 50;

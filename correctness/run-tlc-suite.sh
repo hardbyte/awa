@@ -20,9 +20,40 @@ SUITE='
 AwaClaimCursorFold.tla         ;; -                                      ;; pass ;; mixed-version cursor folding and prefix ranges
 AwaClaimCursorFold.tla         ;; AwaClaimCursorFoldNonPrefix.cfg         ;; NoSkippedLive is violated ;; non-prefix evidence cannot justify max cursor
 AwaClaimTargetBound.tla        ;; -                                      ;; pass ;; bounded, re-resolved claim read with prefix moves, interleaved enqueues and prune
+AwaParkedSlots.tla             ;; -                                      ;; pass ;; a stalled lane moved to parked slots with lagging cursors, cancels, swaps and prune
+AwaParkedAttempts.tla          ;; -                                      ;; pass ;; a long attempt moved out of the rings against completion, cancel, heartbeat and prune
+AwaClaimRoutePublication.tla   ;; -                                      ;; pass ;; atomic segment and route publication
+AwaClaimRoutePublication.tla   ;; AwaClaimRoutePublicationLagging.cfg     ;; NoSkippedRow is violated ;; an ordered route prefix can miss an intervening slot
+AwaClaimRoutePublication.tla   ;; AwaClaimRoutePublicationFenced.cfg      ;; pass ;; bound reads at a contiguous publication watermark
+AwaClaimRuns.tla               ;; -                                      ;; pass ;; compact runs preserve the visible lane prefix
+AwaClaimRuns.tla               ;; AwaClaimRunsInferredEnd.cfg            ;; SamePrefix is violated ;; using the next start strands a claim at a rollback gap
+AwaClaimRuns.tla               ;; AwaClaimRunsUnbounded.cfg              ;; SamePrefix is violated ;; a later A run satisfies a probe across a gap before B
+AwaClaimRuns.tla               ;; AwaClaimRunsSkipBusy.cfg               ;; SamePrefix is violated ;; treating a lock miss as a gap skips live work
+AwaClaimRouteActivation.tla    ;; -                                      ;; pass ;; online activation, late writers, cleanup and reuse
+AwaClaimRouteActivation.tla    ;; AwaClaimRouteActivationNoDrainPrior.cfg ;; Conservative is violated ;; prior writer bypasses trigger
+AwaClaimRouteActivation.tla    ;; AwaClaimRouteActivationNoCaptureChild.cfg ;; Conservative is violated ;; child insert bypasses trigger
+AwaClaimRouteActivation.tla    ;; AwaClaimRouteActivationNoDeleteFirst.cfg ;; Conservative is violated ;; late commit erased after scan
+AwaClaimRouteActivation.tla    ;; AwaClaimRouteActivationNoWithdraw.cfg  ;; Conservative is violated ;; stale coverage survives reopening
+AwaClaimRouteActivation.tla    ;; AwaClaimRouteActivationNoKeepPublishing.cfg ;; Conservative is violated ;; publication stops on reader rollback
+AwaClaimRunSeal.tla            ;; -                                      ;; pass ;; sealing covers old writers and late inserts
+AwaClaimRunSeal.tla            ;; AwaClaimRunSealOpen.cfg                ;; ExactCoverage is violated ;; a drained open run sends an empty poll to the old child
+AwaClaimRunSeal.tla            ;; AwaClaimRunSealNoWait.cfg              ;; ExactCoverage is violated ;; sealing ahead of an extending writer misses its commit
+AwaClaimRunSeal.tla            ;; AwaClaimRunSealNoSplit.cfg             ;; ExactCoverage is violated ;; a stale producer extends a sealed run
+AwaClaimRunSeal.tla            ;; AwaClaimRunSealEarlySample.cfg         ;; ExactCoverage is violated ;; sampling the floor before the shared permit races sealing
+AwaClaimRunSeal.tla            ;; AwaClaimRunSealBlocking.cfg            ;; WriterCanProceed is violated ;; waiting for the shared permit stalls a late producer
+AwaClaimRunReuse.tla           ;; -                                      ;; pass ;; noncached run IDs survive slot reuse and bounded cleanup
+AwaClaimRunReuse.tla           ;; AwaClaimRunReuseStale.cfg              ;; ExactRoutes is violated ;; a stale writer snapshot hides a new run after reuse
+AwaClaimRunReuse.tla           ;; AwaClaimRunReuseCached.cfg             ;; ExactRoutes is violated ;; a cached run ID predates retirement
 AwaClaimTargetBound.tla        ;; AwaClaimTargetBoundUnbounded.cfg        ;; NoSkippedRow is violated ;; interleaved lane: claim cursor passes rows of another slot
 AwaClaimTargetBound.tla        ;; AwaClaimTargetBoundUnboundedPrefixMoves.cfg ;; NoSkippedRow is violated ;; stale target after a prefix move
 AwaClaimTargetBound.tla        ;; AwaClaimTargetBoundUnboundedWholeMoves.cfg ;; NoSkippedRow is violated ;; whole-range move, then a new row lands in the source slot
+AwaParkedSlots.tla             ;; AwaParkedSlotsNoEvidenceCheck.cfg       ;; RunOnce is violated ;; a claimed row moved before the cursor passes it is claimed again
+AwaParkedSlots.tla             ;; AwaParkedSlotsNoSourceLock.cfg          ;; CancelHolds is violated ;; a cancel tombstones the slot its row has left
+AwaParkedSlots.tla             ;; AwaParkedSlotsNoCursorCheck.cfg         ;; RunOnce is violated ;; a running attempt moved before the cursor passes it is claimed again
+AwaParkedAttempts.tla          ;; AwaParkedAttemptsNoTableLock.cfg       ;; NeverMissed is violated ;; a waiter on the lease reports a moved attempt lost
+AwaParkedAttempts.tla          ;; AwaParkedAttemptsBySlot.cfg            ;; NeverMissed is violated ;; a completion looks for the lease in the slot it claimed from
+AwaParkedAttempts.tla          ;; AwaParkedAttemptsNoParkedBeat.cfg      ;; CanBeat is violated ;; a moved attempt can no longer be heartbeaten
+AwaParkedAttempts.tla          ;; AwaParkedAttemptsUnlockedBeat.cfg      ;; NoOrphanState is violated ;; a heartbeat writes state after the attempt ended
 AwaClaimLaneScheduling.tla     ;; -                                      ;; pass ;; committed claim advances before next lane selection
 AwaClaimLaneScheduling.tla     ;; AwaClaimLaneSchedulingSkip.cfg          ;; NoEmptyWithEligibleLow is violated ;; skipped advance shadows another ready lane
 AwaAsyncClaimCursor.tla        ;; -                                      ;; pass ;; evidence-guarded async claim replay
@@ -43,6 +74,14 @@ AwaJobOutput.tla              ;; AwaJobOutputDrainOnSend.cfg             ;; Reso
 AwaJobOutput.tla              ;; AwaJobOutputBatchDrops.cfg              ;; ResolvedCompletionHasOutput is violated ;; batched completion drops the output
 AwaJobOutput.tla              ;; AwaJobOutputUnfenced.cfg                ;; NoOutputFromRescuedAttempt is violated ;; the output of a rescued attempt is published after its job is reclaimed
 AwaSegmentedStorage.tla        ;; -                                       ;; pass ;; segmented storage, 1 worker
+AwaMaintenanceCursorAdvance.tla ;; -                                      ;; pass ;; maintenance advance over a spent lane prefix (#779)
+AwaMaintenanceCursorAdvance.tla ;; AwaMaintenanceCursorAdvanceWide.cfg     ;; pass ;; maintenance advance, uncapped window
+AwaMaintenanceCursorAdvance.tla ;; AwaMaintenanceCursorAdvanceUnlocked.cfg ;; pass ;; maintenance advance against writers that skip the head lock
+AwaMaintenanceCursorAdvance.tla ;; AwaMaintenanceCursorAdvanceCursorLoss.cfg ;; pass ;; cursor movement lost to a crash or failover
+AwaMaintenanceCursorAdvance.tla ;; AwaMaintenanceCursorAdvanceSkipInvisible.cfg ;; NoSkippedLive is violated ;; advance over an uncommitted enqueue witness
+AwaMaintenanceCursorAdvance.tla ;; AwaMaintenanceCursorAdvanceOutOfOrderEnqueue.cfg ;; NoSkippedLive is violated ;; enqueues committing out of lane order witness
+AwaMaintenanceCursorAdvance.tla ;; AwaMaintenanceCursorAdvanceProgress.cfg ;; MaintNeverPassesTombstone is violated ;; maintenance passes a tombstone witness
+AwaMaintenanceCursorAdvance.tla ;; AwaMaintenanceCursorAdvanceRepairStopsAtGap.cfg ;; ClaimNeverStalls is violated ;; claim repair stopping at a rolled-back reservation witness (#813)
 AwaSegmentedStorage.tla        ;; AwaSegmentedStorageInterleavings.cfg    ;; pass ;; segmented storage, 2-worker interleavings
 AwaSegmentedStorageRaces.tla   ;; AwaSegmentedStorageRaces.cfg            ;; PrunedLeaseSegmentsAreEmpty is violated|PrunedClaimSegmentsAreEmpty is violated ;; claim/rotate/prune race witness
 AwaSegmentedStorageRaces.tla   ;; AwaSegmentedStorageRacesSafe.cfg        ;; pass ;; safe commit
@@ -58,6 +97,18 @@ AwaSegmentedStorageTrace.tla   ;; AwaSegmentedStorageTraceRescueToDlq.cfg ;; Res
 AwaSegmentedStorageTrace.tla   ;; AwaSegmentedStorageTraceRescueToTerminal.cfg ;; RescueToTerminalTraceIncomplete is violated ;; exhausted rescue without a DLQ fails trace consumed
 AwaSegmentedStorageTrace.tla   ;; AwaSegmentedStorageTraceCallbackTimeoutToTerminal.cfg ;; CallbackTimeoutToTerminalTraceIncomplete is violated ;; exhausted callback timeout without a DLQ fails trace consumed
 AwaSegmentedStorageTrace.tla   ;; AwaSegmentedStorageTraceBroken.cfg      ;; Deadlock reached ;; broken trace rejected
+AwaStorageLockOrder.tla        ;; AwaClaimPruneLockOrderBatchFirst.cfg    ;; NoDeadlock is violated ;; compact-first rescue versus claim prune
+AwaQueuePruneTiming.tla       ;; AwaQueuePruneTimingChild.cfg            ;; pass ;; retry a periodic child reader within one call
+AwaQueuePruneTiming.tla       ;; AwaQueuePruneTimingChildOnce.cfg        ;; RetiredWithinBudget is violated ;; one NOWAIT per tick repeats the same collision
+AwaQueuePruneTiming.tla       ;; -                                       ;; pass ;; queue upgrade with arbitrary initial phases
+AwaQueuePruneTiming.tla       ;; AwaQueuePruneTimingPrevious.cfg         ;; RetiredWithinBudget is violated ;; six waits miss 550 ms readers
+AwaQueuePruneTiming.tla       ;; AwaQueuePruneTimingDelayed.cfg          ;; RetiredWithinBudget is violated ;; seven waits miss 550 ms readers across ticks
+AwaQueuePruneTiming.tla       ;; AwaQueuePruneTimingLongReaders.cfg      ;; RetiredWithinBudget is violated ;; longer readers can outlast one prune call
+AwaQueuePruneTwoPhase.tla      ;; -                                       ;; pass ;; two-phase queue prune against a lease claim
+AwaQueuePruneTwoPhase.tla      ;; AwaQueuePruneTwoPhaseReceiptBarrier.cfg ;; pass ;; receipt gates and writer freeze suffice without the late lease check
+AwaQueuePruneTwoPhase.tla      ;; AwaQueuePruneTwoPhaseNoRecheck.cfg      ;; TruncatedSlotIsFinished is violated ;; lease claim committing during the upgrade witness
+AwaStorageLockOrder.tla        ;; AwaClaimPruneLockOrder.cfg              ;; pass ;; claim prune versus rescue
+AwaStorageLockOrder.tla        ;; AwaClaimPruneLockOrderCursorFirst.cfg   ;; NoDeadlock is violated ;; cursor-first prune versus rescue witness
 AwaStorageLockOrder.tla        ;; AwaStorageLockOrder.cfg                 ;; pass ;; lock ordering
 AwaStorageLockOrder.tla        ;; AwaQueuePruneLockOrder.cfg              ;; pass ;; segment-first queue prune with NOWAIT tail
 AwaStorageLockOrder.tla        ;; AwaQueuePruneLockOrderBlocking.cfg      ;; NoDeadlock is violated ;; old queue prune versus segment-first claim witness

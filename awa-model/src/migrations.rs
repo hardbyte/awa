@@ -5,7 +5,7 @@ use sqlx::PgPool;
 use tracing::{info, warn};
 
 /// Current schema version.
-pub const CURRENT_VERSION: i32 = 64;
+pub const CURRENT_VERSION: i32 = 71;
 
 /// Migrations that require an exclusive (no-live-runtime) upgrade window.
 ///
@@ -352,6 +352,41 @@ const MIGRATIONS: &[(i32, &str, &[&str])] = &[
         "Bound a claim's read of its target slot",
         &[V23_UP, V64_UP],
     ),
+    (
+        65,
+        "Runtimes report the long-running attempts they hold",
+        &[V65_UP],
+    ),
+    (
+        66,
+        "Optional compact routing for receipt claims",
+        &[V23_UP, V66_UP],
+    ),
+    (
+        67,
+        "Operators can halt maintenance pruning, and runtimes can opt out of leading it",
+        &[V67_UP],
+    ),
+    (
+        68,
+        "Keep aged running jobs visible in jobs_compat()",
+        &[V68_UP],
+    ),
+    (
+        69,
+        "Fleet rate limit overrides with audit and revision",
+        &[V69_UP],
+    ),
+    (
+        70,
+        "Installing over a current schema locks no table a fleet writes",
+        &[V23_UP, V70_UP],
+    ),
+    (
+        71,
+        "Optional parked slots for lanes that pin the queue ring",
+        &[V23_UP, V71_UP],
+    ),
 ];
 
 const V1_UP: &str = include_str!("../migrations/v001_canonical_schema.sql");
@@ -425,6 +460,13 @@ const V61_UP: &str = include_str!("../migrations/v061_claim_spent_prefix_gaps.sq
 const V62_UP: &str = include_str!("../migrations/v062_queue_ring_generation_floor.sql");
 const V63_UP: &str = include_str!("../migrations/v063_batch_operation_bulk_actions.sql");
 const V64_UP: &str = include_str!("../migrations/v064_claim_target_bound.sql");
+const V65_UP: &str = include_str!("../migrations/v065_runtime_attempts.sql");
+const V66_UP: &str = include_str!("../migrations/v066_claim_routes.sql");
+const V67_UP: &str = include_str!("../migrations/v067_runtime_controls.sql");
+const V68_UP: &str = include_str!("../migrations/v068_jobs_compat_priority_aging.sql");
+const V69_UP: &str = include_str!("../migrations/v069_fleet_rate_limit_overrides.sql");
+const V70_UP: &str = include_str!("../migrations/v070_installer_locks_only_changes.sql");
+const V71_UP: &str = include_str!("../migrations/v071_ring_parking.sql");
 
 /// Old version numbers from pre-0.4 releases that used V3/V4/V5 numbering.
 /// Also tolerates the unreleased inline-V6 branch numbering used during review.
@@ -705,8 +747,42 @@ async fn apply_migrations(
     } else {
         info!(version = current, "Schema is up to date");
     }
+    restore_prune_control_row(conn).await?;
 
     Ok(current)
+}
+
+/// Put back a deleted `maintenance.prune` row in `awa.runtime_controls`.
+///
+/// v067 seeds the row and does not run again, and runtimes stop pruning while
+/// the row is missing. Does nothing while the row exists, or when this role may
+/// not read and insert it, so a restricted role can still run an up-to-date
+/// `migrate`.
+async fn restore_prune_control_row(conn: &mut PgConnection) -> Result<(), AwaError> {
+    let writable: bool = sqlx::query_scalar(
+        "SELECT COALESCE(has_table_privilege(to_regclass('awa.runtime_controls'), 'SELECT') \
+             AND has_table_privilege(to_regclass('awa.runtime_controls'), 'INSERT'), false)",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !writable {
+        return Ok(());
+    }
+    let present: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM awa.runtime_controls WHERE scope = 'maintenance.prune')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !present {
+        warn!("Restoring the missing maintenance.prune control row; pruning can resume");
+        sqlx::query(
+            "INSERT INTO awa.runtime_controls (scope) VALUES ('maintenance.prune') \
+             ON CONFLICT DO NOTHING",
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 /// Warm the admin-metadata cache after migrations commit.

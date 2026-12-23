@@ -3,13 +3,16 @@ use crate::dlq::DlqMetadata;
 use crate::error::AwaError;
 use crate::isolation::BeginReadCommitted;
 use crate::job::{JobRow, JobState};
-use crate::queue_storage::{QueueStorage, CAPTURED_LANE_HEADS_SQL};
+pub use crate::queue_storage::AVAILABLE_LANE_EXACT_COUNT_CAP;
+use crate::queue_storage::{LaneWalk, LaneWalkDirection, QueueStorage, CAPTURED_LANE_HEADS_SQL};
+use crate::read_transaction::{read_until_untruncated, GuardedSnapshot, TruncationGuard};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
 use sqlx::Acquire;
 use sqlx::PgExecutor;
 use sqlx::PgPool;
+use sqlx::Postgres;
 use std::cmp::max;
 use std::collections::HashMap;
 use std::fmt;
@@ -369,6 +372,7 @@ fn current_jobs_cte(schema: &str, claim_heads: &str, claim_seq: &str, open_claim
                     AND tomb.priority = ready.priority
                     AND tomb.enqueue_shard = ready.enqueue_shard
                     AND tomb.lane_seq = ready.lane_seq
+                    OFFSET 0
               )
         ),
         current_jobs AS (
@@ -406,6 +410,7 @@ fn current_jobs_cte(schema: &str, claim_heads: &str, claim_seq: &str, open_claim
                    AND tomb.priority = ready.priority
                    AND tomb.enqueue_shard = ready.enqueue_shard
                    AND tomb.lane_seq = ready.lane_seq
+                   OFFSET 0
              )
 {open_claims}            UNION ALL
             SELECT job_id, kind, queue, state, created_at, run_at, finalized_at
@@ -472,6 +477,7 @@ fn queue_storage_current_open_claims_sql(schema: &str) -> String {
                    AND tomb.priority = ready.priority
                    AND tomb.enqueue_shard = ready.enqueue_shard
                    AND tomb.lane_seq = ready.lane_seq
+                   OFFSET 0
              )
             WHERE claims.closed_at IS NULL
               AND NOT EXISTS (
@@ -541,6 +547,7 @@ fn queue_storage_current_open_claims_sql(schema: &str) -> String {
                    AND tomb.priority = ready.priority
                    AND tomb.enqueue_shard = ready.enqueue_shard
                    AND tomb.lane_seq = ready.lane_seq
+                   OFFSET 0
              )
             WHERE NOT EXISTS (
                   SELECT 1 FROM {schema}.lease_claim_closures AS cx
@@ -608,6 +615,10 @@ fn queue_storage_recent_jobs_cte(schema: &str, since: &str) -> String {
         "head_signal",
         "ready.created_at",
         &format!("ready.created_at >= {since}"),
+        Some(LaneWalk {
+            direction: LaneWalkDirection::FromTail,
+            limit: AVAILABLE_LANE_EXACT_COUNT_CAP,
+        }),
     );
     format!(
         r#"
@@ -644,6 +655,7 @@ fn queue_storage_recent_jobs_cte(schema: &str, since: &str) -> String {
                    AND tomb.priority = ready.priority
                    AND tomb.enqueue_shard = ready.enqueue_shard
                    AND tomb.lane_seq = ready.lane_seq
+                   OFFSET 0
              )
             WHERE ready.created_at >= {since}
             UNION ALL
@@ -703,6 +715,7 @@ fn queue_storage_recent_jobs_cte(schema: &str, since: &str) -> String {
                     AND tomb.ready_generation = batch.ready_generation
                     AND tomb.job_id = item.job_id
                     AND tomb.run_lease = item.run_lease
+                    OFFSET 0
               )
             UNION ALL
             SELECT created_at, 'failed'::awa.job_state
@@ -730,7 +743,7 @@ enum KindCountSource {
 // relation locks during parse/plan before execution could discard them.
 fn queue_storage_kind_count_source_sql(schema: &str, source: KindCountSource) -> String {
     let available =
-        crate::queue_storage::available_lane_rows_sql(schema, "heads", "ready.kind", "TRUE");
+        crate::queue_storage::available_lane_rows_sql(schema, "heads", "ready.kind", "TRUE", None);
     match source {
         KindCountSource::Available => format!(
             r#"
@@ -778,6 +791,7 @@ fn queue_storage_kind_count_source_sql(schema: &str, source: KindCountSource) ->
                    AND tomb.priority = ready.priority
                    AND tomb.enqueue_shard = ready.enqueue_shard
                    AND tomb.lane_seq = ready.lane_seq
+                   OFFSET 0
              )
             GROUP BY ready.kind, leases.queue
             "#
@@ -847,6 +861,7 @@ fn queue_storage_kind_count_source_sql(schema: &str, source: KindCountSource) ->
                   AND tomb.ready_generation = batch.ready_generation
                   AND tomb.job_id = item.job_id
                   AND tomb.run_lease = item.run_lease
+                  OFFSET 0
             )
             GROUP BY ready.kind, batch.queue
             "#
@@ -1197,6 +1212,7 @@ fn unique_key_candidate_sql(schema: &str, scoped: bool) -> String {
                   AND tomb.priority = ready.priority
                   AND tomb.enqueue_shard = ready.enqueue_shard
                   AND tomb.lane_seq = ready.lane_seq
+                  OFFSET 0
             )
             UNION ALL
             SELECT job_id
@@ -1228,6 +1244,7 @@ fn unique_key_candidate_sql(schema: &str, scoped: bool) -> String {
                         AND tomb.priority = ready.priority
                         AND tomb.enqueue_shard = ready.enqueue_shard
                         AND tomb.lane_seq = ready.lane_seq
+                        OFFSET 0
                   )
                   AND ready.unique_key = $1
                 OFFSET 0
@@ -1257,9 +1274,9 @@ fn unique_key_candidate_sql(schema: &str, scoped: bool) -> String {
 
 /// The ready rows of the physical queues in `$2` that hold the key `$1`,
 /// probed one ring slot at a time: the ready key leads with `ready_slot`, so
-/// a filter on `queue` alone scans every retained ready row. The slot count
-/// is the schema's own; the admin store only knows the default.
+/// a filter on `queue` alone scans every retained ready row.
 fn keyed_ready_rows_sql(schema: &str) -> String {
+    let slots = crate::queue_storage::queue_slots_sql(schema);
     format!(
         r#"
             SELECT
@@ -1270,8 +1287,7 @@ fn keyed_ready_rows_sql(schema: &str) -> String {
                 ready.priority,
                 ready.enqueue_shard,
                 ready.lane_seq
-            FROM {schema}.queue_ring_state AS ring
-            CROSS JOIN LATERAL generate_series(0, ring.slot_count - 1) AS slot(ready_slot)
+            FROM {slots} AS slot(ready_slot)
             CROSS JOIN LATERAL (
                 SELECT ready.*
                 FROM {schema}.ready_entries AS ready
@@ -1322,6 +1338,7 @@ fn scoped_unique_key_candidate_sql(schema: &str) -> String {
                     AND tomb.priority = keyed.priority
                     AND tomb.enqueue_shard = keyed.enqueue_shard
                     AND tomb.lane_seq = keyed.lane_seq
+                    OFFSET 0
               )
             UNION ALL
             SELECT job_id
@@ -1736,20 +1753,148 @@ where
     Ok(())
 }
 
-/// Per-queue runtime overrides (ADR-038). `None` fields mean "no
+/// Per-queue runtime overrides (ADR-038, ADR-056). `None` fields mean "no
 /// override" — dispatchers fall back to their builder-configured values.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct QueueRuntimeOverrides {
     pub poll_interval_ms: Option<i32>,
     pub claim_batch_size: Option<i32>,
+    /// Per-runtime rate limit, jobs started per second (ADR-010).
     pub rate_limit: Option<f64>,
     pub deadline_ms: Option<i64>,
+    /// Burst for the per-runtime rate limit. Unset derives `ceil(rate)`.
+    #[serde(default)]
+    pub rate_burst: Option<i32>,
+    /// Fleet-wide rate limit, jobs started per second across every live
+    /// runtime serving the queue (ADR-056).
+    #[serde(default)]
+    pub fleet_rate_limit: Option<f64>,
+    /// Burst for the fleet rate limit. Unset derives `ceil(fleet rate)`.
+    #[serde(default)]
+    pub fleet_rate_burst: Option<i32>,
+}
+
+impl QueueRuntimeOverrides {
+    /// Whether any override needs migration v069's columns.
+    fn uses_fleet_columns(&self) -> bool {
+        self.rate_burst.is_some()
+            || self.fleet_rate_limit.is_some()
+            || self.fleet_rate_burst.is_some()
+    }
+}
+
+/// Who changed a queue's overrides and why, recorded with the write.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QueueRuntimeOverrideAudit {
+    pub updated_by: Option<String>,
+    pub reason: Option<String>,
+}
+
+/// A queue's override row: the overrides, the revision every write advances,
+/// and who last wrote them, when and why.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct QueueRuntimeOverrideState {
+    pub overrides: QueueRuntimeOverrides,
+    /// Advanced by every write through this release's admin functions. 0
+    /// before migration v069 or when nothing has been written.
+    pub revision: i64,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_by: Option<String>,
+    pub reason: Option<String>,
 }
 
 /// Replace the full override state for a queue (whole-row semantics: the
 /// passed struct IS the new override set; `None` fields clear). Dispatchers
 /// apply the change on their next refresh cadence without a restart.
 pub async fn set_queue_runtime_overrides(
+    pool: &PgPool,
+    queue: &str,
+    overrides: &QueueRuntimeOverrides,
+) -> Result<(), AwaError> {
+    set_queue_runtime_overrides_audited(
+        pool,
+        queue,
+        overrides,
+        &QueueRuntimeOverrideAudit::default(),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// [`set_queue_runtime_overrides`], recording who made the change and why.
+/// Returns the new revision, or 0 on a schema before migration v069, which
+/// keeps no revision and accepts only the ADR-038 overrides.
+pub async fn set_queue_runtime_overrides_audited(
+    pool: &PgPool,
+    queue: &str,
+    overrides: &QueueRuntimeOverrides,
+    audit: &QueueRuntimeOverrideAudit,
+) -> Result<i64, AwaError> {
+    // The columns' CHECK constraints reject zero and negative rates but accept
+    // NaN and infinity, which a token bucket cannot use.
+    for rate in [overrides.rate_limit, overrides.fleet_rate_limit] {
+        if rate.is_some_and(|rate| !rate.is_finite()) {
+            return Err(AwaError::Validation(
+                "a rate limit override must be a finite number".into(),
+            ));
+        }
+    }
+    let written: Result<i64, AwaError> = sqlx::query_scalar(
+        r#"
+        INSERT INTO awa.queue_meta (
+            queue, paused,
+            override_poll_interval_ms, override_claim_batch_size,
+            override_rate_limit, override_deadline_ms,
+            override_rate_burst, override_fleet_rate_limit, override_fleet_rate_burst,
+            overrides_revision, overrides_updated_by, overrides_reason,
+            overrides_updated_at
+        )
+        VALUES ($1, FALSE, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, now())
+        ON CONFLICT (queue) DO UPDATE SET
+            override_poll_interval_ms = EXCLUDED.override_poll_interval_ms,
+            override_claim_batch_size = EXCLUDED.override_claim_batch_size,
+            override_rate_limit = EXCLUDED.override_rate_limit,
+            override_deadline_ms = EXCLUDED.override_deadline_ms,
+            override_rate_burst = EXCLUDED.override_rate_burst,
+            override_fleet_rate_limit = EXCLUDED.override_fleet_rate_limit,
+            override_fleet_rate_burst = EXCLUDED.override_fleet_rate_burst,
+            overrides_revision = awa.queue_meta.overrides_revision + 1,
+            overrides_updated_by = EXCLUDED.overrides_updated_by,
+            overrides_reason = EXCLUDED.overrides_reason,
+            overrides_updated_at = now()
+        RETURNING overrides_revision
+        "#,
+    )
+    .bind(queue)
+    .bind(overrides.poll_interval_ms)
+    .bind(overrides.claim_batch_size)
+    .bind(overrides.rate_limit)
+    .bind(overrides.deadline_ms)
+    .bind(overrides.rate_burst)
+    .bind(overrides.fleet_rate_limit)
+    .bind(overrides.fleet_rate_burst)
+    .bind(audit.updated_by.as_deref())
+    .bind(audit.reason.as_deref())
+    .fetch_one(pool)
+    .await
+    .map_err(AwaError::from);
+    match written {
+        Err(err) if err.is_undefined_column() => {
+            if overrides.uses_fleet_columns() {
+                return Err(AwaError::Validation(
+                    "fleet rate limits and rate bursts need migration v069: run `awa migrate`"
+                        .into(),
+                ));
+            }
+            set_legacy_queue_runtime_overrides(pool, queue, overrides).await?;
+            Ok(0)
+        }
+        other => other,
+    }
+}
+
+/// The ADR-038 override write, for a schema before migration v069.
+async fn set_legacy_queue_runtime_overrides(
     pool: &PgPool,
     queue: &str,
     overrides: &QueueRuntimeOverrides,
@@ -1786,32 +1931,145 @@ pub async fn clear_queue_runtime_overrides(pool: &PgPool, queue: &str) -> Result
     set_queue_runtime_overrides(pool, queue, &QueueRuntimeOverrides::default()).await
 }
 
+/// [`clear_queue_runtime_overrides`], recording who cleared them and why.
+pub async fn clear_queue_runtime_overrides_audited(
+    pool: &PgPool,
+    queue: &str,
+    audit: &QueueRuntimeOverrideAudit,
+) -> Result<i64, AwaError> {
+    set_queue_runtime_overrides_audited(pool, queue, &QueueRuntimeOverrides::default(), audit).await
+}
+
 /// The current override state for a queue (`None` when the queue has no
 /// control-plane row).
 pub async fn queue_runtime_overrides(
     pool: &PgPool,
     queue: &str,
 ) -> Result<Option<QueueRuntimeOverrides>, AwaError> {
-    type OverrideRow = (Option<i32>, Option<i32>, Option<f64>, Option<i64>);
-    let row: Option<OverrideRow> = sqlx::query_as(
+    Ok(queue_runtime_override_state(pool, queue)
+        .await?
+        .map(|state| state.overrides))
+}
+
+/// A queue's override row with its revision and audit fields (`None` when
+/// the queue has no control-plane row). On a schema before migration v069
+/// it reads the ADR-038 overrides, with revision 0 and no audit.
+pub async fn queue_runtime_override_state(
+    pool: &PgPool,
+    queue: &str,
+) -> Result<Option<QueueRuntimeOverrideState>, AwaError> {
+    Ok(queue_runtime_override_states_for(pool, &[queue.to_owned()])
+        .await?
+        .remove(queue))
+}
+
+/// [`queue_runtime_override_state`] for several queues in one query. A queue
+/// without a control-plane row has no entry.
+pub async fn queue_runtime_override_states_for(
+    pool: &PgPool,
+    queues: &[String],
+) -> Result<HashMap<String, QueueRuntimeOverrideState>, AwaError> {
+    #[derive(sqlx::FromRow)]
+    struct OverrideRow {
+        queue: String,
+        override_poll_interval_ms: Option<i32>,
+        override_claim_batch_size: Option<i32>,
+        override_rate_limit: Option<f64>,
+        override_deadline_ms: Option<i64>,
+        override_rate_burst: Option<i32>,
+        override_fleet_rate_limit: Option<f64>,
+        override_fleet_rate_burst: Option<i32>,
+        overrides_revision: i64,
+        overrides_updated_at: Option<DateTime<Utc>>,
+        overrides_updated_by: Option<String>,
+        overrides_reason: Option<String>,
+    }
+    let read: Result<Vec<OverrideRow>, AwaError> = sqlx::query_as(
         r#"
-        SELECT override_poll_interval_ms, override_claim_batch_size,
-               override_rate_limit, override_deadline_ms
+        SELECT queue, override_poll_interval_ms, override_claim_batch_size,
+               override_rate_limit, override_deadline_ms,
+               override_rate_burst, override_fleet_rate_limit, override_fleet_rate_burst,
+               overrides_revision, overrides_updated_at,
+               overrides_updated_by, overrides_reason
         FROM awa.queue_meta
-        WHERE queue = $1
+        WHERE queue = ANY($1)
         "#,
     )
-    .bind(queue)
-    .fetch_optional(pool)
+    .bind(queues)
+    .fetch_all(pool)
+    .await
+    .map_err(AwaError::from);
+    let rows = match read {
+        Err(err) if err.is_undefined_column() => {
+            return legacy_queue_runtime_override_states(pool, queues).await;
+        }
+        other => other?,
+    };
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let state = QueueRuntimeOverrideState {
+                overrides: QueueRuntimeOverrides {
+                    poll_interval_ms: row.override_poll_interval_ms,
+                    claim_batch_size: row.override_claim_batch_size,
+                    rate_limit: row.override_rate_limit,
+                    deadline_ms: row.override_deadline_ms,
+                    rate_burst: row.override_rate_burst,
+                    fleet_rate_limit: row.override_fleet_rate_limit,
+                    fleet_rate_burst: row.override_fleet_rate_burst,
+                },
+                revision: row.overrides_revision,
+                updated_at: row.overrides_updated_at,
+                updated_by: row.overrides_updated_by,
+                reason: row.overrides_reason,
+            };
+            (row.queue, state)
+        })
+        .collect())
+}
+
+async fn legacy_queue_runtime_override_states(
+    pool: &PgPool,
+    queues: &[String],
+) -> Result<HashMap<String, QueueRuntimeOverrideState>, AwaError> {
+    type OverrideRow = (
+        String,
+        Option<i32>,
+        Option<i32>,
+        Option<f64>,
+        Option<i64>,
+        Option<DateTime<Utc>>,
+    );
+    let rows: Vec<OverrideRow> = sqlx::query_as(
+        r#"
+        SELECT queue, override_poll_interval_ms, override_claim_batch_size,
+               override_rate_limit, override_deadline_ms, overrides_updated_at
+        FROM awa.queue_meta
+        WHERE queue = ANY($1)
+        "#,
+    )
+    .bind(queues)
+    .fetch_all(pool)
     .await?;
-    Ok(row.map(
-        |(poll_interval_ms, claim_batch_size, rate_limit, deadline_ms)| QueueRuntimeOverrides {
-            poll_interval_ms,
-            claim_batch_size,
-            rate_limit,
-            deadline_ms,
-        },
-    ))
+    Ok(rows
+        .into_iter()
+        .map(
+            |(queue, poll_interval_ms, claim_batch_size, rate_limit, deadline_ms, updated_at)| {
+                let state = QueueRuntimeOverrideState {
+                    overrides: QueueRuntimeOverrides {
+                        poll_interval_ms,
+                        claim_batch_size,
+                        rate_limit,
+                        deadline_ms,
+                        ..Default::default()
+                    },
+                    updated_at,
+                    ..Default::default()
+                };
+                (queue, state)
+            },
+        )
+        .collect())
 }
 
 /// Resume a paused queue.
@@ -2254,14 +2512,23 @@ pub struct QueueOverview {
     pub descriptor_stale: bool,
     pub descriptor_mismatch: bool,
     /// All non-terminal jobs for the queue, including running and waiting_external.
+    /// Includes `available`, so it is an estimate while `available_is_estimate`
+    /// is set.
     pub total_queued: i64,
     pub scheduled: i64,
     pub available: i64,
+    /// `available` is a head-sequence estimate for at least one lane whose
+    /// backlog exceeds [`AVAILABLE_LANE_EXACT_COUNT_CAP`]; otherwise it is exact.
+    pub available_is_estimate: bool,
     pub retryable: i64,
     pub running: i64,
     pub failed: i64,
     pub waiting_external: i64,
     pub completed_last_hour: i64,
+    /// Seconds since the earliest `run_at` among the available rows counted.
+    /// While `available_is_estimate` is set this is a lower bound: a job
+    /// moved or aged into a lane behind its first
+    /// [`AVAILABLE_LANE_EXACT_COUNT_CAP`] rows is not seen.
     pub lag_seconds: Option<f64>,
     pub paused: bool,
     /// When the queue was paused; `None` while it is not paused.
@@ -2342,6 +2609,9 @@ pub struct QueueRuntimeConfigSnapshot {
     /// `None` from a runtime that doesn't report it.
     #[serde(default)]
     pub heartbeat_interval_ms: Option<u64>,
+    /// The builder's fleet rate limit (ADR-056), before overrides.
+    #[serde(default)]
+    pub fleet_rate_limit: Option<RateLimitSnapshot>,
 }
 
 /// Runtime state for one queue on one worker instance.
@@ -2351,6 +2621,133 @@ pub struct QueueRuntimeSnapshot {
     pub in_flight: u32,
     pub overflow_held: Option<u32>,
     pub config: QueueRuntimeConfigSnapshot,
+    /// The rate limit this runtime applied (ADR-056). Absent from runtimes
+    /// before ADR-056.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_control: Option<QueueRateControlSnapshot>,
+}
+
+/// The rate limit one runtime applied to a queue: its weight in the fleet
+/// share, the override revision it read, its share of the fleet limit, and
+/// the rate and burst its bucket enforces.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct QueueRateControlSnapshot {
+    /// This runtime's worker capacity for the queue, its weight in the share.
+    pub weight: u32,
+    /// The `overrides_revision` the runtime last applied.
+    pub applied_overrides_revision: i64,
+    /// This runtime's share of the fleet limit, when one is in effect.
+    pub fleet_share: Option<f64>,
+    /// The rate the runtime enforces: the lower of its runtime limit and its
+    /// share of the fleet limit. `None` when the queue is unlimited.
+    pub effective_rate_limit: Option<RateLimitSnapshot>,
+}
+
+/// This runtime's share of a fleet limit: its weight over the total weight of
+/// the live runtimes serving the queue, itself included (ADR-056).
+pub fn fleet_rate_share(own_weight: u32, other_weights: impl IntoIterator<Item = u32>) -> f64 {
+    let own = f64::from(own_weight.max(1));
+    let total = own
+        + other_weights
+            .into_iter()
+            .map(|weight| f64::from(weight.max(1)))
+            .sum::<f64>();
+    own / total
+}
+
+/// The share weights, by queue, of every live runtime other than `exclude`,
+/// from runtime snapshots. A runtime is live while its snapshot is within the
+/// stale cutoff and it is not shutting down. A runtime from before ADR-056
+/// publishes no weight; its worker capacity from its configuration stands in,
+/// so the share stays conservative while it runs.
+pub async fn live_queue_rate_weights<'a, A>(
+    conn: A,
+    exclude: Uuid,
+) -> Result<HashMap<String, Vec<u32>>, AwaError>
+where
+    A: Acquire<'a, Database = Postgres>,
+{
+    let mut weights: HashMap<String, Vec<u32>> = HashMap::new();
+    for instance in list_runtime_instances(conn).await? {
+        if instance.instance_id == exclude || instance.stale || instance.shutting_down {
+            continue;
+        }
+        for snapshot in instance.queues {
+            let weight = queue_rate_weight(&snapshot);
+            weights.entry(snapshot.queue).or_default().push(weight);
+        }
+    }
+    Ok(weights)
+}
+
+fn queue_rate_weight(snapshot: &QueueRuntimeSnapshot) -> u32 {
+    snapshot
+        .rate_control
+        .as_ref()
+        .map(|control| control.weight)
+        .or(snapshot.config.max_workers)
+        .or(snapshot.config.min_workers)
+        .unwrap_or(1)
+}
+
+/// Which live runtimes applied a queue's current override revision.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QueueOverrideApplication {
+    /// Live runtimes serving the queue.
+    pub live_runtimes: usize,
+    /// Of those, the ones reporting the current revision applied.
+    pub applied_current: usize,
+    pub runtimes: Vec<RuntimeRateControl>,
+}
+
+/// One live runtime's applied rate limit for a queue.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeRateControl {
+    pub instance_id: Uuid,
+    pub hostname: Option<String>,
+    /// `None` for a runtime from before ADR-056, which reports nothing.
+    pub rate_control: Option<QueueRateControlSnapshot>,
+}
+
+/// Report which live runtimes serving `queue` applied override `revision`.
+pub async fn queue_override_application<'a, A>(
+    conn: A,
+    queue: &str,
+    revision: i64,
+) -> Result<QueueOverrideApplication, AwaError>
+where
+    A: Acquire<'a, Database = Postgres>,
+{
+    let runtimes: Vec<RuntimeRateControl> = list_runtime_instances(conn)
+        .await?
+        .into_iter()
+        .filter(|instance| !instance.stale && !instance.shutting_down)
+        .filter_map(|instance| {
+            let snapshot = instance
+                .queues
+                .into_iter()
+                .find(|snapshot| snapshot.queue == queue)?;
+            Some(RuntimeRateControl {
+                instance_id: instance.instance_id,
+                hostname: instance.hostname,
+                rate_control: snapshot.rate_control,
+            })
+        })
+        .collect();
+    let applied_current = runtimes
+        .iter()
+        .filter(|runtime| {
+            runtime
+                .rate_control
+                .as_ref()
+                .is_some_and(|control| control.applied_overrides_revision >= revision)
+        })
+        .count();
+    Ok(QueueOverrideApplication {
+        live_runtimes: runtimes.len(),
+        applied_current,
+        runtimes,
+    })
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -2465,10 +2862,19 @@ pub struct RuntimeSnapshotInput {
     pub maintenance_alive: bool,
     pub shutting_down: bool,
     pub leader: bool,
+    /// Whether this runtime contends for maintenance leadership. Recorded in
+    /// `awa.runtime_maintenance_eligibility` only when false, and only once
+    /// migration v067 is applied.
+    #[serde(default = "maintenance_leader_default")]
+    pub maintenance_leader: bool,
     pub global_max_workers: Option<u32>,
     pub queues: Vec<QueueRuntimeSnapshot>,
     pub queue_descriptor_hashes: HashMap<String, String>,
     pub job_kind_descriptor_hashes: HashMap<String, String>,
+}
+
+fn maintenance_leader_default() -> bool {
+    true
 }
 
 /// A worker runtime instance as exposed through the admin API.
@@ -2492,11 +2898,29 @@ pub struct RuntimeInstance {
     pub maintenance_alive: bool,
     pub shutting_down: bool,
     pub leader: bool,
+    /// Whether this runtime may become maintenance leader. False only for a
+    /// runtime started with `maintenance_leader(false)` on a database with
+    /// migration v067; runtimes from before the option always contend, so they report true.
+    #[serde(default = "maintenance_leader_default")]
+    pub maintenance_leader: bool,
     pub global_max_workers: Option<u32>,
     pub queues: Vec<QueueRuntimeSnapshot>,
+    /// When the instance first failed to write its long-running attempts
+    /// since its last successful write ([ADR-055]); `None` while its list is
+    /// current, and for runtimes that do not publish one.
+    ///
+    /// [ADR-055]: https://github.com/hardbyte/awa/blob/main/docs/adr/055-attempt-instance.md
+    #[serde(default)]
+    pub attempts_unpublished_since: Option<DateTime<Utc>>,
 }
 
 impl RuntimeInstance {
+    /// Whether this runtime could take maintenance leadership now: it is
+    /// live, not shutting down, and has not opted out.
+    pub fn can_take_leadership(&self) -> bool {
+        !self.stale && !self.shutting_down && self.maintenance_leader
+    }
+
     fn stale_cutoff(interval_ms: i64) -> Duration {
         let interval_ms = max(interval_ms, 1_000);
         Duration::milliseconds(max(interval_ms.saturating_mul(3), 30_000))
@@ -2533,8 +2957,10 @@ impl RuntimeInstance {
             maintenance_alive: row.maintenance_alive,
             shutting_down: row.shutting_down,
             leader: row.leader,
+            maintenance_leader: row.maintenance_leader,
             global_max_workers: row.global_max_workers.map(|v| v as u32),
             queues: row.queues.0,
+            attempts_unpublished_since: row.attempts_unpublished_since,
         })
     }
 }
@@ -2547,6 +2973,10 @@ pub struct RuntimeOverview {
     pub stale_instances: usize,
     pub healthy_instances: usize,
     pub leader_instances: usize,
+    /// Live runtimes, not shutting down, that may become maintenance leader.
+    /// Zero while runtimes are live means none of them will take leadership.
+    #[serde(default)]
+    pub leader_eligible_instances: usize,
     pub instances: Vec<RuntimeInstance>,
 }
 
@@ -2577,6 +3007,7 @@ fn queue_runtime_configs_match(
         && left.deadline_duration_secs == right.deadline_duration_secs
         && left.priority_aging_interval_secs == right.priority_aging_interval_secs
         && left.rate_limit == right.rate_limit
+        && left.fleet_rate_limit == right.fleet_rate_limit
         && (left.dlq_enabled.is_none()
             || right.dlq_enabled.is_none()
             || left.dlq_enabled == right.dlq_enabled)
@@ -2617,18 +3048,45 @@ struct RuntimeInstanceRow {
     maintenance_alive: bool,
     shutting_down: bool,
     leader: bool,
+    maintenance_leader: bool,
     global_max_workers: Option<i32>,
     queues: Json<Vec<QueueRuntimeSnapshot>>,
+    attempts_unpublished_since: Option<DateTime<Utc>>,
 }
 
 /// Upsert a runtime observability snapshot for one worker instance.
-pub async fn upsert_runtime_snapshot<'e, E>(
-    executor: E,
+///
+/// A snapshot with `maintenance_leader: false` also records the opt-out in
+/// `awa.runtime_maintenance_eligibility` when that table exists and the role
+/// may insert into it; see [`maintenance_eligibility_reportable`]. Recording
+/// the opt-out is best-effort: a failure is logged and never stops the
+/// snapshot, which the fleet relies on to tell live runtimes from dead ones.
+pub async fn upsert_runtime_snapshot<'a, A>(
+    conn: A,
     snapshot: &RuntimeSnapshotInput,
 ) -> Result<(), AwaError>
 where
-    E: PgExecutor<'e>,
+    A: Acquire<'a, Database = Postgres>,
 {
+    let mut conn = conn.acquire().await?;
+    upsert_runtime_snapshot_on(&mut conn, snapshot).await
+}
+
+/// [`upsert_runtime_snapshot`] on a connection, or a transaction open on it.
+pub async fn upsert_runtime_snapshot_on(
+    conn: &mut sqlx::PgConnection,
+    snapshot: &RuntimeSnapshotInput,
+) -> Result<(), AwaError> {
+    // Recorded before the snapshot row, so a reader never sees a new
+    // opted-out runtime without its opt-out.
+    if !snapshot.maintenance_leader {
+        if let Err(err) = record_maintenance_opt_out(conn, snapshot.instance_id).await {
+            tracing::warn!(
+                error = %err,
+                "Could not record this runtime's maintenance leadership opt-out"
+            );
+        }
+    }
     sqlx::query(
         r#"
         INSERT INTO awa.runtime_instances (
@@ -2706,10 +3164,112 @@ where
     .bind(Json(&snapshot.queue_descriptor_hashes))
     .bind(Json(&snapshot.job_kind_descriptor_hashes))
     .bind(crate::cron_reconciliation::CRON_PROTOCOL_VERSION)
-    .execute(executor)
+    .execute(&mut *conn)
     .await?;
 
     Ok(())
+}
+
+/// Record that `instance_id` never contends for maintenance leadership, if
+/// the table exists and this role may insert into it. Runs in a savepoint when
+/// `conn` is already in a transaction, so a failure leaves that transaction
+/// usable.
+async fn record_maintenance_opt_out(
+    conn: &mut sqlx::PgConnection,
+    instance_id: Uuid,
+) -> Result<(), AwaError> {
+    let mut tx = crate::isolation::begin_read_committed_on(conn).await?;
+    if !eligibility_table_usable(&mut tx, &["INSERT"]).await? {
+        return Ok(());
+    }
+    // No conflict target: naming `instance_id` would also need SELECT on it.
+    // The primary key is the table's only unique constraint.
+    sqlx::query(
+        "INSERT INTO awa.runtime_maintenance_eligibility (instance_id, maintenance_leader) \
+         VALUES ($1, false) ON CONFLICT DO NOTHING",
+    )
+    .bind(instance_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Whether `awa.runtime_maintenance_eligibility` exists and this role holds
+/// every one of `privileges` on it. The table comes from migration v067, so a
+/// binary may run against a database without it, or with a role that was
+/// never granted it; both read as "every runtime is eligible".
+pub(crate) async fn eligibility_table_usable(
+    conn: &mut sqlx::PgConnection,
+    privileges: &'static [&'static str],
+) -> Result<bool, AwaError> {
+    // has_table_privilege with a comma-separated list is true when *any* of
+    // them is held, so each privilege is checked on its own.
+    let usable: bool = sqlx::query_scalar(
+        "SELECT to_regclass('awa.runtime_maintenance_eligibility') IS NOT NULL \
+           AND (SELECT bool_and(has_table_privilege('awa.runtime_maintenance_eligibility', privilege)) \
+                FROM unnest($1::text[]) AS privilege)",
+    )
+    .bind(privileges)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(usable)
+}
+
+/// SQL for whether the `awa.runtime_instances` row aliased `runtime` may lead,
+/// for the tables this role can read.
+pub(crate) async fn maintenance_leader_sql(
+    conn: &mut sqlx::PgConnection,
+) -> Result<&'static str, AwaError> {
+    Ok(if eligibility_table_usable(conn, &["SELECT"]).await? {
+        "NOT EXISTS (SELECT 1 FROM awa.runtime_maintenance_eligibility AS eligibility \
+                     WHERE eligibility.instance_id = runtime.instance_id \
+                       AND NOT eligibility.maintenance_leader)"
+    } else {
+        "true"
+    })
+}
+
+/// Whether a runtime that opts out of maintenance leadership can have that
+/// opt-out recorded and seen: migration v067 is applied and this role may insert into its table and read it.
+/// Without `SELECT` the role's own reads, including its check for other
+/// runtimes that may lead, treat every runtime as eligible. When false the
+/// runtime still never leads, but it reads, and may be reported, as eligible.
+pub async fn maintenance_eligibility_reportable<'a, A>(conn: A) -> Result<bool, AwaError>
+where
+    A: Acquire<'a, Database = Postgres>,
+{
+    let mut conn = conn.acquire().await?;
+    eligibility_table_usable(&mut conn, &["INSERT", "SELECT"]).await
+}
+
+/// Delete eligibility rows whose runtime snapshot row has gone. Rows younger
+/// than `min_age` are kept, so a runtime's opt-out recorded just before its
+/// first snapshot is not swept. Returns the number of rows deleted, or zero
+/// when the table is absent or this role may not delete from it.
+pub async fn cleanup_runtime_maintenance_eligibility<'a, A>(
+    conn: A,
+    min_age: Duration,
+) -> Result<u64, AwaError>
+where
+    A: Acquire<'a, Database = Postgres>,
+{
+    let mut conn = conn.acquire().await?;
+    // The WHERE clause reads the table's columns, which needs SELECT too.
+    if !eligibility_table_usable(&mut conn, &["DELETE", "SELECT"]).await? {
+        return Ok(0);
+    }
+    let seconds = max(min_age.num_seconds(), 1);
+    let result = sqlx::query(
+        "DELETE FROM awa.runtime_maintenance_eligibility AS eligibility \
+         WHERE eligibility.recorded_at < now() - make_interval(secs => $1) \
+           AND NOT EXISTS (SELECT 1 FROM awa.runtime_instances AS runtime \
+                           WHERE runtime.instance_id = eligibility.instance_id)",
+    )
+    .bind(seconds)
+    .execute(&mut *conn)
+    .await?;
+    Ok(result.rows_affected())
 }
 
 /// Opportunistically delete long-stale runtime snapshot rows.
@@ -2729,6 +3289,161 @@ where
     .await?;
 
     Ok(result.rows_affected())
+}
+
+/// Delete the long-running attempt lists ([ADR-055]) of instances whose
+/// runtime snapshot is gone and whose list is older than `max_age`, the age
+/// [`cleanup_runtime_snapshots`] deletes snapshots at, so a dead instance's
+/// list lasts as long as its snapshot and a live instance's unchanged list is
+/// kept. Returns 0 on a schema before v065.
+///
+/// [ADR-055]: https://github.com/hardbyte/awa/blob/main/docs/adr/055-attempt-instance.md
+pub async fn cleanup_runtime_attempts(pool: &PgPool, max_age: Duration) -> Result<u64, AwaError> {
+    if !runtime_attempts_installed(pool).await? {
+        return Ok(0);
+    }
+    let seconds = max(max_age.num_seconds(), 1);
+    let result = sqlx::query(
+        r#"
+        DELETE FROM awa.runtime_attempts AS attempts
+        WHERE attempts.published_at < now() - make_interval(secs => $1)
+          AND NOT EXISTS (
+              SELECT 1 FROM awa.runtime_instances AS runtime
+              WHERE runtime.instance_id = attempts.instance_id
+          )
+        "#,
+    )
+    .bind(seconds)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Whether `awa.runtime_attempts` (migration v065) exists.
+async fn runtime_attempts_installed(pool: &PgPool) -> Result<bool, AwaError> {
+    let installed: bool =
+        sqlx::query_scalar("SELECT to_regclass('awa.runtime_attempts') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+    Ok(installed)
+}
+
+/// The instance that lists an attempt as one of its long-running attempts,
+/// and when it published that list ([ADR-055]).
+///
+/// [ADR-055]: https://github.com/hardbyte/awa/blob/main/docs/adr/055-attempt-instance.md
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptInstance {
+    pub instance_id: Uuid,
+    pub reported_at: DateTime<Utc>,
+}
+
+/// The instances that list each `(job_id, run_lease)` attempt, for the
+/// storage the database runs on now as `awa.active_queue_storage_schema()`
+/// resolves it ([ADR-055]).
+///
+/// Pass each job's current `run_lease`, read with its state, and only for
+/// jobs that are `running` or `waiting_external`: a list names an attempt
+/// until its runtime drops it, which can be after the attempt finished or was
+/// rescued, and the `run_lease` keeps an old list from naming a newer attempt
+/// of the same job. Attempts no instance lists are absent from the map, as is
+/// everything on a schema before v065. The age of a list does not limit it:
+/// while storage has the attempt open under that `run_lease`, the instance
+/// that listed it holds it, or held it last if it has died.
+///
+/// [ADR-055]: https://github.com/hardbyte/awa/blob/main/docs/adr/055-attempt-instance.md
+pub async fn attempt_instances(
+    pool: &PgPool,
+    attempts: &[(i64, i64)],
+) -> Result<HashMap<(i64, i64), AttemptInstance>, AwaError> {
+    if attempts.is_empty() || !runtime_attempts_installed(pool).await? {
+        return Ok(HashMap::new());
+    }
+    let schema: Option<String> = sqlx::query_scalar("SELECT awa.active_queue_storage_schema()")
+        .fetch_one(pool)
+        .await?;
+    let (job_ids, run_leases): (Vec<i64>, Vec<i64>) = attempts.iter().copied().unzip();
+    let rows: Vec<(i64, i64, Uuid, DateTime<Utc>)> = sqlx::query_as(
+        r#"
+        SELECT listed.job_id, listed.run_lease, attempts.instance_id, attempts.published_at
+        FROM awa.runtime_attempts AS attempts
+        CROSS JOIN LATERAL unnest(attempts.job_ids, attempts.run_leases)
+            AS listed(job_id, run_lease)
+        WHERE attempts.storage_schema IS NOT DISTINCT FROM $1
+          AND attempts.job_ids && $2
+          AND (listed.job_id, listed.run_lease) IN (
+              SELECT wanted.job_id, wanted.run_lease
+              FROM unnest($2::bigint[], $3::bigint[]) AS wanted(job_id, run_lease)
+          )
+        ORDER BY attempts.published_at DESC
+        "#,
+    )
+    .bind(schema)
+    .bind(&job_ids)
+    .bind(&run_leases)
+    .fetch_all(pool)
+    .await?;
+    let mut found = HashMap::with_capacity(rows.len());
+    for (job_id, run_lease, instance_id, reported_at) in rows {
+        // Only one live runtime can hold an attempt; if two lists name it,
+        // the newer one wins.
+        found.entry((job_id, run_lease)).or_insert(AttemptInstance {
+            instance_id,
+            reported_at,
+        });
+    }
+    Ok(found)
+}
+
+/// One instance's published list of long-running attempts ([ADR-055]).
+///
+/// [ADR-055]: https://github.com/hardbyte/awa/blob/main/docs/adr/055-attempt-instance.md
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeAttempts {
+    pub instance_id: Uuid,
+    /// The queue-storage schema the instance claims from; `None` on
+    /// canonical storage.
+    pub storage_schema: Option<String>,
+    pub published_at: DateTime<Utc>,
+    /// How many long-running attempts the instance held when it published,
+    /// listed or not.
+    pub held_total: i32,
+    /// The listed `(job_id, run_lease)` attempts, oldest first, at most
+    /// 1,000.
+    pub attempts: Vec<(i64, i64)>,
+}
+
+/// The long-running attempts `instance_id` last published ([ADR-055]);
+/// `None` when it has no list, including on a schema before v065.
+///
+/// [ADR-055]: https://github.com/hardbyte/awa/blob/main/docs/adr/055-attempt-instance.md
+pub async fn runtime_attempts(
+    pool: &PgPool,
+    instance_id: Uuid,
+) -> Result<Option<RuntimeAttempts>, AwaError> {
+    if !runtime_attempts_installed(pool).await? {
+        return Ok(None);
+    }
+    type Row = (Option<String>, DateTime<Utc>, i32, Vec<i64>, Vec<i64>);
+    let row: Option<Row> = sqlx::query_as(
+        r#"
+        SELECT storage_schema, published_at, held_total, job_ids, run_leases
+        FROM awa.runtime_attempts
+        WHERE instance_id = $1
+        "#,
+    )
+    .bind(instance_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(
+        |(storage_schema, published_at, held_total, job_ids, run_leases)| RuntimeAttempts {
+            instance_id,
+            storage_schema,
+            published_at,
+            held_total,
+            attempts: job_ids.into_iter().zip(run_leases).collect(),
+        },
+    ))
 }
 
 /// Delete descriptor rows whose `last_seen_at` is older than `max_age`.
@@ -2767,11 +3482,13 @@ where
 }
 
 /// List all runtime instances ordered with leader/live instances first.
-pub async fn list_runtime_instances<'e, E>(executor: E) -> Result<Vec<RuntimeInstance>, AwaError>
+pub async fn list_runtime_instances<'a, A>(conn: A) -> Result<Vec<RuntimeInstance>, AwaError>
 where
-    E: PgExecutor<'e>,
+    A: Acquire<'a, Database = Postgres>,
 {
-    let rows = sqlx::query_as::<_, RuntimeInstanceRow>(
+    let mut conn = conn.acquire().await?;
+    let maintenance_leader = maintenance_leader_sql(&mut conn).await?;
+    let rows = sqlx::query_as::<_, RuntimeInstanceRow>(audited_sql(format!(
         r#"
         SELECT
             instance_id,
@@ -2790,13 +3507,18 @@ where
             maintenance_alive,
             shutting_down,
             leader,
+            {maintenance_leader} AS maintenance_leader,
             global_max_workers,
-            queues
-        FROM awa.runtime_instances
+            queues,
+            -- Read through the row so a schema before v065, which has no
+            -- such column, reads it as null.
+            (to_jsonb(runtime) ->> 'attempts_unpublished_since')::timestamptz
+                AS attempts_unpublished_since
+        FROM awa.runtime_instances AS runtime
         ORDER BY leader DESC, last_seen_at DESC, started_at DESC
-        "#,
-    )
-    .fetch_all(executor)
+        "#
+    )))
+    .fetch_all(&mut *conn)
     .await?;
 
     let now = Utc::now();
@@ -2806,16 +3528,17 @@ where
 }
 
 /// Cluster runtime overview with instance list.
-pub async fn runtime_overview<'e, E>(executor: E) -> Result<RuntimeOverview, AwaError>
+pub async fn runtime_overview<'a, A>(conn: A) -> Result<RuntimeOverview, AwaError>
 where
-    E: PgExecutor<'e>,
+    A: Acquire<'a, Database = Postgres>,
 {
-    let instances = list_runtime_instances(executor).await?;
+    let instances = list_runtime_instances(conn).await?;
     let total_instances = instances.len();
     let stale_instances = instances.iter().filter(|i| i.stale).count();
     let live_instances = total_instances.saturating_sub(stale_instances);
     let healthy_instances = instances.iter().filter(|i| !i.stale && i.healthy).count();
     let leader_instances = instances.iter().filter(|i| !i.stale && i.leader).count();
+    let leader_eligible_instances = instances.iter().filter(|i| i.can_take_leadership()).count();
 
     Ok(RuntimeOverview {
         total_instances,
@@ -2823,16 +3546,17 @@ where
         stale_instances,
         healthy_instances,
         leader_instances,
+        leader_eligible_instances,
         instances,
     })
 }
 
 /// Queue runtime/config summary aggregated across worker snapshots.
-pub async fn queue_runtime_summary<'e, E>(executor: E) -> Result<Vec<QueueRuntimeSummary>, AwaError>
+pub async fn queue_runtime_summary<'a, A>(conn: A) -> Result<Vec<QueueRuntimeSummary>, AwaError>
 where
-    E: PgExecutor<'e>,
+    A: Acquire<'a, Database = Postgres>,
 {
-    let instances = list_runtime_instances(executor).await?;
+    let instances = list_runtime_instances(conn).await?;
     let mut by_queue: HashMap<String, Vec<(bool, bool, QueueRuntimeSnapshot)>> = HashMap::new();
 
     for instance in instances {
@@ -2972,6 +3696,7 @@ pub async fn queue_overviews(pool: &PgPool) -> Result<Vec<QueueOverview>, AwaErr
                     AS total_queued,
                 COALESCE(sg.scheduled, 0) AS scheduled,
                 COALESCE(sg.available, 0) AS available,
+                COALESCE(sg.available_is_estimate, FALSE) AS available_is_estimate,
                 COALESCE(sg.retryable, 0) AS retryable,
                 COALESCE(sg.running, 0) AS running,
                 COALESCE(sg.failed_done + sg.failed_dlq, 0) AS failed,
@@ -3079,6 +3804,7 @@ pub async fn queue_overviews(pool: &PgPool) -> Result<Vec<QueueOverview>, AwaErr
             COALESCE(qs.scheduled + qs.available + qs.running + qs.retryable + qs.waiting_external, 0) AS total_queued,
             COALESCE(qs.scheduled, 0) AS scheduled,
             COALESCE(qs.available, 0) AS available,
+            FALSE AS available_is_estimate,
             COALESCE(qs.retryable, 0) AS retryable,
             COALESCE(qs.running, 0) AS running,
             COALESCE(qs.failed, 0) AS failed,
@@ -3506,16 +4232,36 @@ pub async fn dump_run(
     })
 }
 
+/// Job counts by state, as [`state_counts`] returns them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StateCounts {
+    pub counts: HashMap<JobState, i64>,
+    /// `counts[Available]` is a head-sequence estimate for at least one lane
+    /// holding more than [`AVAILABLE_LANE_EXACT_COUNT_CAP`] unclaimed rows;
+    /// otherwise it is exact.
+    pub available_is_estimate: bool,
+}
+
+impl StateCounts {
+    /// The count for `state`, zero if the state has no row.
+    pub fn count(&self, state: JobState) -> i64 {
+        self.counts.get(&state).copied().unwrap_or(0)
+    }
+}
+
 /// Count jobs grouped by state.
 ///
-/// Reads from the `queue_state_counts` cache table.
-pub async fn state_counts(pool: &PgPool) -> Result<HashMap<JobState, i64>, AwaError> {
+/// Reads from the `queue_state_counts` cache table. On queue storage,
+/// `available` is exact up to [`AVAILABLE_LANE_EXACT_COUNT_CAP`] unclaimed
+/// rows per lane, and `available_is_estimate` says when it is not.
+pub async fn state_counts(pool: &PgPool) -> Result<StateCounts, AwaError> {
     if let Some(store) = active_queue_storage(pool).await? {
         let sql = format!(
             r#"
             SELECT
                 COALESCE((SELECT count(*)::bigint FROM {schema}.deferred_jobs WHERE state = 'scheduled'), 0) AS scheduled,
-                COALESCE((SELECT sum(available)::bigint FROM ({available}) AS lanes), 0) AS available,
+                COALESCE(avail.available, 0) AS available,
+                COALESCE(avail.available_is_estimate, FALSE) AS available_is_estimate,
                 COALESCE((SELECT count(*)::bigint FROM {schema}.leases WHERE state = 'running'), 0)
                   + $6::bigint AS running,
                 -- A completion batch carries its size, so completed jobs are
@@ -3541,6 +4287,12 @@ pub async fn state_counts(pool: &PgPool) -> Result<HashMap<JobState, i64>, AwaEr
                 -- health-metrics gauge, maintenance.rs
                 -- publish_queue_storage_health_metrics.)
                 COALESCE((SELECT count(*)::bigint FROM {schema}.leases WHERE state = 'waiting_external'), 0) AS waiting_external
+            FROM (
+                SELECT
+                    sum(available)::bigint AS available,
+                    bool_or(available_is_estimate) AS available_is_estimate
+                FROM ({available}) AS lanes
+            ) AS avail
             "#,
             available = crate::queue_storage::available_by_queue_sql_from(
                 store.schema(),
@@ -3552,13 +4304,14 @@ pub async fn state_counts(pool: &PgPool) -> Result<HashMap<JobState, i64>, AwaEr
         let (
             scheduled,
             available,
+            available_is_estimate,
             running,
             completed,
             retryable,
             failed,
             cancelled,
             waiting_external,
-        ): (i64, i64, i64, i64, i64, i64, i64, i64) =
+        ): (i64, i64, bool, i64, i64, i64, i64, i64, i64) =
             // Compact receipt claims (#246) live in `lease_claim_batches` until
             // materialised; they are counted as running alongside the `leases`
             // leg, slot by slot first: see `queue_storage_open_claims`.
@@ -3575,16 +4328,19 @@ pub async fn state_counts(pool: &PgPool) -> Result<HashMap<JobState, i64>, AwaEr
             })
             .await?;
 
-        return Ok(HashMap::from([
-            (JobState::Scheduled, scheduled),
-            (JobState::Available, available),
-            (JobState::Running, running),
-            (JobState::Completed, completed),
-            (JobState::Retryable, retryable),
-            (JobState::Failed, failed),
-            (JobState::Cancelled, cancelled),
-            (JobState::WaitingExternal, waiting_external),
-        ]));
+        return Ok(StateCounts {
+            counts: HashMap::from([
+                (JobState::Scheduled, scheduled),
+                (JobState::Available, available),
+                (JobState::Running, running),
+                (JobState::Completed, completed),
+                (JobState::Retryable, retryable),
+                (JobState::Failed, failed),
+                (JobState::Cancelled, cancelled),
+                (JobState::WaitingExternal, waiting_external),
+            ]),
+            available_is_estimate,
+        });
     }
 
     // Single scan of queue_state_counts — sums all columns in one pass
@@ -3618,7 +4374,10 @@ pub async fn state_counts(pool: &PgPool) -> Result<HashMap<JobState, i64>, AwaEr
     .fetch_all(pool)
     .await?;
 
-    Ok(rows.into_iter().collect())
+    Ok(StateCounts {
+        counts: rows.into_iter().collect(),
+        available_is_estimate: false,
+    })
 }
 
 #[derive(sqlx::FromRow)]
@@ -3842,7 +4601,8 @@ type OpenClaimsRead<'t, T> =
 /// first, which takes the snapshot (see [`CAPTURED_LANE_HEADS_SQL`]), then the
 /// claims slot by slot (see [`queue_storage_open_claims`]). `read` gets both
 /// to bind, so its own statement neither reads a head sequence live nor
-/// touches the claim-ring partitions.
+/// touches the claim-ring partitions. If a ring partition is truncated while
+/// the snapshot is in use, everything is read again in a new one.
 async fn queue_storage_read_with_open_claims<T, F>(
     store: &QueueStorage,
     pool: &PgPool,
@@ -3855,13 +4615,37 @@ where
         &'t OpenClaims,
     ) -> OpenClaimsRead<'t, T>,
 {
+    read_until_untruncated(|guard| {
+        queue_storage_read_with_open_claims_once(store, pool, &read, guard)
+    })
+    .await
+}
+
+/// One run of [`queue_storage_read_with_open_claims`], and whether no ring
+/// partition was truncated while its snapshot was in use.
+async fn queue_storage_read_with_open_claims_once<T, F>(
+    store: &QueueStorage,
+    pool: &PgPool,
+    read: &F,
+    guard: TruncationGuard,
+) -> Result<(T, bool), AwaError>
+where
+    F: for<'t> Fn(
+        &'t mut sqlx::PgConnection,
+        &'t LaneHeads,
+        &'t OpenClaims,
+    ) -> OpenClaimsRead<'t, T>,
+{
     let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool).await?;
+    let snapshot =
+        GuardedSnapshot::before_begin(&mut begin_guard.connection, store.schema(), guard).await?;
     let mut tx = sqlx::Connection::begin_with(
         &mut *begin_guard.connection,
         "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
     )
     .await?;
     begin_guard.begin_pending = false;
+    snapshot.after_begin(tx.as_mut(), store.schema()).await?;
     // JIT compiles these statements for longer than they run (about 1.2 s
     // against 0.35 s for `queue_overviews` with 100k retained completions).
     sqlx::query("SET LOCAL jit = off")
@@ -3871,8 +4655,11 @@ where
     let open = queue_storage_open_claims(&mut tx, store).await?;
     let value = read(tx.as_mut(), &heads, &open).await?;
     tx.commit().await?;
+    let untruncated = snapshot
+        .untruncated(&mut begin_guard.connection, store.schema())
+        .await?;
     drop(begin_guard);
-    Ok(value)
+    Ok((value, untruncated))
 }
 
 // Keep only per-kind, per-queue aggregates in Rust, not every claim identity.
@@ -3915,6 +4702,79 @@ async fn queue_storage_running_kind_counts(
         counts.extend(rows);
     }
     Ok(counts)
+}
+
+/// Kind overviews read from one snapshot, and whether no ring partition was
+/// truncated while that snapshot was in use.
+async fn queue_storage_job_kind_overviews(
+    store: &QueueStorage,
+    pool: &PgPool,
+    sql: &str,
+    guard: TruncationGuard,
+) -> Result<(Vec<JobKindOverview>, bool), AwaError> {
+    let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool).await?;
+    let snapshot =
+        GuardedSnapshot::before_begin(&mut begin_guard.connection, store.schema(), guard).await?;
+    let mut tx = sqlx::Connection::begin_with(
+        &mut *begin_guard.connection,
+        "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+    )
+    .await?;
+    begin_guard.begin_pending = false;
+    snapshot.after_begin(tx.as_mut(), store.schema()).await?;
+    // As in `queue_overviews`: compiling costs more than running.
+    sqlx::query("SET LOCAL jit = off")
+        .execute(tx.as_mut())
+        .await?;
+    let heads = queue_storage_lane_heads(&mut tx, store).await?;
+    let mut sources = queue_storage_base_kind_counts(&mut tx, store, heads.into()).await?;
+    sources.extend(
+        queue_storage_running_kind_counts(&mut tx, store)
+            .await?
+            .into_iter()
+            .map(|(kind, queue, n)| KindQueueCounts {
+                kind,
+                queue,
+                n,
+                n_recent: 0,
+                available: 0,
+                retryable: 0,
+                running: n,
+                failed: 0,
+                dead_lettered: 0,
+            }),
+    );
+    let mut columns: [Vec<i64>; 7] = Default::default();
+    let mut kinds = Vec::with_capacity(sources.len());
+    let mut queues = Vec::with_capacity(sources.len());
+    for source in sources {
+        kinds.push(source.kind);
+        queues.push(source.queue);
+        for (column, value) in columns.iter_mut().zip([
+            source.n,
+            source.n_recent,
+            source.available,
+            source.retryable,
+            source.running,
+            source.failed,
+            source.dead_lettered,
+        ]) {
+            column.push(value);
+        }
+    }
+    let mut query = sqlx::query_as::<_, JobKindOverview>(audited_sql(sql.to_owned()))
+        .bind(kinds)
+        .bind(queues);
+    for column in columns {
+        query = query.bind(column);
+    }
+    let rows = query.fetch_all(tx.as_mut()).await?;
+    tx.commit().await?;
+    let untruncated = snapshot
+        .untruncated(&mut begin_guard.connection, store.schema())
+        .await?;
+    drop(begin_guard);
+    Ok((rows, untruncated))
 }
 
 /// Get job-kind overviews for all known kinds.
@@ -3978,63 +4838,10 @@ pub async fn job_kind_overviews(pool: &PgPool) -> Result<Vec<JobKindOverview>, A
             kind_counts_cte = queue_storage_kind_counts_cte()
         );
 
-        // As in `queue_overviews`: compiling costs more than running.
-        let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool).await?;
-        let mut tx = sqlx::Connection::begin_with(
-            &mut *begin_guard.connection,
-            "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
-        )
-        .await?;
-        begin_guard.begin_pending = false;
-        sqlx::query("SET LOCAL jit = off")
-            .execute(tx.as_mut())
-            .await?;
-        let heads = queue_storage_lane_heads(&mut tx, &store).await?;
-        let mut sources = queue_storage_base_kind_counts(&mut tx, &store, heads.into()).await?;
-        sources.extend(
-            queue_storage_running_kind_counts(&mut tx, &store)
-                .await?
-                .into_iter()
-                .map(|(kind, queue, n)| KindQueueCounts {
-                    kind,
-                    queue,
-                    n,
-                    n_recent: 0,
-                    available: 0,
-                    retryable: 0,
-                    running: n,
-                    failed: 0,
-                    dead_lettered: 0,
-                }),
-        );
-        let mut columns: [Vec<i64>; 7] = Default::default();
-        let mut kinds = Vec::with_capacity(sources.len());
-        let mut queues = Vec::with_capacity(sources.len());
-        for source in sources {
-            kinds.push(source.kind);
-            queues.push(source.queue);
-            for (column, value) in columns.iter_mut().zip([
-                source.n,
-                source.n_recent,
-                source.available,
-                source.retryable,
-                source.running,
-                source.failed,
-                source.dead_lettered,
-            ]) {
-                column.push(value);
-            }
-        }
-        let mut query = sqlx::query_as::<_, JobKindOverview>(audited_sql(sql))
-            .bind(kinds)
-            .bind(queues);
-        for column in columns {
-            query = query.bind(column);
-        }
-        let rows = query.fetch_all(tx.as_mut()).await?;
-        tx.commit().await?;
-        drop(begin_guard);
-        return Ok(rows);
+        return read_until_untruncated(|guard| {
+            queue_storage_job_kind_overviews(&store, pool, &sql, guard)
+        })
+        .await;
     }
 
     let rows = sqlx::query_as::<_, JobKindOverview>(
@@ -4417,6 +5224,11 @@ pub struct StateTimeseriesBucket {
 ///
 /// This backs `GET /api/stats/timeseries`, which is deprecated: the admin UI
 /// no longer reads it. [`job_outcomes`] counts terminal outcomes over time.
+///
+/// On queue storage the available buckets read at most
+/// [`AVAILABLE_LANE_EXACT_COUNT_CAP`] rows per lane, newest first. A lane
+/// that gained more available jobs than that inside the window is
+/// undercounted, with nothing in the result to mark it.
 pub async fn state_timeseries(
     pool: &PgPool,
     minutes: i32,
@@ -5012,20 +5824,25 @@ fn queue_storage_claim_attention_live(schema: &str, slot: usize) -> String {
 /// an open claim, in one repeatable-read snapshot so an attempt that
 /// materialises between the two is read once. Each statement runs in a
 /// savepoint that is rolled back, releasing its ring partitions' locks
-/// before the next, as [`queue_storage_open_claims`] does.
+/// before the next, as [`queue_storage_open_claims`] does. Also returns
+/// whether no ring partition was truncated while the snapshot was in use.
 async fn queue_storage_attention(
     store: &QueueStorage,
     pool: &PgPool,
     query: &AttentionQuery,
-) -> Result<(AttentionBounds, Vec<AttentionRow>), AwaError> {
+    guard: TruncationGuard,
+) -> Result<((AttentionBounds, Vec<AttentionRow>), bool), AwaError> {
     let schema = store.schema();
     let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool).await?;
+    let snapshot =
+        GuardedSnapshot::before_begin(&mut begin_guard.connection, schema, guard).await?;
     let mut tx = sqlx::Connection::begin_with(
         &mut *begin_guard.connection,
         "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
     )
     .await?;
     begin_guard.begin_pending = false;
+    snapshot.after_begin(tx.as_mut(), schema).await?;
     sqlx::query("SET LOCAL jit = off")
         .execute(tx.as_mut())
         .await?;
@@ -5057,8 +5874,11 @@ async fn queue_storage_attention(
             .await?;
     }
     tx.commit().await?;
+    let untruncated = snapshot
+        .untruncated(&mut begin_guard.connection, schema)
+        .await?;
     drop(begin_guard);
-    Ok((bounds, rows))
+    Ok(((bounds, rows), untruncated))
 }
 
 /// Running and waiting jobs that need an operator, counted on whichever
@@ -5098,7 +5918,10 @@ pub async fn attention_counts(
 ) -> Result<AttentionCounts, AwaError> {
     query.validate()?;
     let (bounds, rows) = match active_queue_storage(pool).await? {
-        Some(store) => queue_storage_attention(&store, pool, query).await?,
+        Some(store) => {
+            read_until_untruncated(|guard| queue_storage_attention(&store, pool, query, guard))
+                .await?
+        }
         None => {
             let bounds = attention_bounds(pool, query).await?;
             let rows = bind_attention(attention_sql(CANONICAL_ATTENTION_LIVE), &bounds)
@@ -6433,6 +7256,19 @@ fn apply_transform(job: &JobRow, payload_value: &serde_json::Value) -> serde_jso
 }
 
 #[cfg(test)]
+mod fleet_rate_share_tests {
+    use super::fleet_rate_share;
+
+    #[test]
+    fn a_share_is_this_runtimes_weight_over_the_live_total() {
+        assert_eq!(fleet_rate_share(10, []), 1.0);
+        assert_eq!(fleet_rate_share(10, [10, 20]), 0.25);
+        // A zero weight counts as one, so every runtime gets some share.
+        assert_eq!(fleet_rate_share(0, [3]), 0.25);
+    }
+}
+
+#[cfg(test)]
 mod callback_poll_delay_tests {
     use super::{callback_poll_delay, CALLBACK_POLL_MAX_DELAY, CALLBACK_POLL_MIN_DELAY};
     use std::time::Duration;
@@ -6663,6 +7499,249 @@ mod open_claim_read_tests {
             live,
             captured - 1,
             "live head sequences drop the job claimed after the snapshot"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod available_count_tests {
+    use super::AVAILABLE_LANE_EXACT_COUNT_CAP;
+    use crate::queue_storage::{
+        available_lane_rows_sql, LaneWalk, LaneWalkDirection, QueueStorage, QueueStorageConfig,
+    };
+    use crate::{audited_sql, migrations, InsertOpts, InsertParams};
+    use sqlx::PgPool;
+
+    /// Tombstone rows read by sequential scans, per relation. A scan of a
+    /// partition that was planned but never run, or is empty, reads none.
+    fn tombstone_rows_seq_scanned(plan: &serde_json::Value, found: &mut Vec<(String, u64)>) {
+        if plan["Node Type"] == "Seq Scan"
+            && plan["Relation Name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("ready_tombstones"))
+        {
+            let read = plan["Actual Loops"].as_u64().unwrap_or(0)
+                * (plan["Actual Rows"].as_u64().unwrap_or(0)
+                    + plan["Rows Removed by Filter"].as_u64().unwrap_or(0));
+            if read > 0 {
+                found.push((plan["Relation Name"].to_string(), read));
+            }
+        }
+        for child in plan["Plans"].as_array().into_iter().flatten() {
+            tombstone_rows_seq_scanned(child, found);
+        }
+    }
+
+    /// With many tombstones, an anti join over them sorts and merges the whole
+    /// table against each lane's rows. The count must probe them per row.
+    #[sqlx::test(migrations = false)]
+    async fn available_count_probes_tombstones_per_row(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        migrations::run(&pool).await?;
+        let schema = "tombstone_probe";
+        let store = QueueStorage::new(QueueStorageConfig {
+            schema: schema.into(),
+            queue_slot_count: 4,
+            lease_slot_count: 2,
+            claim_slot_count: 2,
+            ..Default::default()
+        })?;
+        store.install(&pool).await?;
+        store
+            .enqueue_batch(&pool, "probe", 1, 4 * AVAILABLE_LANE_EXACT_COUNT_CAP)
+            .await?;
+        sqlx::raw_sql(audited_sql(format!(
+            "INSERT INTO {schema}.ready_tombstones
+                 (ready_slot, ready_generation, queue, priority, enqueue_shard, lane_seq, job_id)
+             SELECT ready_slot, ready_generation, queue, priority, enqueue_shard, lane_seq, job_id
+             FROM {schema}.ready_entries WHERE lane_seq % 2 = 0;
+             ANALYZE {schema}.ready_entries;
+             ANALYZE {schema}.ready_tombstones;"
+        )))
+        .execute(&pool)
+        .await?;
+
+        let mut tx = pool.begin().await?;
+        sqlx::raw_sql("SET LOCAL work_mem = '125MB'; SET LOCAL random_page_cost = 1.2;")
+            .execute(&mut *tx)
+            .await?;
+        let sql = crate::queue_storage::available_by_queue_sql(schema);
+        let explained: serde_json::Value =
+            sqlx::query_scalar(audited_sql(format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}")))
+                .fetch_one(&mut *tx)
+                .await?;
+        tx.rollback().await?;
+
+        let mut scanned = Vec::new();
+        tombstone_rows_seq_scanned(&explained[0]["Plan"], &mut scanned);
+        assert!(
+            scanned.is_empty(),
+            "tombstones are read by sequential scans: {scanned:?}\n{explained:#}"
+        );
+        Ok(())
+    }
+
+    /// Rows the plan reads from `ready_entries`, including those filtered out.
+    fn ready_rows_read(plan: &serde_json::Value) -> u64 {
+        let own = if plan["Relation Name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("ready_entries"))
+        {
+            let per_loop = plan["Actual Rows"].as_f64().unwrap_or(0.0)
+                + plan["Rows Removed by Filter"].as_f64().unwrap_or(0.0);
+            (plan["Actual Loops"].as_f64().unwrap_or(0.0) * per_loop).round() as u64
+        } else {
+            0
+        };
+        own + plan["Plans"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(ready_rows_read)
+            .sum::<u64>()
+    }
+
+    /// A lane's whole backlog can sit in one segment. Ordering the walk across
+    /// segments must not make Postgres read and sort all of it first.
+    #[sqlx::test(migrations = false)]
+    async fn bounded_walk_stops_inside_a_large_segment(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        migrations::run(&pool).await?;
+        let schema = "large_segment";
+        let store = QueueStorage::new(QueueStorageConfig {
+            schema: schema.into(),
+            queue_slot_count: 4,
+            lease_slot_count: 2,
+            claim_slot_count: 2,
+            ..Default::default()
+        })?;
+        store.install(&pool).await?;
+        let backlog = 4 * AVAILABLE_LANE_EXACT_COUNT_CAP;
+        // One bulk insert shares one `run_at`, so its jobs form one segment.
+        let jobs: Vec<InsertParams> = (0..backlog)
+            .map(|seq| InsertParams {
+                kind: "deep_job".into(),
+                args: serde_json::json!({ "seq": seq }),
+                opts: InsertOpts {
+                    queue: "deep".into(),
+                    priority: 1,
+                    ..Default::default()
+                },
+            })
+            .collect();
+        store.enqueue_params_batch(&pool, &jobs).await?;
+        // Tombstones at both ends: a bound that ignored them would come up
+        // short of the limit.
+        sqlx::raw_sql(audited_sql(format!(
+            "INSERT INTO {schema}.ready_tombstones
+                 (ready_slot, ready_generation, queue, priority, enqueue_shard, lane_seq, job_id)
+             SELECT ready_slot, ready_generation, queue, priority, enqueue_shard, lane_seq, job_id
+             FROM (
+                 SELECT *, row_number() OVER (ORDER BY lane_seq) AS position
+                 FROM {schema}.ready_entries
+             ) AS ready
+             WHERE position <= 100 OR position > {backlog} - 100;
+             ANALYZE {schema}.ready_entries;
+             ANALYZE {schema}.ready_segments;
+             ANALYZE {schema}.ready_tombstones;"
+        )))
+        .execute(&pool)
+        .await?;
+        let segments: i64 = sqlx::query_scalar(audited_sql(format!(
+            "SELECT count(*) FROM {schema}.ready_segments"
+        )))
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(segments, 1, "the backlog is in one segment");
+
+        let heads = format!(
+            "SELECT claims.queue, claims.priority, claims.enqueue_shard,
+                    {schema}.sequence_next_value(claims.seq_name) AS claim_seq,
+                    {schema}.sequence_next_value(enqueues.seq_name) AS next_seq
+             FROM {schema}.queue_claim_heads AS claims
+             JOIN {schema}.queue_enqueue_heads AS enqueues
+               USING (queue, priority, enqueue_shard)"
+        );
+        for direction in [
+            LaneWalkDirection::FromClaimCursor,
+            LaneWalkDirection::FromTail,
+        ] {
+            let limit = AVAILABLE_LANE_EXACT_COUNT_CAP;
+            let walk = available_lane_rows_sql(
+                schema,
+                "heads",
+                "count(*)::bigint AS walked, min(ready.lane_seq) AS first, \
+                 max(ready.lane_seq) AS last",
+                "TRUE",
+                Some(LaneWalk { direction, limit }),
+            );
+            let sql = format!(
+                "SELECT lane.* FROM ({heads}) AS heads CROSS JOIN LATERAL ({walk}) AS lane"
+            );
+            let (walked, first, last): (i64, i64, i64) = sqlx::query_as(audited_sql(sql.clone()))
+                .fetch_one(&pool)
+                .await?;
+            assert_eq!(walked, limit);
+            assert_eq!(last - first + 1, limit, "the walk skips no rows");
+
+            let explained: serde_json::Value =
+                sqlx::query_scalar(audited_sql(format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}")))
+                    .fetch_one(&pool)
+                    .await?;
+            let read = ready_rows_read(&explained[0]["Plan"]);
+            assert!(
+                (limit as u64..=limit as u64 + 200).contains(&read),
+                "{read} ready rows read for a walk of {limit}\n{explained:#}"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod runtime_override_tests {
+    use super::*;
+
+    #[sqlx::test(migrations = false)]
+    async fn override_states_for_several_queues_omit_missing_and_unrequested_ones(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        crate::migrations::run(&pool).await?;
+        let overrides = QueueRuntimeOverrides {
+            poll_interval_ms: Some(250),
+            claim_batch_size: Some(3),
+            rate_limit: Some(1.5),
+            deadline_ms: Some(9_000),
+            rate_burst: Some(2),
+            fleet_rate_limit: Some(8.0),
+            fleet_rate_burst: Some(4),
+        };
+        let deadline_only = QueueRuntimeOverrides {
+            deadline_ms: Some(0),
+            ..Default::default()
+        };
+        set_queue_runtime_overrides(&pool, "all", &overrides).await?;
+        set_queue_runtime_overrides(&pool, "deadline", &deadline_only).await?;
+        set_queue_runtime_overrides(&pool, "unrequested", &overrides).await?;
+        set_queue_runtime_overrides(&pool, "cleared", &overrides).await?;
+        clear_queue_runtime_overrides(&pool, "cleared").await?;
+
+        let requested = ["all", "deadline", "cleared", "no_row"].map(str::to_owned);
+        let states: HashMap<_, _> = queue_runtime_override_states_for(&pool, &requested)
+            .await?
+            .into_iter()
+            .map(|(queue, state)| (queue, (state.overrides, state.revision)))
+            .collect();
+        assert_eq!(
+            states,
+            HashMap::from([
+                ("all".to_owned(), (overrides, 1)),
+                ("deadline".to_owned(), (deadline_only, 1)),
+                ("cleared".to_owned(), (Default::default(), 2)),
+            ])
         );
         Ok(())
     }

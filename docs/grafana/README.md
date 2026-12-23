@@ -147,8 +147,13 @@ let provider = SdkMeterProvider::builder()
     .with_periodic_exporter(exporter)
     .build();
 
-opentelemetry::global::set_meter_provider(provider);
+let client = awa::Client::builder(pool)
+    .meter_provider(&provider)
+    // queues and workers as usual
+    .build()?;
 ```
+
+`meter_provider` hands awa your provider directly. If your `opentelemetry` is a different version from awa's, that line fails to compile, with rustc noting that there are multiple versions of `opentelemetry` in the dependency graph, instead of awa's metrics silently going to a provider with no exporter. Without it, the client records to the global provider: call `opentelemetry::global::set_meter_provider(provider.clone())` before building the client, as the admin UI server and the CLI also read the global provider.
 
 ### 2. Import the dashboard
 
@@ -186,6 +191,10 @@ curl -s "http://localhost:9090/api/v1/label/__name__/values" | grep awa
 ```
 
 Expected metrics: `awa_job_completed_total`, `awa_job_in_flight`, `awa_job_duration_seconds_*`, etc.
+
+If your own metrics arrive and awa's do not and you rely on the global provider, check that it is set before the client is built, or pass it with `meter_provider`; then check that your application and awa use the same copy of `opentelemetry`. Each 0.x version is a separate crate with its own global meter provider, and Cargo resolves awa's requirements to the newest versions they allow, not to the ones your application uses, unless your lock file already holds them: a fresh lock file or a plain `cargo update` gives awa the newest. `cargo tree -d` lists every crate with more than one version. If `opentelemetry` is among them, run `cargo tree -i opentelemetry@<version>` for each listed version: awa records to a provider your exporter never sees only when awa's crates sit under a different version from your application's own `opentelemetry`.
+
+`awa-worker` also depends on `tracing-opentelemetry`, and each of its releases requires one `opentelemetry` version, so move that to the release that matches yours: for `opentelemetry` 0.32, `cargo update -p tracing-opentelemetry --precise 0.33.0` (0.32.x for 0.31, 0.31.x for 0.30). awa's `opentelemetry` follows it. The command works only when every crate that depends on awa's copy accepts the older version; if another dependency requires the newer one, update that dependency or move your application up instead. A plain `cargo update` resolves to the newest versions again and splits them, so repeat the command after one, or move your application to the newest `opentelemetry` awa supports.
 
 ### 4. Traces
 
@@ -278,10 +287,15 @@ In Prometheus they appear under the OpenTelemetry [OTLP-to-Prometheus translatio
 | `awa.maintenance.rescues` | Counter | rescue_kind | Jobs rescued |
 | `awa.maintenance.prune.attempts` | Counter | ring, outcome, reason | Ring prune outcomes, including destructive `pruned` and no-DDL `already_pruned` |
 | `awa.maintenance.prune.pinned_ready_age` | Gauge (s) | ring, queue, priority, enqueue_shard | Age of the first pending ready row of each lane keeping queue prune from reclaiming the oldest sealed queue ring slot (prune reason `queue.pending_ready`); `0` once the lane no longer pins it. See [queue ring stops wrapping behind an unclaimed lane](../troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane) |
+| `awa.maintenance.prune.claim_cursor_advances` | Counter | ring, outcome, queue, priority, enqueue_shard | Claim-cursor advances the maintenance leader made (`outcome` `advanced`), or failed to make (`failed`), over the moved, reprioritised, cancelled or already-claimed rows at the head of a lane pinning the oldest sealed queue ring slot; one per lane per attempt. See [queue ring stops wrapping behind an unclaimed lane](../troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane) |
+| `awa.maintenance.prune.parked_rows` | Counter | ring, queue, priority, enqueue_shard | Unclaimed ready rows the maintenance leader moved out of the oldest sealed queue ring slot so that the ring could reclaim it, when [parked slots](../adr/058-parked-slots.md) are enabled |
+| `awa.maintenance.prune.parked_attempts` | Counter | — | Long-running attempts the maintenance leader moved out of the queue, claim and lease rings so that they could reclaim their slots, when [parked slots](../adr/058-parked-slots.md) are enabled. The attempts go on running |
 | `awa.maintenance.prune.duration` | Histogram (s) | ring, phase | Successful destructive prune time split into `lock`, `truncate`, and `commit` |
 | `awa.maintenance.rescue.pass_size` | Histogram | rescue_kind, rescue_pass_end | Attempts rescued per queue-storage rescue pass, and why the pass stopped (`drained`, `time_budget`, `row_limit`, `owners_unconfirmed`, `error`) |
 | `awa.maintenance.rescue.oldest_attempt_age` | Gauge (s) | rescue_kind | Age of the oldest attempt the latest queue-storage rescue pass on this process rescued; `0` when it rescued none. A former leader retains its last value until it runs another pass; filter to the current leader |
 | `awa.maintenance.leader` | Gauge | runtime.instance_id | `1` on the runtime holding the maintenance leader lock, `0` on every other runtime, one series per runtime even when several clients share a process. Summed over a fleet it is `1`: `0` means nothing promotes, rescues or prunes, and more than `1` past a handover means two leaders |
+| `awa.maintenance.leader_eligible` | Gauge | `awa.runtime.instance_id` | `1` when this runtime contends for maintenance leadership, `0` when it was started with `maintenance_leader(false)` |
+| `awa.maintenance.leader_eligible_runtimes` | Gauge | — | Recorded only by runtimes started with `maintenance_leader(false)`: how many other live runtimes may take leadership. `0` means none will |
 
 `error.type` is a low-cardinality class, never an error message: `bind_limit` (more bind parameters than Postgres accepts), `timeout` (`statement_timeout`, a cancelled statement, or no pool connection in time), `lock_not_available` (`lock_timeout` or `NOWAIT`), `deadlock`, `serialization_failure`, `connection`, `database` for any other database error, or the `AwaError` variant (`validation`, `serialization`, …).
 

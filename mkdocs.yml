@@ -126,10 +126,12 @@ nav:
       - Finding jobs: finding-jobs.md
       - HTTP callbacks: http-callbacks.md
       - Callback receivers: callback-receivers.md
+      - External resources: external-resources.md
       - Dead-letter queue: dead-letter-queue.md
   - Operations:
       - Operations index: operations/index.md
       - Configuration: configuration.md
+      - Runtime controls: runtime-controls.md
       - Deployment: deployment.md
       - Managed Postgres: deploying-on-managed-postgres.md
       - Migrations:
