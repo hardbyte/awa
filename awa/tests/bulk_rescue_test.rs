@@ -83,12 +83,29 @@ async fn count(pool: &PgPool, sql: String) -> i64 {
 /// Retry promotion transfers a row between these states in one transaction.
 /// Read both counts from one statement so a commit between reads cannot count
 /// the same job once in deferred storage and again in ready storage.
+///
+/// The admin queue views only estimate `available` in a lane this deep. The
+/// `awa.jobs` view is exact, but with statistics taken before the drain its
+/// plan can run for many minutes, so this reads the two tables directly and
+/// evaluates each lane's claim cursor once.
 async fn waiting_retry_counts(pool: &PgPool, queue: &str) -> (i64, i64) {
-    let overview = awa::model::admin::queue_overview(pool, queue)
-        .await
-        .expect("retry accounting overview")
-        .expect("retry accounting queue");
-    (overview.retryable, overview.available)
+    sqlx::query_as(
+        "WITH lanes AS MATERIALIZED (
+             SELECT queue, priority, enqueue_shard,
+                    awa.sequence_next_value(seq_name) AS next_claim
+             FROM awa.queue_claim_heads WHERE queue = $1
+         )
+         SELECT
+             (SELECT count(*) FROM awa.deferred_jobs
+              WHERE queue = $1 AND state = 'retryable'),
+             (SELECT count(*) FROM lanes
+              JOIN awa.ready_entries AS ready USING (queue, priority, enqueue_shard)
+              WHERE ready.lane_seq >= lanes.next_claim)",
+    )
+    .bind(queue)
+    .fetch_one(pool)
+    .await
+    .expect("retry accounting counts")
 }
 
 #[tokio::test]
@@ -129,8 +146,8 @@ async fn retry_accounting_uses_one_snapshot_during_promotion() {
 
     // Hold the observer's only connection after its first statement. A real
     // promotion commits before any second observer statement can start. The
-    // old split read therefore counts this one job twice; the overview's two
-    // counts always describe the same statement snapshot.
+    // old split read therefore counts this one job twice; the two counts here
+    // always describe the same statement snapshot.
     let armed = Arc::new(AtomicBool::new(false));
     let read_finished = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
