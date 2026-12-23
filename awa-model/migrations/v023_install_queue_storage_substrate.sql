@@ -1556,6 +1556,91 @@ $pin$;
 
 REVOKE EXECUTE ON FUNCTION awa.pin_function_search_paths(TEXT) FROM PUBLIC;
 
+-- Runs one of the installer's table changes only if it is still to be made.
+--
+-- `ADD COLUMN IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`, `SET (...)` and
+-- replacing a trigger all lock their table even when they change nothing, and
+-- the installer keeps every lock until it commits. Enqueues, claims and
+-- maintenance lock the same tables in different orders, so an installer that
+-- took those locks on a schema in use would deadlock with them. Looking in the
+-- catalog first means that installing over a current schema takes no lock a
+-- running fleet has to wait for.
+--
+-- It accepts only the forms below, and refuses anything else rather than lock
+-- a table without a check. A change of any other form needs its own check
+-- around it in the installer.
+CREATE OR REPLACE FUNCTION awa.install_ddl(p_ddl TEXT)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+AS $install_ddl$
+DECLARE
+    v_parts TEXT[];
+    v_trigger RECORD;
+BEGIN
+    v_parts := regexp_match(p_ddl, '^\s*CREATE INDEX IF NOT EXISTS (\S+) ON (\S+)[.]\S+ ');
+    IF v_parts IS NOT NULL THEN
+        IF to_regclass(v_parts[2] || '.' || v_parts[1]) IS NULL THEN
+            EXECUTE p_ddl;
+        END IF;
+        RETURN;
+    END IF;
+
+    v_parts := regexp_match(p_ddl, '^\s*ALTER TABLE (\S+)\s+ADD COLUMN IF NOT EXISTS ');
+    IF v_parts IS NOT NULL THEN
+        IF EXISTS (
+            SELECT wanted.match[1]
+            FROM regexp_matches(p_ddl, 'ADD COLUMN IF NOT EXISTS (\S+)', 'g') AS wanted(match)
+            EXCEPT
+            SELECT attname::text
+            FROM pg_attribute
+            WHERE attrelid = to_regclass(v_parts[1])
+              AND attnum > 0
+              AND NOT attisdropped
+        ) THEN
+            EXECUTE p_ddl;
+        END IF;
+        RETURN;
+    END IF;
+
+    v_parts := regexp_match(p_ddl, '^\s*ALTER TABLE (\S+) SET \((.*)\)\s*$');
+    IF v_parts IS NOT NULL THEN
+        IF NOT COALESCE((
+            SELECT reloptions
+            FROM pg_class
+            WHERE oid = to_regclass(v_parts[1])
+        ), ARRAY[]::text[]) @> string_to_array(regexp_replace(v_parts[2], '\s', '', 'g'), ',') THEN
+            EXECUTE p_ddl;
+        END IF;
+        RETURN;
+    END IF;
+
+    v_parts := regexp_match(p_ddl, '^CREATE TRIGGER (\S+) .* ON (\S+) FOR EACH ROW EXECUTE FUNCTION ');
+    IF v_parts IS NOT NULL THEN
+        SELECT pg_get_triggerdef(oid) AS definition, tgenabled
+        INTO v_trigger
+        FROM pg_trigger
+        WHERE tgrelid = to_regclass(v_parts[2])
+          AND tgname = v_parts[1]
+          AND NOT tgisinternal;
+        IF FOUND AND v_trigger.definition = p_ddl AND v_trigger.tgenabled = 'O' THEN
+            RETURN;
+        END IF;
+        IF FOUND THEN
+            EXECUTE format('DROP TRIGGER %s ON %s', v_parts[1], v_parts[2]);
+        END IF;
+        EXECUTE p_ddl;
+        RETURN;
+    END IF;
+
+    RAISE EXCEPTION 'install_ddl: no check for this form of DDL: %', p_ddl
+        USING ERRCODE = '0A000';
+END;
+$install_ddl$;
+
+REVOKE EXECUTE ON FUNCTION awa.install_ddl(TEXT) FROM PUBLIC;
+
 CREATE OR REPLACE FUNCTION awa.install_queue_storage_substrate(
     p_schema               TEXT,
     p_queue_slot_count     INT     DEFAULT 16,
@@ -1696,12 +1781,12 @@ BEGIN
     -- #290: live-terminal-counter trust marker. See queue_storage.rs for
     -- the rationale. Added via ALTER + IF NOT EXISTS so the column is
     -- present on both fresh installs and upgrades.
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'ALTER TABLE %I.queue_ring_state ADD COLUMN IF NOT EXISTS terminal_counter_trusted_at TIMESTAMPTZ',
         p_schema
-    );
+    ));
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         $ddl$
         ALTER TABLE %I.queue_ring_state SET (
             fillfactor = 50,
@@ -1712,7 +1797,7 @@ BEGIN
         )
         $ddl$,
         p_schema
-    );
+    ));
 
     EXECUTE format(
         $ddl$
@@ -1732,14 +1817,14 @@ BEGIN
     --   * the unreleased shipped-v043 dev shape DROPPED them — re-ADD and
     --     re-seed from the ledger's max-generation row (the inverse of the
     --     original seed), so the current cursor survives either direction.
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         $ddl$
         ALTER TABLE %I.queue_ring_state
             ADD COLUMN IF NOT EXISTS current_slot INT,
             ADD COLUMN IF NOT EXISTS generation   BIGINT
         $ddl$,
         p_schema
-    );
+    ));
 
     -- Seed the singleton with a genesis cursor (0, 0). ON CONFLICT DO
     -- NOTHING preserves an existing 0.6 cursor. Providing current_slot /
@@ -1823,12 +1908,12 @@ BEGIN
     -- that never dropped it; re-seed to the derived value on the dev-shape
     -- v043 that dropped it). NOT NULL DEFAULT -1 matches the pre-0.7 shape:
     -- -1 means "never rotated through".
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'ALTER TABLE %I.queue_ring_slots ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT -1',
         p_schema
-    );
+    ));
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         $ddl$
         ALTER TABLE %I.queue_ring_slots SET (
             fillfactor = 70,
@@ -1839,7 +1924,7 @@ BEGIN
         )
         $ddl$,
         p_schema
-    );
+    ));
 
     EXECUTE format(
         $ddl$
@@ -1851,7 +1936,7 @@ BEGIN
         p_schema
     );
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         $ddl$
         ALTER TABLE %I.lease_ring_state SET (
             fillfactor = 50,
@@ -1862,7 +1947,7 @@ BEGIN
         )
         $ddl$,
         p_schema
-    );
+    ));
 
     EXECUTE format(
         $ddl$
@@ -1877,14 +1962,14 @@ BEGIN
 
     -- Compat columns are additive; restore + reconcile against the ledger
     -- (see the queue-ring block above for the full rationale).
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         $ddl$
         ALTER TABLE %I.lease_ring_state
             ADD COLUMN IF NOT EXISTS current_slot INT,
             ADD COLUMN IF NOT EXISTS generation   BIGINT
         $ddl$,
         p_schema
-    );
+    ));
 
     EXECUTE format(
         'INSERT INTO %I.lease_ring_state (singleton, slot_count, current_slot, generation) VALUES (TRUE, %s, 0, 0) ON CONFLICT (singleton) DO NOTHING',
@@ -1937,12 +2022,12 @@ BEGIN
     );
 
     -- Per-slot generation is additive (compat rotators still write it).
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'ALTER TABLE %I.lease_ring_slots ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT -1',
         p_schema
-    );
+    ));
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         $ddl$
         ALTER TABLE %I.lease_ring_slots SET (
             fillfactor = 70,
@@ -1953,7 +2038,7 @@ BEGIN
         )
         $ddl$,
         p_schema
-    );
+    ));
 
     -- ADR-023 claim-ring control plane.
     EXECUTE format(
@@ -1966,7 +2051,7 @@ BEGIN
         p_schema
     );
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         $ddl$
         ALTER TABLE %I.claim_ring_state SET (
             fillfactor = 50,
@@ -1977,7 +2062,7 @@ BEGIN
         )
         $ddl$,
         p_schema
-    );
+    ));
 
     EXECUTE format(
         $ddl$
@@ -1992,14 +2077,14 @@ BEGIN
 
     -- Compat columns are additive; restore + reconcile against the ledger
     -- (see the queue-ring block above for the full rationale).
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         $ddl$
         ALTER TABLE %I.claim_ring_state
             ADD COLUMN IF NOT EXISTS current_slot INT,
             ADD COLUMN IF NOT EXISTS generation   BIGINT
         $ddl$,
         p_schema
-    );
+    ));
 
     EXECUTE format(
         'INSERT INTO %I.claim_ring_state (singleton, slot_count, current_slot, generation) VALUES (TRUE, %s, 0, 0) ON CONFLICT (singleton) DO NOTHING',
@@ -2059,7 +2144,7 @@ BEGIN
         p_schema
     );
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         $ddl$
         ALTER TABLE %I.claim_ring_slots
             ADD COLUMN IF NOT EXISTS rescue_cursor_claimed_at TIMESTAMPTZ NOT NULL DEFAULT '-infinity'::timestamptz,
@@ -2072,13 +2157,13 @@ BEGIN
             ADD COLUMN IF NOT EXISTS batch_deadline_cursor_batch_id BIGINT NOT NULL DEFAULT 0
         $ddl$,
         p_schema
-    );
+    ));
 
     -- Per-slot generation is additive (compat rotators still write it).
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'ALTER TABLE %I.claim_ring_slots ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT -1',
         p_schema
-    );
+    ));
 
     EXECUTE format(
         $ddl$
@@ -2137,7 +2222,7 @@ BEGIN
         p_schema
     );
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         $ddl$
         ALTER TABLE %I.claim_ring_slots SET (
             fillfactor = 70,
@@ -2148,7 +2233,7 @@ BEGIN
         )
         $ddl$,
         p_schema
-    );
+    ));
 
     --------------------------------------------------------------------
     -- Ring-cursor authority control (#371 staged rolling upgrade).
@@ -2176,7 +2261,7 @@ BEGIN
         p_schema
     );
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         $ddl$
         ALTER TABLE %I.ring_cursor_authority SET (
             fillfactor = 50,
@@ -2185,7 +2270,7 @@ BEGIN
         )
         $ddl$,
         p_schema
-    );
+    ));
 
     -- Seed the authority. A FRESH install (the ring state did not exist
     -- before this call) has no old binaries that could read the compat
@@ -2258,14 +2343,10 @@ BEGIN
 
     FOR v_ring IN SELECT unnest(ARRAY['queue', 'lease', 'claim'])
     LOOP
-        EXECUTE format(
-            'DROP TRIGGER IF EXISTS reject_compat_ring_cursor_update_after_flip ON %I.%I_ring_state',
-            p_schema, v_ring
-        );
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE TRIGGER reject_compat_ring_cursor_update_after_flip BEFORE UPDATE OF current_slot, generation ON %I.%I_ring_state FOR EACH ROW EXECUTE FUNCTION %I.reject_compat_ring_cursor_update_after_flip()',
             p_schema, v_ring, p_schema
-        );
+        ));
     END LOOP;
 
     -- Per-schema current-cursor resolver honouring the authority. Every
@@ -2360,7 +2441,7 @@ BEGIN
         p_schema
     );
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         $ddl$
         ALTER TABLE %I.queue_enqueue_heads SET (
             fillfactor = 50,
@@ -2371,7 +2452,7 @@ BEGIN
         )
         $ddl$,
         p_schema
-    );
+    ));
 
     EXECUTE format(
         $ddl$
@@ -2461,25 +2542,25 @@ BEGIN
         'run_at timestamp shared by rows in this segment; segment construction splits on run_at so claim-time priority aging remains exact as the claim cursor advances inside the segment.'
     );
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'CREATE INDEX IF NOT EXISTS idx_%s_ready_segments_lane_next ON %I.ready_segments (queue, priority, enqueue_shard, next_lane_seq, first_lane_seq)',
         p_schema, p_schema
-    );
+    ));
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'CREATE INDEX IF NOT EXISTS idx_%s_ready_segments_slot ON %I.ready_segments (ready_slot, ready_generation)',
         p_schema, p_schema
-    );
+    ));
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'ALTER TABLE %I.queue_enqueue_heads ADD COLUMN IF NOT EXISTS seq_name TEXT',
         p_schema
-    );
+    ));
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'ALTER TABLE %I.queue_claim_heads ADD COLUMN IF NOT EXISTS seq_name TEXT',
         p_schema
-    );
+    ));
 
     -- ready_segment_* are a legacy claim-routing cache. claim_ready_runtime no
     -- longer reads or writes them — it resolves the target ready slot from
@@ -2487,20 +2568,20 @@ BEGIN
     -- still on the previous queue_storage_schema_ready check start cleanly
     -- during a rolling upgrade. Dropping them is a breaking change deferred to a
     -- major version per the additive-only migration policy (see migrations.rs).
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'ALTER TABLE %I.queue_claim_heads ADD COLUMN IF NOT EXISTS ready_segment_slot INT',
         p_schema
-    );
-    EXECUTE format(
+    ));
+    PERFORM awa.install_ddl(format(
         'ALTER TABLE %I.queue_claim_heads ADD COLUMN IF NOT EXISTS ready_segment_generation BIGINT',
         p_schema
-    );
-    EXECUTE format(
+    ));
+    PERFORM awa.install_ddl(format(
         'ALTER TABLE %I.queue_claim_heads ADD COLUMN IF NOT EXISTS ready_segment_next_lane_seq BIGINT',
         p_schema
-    );
+    ));
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         $ddl$
         ALTER TABLE %I.queue_claim_heads SET (
             fillfactor = 50,
@@ -2511,7 +2592,7 @@ BEGIN
         )
         $ddl$,
         p_schema
-    );
+    ));
 
     --------------------------------------------------------------------
     -- Sequence-backed lane cursors (#295 pulled into v0.6).
@@ -2647,27 +2728,17 @@ BEGIN
         p_schema
     );
 
-    EXECUTE format(
-        'DROP TRIGGER IF EXISTS queue_enqueue_heads_sequence_sync ON %I.queue_enqueue_heads',
-        p_schema
-    );
-
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'CREATE TRIGGER queue_enqueue_heads_sequence_sync BEFORE INSERT OR UPDATE OF next_seq ON %I.queue_enqueue_heads FOR EACH ROW EXECUTE FUNCTION %I.queue_enqueue_head_sequence_sync()',
         p_schema,
         p_schema
-    );
+    ));
 
-    EXECUTE format(
-        'DROP TRIGGER IF EXISTS queue_claim_heads_sequence_sync ON %I.queue_claim_heads',
-        p_schema
-    );
-
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'CREATE TRIGGER queue_claim_heads_sequence_sync BEFORE INSERT OR UPDATE OF claim_seq ON %I.queue_claim_heads FOR EACH ROW EXECUTE FUNCTION %I.queue_claim_head_sequence_sync()',
         p_schema,
         p_schema
-    );
+    ));
 
     EXECUTE format(
         $ddl$
@@ -2682,10 +2753,10 @@ BEGIN
         p_schema
     );
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'ALTER TABLE %I.queue_terminal_rollups ADD COLUMN IF NOT EXISTS pruned_failed_count BIGINT NOT NULL DEFAULT 0',
         p_schema
-    );
+    ));
 
     -- #371: queue prune appends its per-(queue, priority) pruned terminal
     -- counts here instead of upserting `queue_terminal_rollups` in the
@@ -2722,7 +2793,7 @@ BEGIN
         p_schema
     );
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         $ddl$
         ALTER TABLE %I.queue_claimer_leases SET (
             fillfactor = 50,
@@ -2733,7 +2804,7 @@ BEGIN
         )
         $ddl$,
         p_schema
-    );
+    ));
 
     EXECUTE format(
         $ddl$
@@ -2769,18 +2840,28 @@ BEGIN
         EXECUTE format('DROP INDEX %s', v_claimer_owner_index);
     END IF;
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'CREATE INDEX IF NOT EXISTS idx_%s_queue_claimer_leases_owner ON %I.queue_claimer_leases (queue, owner_instance_id)',
         p_schema, p_schema
-    );
+    ));
 
     -- Seed enqueue/claim heads + terminal rollups from any pre-existing
-    -- queue_lanes rows. Idempotent under ON CONFLICT.
+    -- queue_lanes rows. Idempotent, and leaves lanes that are already seeded
+    -- alone: the upsert would lock their heads, and moving a sequence that is
+    -- in use could rewind it.
     EXECUTE format(
         $ddl$
         INSERT INTO %1$I.queue_enqueue_heads AS heads (queue, priority, enqueue_shard, next_seq)
         SELECT queue, priority, 0::smallint, next_seq
-        FROM %1$I.queue_lanes
+        FROM %1$I.queue_lanes AS lanes
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM %1$I.queue_enqueue_heads AS seeded
+            WHERE seeded.queue = lanes.queue
+              AND seeded.priority = lanes.priority
+              AND seeded.enqueue_shard = 0
+              AND seeded.next_seq >= lanes.next_seq
+        )
         ON CONFLICT (queue, priority, enqueue_shard) DO UPDATE
         SET next_seq = GREATEST(heads.next_seq, EXCLUDED.next_seq)
         $ddl$,
@@ -2791,7 +2872,15 @@ BEGIN
         $ddl$
         INSERT INTO %1$I.queue_claim_heads AS heads (queue, priority, enqueue_shard, claim_seq)
         SELECT queue, priority, 0::smallint, claim_seq
-        FROM %1$I.queue_lanes
+        FROM %1$I.queue_lanes AS lanes
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM %1$I.queue_claim_heads AS seeded
+            WHERE seeded.queue = lanes.queue
+              AND seeded.priority = lanes.priority
+              AND seeded.enqueue_shard = 0
+              AND seeded.claim_seq >= lanes.claim_seq
+        )
         ON CONFLICT (queue, priority, enqueue_shard) DO UPDATE
         SET claim_seq = GREATEST(heads.claim_seq, EXCLUDED.claim_seq)
         $ddl$,
@@ -2815,6 +2904,7 @@ BEGIN
         SELECT %1$I.set_sequence_next(seq_name, next_seq)
         FROM %1$I.queue_enqueue_heads
         WHERE seq_name IS NOT NULL
+          AND next_seq > %1$I.sequence_next_value(seq_name)
         $ddl$,
         p_schema
     );
@@ -2824,6 +2914,7 @@ BEGIN
         SELECT %1$I.set_sequence_next(seq_name, claim_seq)
         FROM %1$I.queue_claim_heads
         WHERE seq_name IS NOT NULL
+          AND claim_seq > %1$I.sequence_next_value(seq_name)
         $ddl$,
         p_schema
     );
@@ -2876,7 +2967,7 @@ BEGIN
         p_schema
     );
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         $ddl$
         ALTER TABLE %I.leases
             ADD COLUMN IF NOT EXISTS state awa.job_state NOT NULL DEFAULT 'running',
@@ -2888,7 +2979,7 @@ BEGIN
             ADD COLUMN IF NOT EXISTS callback_timeout_at TIMESTAMPTZ
         $ddl$,
         p_schema
-    );
+    ));
 
     EXECUTE format(
         $ddl$
@@ -3024,7 +3115,7 @@ BEGIN
 
     -- Idempotent column-add for upgrades from before receipts carried
     -- shard/deadline metadata.
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         $ddl$
         ALTER TABLE %I.lease_claims
             ADD COLUMN IF NOT EXISTS receipt_id BIGINT,
@@ -3033,7 +3124,7 @@ BEGIN
             ADD COLUMN IF NOT EXISTS deadline_at TIMESTAMPTZ
         $ddl$,
         p_schema
-    );
+    ));
 
     EXECUTE format(
         'UPDATE %I.lease_claims SET receipt_id = nextval(%L::regclass) WHERE receipt_id IS NULL',
@@ -3041,16 +3132,26 @@ BEGIN
         format('%I.lease_claim_receipt_id_seq', p_schema)
     );
 
-    EXECUTE format(
-        'ALTER TABLE %I.lease_claims ALTER COLUMN receipt_id SET DEFAULT nextval(%L::regclass)',
-        p_schema,
-        format('%I.lease_claim_receipt_id_seq', p_schema)
-    );
+    IF EXISTS (
+        SELECT 1
+        FROM pg_attribute
+        WHERE attrelid IN (
+                SELECT relid FROM pg_partition_tree(to_regclass(format('%I.lease_claims', p_schema)))
+            )
+          AND attname = 'receipt_id'
+          AND NOT (atthasdef AND attnotnull)
+    ) THEN
+        EXECUTE format(
+            'ALTER TABLE %I.lease_claims ALTER COLUMN receipt_id SET DEFAULT nextval(%L::regclass)',
+            p_schema,
+            format('%I.lease_claim_receipt_id_seq', p_schema)
+        );
 
-    EXECUTE format(
-        'ALTER TABLE %I.lease_claims ALTER COLUMN receipt_id SET NOT NULL',
-        p_schema
-    );
+        EXECUTE format(
+            'ALTER TABLE %I.lease_claims ALTER COLUMN receipt_id SET NOT NULL',
+            p_schema
+        );
+    END IF;
 
     FOR v_slot IN 0..(p_claim_slot_count - 1) LOOP
         EXECUTE format(
@@ -3059,35 +3160,35 @@ BEGIN
         );
     END LOOP;
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'CREATE INDEX IF NOT EXISTS idx_%s_lease_claims_stale ON %I.lease_claims (materialized_at, claimed_at, job_id)',
         p_schema, p_schema
-    );
+    ));
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'CREATE INDEX IF NOT EXISTS idx_%s_lease_claims_rescue_cursor ON %I.lease_claims (claimed_at, job_id, run_lease)',
         p_schema, p_schema
-    );
+    ));
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'CREATE INDEX IF NOT EXISTS idx_%s_lease_claims_deadline_brin ON %I.lease_claims USING BRIN (deadline_at) WITH (pages_per_range = 16)',
         p_schema, p_schema
-    );
+    ));
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'CREATE INDEX IF NOT EXISTS idx_%s_lease_claims_deadline_cursor ON %I.lease_claims (deadline_at, job_id, run_lease) WHERE deadline_at IS NOT NULL',
         p_schema, p_schema
-    );
+    ));
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'CREATE INDEX IF NOT EXISTS idx_%s_lease_claims_job_run ON %I.lease_claims (job_id, run_lease)',
         p_schema, p_schema
-    );
+    ));
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'CREATE INDEX IF NOT EXISTS idx_%s_lease_claims_ready_ref ON %I.lease_claims (ready_slot, ready_generation)',
         p_schema, p_schema
-    );
+    ));
 
     EXECUTE format(
         $ddl$
@@ -3151,20 +3252,20 @@ BEGIN
         p_schema
     );
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'ALTER TABLE %I.lease_claim_closure_batches ADD COLUMN IF NOT EXISTS receipt_ranges INT8MULTIRANGE',
         p_schema
-    );
+    ));
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'ALTER TABLE %I.lease_claim_closure_batches ADD COLUMN IF NOT EXISTS ready_slot INT',
         p_schema
-    );
+    ));
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'ALTER TABLE %I.lease_claim_closure_batches ADD COLUMN IF NOT EXISTS ready_generation BIGINT',
         p_schema
-    );
+    ));
 
     EXECUTE format(
         $ddl$
@@ -3186,10 +3287,21 @@ BEGIN
         p_schema
     );
 
-    EXECUTE format(
-        'ALTER TABLE %I.lease_claim_closure_batches ALTER COLUMN receipt_ranges SET NOT NULL',
-        p_schema
-    );
+    IF EXISTS (
+        SELECT 1
+        FROM pg_attribute
+        WHERE attrelid IN (
+                SELECT relid
+                FROM pg_partition_tree(to_regclass(format('%I.lease_claim_closure_batches', p_schema)))
+            )
+          AND attname = 'receipt_ranges'
+          AND NOT attnotnull
+    ) THEN
+        EXECUTE format(
+            'ALTER TABLE %I.lease_claim_closure_batches ALTER COLUMN receipt_ranges SET NOT NULL',
+            p_schema
+        );
+    END IF;
 
     EXECUTE format(
         'COMMENT ON TABLE %I.lease_claim_closure_batches IS %L',
@@ -3244,20 +3356,20 @@ BEGIN
             p_schema, format('lease_claim_batches_%s', v_slot), p_schema, v_slot
         );
 
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_lease_claim_batches_%s_receipt_ranges ON %I.%I USING GIST (receipt_ranges)',
             p_schema, v_slot, p_schema, format('lease_claim_batches_%s', v_slot)
-        );
+        ));
 
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_lease_claim_batches_%s_ready_ref ON %I.%I (ready_slot, ready_generation)',
             p_schema, v_slot, p_schema, format('lease_claim_batches_%s', v_slot)
-        );
+        ));
 
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_lease_claim_batches_%s_rescue_cursor ON %I.%I (claimed_at, batch_id)',
             p_schema, v_slot, p_schema, format('lease_claim_batches_%s', v_slot)
-        );
+        ));
 
         -- Batch deadline-rescue cursor scan (#246): compact deadline-backed
         -- claim batches are swept per slot ordered by (deadline_at,
@@ -3265,25 +3377,25 @@ BEGIN
         -- hot path (the common shape) never maintains index entries; one
         -- entry per claimed batch (not per job) keeps the index tiny even at
         -- saturation.
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_lease_claim_batches_%s_deadline_cursor ON %I.%I (deadline_at, batch_id) WHERE deadline_at IS NOT NULL',
             p_schema, v_slot, p_schema, format('lease_claim_batches_%s', v_slot)
-        );
+        ));
 
         EXECUTE format(
             'CREATE TABLE IF NOT EXISTS %I.%I PARTITION OF %I.lease_claim_closure_batches FOR VALUES IN (%s)',
             p_schema, format('lease_claim_closure_batches_%s', v_slot), p_schema, v_slot
         );
 
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_lease_claim_closure_batches_%s_receipt_ranges ON %I.%I USING GIST (receipt_ranges)',
             p_schema, v_slot, p_schema, format('lease_claim_closure_batches_%s', v_slot)
-        );
+        ));
 
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_lease_claim_closure_batches_%s_ready_ref ON %I.%I (ready_slot, ready_generation) WHERE ready_slot IS NOT NULL',
             p_schema, v_slot, p_schema, format('lease_claim_closure_batches_%s', v_slot)
-        );
+        ));
 
         EXECUTE format(
             'DROP INDEX IF EXISTS %I.%I',
@@ -3304,10 +3416,10 @@ BEGIN
         END;
     END LOOP;
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'CREATE INDEX IF NOT EXISTS idx_%s_lease_claim_closures_job_run ON %I.lease_claim_closures (job_id, run_lease)',
         p_schema, p_schema
-    );
+    ));
 
     --------------------------------------------------------------------
     -- Attempt state, ready_entries, ready_claim_attempt_batches,
@@ -3333,12 +3445,12 @@ BEGIN
         p_schema
     );
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'ALTER TABLE %I.attempt_state ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMPTZ',
         p_schema
-    );
+    ));
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         $ddl$
         ALTER TABLE %I.attempt_state SET (
             fillfactor = 80,
@@ -3349,7 +3461,7 @@ BEGIN
         )
         $ddl$,
         p_schema
-    );
+    ));
 
     EXECUTE format(
         $ddl$
@@ -3578,10 +3690,10 @@ BEGIN
         p_schema
     );
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'ALTER TABLE %I.queue_terminal_count_deltas ADD COLUMN IF NOT EXISTS recorded_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()',
         p_schema
-    );
+    ));
 
     EXECUTE format(
         $ddl$
@@ -3624,7 +3736,7 @@ BEGIN
         'Signed change to terminal row cardinality for the grouped lane bucket; positive for terminal inserts and negative for terminal deletes.'
     );
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         $ddl$
         ALTER TABLE %I.done_entries
             ADD COLUMN IF NOT EXISTS args JSONB,
@@ -3639,23 +3751,33 @@ BEGIN
             ADD COLUMN IF NOT EXISTS payload JSONB
         $ddl$,
         p_schema
-    );
+    ));
 
     -- Narrow terminal history: see queue_storage.rs comment.
-    EXECUTE format(
-        $ddl$
-        ALTER TABLE %I.done_entries
-            ALTER COLUMN args         DROP NOT NULL,
-            ALTER COLUMN args         DROP DEFAULT,
-            ALTER COLUMN max_attempts DROP NOT NULL,
-            ALTER COLUMN max_attempts DROP DEFAULT,
-            ALTER COLUMN run_at       DROP NOT NULL,
-            ALTER COLUMN run_at       DROP DEFAULT,
-            ALTER COLUMN created_at   DROP NOT NULL,
-            ALTER COLUMN created_at   DROP DEFAULT
-        $ddl$,
-        p_schema
-    );
+    IF EXISTS (
+        SELECT 1
+        FROM pg_attribute
+        WHERE attrelid IN (
+                SELECT relid FROM pg_partition_tree(to_regclass(format('%I.done_entries', p_schema)))
+            )
+          AND attname IN ('args', 'max_attempts', 'run_at', 'created_at')
+          AND (attnotnull OR atthasdef)
+    ) THEN
+        EXECUTE format(
+            $ddl$
+            ALTER TABLE %I.done_entries
+                ALTER COLUMN args         DROP NOT NULL,
+                ALTER COLUMN args         DROP DEFAULT,
+                ALTER COLUMN max_attempts DROP NOT NULL,
+                ALTER COLUMN max_attempts DROP DEFAULT,
+                ALTER COLUMN run_at       DROP NOT NULL,
+                ALTER COLUMN run_at       DROP DEFAULT,
+                ALTER COLUMN created_at   DROP NOT NULL,
+                ALTER COLUMN created_at   DROP DEFAULT
+            $ddl$,
+            p_schema
+        );
+    END IF;
 
     -- Retained job output (ADR-048): the output columns and the
     -- terminal_jobs view that exposes them.
@@ -3686,7 +3808,7 @@ BEGIN
         p_schema
     );
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         $ddl$
         ALTER TABLE %I.deferred_jobs
             ADD COLUMN IF NOT EXISTS args JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -3702,17 +3824,17 @@ BEGIN
             ADD COLUMN IF NOT EXISTS payload JSONB
         $ddl$,
         p_schema
-    );
+    ));
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'CREATE INDEX IF NOT EXISTS idx_%s_deferred_due ON %I.deferred_jobs (state, run_at, queue, priority, job_id)',
         p_schema, p_schema
-    );
+    ));
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'CREATE INDEX IF NOT EXISTS idx_%s_deferred_job_unique ON %I.deferred_jobs (unique_key)',
         p_schema, p_schema
-    );
+    ));
 
     EXECUTE format(
         $ddl$
@@ -3741,10 +3863,10 @@ BEGIN
         p_schema
     );
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'CREATE INDEX IF NOT EXISTS idx_%s_dlq_queue_time ON %I.dlq_entries (queue, dlq_at DESC)',
         p_schema, p_schema
-    );
+    ));
 
     --------------------------------------------------------------------
     -- ready_entries / ready_claim_attempt_batches / ready_tombstones /
@@ -3763,10 +3885,10 @@ BEGIN
         -- partition primary key (ready_slot, queue, priority, enqueue_shard,
         -- lane_seq) is the lane index; v050 dropped the separate lane_shard
         -- copy.
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_ready_%s_job ON %I.%I (job_id)',
             p_schema, v_slot, p_schema, format('ready_entries_%s', v_slot)
-        );
+        ));
 
         EXECUTE format(
             'CREATE TABLE IF NOT EXISTS %I.%I PARTITION OF %I.ready_tombstones FOR VALUES IN (%s)',
@@ -3783,7 +3905,7 @@ BEGIN
             p_schema, format('ready_segments_%s', v_slot), p_schema, v_slot
         );
 
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             $ddl$
             ALTER TABLE %I.%I SET (
                 fillfactor = 90,
@@ -3794,27 +3916,27 @@ BEGIN
             )
             $ddl$,
             p_schema, format('ready_segments_%s', v_slot)
-        );
+        ));
 
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_ready_claim_attempt_batches_%s_lane ON %I.%I (ready_generation, queue, priority, enqueue_shard, next_lane_seq, first_lane_seq)',
             p_schema, v_slot, p_schema, format('ready_claim_attempt_batches_%s', v_slot)
-        );
+        ));
 
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_ready_claim_attempt_batches_%s_claim_slot ON %I.%I (claim_slot) WHERE claim_slot IS NOT NULL',
             p_schema, v_slot, p_schema, format('ready_claim_attempt_batches_%s', v_slot)
-        );
+        ));
 
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_ready_tombstones_%s_lane_shard ON %I.%I (queue, priority, enqueue_shard, lane_seq)',
             p_schema, v_slot, p_schema, format('ready_tombstones_%s', v_slot)
-        );
+        ));
 
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_ready_tombstones_%s_job ON %I.%I (job_id)',
             p_schema, v_slot, p_schema, format('ready_tombstones_%s', v_slot)
-        );
+        ));
 
         EXECUTE format(
             'CREATE TABLE IF NOT EXISTS %I.%I PARTITION OF %I.receipt_completion_batches FOR VALUES IN (%s)',
@@ -3830,40 +3952,40 @@ BEGIN
             p_schema, format('idx_%s_receipt_completion_batches_%s_job_ids', p_schema, v_slot)
         );
 
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_receipt_completion_batches_%s_lane ON %I.%I (ready_generation, queue, priority, enqueue_shard)',
             p_schema, v_slot, p_schema, format('receipt_completion_batches_%s', v_slot)
-        );
+        ));
 
         EXECUTE format(
             'CREATE TABLE IF NOT EXISTS %I.%I PARTITION OF %I.receipt_completion_tombstones FOR VALUES IN (%s)',
             p_schema, format('receipt_completion_tombstones_%s', v_slot), p_schema, v_slot
         );
 
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_receipt_completion_tombstones_%s_job ON %I.%I (job_id, run_lease)',
             p_schema, v_slot, p_schema, format('receipt_completion_tombstones_%s', v_slot)
-        );
+        ));
 
         EXECUTE format(
             'CREATE TABLE IF NOT EXISTS %I.%I PARTITION OF %I.done_entries FOR VALUES IN (%s)',
             p_schema, format('done_entries_%s', v_slot), p_schema, v_slot
         );
 
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_done_%s_lane_shard ON %I.%I (queue, priority, enqueue_shard, lane_seq)',
             p_schema, v_slot, p_schema, format('done_entries_%s', v_slot)
-        );
+        ));
 
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_done_%s_job ON %I.%I (job_id)',
             p_schema, v_slot, p_schema, format('done_entries_%s', v_slot)
-        );
+        ));
 
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_done_%s_failed_queue ON %I.%I (queue) WHERE state = ''failed''::awa.job_state',
             p_schema, v_slot, p_schema, format('done_entries_%s', v_slot)
-        );
+        ));
 
         EXECUTE format(
             'CREATE TABLE IF NOT EXISTS %I.%I PARTITION OF %I.queue_terminal_count_deltas FOR VALUES IN (%s)',
@@ -4272,10 +4394,10 @@ BEGIN
         p_schema
     );
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'ALTER TABLE %I.queue_terminal_live_counts ADD COLUMN IF NOT EXISTS counter_bucket SMALLINT NOT NULL DEFAULT 0',
         p_schema
-    );
+    ));
 
     -- If an upgraded schema already had live-counter rows before
     -- counter_bucket existed, every aggregate row received DEFAULT 0.
@@ -4349,12 +4471,12 @@ BEGIN
         p_schema
     );
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         'CREATE INDEX IF NOT EXISTS idx_%s_queue_terminal_live_counts_queue ON %I.queue_terminal_live_counts (queue, priority)',
         p_schema, p_schema
-    );
+    ));
 
-    EXECUTE format(
+    PERFORM awa.install_ddl(format(
         $ddl$
         ALTER TABLE %I.queue_terminal_live_counts SET (
             fillfactor = 50,
@@ -4365,7 +4487,7 @@ BEGIN
         )
         $ddl$,
         p_schema
-    );
+    ));
 
     -- Backfill from existing done_entries (no-op on fresh installs).
     EXECUTE format(
@@ -4412,25 +4534,25 @@ BEGIN
             p_schema, format('leases_%s', v_slot), p_schema, v_slot
         );
 
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_leases_%s_lane_shard ON %I.%I (queue, priority, enqueue_shard, lane_seq)',
             p_schema, v_slot, p_schema, format('leases_%s', v_slot)
-        );
+        ));
 
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_leases_%s_ready_ref ON %I.%I (ready_slot, ready_generation)',
             p_schema, v_slot, p_schema, format('leases_%s', v_slot)
-        );
+        ));
 
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_leases_%s_job ON %I.%I (job_id, run_lease)',
             p_schema, v_slot, p_schema, format('leases_%s', v_slot)
-        );
+        ));
 
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_leases_%s_callback ON %I.%I (callback_id)',
             p_schema, v_slot, p_schema, format('leases_%s', v_slot)
-        );
+        ));
 
         -- #169 B1: idx_state_hb dropped. In receipts mode (the only
         -- supported shape for the default `awa` schema)
@@ -4441,15 +4563,15 @@ BEGIN
         -- worker count, called at 30s cadence) — acceptable. v025
         -- drops the index from existing 0.6 deployments.
 
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_leases_%s_state_deadline ON %I.%I (state, deadline_at)',
             p_schema, v_slot, p_schema, format('leases_%s', v_slot)
-        );
+        ));
 
-        EXECUTE format(
+        PERFORM awa.install_ddl(format(
             'CREATE INDEX IF NOT EXISTS idx_%s_leases_%s_state_callback_timeout ON %I.%I (state, callback_timeout_at)',
             p_schema, v_slot, p_schema, format('leases_%s', v_slot)
-        );
+        ));
     END LOOP;
 
     --------------------------------------------------------------------

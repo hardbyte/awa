@@ -559,6 +559,14 @@ v069 adds `override_fleet_rate_limit`, `override_fleet_rate_burst`, `override_ra
 
 A runtime before this release ignores fleet limits and reports no applied revision. While it serves a queue, the other runtimes count its worker capacity in their shares, so the fleet stays nearer the limit, but its own starts are not limited. `awa queue overrides show` lists it as reporting no rate control. External migration runners apply `awa migrate --sql --from 68 --to 69`.
 
+## v070: repeat installs beside a live fleet
+
+v070 replaces `awa.install_queue_storage_substrate` and `awa.apply_receipt_plane_fillfactor`. It replaces functions only: no schema is reinstalled, no table is locked, and the schema an install produces is the same.
+
+Before v070, preparing a schema that was already current locked nearly every table in it against writes, and could deadlock with producers and workers. From v070 it runs beside them: it locks a table only to make a change that is missing. Preparing a schema that does have changes to make, such as a custom schema that a migration did not discover, still locks the tables it changes until it commits, so do that in a quiet period and retry on `40P01`.
+
+Binaries before v070 can run before or after it. External migration runners apply `awa migrate --sql --from 69 --to 70`.
+
 ## Tag indexes (ADR-049)
 
 Tags become the indexed way to find jobs on queue storage. There is no
