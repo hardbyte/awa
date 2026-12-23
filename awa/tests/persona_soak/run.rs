@@ -300,6 +300,8 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
         .await
         .map_err(|error| format!("ring sampler task: {error}"))?;
     ring_pool.close().await;
+    // The ring sampler kept answering its checks after the load ended.
+    shared.close_evidence();
     super::memory::evaluate(&shared, load_started_ms);
     super::resources::evaluate(&shared);
     for (persona, task) in tasks {

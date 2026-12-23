@@ -618,6 +618,7 @@ pub struct OpRelease {
 /// and how long after it (and after any hold on the queue) the pins took to clear. A lane
 /// is clear once the oldest sealed slot is a later generation or no longer waits for it.
 pub fn op_releases(pins: &[PinSample], spans: &[IntentSpan], bound_ms: i64) -> Vec<OpRelease> {
+    let last_sample_ms = pins.last().map_or(0, |sample| sample.at_ms);
     let mut releases = Vec::new();
     for span in spans {
         let (Intent::OperatorOp(op), Some(queue), Some(end_ms)) =
@@ -625,17 +626,23 @@ pub fn op_releases(pins: &[PinSample], spans: &[IntentSpan], bound_ms: i64) -> V
         else {
             continue;
         };
-        let released_from_ms = spans
+        // The other holds on the queue, `(from, until)`, in the order they began.
+        let mut holds: Vec<(i64, i64)> = spans
             .iter()
             .filter(|other| {
                 other.id != span.id
                     && other.queue.as_deref() == Some(queue.as_str())
                     && matches!(other.intent, Intent::Paused | Intent::Unserved)
-                    && other.overlaps(span.start_ms, end_ms, 0)
             })
-            .filter_map(|other| other.end_ms)
-            .fold(end_ms, i64::max);
-        // The latest generation each of the queue's lanes pinned around the operation.
+            .map(|other| (other.start_ms, other.end_ms.unwrap_or(last_sample_ms)))
+            .collect();
+        holds.sort_unstable();
+        let mut released_from_ms = holds
+            .iter()
+            .filter(|(from, until)| *from <= end_ms && *until >= span.start_ms)
+            .fold(end_ms, |latest, (_, until)| latest.max(*until));
+        // The generation each of the queue's lanes pinned when the operation ended, or the
+        // first one seen just after it. A later generation means that pin was released.
         let mut pinning: BTreeMap<&Lane, i64> = BTreeMap::new();
         for sample in pins.iter().filter(|sample| {
             sample.at_ms >= span.start_ms - 15_000 && sample.at_ms <= end_ms + 15_000
@@ -645,20 +652,36 @@ pub fn op_releases(pins: &[PinSample], spans: &[IntentSpan], bound_ms: i64) -> V
                 .iter()
                 .filter(|lane| logical(&lane.queue) == queue)
             {
-                pinning.insert(lane, sample.generation);
+                if sample.at_ms <= end_ms {
+                    pinning.insert(lane, sample.generation);
+                } else {
+                    pinning.entry(lane).or_insert(sample.generation);
+                }
             }
         }
         let mut release_seconds = Some(0.0f64);
         let mut over_bound = false;
         for (lane, generation) in &pinning {
-            let holds = |sample: &PinSample| {
+            let pins_it = |sample: &PinSample| {
                 sample.generation == *generation && sample.lanes.contains(*lane)
             };
+            // A hold that began while the pin was still within its bound restarts the wait.
+            for (from, until) in &holds {
+                let pending = *from > released_from_ms
+                    && *from - released_from_ms <= bound_ms
+                    && pins
+                        .iter()
+                        .filter(|sample| sample.at_ms > released_from_ms && sample.at_ms <= *from)
+                        .all(pins_it);
+                if pending {
+                    released_from_ms = *until;
+                }
+            }
             let after: Vec<&PinSample> = pins
                 .iter()
                 .filter(|sample| sample.at_ms > released_from_ms)
                 .collect();
-            let cleared = after.iter().position(|sample| !holds(sample));
+            let cleared = after.iter().position(|sample| !pins_it(sample));
             // Judged from the last sample that still showed the pin, so a skipped sample
             // cannot stretch the release past the bound.
             over_bound |= after[..cleared.unwrap_or(after.len())]
@@ -723,7 +746,8 @@ pub fn evaluate(shared: &Shared, rows: Result<&[Value], &str>) -> ProgressVerdic
         progress_window_ms: checks.pinned_age_max.as_millis() as i64,
     };
     let verdict = ProgressVerdict {
-        not_evaluated: None,
+        not_evaluated: (!rows.iter().any(|row| row["name"] == RING_GENERATION))
+            .then(|| "the capture holds no ring generation".to_string()),
         ring_stalls: ring_stalls(&series, &context, checks.ring_stall.as_millis() as i64),
         prune_starvation: prune_starvation(
             &series,
@@ -1175,5 +1199,48 @@ mod tests {
         let releases = op_releases(&stuck, &spans, 60_000);
         assert_eq!(releases[0].release_seconds, None);
         assert!(releases[0].over_bound);
+
+        // A pause that began while the pin was still pending holds it for longer.
+        log.window(Some("alex_a"), Intent::Paused, "UI pause", 100_000, 160_000);
+        let releases = op_releases(&stuck, &log.spans(), 60_000);
+        assert_eq!(releases[0].released_from_ms, 160_000);
+        assert!(!releases[0].over_bound);
+
+        // One that began after the bound had passed excuses nothing.
+        let log = IntentLog::default();
+        log.window(
+            Some("alex_a"),
+            Intent::OperatorOp("move"),
+            "move 900 rows",
+            10_000,
+            20_000,
+        );
+        log.window(Some("alex_a"), Intent::Paused, "UI pause", 100_000, 160_000);
+        let releases = op_releases(&stuck, &log.spans(), 60_000);
+        assert_eq!(releases[0].released_from_ms, 20_000);
+        assert!(releases[0].over_bound);
+    }
+
+    #[test]
+    fn a_later_pin_of_the_same_lane_is_not_the_operations_pin() {
+        let log = IntentLog::default();
+        log.window(
+            Some("alex_a"),
+            Intent::OperatorOp("move"),
+            "move 900 rows",
+            50_000,
+            65_000,
+        );
+        let samples: Vec<PinSample> = (0..=200)
+            .step_by(10)
+            .map(|at_s| PinSample {
+                at_ms: at_s * 1000,
+                generation: if at_s <= 60 { 7 } else { 8 },
+                lanes: std::iter::once(lane("alex_a")).collect(),
+            })
+            .collect();
+        let releases = op_releases(&samples, &log.spans(), 60_000);
+        assert_eq!(releases[0].release_seconds, Some(5.0));
+        assert!(!releases[0].over_bound);
     }
 }

@@ -45,16 +45,27 @@ impl Evidence {
             .skips_since += 1;
     }
 
-    /// At the end of the run: the checks that were never answered, or whose last skipped
-    /// samples left more than `limit_ms` unwatched, with the length of that gap.
+    /// Starts a check over that was not due, such as a sample of a process that is not
+    /// running. Its time does not count as unwatched.
+    pub fn not_due(&self, check: &str, now_ms: i64) {
+        if let Some(entry) = self.checks.lock().expect("evidence").get_mut(check) {
+            entry.last_ok_ms = Some(now_ms);
+            entry.skips_since = 0;
+        }
+    }
+
+    /// When sampling ends, or part of it does: the checks that were never answered, or whose last skipped
+    /// samples left more than `limit_ms` unwatched, with the length of that gap. A later
+    /// call only reports checks that skipped samples again.
     pub fn open_gaps(&self, now_ms: i64, started_ms: i64, limit_ms: i64) -> Vec<(String, i64)> {
         self.checks
             .lock()
             .expect("evidence")
-            .iter()
+            .iter_mut()
             .filter_map(|(check, entry)| {
                 let gap = now_ms - entry.last_ok_ms.unwrap_or(started_ms);
-                (entry.skips_since > 0 && (entry.last_ok_ms.is_none() || gap > limit_ms))
+                let skips = std::mem::take(&mut entry.skips_since);
+                (skips > 0 && (entry.last_ok_ms.is_none() || gap > limit_ms))
                     .then(|| (check.clone(), gap))
             })
             .collect()
@@ -148,7 +159,16 @@ mod tests {
             vec![("promotion".to_string(), 10_000)],
             "a check never answered counts however short the run"
         );
+        assert!(
+            evidence.open_gaps(400_000, 0, 60_000).is_empty(),
+            "a check that stopped sampling is not reported again"
+        );
+        evidence.skipped("stall");
+        evidence.skipped("promotion");
         assert_eq!(evidence.open_gaps(400_000, 0, 60_000).len(), 2);
+        evidence.skipped("stall");
+        evidence.not_due("stall", 500_000);
+        assert!(evidence.open_gaps(700_000, 0, 60_000).is_empty());
     }
 
     #[test]

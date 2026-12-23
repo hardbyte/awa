@@ -147,7 +147,11 @@ impl Http {
         let latency = started.elapsed().as_millis() as i64;
         self.shared.ui.record(&name, at_ms, latency);
         let timed_out = matches!(outcome, Outcome::Timeout);
-        if timed_out || matches!(outcome, Outcome::Json(_)) {
+        // A server error counts too: a read cut short by the server's statement timeout
+        // answers with one.
+        let answered = matches!(&outcome, Outcome::Json(_))
+            || matches!(&outcome, Outcome::Status(code) if *code >= 500);
+        if timed_out || answered {
             if let Some(read) = super::super::admin_latency::http_read(&name) {
                 self.shared
                     .admin_latency

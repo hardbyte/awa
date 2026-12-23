@@ -183,12 +183,14 @@ fn host_of(url: &str) -> Option<String> {
     let host_port = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
-    Some(
-        host_port
+    // An IPv6 address is bracketed, and its own colons are not a port separator.
+    let host = match host_port.find(']') {
+        Some(end) => &host_port[..=end],
+        None => host_port
             .rsplit_once(':')
-            .map_or(host_port, |(host, _)| host)
-            .to_string(),
-    )
+            .map_or(host_port, |(host, _)| host),
+    };
+    Some(host.to_string())
 }
 
 fn memory_reader(shared: &Shared) -> Result<MemoryReader, String> {
@@ -1022,6 +1024,18 @@ pub fn render(out: &mut String, verdict: Option<&ResourceVerdict>, shared: &Shar
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_host_of_a_url_keeps_an_ipv6_address() {
+        for (url, host) in [
+            ("postgres://u:p@[::1]/awa_soak_test", "[::1]"),
+            ("postgres://u:p@[::1]:5433/awa_soak_test", "[::1]"),
+            ("postgres://u:p@localhost:5432/awa_soak_test", "localhost"),
+            ("postgres://localhost/awa_soak_test", "localhost"),
+        ] {
+            assert_eq!(host_of(url).as_deref(), Some(host), "{url}");
+        }
+    }
 
     fn backend(at_s: i64, pid: i32, application: &str, mib: f64) -> BackendSample {
         BackendSample {
