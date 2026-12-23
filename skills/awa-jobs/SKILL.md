@@ -166,9 +166,14 @@ cancel it by id. Scheduled and retryable jobs are found by key wherever they
 are.
 Args-based uniqueness relies on canonical (sorted-key) JSON, pinned by
 cross-language golden tests; the default state set includes `completed`, so a
-still-retained completed job suppresses a re-insert with the same args. Scope
-uniqueness with `by_period`, or drop `completed` from the state set, if that is
-not what you want.
+still-retained completed job suppresses a re-insert with the same args. Queue
+storage prunes completed jobs, on a busy queue within seconds, and pruning
+releases the key. To refuse duplicates for a set time, use
+`InsertOpts::default().unique_for_period(UniqueOpts::default(), period)` or Python
+`unique_opts={"period": seconds_or_timedelta}`: one job per fixed UTC window,
+held until the window ends even after the job is pruned. `by_period` only puts a
+bucket number in the key and holds nothing. Drop `completed` from the state set
+to allow a re-insert as soon as the job completes.
 A state set that leaves out `running`, or the state a job waits in, lets a
 newer job take the key. When the older job then snoozes, retries, falls due or
 is rescued into a state the set includes, it would need the key back, so it is
@@ -204,6 +209,16 @@ Every way an attempt can end spends an attempt: a Rust panic (recorded as
 attempt past the queue's `deadline_duration`. A crash also ends every other
 attempt in that process, so keep `max_attempts` above one for work that must
 survive a node loss.
+
+**Stopping a running handler.** Admin cancel, shutdown and deadline rescue first
+set a flag: poll `ctx.is_cancelled()` (Rust) or `job.is_cancelled()` (Python) in
+long loops and return. If a Python handler is still running after the deadline
+grace, or when `shutdown(timeout_ms=)` expires, its task also gets one
+`asyncio.CancelledError`. Release resources in `finally` and let the error
+propagate: a handler that swallows it keeps running and can overlap the job's
+next attempt. Shutdown then waits up to one more second for that cleanup, and
+warns if handlers remain. Cancellation cannot stop blocking code, threads or
+separately spawned tasks, so keep side effects idempotent.
 
 ## Cron / Periodic Jobs
 

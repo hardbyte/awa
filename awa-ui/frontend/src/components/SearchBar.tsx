@@ -617,7 +617,7 @@ export function SearchBar({ value, onChange, locked = [], view = "jobs" }: Searc
         />
       </div>
       {error && (
-        <p className="mt-1 text-xs text-danger" role="alert">
+        <p className="mt-1 text-xs text-danger-subtle-fg" role="alert">
           {error}
         </p>
       )}

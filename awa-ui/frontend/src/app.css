@@ -26,9 +26,11 @@ If you want to use the typography plugin (prose), uncomment the line below.
 
   --color-ring: var(--ring);
 
+  --color-canvas: var(--canvas);
   --color-bg: var(--bg);
   --color-fg: var(--fg);
 
+  --color-link: var(--link);
   --color-primary: var(--primary);
   --color-primary-fg: var(--primary-fg);
   --color-primary-subtle: var(--primary-subtle);
@@ -127,12 +129,15 @@ If you want to use the typography plugin (prose), uncomment the line below.
 
 
 :root {
+  /* The page behind cards and tables, which sit on --bg. */
+  --canvas: oklch(0.982 0.003 160);
   --bg: var(--color-white);
   --fg: var(--color-zinc-950);
 
   /* Pounamu (greenstone) primary */
   --primary: oklch(0.40 0.10 155);
   --primary-fg: oklch(1 0 0);
+  --link: var(--primary);
 
   --primary-subtle: oklch(0.50 0.10 155 / 0.15);
   --primary-subtle-fg: oklch(0.35 0.10 155);
@@ -169,22 +174,22 @@ If you want to use the typography plugin (prose), uncomment the line below.
   --danger-subtle: theme('color-red-500/15%');
   --danger-subtle-fg: var(--color-red-700);
 
-  --border: var(--color-zinc-300);
+  --border: oklch(0.905 0.006 165);
   --input: var(--color-zinc-300);
   --ring: var(--primary);
 
   --navbar: oklch(0.988 0 0);
   --navbar-fg: var(--color-zinc-950);
 
-  --sidebar: oklch(0.985 0 0);
+  --sidebar: oklch(0.965 0.006 160);
   --sidebar-fg: oklch(0.141 0.005 285.823);
 
-  --sidebar-primary: oklch(0.623 0.214 259.815 / 0.15);
-  --sidebar-primary-fg: oklch(0.488 0.243 264.376);
+  --sidebar-primary: var(--primary-subtle);
+  --sidebar-primary-fg: var(--primary-subtle-fg);
   --sidebar-accent: oklch(0.92 0.004 286.32);
   --sidebar-accent-fg: oklch(0.141 0.005 285.823);
-  --sidebar-border: oklch(0.901 0.006 286.286);
-  --sidebar-ring: oklch(0.546 0.245 262.881);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--ring);
 
 
   /* Job state palette: solid for dots, subtle for surfaces, fg for text. */
@@ -235,15 +240,18 @@ If you want to use the typography plugin (prose), uncomment the line below.
 }
 
 .dark {
-  --bg: var(--color-zinc-950);
+  --canvas: oklch(0.158 0.006 165);
+  --bg: oklch(0.196 0.007 165);
   --fg: var(--color-zinc-50);
 
   /* Pounamu (greenstone) primary - dark mode */
   --primary: oklch(0.50 0.10 155);
   --primary-fg: oklch(1 0 0);
+  /* Lighter than --primary, which is too dark for text on a dark page. */
+  --link: oklch(0.78 0.11 158);
 
-  --primary-subtle: oklch(0.50 0.10 155 / 0.1);
-  --primary-subtle-fg: oklch(0.60 0.10 155);
+  --primary-subtle: oklch(0.60 0.11 155 / 0.18);
+  --primary-subtle-fg: oklch(0.82 0.10 158);
 
   --secondary: var(--color-zinc-800);
   --secondary-fg: var(--color-zinc-50);
@@ -251,7 +259,7 @@ If you want to use the typography plugin (prose), uncomment the line below.
   --accent: oklch(0.32 0.013 285.805);
   --accent-fg: oklch(0.985 0 0);
 
-  --muted: var(--color-zinc-900);
+  --muted: oklch(0.236 0.008 165);
   --muted-fg: var(--color-zinc-400);
 
   --overlay: oklch(0.234 0.006 286.033);
@@ -277,20 +285,20 @@ If you want to use the typography plugin (prose), uncomment the line below.
   --danger-subtle: theme('color-red-500/10%');
   --danger-subtle-fg: var(--color-red-400);
 
-  --border: oklch(0.30 0.013 285.805);
+  --border: oklch(0.29 0.010 165);
   --input: oklch(0.310 0.013 285.805);
 
   --navbar: oklch(0.17 0.006 285.885);
   --navbar-fg: var(--color-zinc-50);
 
-  --sidebar: oklch(0.180 0.006 285.885);
+  --sidebar: oklch(0.176 0.007 165);
   --sidebar-fg: oklch(0.985 0 0);
-  --sidebar-primary: oklch(0.623 0.214 259.815 / 0.1);
-  --sidebar-primary-fg: oklch(0.707 0.165 254.624);
+  --sidebar-primary: var(--primary-subtle);
+  --sidebar-primary-fg: var(--primary-subtle-fg);
   --sidebar-accent: oklch(0.274 0.006 286.033);
   --sidebar-accent-fg: oklch(0.985 0 0);
-  --sidebar-border: oklch(0.274 0.006 286.033);
-  --sidebar-ring: oklch(0.546 0.245 262.881);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--ring);
 
 
   /* Job state palette: solid for dots, subtle for surfaces, fg for text. */
@@ -352,7 +360,7 @@ If you want to use the typography plugin (prose), uncomment the line below.
   }
 
   body {
-    background-color: var(--color-bg);
+    background-color: var(--color-canvas);
     color: var(--color-fg);
   }
 }

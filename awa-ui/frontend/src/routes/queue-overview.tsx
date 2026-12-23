@@ -8,6 +8,7 @@ import { liveFailedCount } from "@/lib/attention";
 import { groupFailures } from "@/lib/errors";
 import { formatNumber } from "@/lib/number";
 import { formatDuration } from "@/lib/time";
+import { AvailableCount } from "@/components/AvailableCount";
 import { describeCron } from "@/components/CronExpr";
 import { InstanceLink, KindLink, ScheduleLink } from "@/components/links";
 import { ListState } from "@/components/ListState";
@@ -26,7 +27,7 @@ function Stat({
   testId,
 }: {
   label: string;
-  value: string;
+  value: React.ReactNode;
   hint?: string;
   to?: { tab: "jobs" | "dlq"; state?: string; liveOnly?: boolean };
   testId: string;
@@ -34,7 +35,7 @@ function Stat({
 }) {
   const content = <span className="text-2xl font-semibold tabular-nums">{value}</span>;
   return (
-    <div className="rounded-lg border p-3" data-testid={testId}>
+    <div className="rounded-lg border bg-bg p-3" data-testid={testId}>
       <div className="text-xs text-muted-fg">{label}</div>
       <div className="mt-1">
         {to ? (
@@ -99,7 +100,7 @@ export function QueueOverviewTab() {
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 xl:grid-cols-8">
-        <Stat name={name} testId="queue-stat-ready" label="Ready" value={formatNumber(queue.available)} to={{ tab: "jobs", state: "available" }} />
+        <Stat name={name} testId="queue-stat-ready" label="Ready" value={<AvailableCount count={queue.available} isEstimate={queue.available_is_estimate} />} to={{ tab: "jobs", state: "available" }} />
         <Stat
           name={name}
           testId="queue-stat-lag"
@@ -138,7 +139,7 @@ export function QueueOverviewTab() {
 
       {dlqRows !== null && dlqRows > 0 && (
         <p className="text-sm" data-testid="queue-dlq-rows">
-          <Link to="/queues/$name/dlq" params={{ name }} className="text-primary no-underline hover:underline">
+          <Link to="/queues/$name/dlq" params={{ name }} className="text-link no-underline hover:underline">
             {formatNumber(dlqRows)} dead-lettered job(s)
           </Link>{" "}
           from this queue.

@@ -30,6 +30,7 @@ test.describe("Queues page", () => {
     for (const header of [
       "Queue",
       "Ready",
+      "Oldest ready",
       "Running",
       "Retrying",
       "Failed",
@@ -469,5 +470,44 @@ test.describe("Queues page", () => {
     await expect(unknown).toHaveText("—");
     await expect(unknown).toHaveAttribute("title", /depth unavailable/);
     await expect(row.getByRole("gridcell", { name: "5", exact: true })).toHaveCount(0);
+  });
+
+  test("hundreds of queues can be filtered, sorted and shown a step at a time", async ({ page }) => {
+    const queues = Array.from({ length: 250 }, (_, i) =>
+      mockQueue({
+        queue: `team${i % 5}.queue${i}`,
+        available: i,
+        lag_seconds: i === 0 ? null : i < 200 ? 1 : i,
+        paused: i === 249,
+      })
+    );
+    await page.route("**/api/queues", (route) => route.fulfill({ json: queues }));
+    await page.route("**/api/queues/runtime", (route) => route.fulfill({ json: [] }));
+    await page.route("**/api/dlq/depth", (route) => route.fulfill({ json: { total: 0, by_queue: [] } }));
+    await page.goto("/queues");
+    const table = page.getByRole("grid", { name: "Queues" });
+    const names = table.getByRole("rowheader");
+    await expect(names).toHaveCount(100);
+    await page.getByRole("button", { name: "Show 100 more" }).click();
+    await expect(names).toHaveCount(200);
+
+    // The first press of a number's header puts the biggest first.
+    await table.getByRole("columnheader", { name: "Ready", exact: true }).click();
+    await expect(page).toHaveURL(/sort=-ready/);
+    await expect(names.first()).toContainText("team4.queue249");
+    await expect(names).toHaveCount(100);
+
+    const views = page.getByRole("group", { name: "Queues shown" });
+    await views.getByRole("button", { name: "Needs attention 50" }).click();
+    await expect(names).toHaveCount(50);
+    await page.getByRole("searchbox", { name: "Filter queues" }).fill("team3");
+    await expect(names).toHaveCount(10);
+
+    // The URL carries all three, so the view survives a reload.
+    await page.reload();
+    await expect(names).toHaveCount(10);
+    await expect(names.first()).toContainText("team3.queue248");
+    await views.getByRole("button", { name: /^Paused/ }).click();
+    await expect(table.getByText("No queue matches this filter.")).toBeVisible();
   });
 });

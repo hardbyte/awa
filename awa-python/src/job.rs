@@ -242,6 +242,15 @@ impl PyJob {
                     args_bound.get_type().as_any(),
                 )?),
             };
+            let mut metadata = metadata
+                .as_ref()
+                .map(|value| py_to_json(py, value.bind(py)))
+                .transpose()?
+                .unwrap_or(serde_json::json!({}));
+            let unique = unique_opts
+                .as_ref()
+                .map(|value| crate::transaction::parse_unique_opts(value.bind(py), &mut metadata))
+                .transpose()?;
             let opts = InsertOpts {
                 queue: queue
                     .map(|value| value.extract::<String>(py))
@@ -263,15 +272,8 @@ impl PyJob {
                     .as_ref()
                     .map(|value| crate::transaction::parse_run_at(py, value.bind(py)))
                     .transpose()?,
-                metadata: metadata
-                    .as_ref()
-                    .map(|value| py_to_json(py, value.bind(py)))
-                    .transpose()?
-                    .unwrap_or(serde_json::json!({})),
-                unique: unique_opts
-                    .as_ref()
-                    .map(|value| crate::transaction::parse_unique_opts(py, value.bind(py)))
-                    .transpose()?,
+                metadata,
+                unique,
                 ordering_key: ordering_key
                     .as_ref()
                     .map(|value| crate::transaction::parse_ordering_key(py, value.bind(py)))

@@ -79,6 +79,8 @@ export interface QueueOverview extends DescriptorFields {
   total_queued: number;
   scheduled: number;
   available: number;
+  /** Absent on servers that predate the exact-count limit. */
+  available_is_estimate?: boolean;
   retryable: number;
   running: number;
   failed: number;
@@ -225,7 +227,11 @@ export interface CronJobRow {
   paused_by: string | null;
 }
 
-export type StateCounts = Record<string, number>;
+export interface StateCounts {
+  counts: Record<string, number>;
+  /** `counts.available` is a head-sequence estimate for an over-deep lane. */
+  available_is_estimate: boolean;
+}
 
 /** @deprecated The shape of the deprecated `GET /api/stats/timeseries`. */
 export interface TimeseriesBucket {
@@ -800,6 +806,47 @@ export function fetchStats(): Promise<StateCounts> {
 
 export function fetchRuntime(): Promise<RuntimeOverview> {
   return apiRead("/runtime");
+}
+
+/** One runtime's part in the prune control's status. */
+export interface RuntimeControlRuntime {
+  instance_id: string;
+  hostname: string | null;
+  pid: number;
+  version: string;
+  live: boolean;
+  observation_status: string;
+}
+
+export interface PruneControlStatus {
+  requested: {
+    /** Set while an operator's halt stands. */
+    halt_id: string | null;
+    reason: string | null;
+    actor: string | null;
+    updated_at: string;
+  };
+  state: "running" | "degraded" | "unconfirmed" | "pending" | "unknown" | "draining" | "halted";
+  runtimes: RuntimeControlRuntime[];
+  /** Live runtimes that can't show they follow the control. */
+  unobserving_runtimes: RuntimeControlRuntime[];
+  leader_eligible_runtimes: number;
+}
+
+export interface RuntimeControls {
+  prune: PruneControlStatus | null;
+  /** Why there is no status; null when there is one. */
+  unavailable: "not_installed" | "not_permitted" | "row_missing" | null;
+}
+
+/** Null from a server without the endpoint. */
+export async function fetchRuntimeControls(): Promise<RuntimeControls | null> {
+  const res = await fetch(apiPath("/runtime/controls"), {
+    headers: { "Content-Type": "application/json" }, credentials: "same-origin", cache: "no-store",
+    redirect: "error", signal: currentReadSignal(),
+  });
+  if (res.status === 404) return null;
+  return checkedJson<RuntimeControls>(res);
 }
 
 // Returns null if the backend is older than 0.5.5-alpha and lacks /storage.

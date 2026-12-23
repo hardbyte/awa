@@ -4,6 +4,23 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ## [Unreleased]
 
+### Forward-ported from 0.6.17
+
+- **Admin queue views bound the cost of a deep backlog** (#720). The per-queue `available` count reads at most about 5,000 unclaimed rows per lane (`admin::AVAILABLE_LANE_EXACT_COUNT_CAP`), however many jobs one bulk insert put in the lane; 0.6.17 to 0.6.20 read the whole of such a batch. Rows tombstoned by a cancel, move or priority change are passed over as well, at one index probe each, so a lane with many of them costs more. A deeper lane reports its head-sequence depth, as the worker queue-depth gauge does, and sets `QueueOverview::available_is_estimate`; the UI shows `≈N` and `awa queue stats` shows `~N`. While a queue's count is an estimate, its `lag_seconds` is a lower bound. The state timeseries reads each lane's newest 5,000 available rows, so a lane that gained more than that inside the window is undercounted there. `admin::state_counts` now returns `StateCounts { counts, available_is_estimate }`, and `/api/stats` returns `{ "counts": {...}, "available_is_estimate": bool }` instead of a bare state map. No schema change.
+
+### Fixed
+
+- **`awa.jobs` lists running jobs that were claimed at an aged priority (schema v068)** ([#569](https://github.com/hardbyte/awa/issues/569)).
+  With priority aging, a claim records the effective priority while the ready
+  row keeps the lane's, and the view matched the two, so a long-waiting job
+  vanished from `awa.jobs` while a worker ran it. Running rows now match the
+  claimed attempt, and show the priority the job was claimed at. The migration
+  replaces only the `awa.jobs_compat()` function.
+- Admin reads no longer omit or undercount a failed job while queue prune moves its row out of the slot being pruned (#704). `admin::list_jobs`, `find_jobs`, `job_kind_overviews`, `queue_overviews`, `state_counts`, `state_timeseries` and `attention_counts` read several queries from one snapshot and release partition locks between them, so the queries after a prune committed saw neither the truncated slot's rows nor the moved ones. They now compare the relfilenode of every ring partition before the snapshot and after it ends, and read again if one was truncated in between. After three overlapped reads, a fourth locks the ring partitions first, and a prune that cannot get its locks in time reports `Blocked`. Each read costs two more catalog lookups and otherwise takes no new locks. Reads of single jobs already locked the partitions first.
+- Python handlers receive an asyncio cancellation request when the Rust executor abandons their attempt after its deadline grace or shutdown exceeds its worker timeout (#697). Previously, dropping the Rust result receiver left the Python coroutine running, so repeated abandoned attempts leaked live handlers and could produce late effects. Shutdown also waits up to one additional second for that client's Python handlers to finish cancellation cleanup, then warns if any remain. Cancellable handlers receive `asyncio.CancelledError` and can release resources in `finally`; cancellation is cooperative and cannot stop blocking code, spawned threads, child tasks or handlers that suppress cancellation. No schema change.
+- A Python handler abandoned by the runtime now stops when it is inside an `asyncio.timeout` that has just expired or a `TaskGroup` that is aborting. Awa skipped its one cancellation request when the task was already being cancelled. The timeout or group then absorbed its own cancellation, so a handler that caught the resulting error carried on and could overlap the job's next attempt (#962). Before Python 3.13, `TaskGroup` itself drops a cancellation that arrives while it aborts.
+- **Idle load no longer grows with the number of queues because of live queue settings** ([#957](https://github.com/hardbyte/awa/issues/957)). Every dispatcher read its own queue's overrides (`awa queue overrides`) every 10 seconds, so a worker with 200 queues ran 20 extra transactions per second while idle. A worker now reads the overrides of all its queues in one query per interval, and its dispatchers apply a change as soon as it is read. A queue whose poll interval is longer than the refresh interval no longer wakes early to check for changes. `admin::queue_runtime_overrides_for` returns the overrides set on several queues.
+
 ## [0.7.0-alpha.2] — 2026-12-23
 
 The first published 0.7 build. The 0.7.0-alpha.1 section below was dated but
@@ -11,11 +28,6 @@ never tagged, so read both when upgrading from 0.6.
 
 ### Known issues
 
-- **A unique key can outlive its job** ([#577](https://github.com/hardbyte/awa/issues/577)).
-  The default unique states include `completed`. Once a finished job is pruned
-  its key stays claimed, so later jobs with that key are refused. To release
-  the key when the job finishes, leave `completed` out of the states; in
-  Python, `unique_opts={"states": 0b10111}`.
 - **`awa migrate` can deadlock with a busy 0.6 fleet**
   ([#877](https://github.com/hardbyte/awa/issues/877)). PostgreSQL cancels one
   side. If it is the migration, run it again, or stop the workers first.
@@ -27,6 +39,18 @@ This release adds migrations v053 to v067. Finalize the storage transition on
 [0.6→0.7 upgrade guide](docs/upgrade-0.6-to-0.7.md) has the details for each
 step.
 
+- **A unique key is released when its job is pruned
+  ([#577](https://github.com/hardbyte/awa/issues/577), ADR-057).** Queue prune
+  left the key claimed for ever, so with the default options, which count
+  `completed`, a job could never be inserted again once it had run. Now the key
+  is free as soon as the completed job is pruned, which on a busy queue can be
+  seconds after it finished. If you relied on the old behaviour to refuse
+  duplicates for a while, including with `by_period`, switch to the new
+  `InsertOpts::unique_for_period` (Rust) or `unique_opts={"period": ...}`
+  (Python), which hold the key until a fixed window ends. Holds are reliable
+  once every worker runs this release. The maintenance leader deletes claims
+  that earlier releases left behind; `awa storage release-unique-claims` does
+  it at once, and `--dry-run` counts them. No migration.
 - **Schema v067 needs runtime access to `awa.runtime_controls`** (#784). A runtime
   that cannot read the table does not prune. Installations with one database
   role, or with the default privileges from the security guide, need nothing;
@@ -175,6 +199,11 @@ step.
 
 ### Added
 
+- **The admin UI shows the prune control.** Fleet says whether maintenance
+  pruning runs and, during a halt, its reason, who halted it, which workers
+  haven't confirmed it and how to resume; the Overview warns while a halt
+  stands. It reads the new `GET /api/runtime/controls`. Halt and resume stay
+  with `awa control`.
 - **`awa control`: halt and resume maintenance pruning** (#784, forward-ported from 0.6.16 and 0.6.20). `awa control halt --reason ..` durably stops every runtime that supports it from starting rotation, prune, rollups, cleanup and metadata refresh, while enqueue, dispatch, cron, promotion and rescue continue. `awa control status` reports whether each live runtime has observed the halt, and `awa control resume --halt <id>` lifts exactly that halt. The leader watches the control on its lock session about once a second, so it now also notices a lost session within seconds, and shutdown gives its maintenance branches up to five seconds to finish. See [runtime controls](docs/runtime-controls.md).
 
 - **`ClientBuilder::maintenance_leader(false)`, Python `maintenance_leader=False`** (#784, forward-ported from 0.6.17). Keeps a runtime out of leader election, so bulk or GPU workers never run maintenance. The runtime still syncs its own periodic job declarations. `awa control status`, the admin API and the admin UI show which runtimes may lead, and `awa.maintenance.leader_eligible` and `awa.maintenance.leader_eligible_runtimes` record it. See [leader election](docs/configuration.md#leader-election).
@@ -267,6 +296,13 @@ step.
 
 ### Changed
 
+- **The admin UI holds up with hundreds of queues.** The Overview shows one item
+  for a problem that more than three queues, schedules or workers share, linked
+  to the list of them, where it listed each. The Queues page can be filtered,
+  sorted by any figure and narrowed to queues needing attention or paused, all in
+  the URL; it says which queues have no live worker and shows 100 rows at a
+  time. The Overview uses two columns on wide screens. Tables and cards are
+  denser, dark-mode links are readable and the sidebar marks the current page.
 - **HTTP: `GET /api/batch-ops/{id}` answers an unknown id, or one that isn't a UUID, with 404** where it answered 400. The Rust `batch_operations::find_batch_operation` returns `None` for a missing operation; `get_batch_operation` still reports it as a validation error.
 
 - **Every function awa installs that sets a `search_path` now lists `pg_temp` last and leaves `public` out**, in `awa` and in every queue-storage schema. With `pg_temp` left out, PostgreSQL searches the session's temporary schema first for tables, so a function running with its owner's privileges below a `SECURITY DEFINER` function could have read a caller's temporary table in place of its own. No function did so in a release. Migrations and schema preparation rewrite the paths in place; a migration role that can neither act as a function's owner nor `SET ROLE` to it leaves that function as it was, with a warning naming the call to run as the owner.

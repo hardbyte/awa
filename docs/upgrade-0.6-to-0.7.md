@@ -503,6 +503,10 @@ If you grant privileges on all tables or all functions in `awa` after this migra
 
 Rolling back binaries needs no schema change. Runtimes without `maintenance_leader(false)` contend for leadership again.
 
+## v068: aged running jobs in `awa.jobs`
+
+v068 replaces the function behind the `awa.jobs` view, so a job claimed at an aged priority is listed as `running` instead of missing until it finishes. It changes no table and no claim or completion function, so 0.7 binaries from before it run against it unchanged.
+
 ## Tag indexes (ADR-049)
 
 Tags become the indexed way to find jobs on queue storage. There is no
@@ -534,6 +538,14 @@ A batch operation now needs a kind, queue, tag, ids or created bound, as a
 DLQ purge does, unless it sets `allow_all`. A script that submits one with
 only a state, such as `{"state": "available"}`, changed every job in that
 state on 0.6 and is refused on 0.7.
+
+## Unique keys are released with their jobs
+
+From 0.7.0-alpha.2, queue prune releases the unique key of each job it removes (ADR-057, [#577](https://github.com/hardbyte/awa/issues/577)). Before, the key of a pruned job stayed claimed for ever. There is no migration.
+
+If you rely on a completed job blocking duplicates for longer than it is retained, including with `by_period`, switch those inserts to `unique_for_period` (Rust) or `unique_opts={"period": ...}` (Python) before you upgrade the workers. A window that is open during the rollout can still accept a duplicate: jobs already enqueued with `by_period` carry no end time, a key that had no `by_period` before is a different key once it has a period, and a hold is only recorded when the maintenance leader that prunes the job runs 0.7.0-alpha.2 or later. From the first window that starts after every worker is upgraded, the key is held to the end. [0.6.21](https://github.com/hardbyte/awa/releases/tag/v0.6.21) has the same option. A job enqueued with `by_period` alone keeps its key only until it is pruned, which on a busy queue can be seconds after it finishes.
+
+The maintenance leader deletes the claims left by earlier releases in the background. `awa storage release-unique-claims` deletes them at once, and `--dry-run` counts them.
 
 ## The one gate
 
