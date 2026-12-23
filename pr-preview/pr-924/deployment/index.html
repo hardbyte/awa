@@ -1094,6 +1094,8 @@
       
         
       
+        
+      
     
     
     
@@ -1303,6 +1305,34 @@
     
   
     Callback receivers
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../external-resources/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    External resources
   
 
     
@@ -2929,7 +2959,7 @@
 <p><code>awa serve</code> sets these from <code>--pool-max-lifetime</code> / <code>AWA_POOL_MAX_LIFETIME</code> (default 1800 seconds) and keeps at least <code>--pool-min</code> / <code>AWA_POOL_MIN</code> connections (default 2). The Python client takes the lifetime as the keyword argument <code>max_lifetime_seconds</code> (default <code>1800.0</code>, sqlx's default). <code>None</code> disables it, as <code>PgPoolOptions::max_lifetime(None)</code> does in Rust, so connections stay open until closed for another reason. Zero, negative and non-finite values raise <code>ValidationError</code>.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="n">client</span> <span class="o">=</span> <span class="n">awa</span><span class="o">.</span><span class="n">AsyncClient</span><span class="p">(</span><span class="n">database_url</span><span class="p">,</span> <span class="n">max_connections</span><span class="o">=</span><span class="mi">20</span><span class="p">,</span> <span class="n">max_lifetime_seconds</span><span class="o">=</span><span class="mi">300</span><span class="p">)</span>
 </span></code></pre></div>
-<p>Do not disable the statement cache with <code>PgConnectOptions::statement_cache_capacity(0)</code> to save memory. In sqlx 0.9 every query then leaves a named prepared statement on the server that is never closed, and backend memory grows without bound.</p>
+<p>Do not disable the statement cache with <code>PgConnectOptions::statement_cache_capacity(0)</code> to save memory. Every query is then parsed and planned again on each execution. In sqlx 0.9.0 it also leaves a named prepared statement on the server that is never closed, so backend memory grows without bound; 0.9.1, the oldest version awa 0.7 accepts, fixes that leak.</p>
 <h2 id="primary-database-hygiene">Primary Database Hygiene<a class="headerlink" href="#primary-database-hygiene" title="Permanent link">&para;</a></h2>
 <p>Queue storage keeps the main ready path append-only, but Awa is still a high-churn Postgres workload. The main operational pitfall is no longer one giant mutable queue heap; it is long-lived readers or stale transactions that block lease or segment prune while the maintenance leader keeps rotating forward.</p>
 <p>Recommended practice:</p>

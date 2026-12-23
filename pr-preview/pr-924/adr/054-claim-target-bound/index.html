@@ -1088,6 +1088,8 @@
       
         
       
+        
+      
     
     
     
@@ -1297,6 +1299,34 @@
     
   
     Callback receivers
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../external-resources/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    External resources
   
 
     
@@ -2383,6 +2413,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#optional-compact-routing" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Optional compact routing
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#mixed-versions" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2482,6 +2523,20 @@
 3. <strong>Compute the bound in the statement that reads the rows.</strong> Both the head step in <code>claim_ready_runtime</code> and the <code>selected</code> CTE of <code>claim_ready_slot_N</code> carry the bound as a subquery, so the segments the bound reads and the rows it limits come from one snapshot. A mover that commits segments and rows together is seen by both or by neither. No signature changes: the claim functions keep their arguments, owners and grants.</p>
 <p>At worst the bound turns a silent loss into a short or empty claim: the next claim re-resolves and targets the slot the cursor's row is in. A lane whose segments alternate between two slots claims one segment's rows per call. That is slower than a full batch and loses nothing; it is the cost of an interleaved layout, which the bound makes safe rather than avoids.</p>
 <p><code>AwaClaimTargetBound</code> models the claim as resolve, lock, re-resolve, head and read statements, with enqueues into either slot, movers that relocate a prefix or the whole of a lane's unclaimed rows, and prune gated on the cursor, all interleaving between any two statements. It checks that the cursor never passes an unclaimed row and that prune never removes one. The hardened claim passes with prefix moves. The current claim fails with interleaved enqueues alone, with prefix moves, and with whole-range moves. In the model the bound alone is sufficient; the re-resolve keeps the claim from starting on a target that is already stale. The model's head step scans two segments and its read <code>Limit + 1</code>, as the SQL does. It does not cover everything a mover meets; see <a href="#mover-obligations">Mover obligations</a>.</p>
+<h3 id="optional-compact-routing">Optional compact routing<a class="headerlink" href="#optional-compact-routing" title="Permanent link">&para;</a></h3>
+<p>With <a href="../../upgrade-0.6-to-0.7/#optional-compact-claim-routing-v066">v066 compact routing</a>,
+the claim applies the same argument separately to each candidate child.
+A slot can be excluded only if its summary is complete and its lane has
+no segment ending past the cursor. Slots without a summary, including the
+active slot, are always candidates. A summary is an upper bound. It cannot
+identify the first segment after a gap or supply an aging timestamp.</p>
+<p>The lookup reads the first segment past the cursor in each candidate.
+For a bound it reads up to the limit plus one in the target slot to
+account for other generations there. One segment suffices in every
+other slot. The smallest start of a different target bounds the same
+statement that reads the rows. Failure to lock a candidate fences the
+read at the cursor. See the
+<a href="https://github.com/hardbyte/awa/blob/main/correctness/storage/claim-routing.md#compact-directory-928">model and PostgreSQL tests</a>.</p>
 <h3 id="mixed-versions">Mixed versions<a class="headerlink" href="#mixed-versions" title="Permanent link">&para;</a></h3>
 <p>The change replaces function bodies only; arguments and results are unchanged, so binaries before it call the functions as before. An older <code>prepare_schema</code> can reinstall an older claim body, which drops the bound. A mover that depends on the bound (batched moves in #779) must therefore check that the installed <code>claim_ready_runtime</code> and <code>claim_ready_slot_N</code> carry it, and fall back to whole-range moves, or not move, when they do not. Even whole-range moves are only safe for a stale claim while no new row can land in the source slot.</p>
 <h3 id="mover-obligations">Mover obligations<a class="headerlink" href="#mover-obligations" title="Permanent link">&para;</a></h3>

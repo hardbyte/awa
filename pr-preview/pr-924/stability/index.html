@@ -1094,6 +1094,8 @@
       
         
       
+        
+      
     
     
     
@@ -1303,6 +1305,34 @@
     
   
     Callback receivers
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../external-resources/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    External resources
   
 
     
@@ -2694,7 +2724,7 @@ changelog will say so explicitly.</p>
 </tr>
 <tr>
 <td><strong>Attempt guard</strong> (ADR-042)</td>
-<td><code>&lt;queue_storage_schema&gt;.assert_attempt(job_id, run_lease, claim_slot, receipt_id, batch_id, batch_index, callback_id) RETURNS awa.job_state</code> from schema v066: its signature, that it holds the attempt for the rest of the caller's READ COMMITTED transaction, and its errors: <code>WA001</code> for an attempt that is no longer current, <code>55P03</code> when a closer holds the attempt's row, <code>0A000</code> outside READ COMMITTED, <code>22004</code> for a null <code>job_id</code> or <code>run_lease</code>. The Rust <code>AttemptToken</code>, <code>JobContext::assert_attempt_in_tx</code> and <code>AwaError::StaleAttempt</code>, and the Python <code>Job.attempt_token</code>, <code>Job.assert_attempt</code> and <code>awa.StaleAttempt</code>.</td>
+<td><code>&lt;queue_storage_schema&gt;.assert_attempt(job_id, run_lease, claim_slot, receipt_id, batch_id, batch_index, callback_id) RETURNS awa.job_state</code> from schema v069: its signature, that it holds the attempt for the rest of the caller's READ COMMITTED transaction, and its errors: <code>WA001</code> for an attempt that is no longer current, <code>55P03</code> when a closer holds the attempt's row, <code>0A000</code> outside READ COMMITTED, <code>22004</code> for a null <code>job_id</code> or <code>run_lease</code>. The Rust <code>AttemptToken</code>, <code>JobContext::assert_attempt_in_tx</code> and <code>AwaError::StaleAttempt</code>, and the Python <code>Job.attempt_token</code>, <code>Job.assert_attempt</code> and <code>awa.StaleAttempt</code>.</td>
 <td>How the guard locks, and the budget the clients apply.</td>
 </tr>
 <tr>
