@@ -13,7 +13,8 @@ const RELEASED_PREFIX: &str = "                    selected_with_spent.lane_seq
             INTO v_spent_next_seq
             FROM spent_prefix
             WHERE prefix_group = v_lane_claim_seq - 1;";
-const PATCHED_PREFIX: &str =
+/// What 0.6.19 and 0.6.20 installed, which PostgreSQL 15 and 16 fail to plan.
+const COUNTED_PREFIX: &str =
     "                    count(*) FILTER (WHERE NOT selected_with_spent.attempt_spent)
                         OVER (ORDER BY selected_with_spent.lane_seq) AS unspent_through
                 FROM selected_with_spent
@@ -22,6 +23,19 @@ const PATCHED_PREFIX: &str =
             INTO v_spent_next_seq
             FROM spent_prefix
             WHERE unspent_through = 0;";
+const PATCHED_PREFIX: &str =
+    "                    -- bool_and, not a count compared with zero: PostgreSQL 15
+                    -- and 16 push that comparison into the WindowAgg as a run
+                    -- condition and then fail to plan the statement when the
+                    -- argument holds a subquery.
+                    bool_and(selected_with_spent.attempt_spent)
+                        OVER (ORDER BY selected_with_spent.lane_seq) AS spent_through
+                FROM selected_with_spent
+            )
+            SELECT max(spent_prefix.lane_seq) + 1
+            INTO v_spent_next_seq
+            FROM spent_prefix
+            WHERE spent_through;";
 
 async fn patch_pending(pool: &PgPool) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     Ok(migrations::schema_patch_status(pool)
@@ -145,6 +159,19 @@ async fn claim_spent_prefix_patch_crosses_rolled_back_reservations(pool: PgPool)
         "the patch changes only the installer's spent prefix"
     );
 
+    // An installer patched by 0.6.19 or 0.6.20 counts the unspent rows.
+    let patched_installer = installer(&pool).await?;
+    sqlx::raw_sql(&patched_installer.replace(PATCHED_PREFIX, COUNTED_PREFIX))
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        patch_pending(&pool).await?,
+        vec!["awa.install_queue_storage_substrate".to_string()],
+        "the probe names the installer 0.6.19 patched"
+    );
+    sqlx::raw_sql(patch.sql).execute(&pool).await?;
+    assert_eq!(installer(&pool).await?, patched_installer);
+
     for receipts in [false, true] {
         let schema = if receipts {
             "gap_receipts"
@@ -164,6 +191,21 @@ async fn claim_spent_prefix_patch_crosses_rolled_back_reservations(pool: PgPool)
         assert!(
             installed.contains(PATCHED_PREFIX),
             "{schema}: a substrate installed after the patch carries the new claim"
+        );
+
+        sqlx::raw_sql(&installed.replace(PATCHED_PREFIX, COUNTED_PREFIX))
+            .execute(&pool)
+            .await?;
+        assert_eq!(
+            patch_pending(&pool).await?,
+            vec![format!("claim function {schema}.claim_ready_runtime")],
+            "the probe names the function 0.6.19 patched"
+        );
+        sqlx::raw_sql(patch.sql).execute(&pool).await?;
+        assert_eq!(
+            claim_function(&pool, schema).await?,
+            (oid, installed.clone()),
+            "{schema}: the count is replaced in place"
         );
 
         // Put the released function body back, as a substrate installed
