@@ -195,6 +195,10 @@ where
 ///
 /// Returns `false`, changing nothing, unless the database still has the
 /// activation made for a new database and [`default_schema_unused`] holds.
+///
+/// An insert that chose the default schema but is still waiting for the lock
+/// taken here lands there after the switch, where no worker reads it. Start the
+/// first custom-schema worker before anything enqueues.
 pub async fn adopt_custom_schema_if_unused(pool: &PgPool, schema: &str) -> Result<bool, AwaError> {
     let mut tx = pool.begin_read_committed().await?;
     let new_default: bool = sqlx::query_scalar(
