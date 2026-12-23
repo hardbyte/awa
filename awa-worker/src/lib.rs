@@ -20,6 +20,8 @@ mod ring_pin;
 mod runtime;
 mod runtime_control;
 mod storage;
+#[cfg(test)]
+mod test_support;
 
 // Re-exports
 pub use awa_model::{

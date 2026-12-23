@@ -3774,21 +3774,6 @@ mod tests {
         }
     }
 
-    /// Migrate the database and put it on the canonical engine, as a 0.6
-    /// database is before its storage transition.
-    async fn migrate_to_canonical(pool: &PgPool) {
-        migrations::run(pool).await.expect("migrate");
-        sqlx::raw_sql(
-            "UPDATE awa.storage_transition_state
-             SET current_engine = 'canonical', prepared_engine = NULL, state = 'canonical',
-                 details = '{}'::jsonb, finalized_at = NULL;
-             DELETE FROM awa.runtime_storage_backends;",
-        )
-        .execute(pool)
-        .await
-        .expect("reset to the canonical engine");
-    }
-
     async fn expire_runtime_instance(pool: &PgPool, instance_id: Uuid) {
         sqlx::query(
             "UPDATE awa.runtime_instances SET last_seen_at = now() - interval '1 hour' WHERE instance_id = $1",
@@ -3939,7 +3924,7 @@ mod tests {
         let pool = setup_pool(4).await;
         let queue_storage_schema = "awa_cutover_target_requires_prepare";
         reset_schema(&pool).await;
-        migrate_to_canonical(&pool).await;
+        crate::test_support::migrate_to_canonical(&pool).await;
         drop_queue_storage_schema(&pool, queue_storage_schema).await;
 
         storage::prepare(
@@ -4194,7 +4179,7 @@ mod tests {
         let _guard = test_mutex().lock().await;
         let pool = setup_pool(4).await;
         reset_schema(&pool).await;
-        migrate_to_canonical(&pool).await;
+        crate::test_support::migrate_to_canonical(&pool).await;
 
         sqlx::raw_sql(
             r#"
@@ -4586,7 +4571,7 @@ mod tests {
         let pool = setup_pool(8).await;
         let queue_storage_schema = "awa_cutover_target_runtime";
         reset_schema(&pool).await;
-        migrate_to_canonical(&pool).await;
+        crate::test_support::migrate_to_canonical(&pool).await;
         drop_queue_storage_schema(&pool, queue_storage_schema).await;
 
         let canonical_seen = Arc::new(AtomicUsize::new(0));

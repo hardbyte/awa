@@ -123,10 +123,7 @@ async fn only_roles_that_write_the_head_tables_create_lanes(pool: PgPool) {
     )
     .await;
     let planted = "SELECT awa.provision_lane('planted', 2::smallint, 0::smallint)";
-    assert_eq!(
-        sqlstate(&mut conn, planted).await.as_deref(),
-        Some("42501")
-    );
+    assert_eq!(sqlstate(&mut conn, planted).await.as_deref(), Some("42501"));
     exec(
         &pool,
         "ALTER FUNCTION lane_plant.planted() OWNER TO CURRENT_USER".into(),
@@ -140,6 +137,10 @@ async fn only_roles_that_write_the_head_tables_create_lanes(pool: PgPool) {
 
     drop(conn);
     for role in [&reader, &writer, &updater] {
-        exec(&pool, format!("DROP OWNED BY {role} CASCADE; DROP ROLE {role};")).await;
+        exec(
+            &pool,
+            format!("DROP OWNED BY {role} CASCADE; DROP ROLE {role};"),
+        )
+        .await;
     }
 }

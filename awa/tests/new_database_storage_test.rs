@@ -168,6 +168,9 @@ async fn a_custom_schema_worker_refuses_a_database_the_default_schema_has_used()
         .start()
         .await
         .expect_err("the default schema holds a job");
-    assert!(err.to_string().contains("transition state requires"), "{err}");
+    assert!(
+        err.to_string().contains("transition state requires"),
+        "{err}"
+    );
     assert_eq!(active_schema(&pool).await.as_deref(), Some("awa"));
 }
