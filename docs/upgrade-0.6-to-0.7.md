@@ -485,6 +485,26 @@ The old read was wrong for any lane whose unclaimed rows in its target slot were
 
 v065 creates `awa.runtime_attempts`, where each runtime will publish the long-running attempts it holds ([ADR-055](adr/055-attempt-instance.md)), and adds a nullable `attempts_unpublished_since` column to `awa.runtime_instances`. The table is new, with no foreign key and no trigger. The column has no default, so adding it is a catalog change; it takes an `ACCESS EXCLUSIVE` lock on `runtime_instances` for that moment, which waits only for snapshot writes and admin reads of a table with one row per instance. Nothing is scanned or rewritten, and no job, queue-storage or claim function is touched. Binaries before v065 never read or write either, and their snapshot upserts name their columns, so they run before or after the migration and rolling back binaries needs no schema change. Admin reads treat a missing table or column as "not reported". The runtime role needs `SELECT, INSERT, UPDATE, DELETE` on the new table: the [default privileges](security/database-roles.md#runtime-grants) granted to `awa_runtime` cover it; if you granted on `ALL TABLES` once instead, run that grant again after migrating. External migration runners apply `awa migrate --sql --from 64 --to 65`.
 
+## v067: unique keys of pruned jobs
+
+On queue storage, a unique job whose state set includes its final state (`completed` is in the default set) kept its key after ring prune removed the job, and nothing released it. The same key was then refused forever.
+
+v067 creates `awa.unique_claim_releases`. Prune records the keys of the jobs it removes there, and the maintenance leader releases each one once `completed_retention` (24 hours by default) has passed since the job finished. It also looks for keys that earlier versions left without a job, once each time a leader is elected, and releases those one `completed_retention` after it finds them.
+
+What to expect:
+
+- `completed_retention` now matters on queue storage. If you set it when it had no effect there, check the value: it is how long a finished unique job keeps refusing duplicates. Per-queue retention overrides do not apply to keys.
+- Enqueues that were refused because of an old key start to succeed about a day after the upgrade. If you relied on a key being accepted only once ever, enforce that in your own tables before upgrading.
+- A `by_period` longer than `completed_retention` no longer refuses duplicates for the whole period once the job finishes. Raise `completed_retention` to at least the longest period you use.
+
+The table is new and empty, so the migration locks no existing table and scans nothing. Binaries before v067 ignore it, and a rollback needs no schema change; keys they leave behind are found by the next 0.7 leader. The runtime role needs `SELECT, INSERT, UPDATE, DELETE` on the table: the [default privileges](security/database-roles.md#runtime-grants) granted to `awa_runtime` cover it; if you granted on `ALL TABLES` once instead, run that grant again after migrating. Without the grant, prune carries on and keys stay held. External migration runners apply `awa migrate --sql --from 66 --to 67`.
+
+To count the keys still waiting to be released:
+
+```sql
+SELECT count(*), min(finalized_at) FROM awa.unique_claim_releases;
+```
+
 ## Tag indexes (ADR-049)
 
 Tags become the indexed way to find jobs on queue storage. There is no

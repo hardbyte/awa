@@ -166,9 +166,12 @@ cancel it by id. Scheduled and retryable jobs are found by key wherever they
 are.
 Args-based uniqueness relies on canonical (sorted-key) JSON, pinned by
 cross-language golden tests; the default state set includes `completed`, so a
-still-retained completed job suppresses a re-insert with the same args. Scope
-uniqueness with `by_period`, or drop `completed` from the state set, if that is
-not what you want.
+completed job suppresses a re-insert with the same args until
+`completed_retention` (default 24 hours) after it finished, even once the job
+itself is pruned. From v067 the key is then released; earlier versions on queue
+storage held it forever. Set `completed_retention` to at least your longest
+`by_period`, or drop `completed` from the state set to allow a re-insert as
+soon as the job completes.
 A state set that leaves out `running`, or the state a job waits in, lets a
 newer job take the key. When the older job then snoozes, retries, falls due or
 is rescued into a state the set includes, it would need the key back, so it is

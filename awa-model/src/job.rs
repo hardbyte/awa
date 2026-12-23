@@ -220,6 +220,8 @@ pub struct UniqueOpts {
     /// Include args in uniqueness calculation.
     pub by_args: bool,
     /// Period bucket for time-based uniqueness (epoch seconds / period).
+    /// A finished job's key is released after the runtime's
+    /// `completed_retention` even if the period is longer.
     pub by_period: Option<i64>,
     /// States in which uniqueness is enforced.
     /// Default: scheduled, available, running, completed, retryable (bits 0-4).

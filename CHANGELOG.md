@@ -6,6 +6,7 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Upgrading
 
+- **Schema v067 adds `awa.unique_claim_releases`,** which releases the unique keys of pruned jobs. If you granted the runtime role on `ALL TABLES` once rather than through default privileges, run that grant again after migrating; until then keys stay held as before. `completed_retention` now also applies on queue storage, where it was ignored: it sets how long a finished unique job keeps refusing duplicates. Keys that earlier versions held forever are released one `completed_retention` after a 0.7 maintenance leader finds them, so enqueues they suppressed start to succeed. See the [upgrade guide](docs/upgrade-0.6-to-0.7.md#v067-unique-keys-of-pruned-jobs).
 - Schema v066 adds [optional compact claim routing](docs/upgrade-0.6-to-0.7.md#optional-compact-claim-routing-v066)
   for receipt-mode queues. The migration leaves routing off. Enable it
   separately after rollout to avoid opening unrelated sealed children
@@ -254,6 +255,7 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Fixed
 
+- A unique job's key is released `completed_retention` (24 hours by default) after the job finishes. On queue storage, ring prune removed a finished job but not its row in `awa.job_unique_claims`, so with the default state set, which includes `completed`, a key could be used once and then failed with `UniqueConflict` forever (#577, #828).
 - The Python client and schedule bridge preserve unsigned 64-bit integers in arguments and metadata. The shared JSON serializer raises `awa.ValidationError` for Python integers outside `-2**63` through `2**64 - 1`. Earlier versions could silently round them to floating point. Use strings for identifiers outside that range.
 - Cron evaluation advances past the repeated hour when clocks go back. A schedule matching the last second before the change could keep the leader in a loop and prevent other schedules from firing. Each ambiguous local time fires only on its first occurrence.
 - **A worker that resolves to the canonical engine heartbeats its running jobs** ([#935](https://github.com/hardbyte/awa/issues/935)). The heartbeat service was handed the builder's configured storage instead of the engine `start()` resolved. A default, queue-storage-capable worker that resolved to canonical (the `Auto` role on a database holding a canonical job before its first runtime, or a `canonical_drain` worker during the staged transition) wrote its heartbeats to the queue-storage plane, where they matched nothing. `awa.jobs_hot.heartbeat_at` stayed at the claim time, so maintenance rescued and re-ran every attempt that outlived `heartbeat_staleness`. Workers built with `canonical_storage()` and workers on queue storage were not affected. No migration is required.

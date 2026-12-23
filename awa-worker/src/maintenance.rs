@@ -2022,6 +2022,9 @@ impl MaintenanceService {
             let mut callback_rescue_timer = RescueTimer::new(self.callback_rescue_interval);
             let mut promote_timer = leader_loop_interval(self.promote_interval);
             let mut cleanup_timer = leader_loop_interval(self.cleanup_interval);
+            // Where this leadership term's scan for orphaned unique claims
+            // continues; `None` once it has read them all.
+            let mut orphaned_claims_after = Some(Vec::new());
             let mut cron_sync_timer = leader_loop_interval(self.cron_sync_interval);
             let mut leader_check_timer = leader_loop_interval(self.leader_check_interval);
             let mut queue_stats_timer = leader_loop_interval(self.queue_stats_interval);
@@ -2230,6 +2233,7 @@ impl MaintenanceService {
                                 timer.run(async {
                                     self.cleanup_completed().await;
                                     self.cleanup_dlq_rows().await;
+                                    self.release_unique_claims(&mut orphaned_claims_after).await;
                                     self.cleanup_batch_operations().await;
                                     self.cleanup_stale_runtime_snapshots().await;
                                     self.cleanup_stale_descriptors().await;
@@ -5219,6 +5223,66 @@ impl MaintenanceService {
 
         if total_deleted > 0 {
             info!(count = total_deleted, "Cleaned up old jobs");
+        }
+    }
+
+    /// Release the unique claims of pruned jobs that finished more than
+    /// `completed_retention` ago, then continue this term's scan for claims
+    /// that older binaries left without a job.
+    #[tracing::instrument(skip_all, name = "maintenance.release_unique_claims")]
+    async fn release_unique_claims(&self, orphans_after: &mut Option<Vec<u8>>) {
+        const BATCH: i64 = 500;
+        const BUDGET: Duration = Duration::from_secs(2);
+
+        let RuntimeStorage::QueueStorage(runtime) = &self.storage else {
+            return;
+        };
+
+        let started = Instant::now();
+        let mut released = 0;
+        loop {
+            match runtime
+                .store
+                .release_due_unique_claims(&self.pool, self.completed_retention, BATCH)
+                .await
+            {
+                Ok(due) => {
+                    released += due;
+                    if due < BATCH as u64 || started.elapsed() >= BUDGET {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    branch_failed(&err);
+                    error!(error = %err, "Failed to release unique claims of pruned jobs");
+                    break;
+                }
+            }
+        }
+        if released > 0 {
+            debug!(count = released, "Released unique claims of pruned jobs");
+        }
+
+        let started = Instant::now();
+        while let Some(after) = orphans_after.as_deref() {
+            match runtime
+                .store
+                .record_orphaned_unique_claims(&self.pool, after, BATCH)
+                .await
+            {
+                // A prune holds the job tables; the next tick tries again.
+                Ok(Some(last)) if last == after => break,
+                Ok(last) => *orphans_after = last,
+                Err(err) => {
+                    // Likely a schema this role cannot read. Retrying each
+                    // tick would fail the same way until something changes.
+                    warn!(error = %err, "Stopped looking for unique claims without a job");
+                    *orphans_after = None;
+                }
+            }
+            if started.elapsed() >= BUDGET {
+                break;
+            }
         }
     }
 
