@@ -46,7 +46,7 @@ Expose a public Python bridge module, `awa.bridge`, with insert-only helpers tha
 
 ### Design constraints
 
-- **Insert-only.** The bridge inserts jobs; it does not expose a general query API.
+- **Insert-only.** The bridge inserts jobs; it does not expose a general query API. Schedules are the one addition: see [Amendment: schedule writes](#amendment-schedule-writes).
 - **No connection sharing.** Awa does not share protocol state with another driver. The bridge executes SQL through the caller's own driver/session object.
 - **Participates in the caller's transaction.** Commit/rollback semantics are owned by the application framework or driver already in use.
 - **Runtime detection is acceptable in Python.** The bridge may inspect the passed object and dispatch to the appropriate adapter path.
@@ -59,6 +59,15 @@ Expose a public Python bridge module, `awa.bridge`, with insert-only helpers tha
 - **No ORM abstraction layer.** We support specific widely used connection/session types, not arbitrary ORM adapters.
 - **No batch/COPY bridge.** The bridge is for app-owned transactional enqueue of one or a few jobs. Awa's high-throughput bulk path is a driver-specific staging-and-COPY implementation, not a thin adapter surface, so bulk ingestion remains on Awa's native sqlx-backed APIs until there is a clear need for per-driver, explicitly tested bulk adapters.
 - **No promise of every wrapper working.** Wrapper compatibility is explicit and test-backed, not implicit.
+
+## Amendment: schedule writes
+
+The bridge also has `upsert_cron_job` and `delete_cron_job`, with `_sync` forms. An application whose users create schedules has to commit a schedule together with its own row, for the same reason it has to commit a job with one, and it can't do that through a client that uses its own connections. Each runs the same SQL as the client method, with the same validation.
+
+The bridge has no function that reads, pauses or resumes a schedule:
+
+- **Reads.** `awa.cron_jobs` is an internal table under the [stability policy](../../stability/index.md), and a function that returned its rows would turn their shape into a public contract. Who owns a schedule, how many an owner may have and who changed it belong to the application, so it keeps them in its own table.
+- **Pause and resume.** These are operator actions and stay on the client. An application that lets its users pause a schedule records that in its own row and deletes the schedule in the same transaction. Resuming upserts it again, and the new schedule doesn't catch up on fires from before the last minute. An operator's own pause is lost when the schedule is deleted.
 
 ## Consequences
 
