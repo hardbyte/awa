@@ -5,7 +5,7 @@ use sqlx::PgPool;
 use tracing::{info, warn};
 
 /// Current schema version.
-pub const CURRENT_VERSION: i32 = 66;
+pub const CURRENT_VERSION: i32 = 69;
 
 /// Migrations that require an exclusive (no-live-runtime) upgrade window.
 ///
@@ -359,8 +359,13 @@ const MIGRATIONS: &[(i32, &str, &[&str])] = &[
     ),
     (
         66,
-        "Attempt guard: <schema>.assert_attempt",
+        "Optional compact routing for receipt claims",
         &[V23_UP, V66_UP],
+    ),
+    (
+        69,
+        "Attempt guard: <schema>.assert_attempt",
+        &[V23_UP, V69_UP],
     ),
 ];
 
@@ -436,7 +441,8 @@ const V62_UP: &str = include_str!("../migrations/v062_queue_ring_generation_floo
 const V63_UP: &str = include_str!("../migrations/v063_batch_operation_bulk_actions.sql");
 const V64_UP: &str = include_str!("../migrations/v064_claim_target_bound.sql");
 const V65_UP: &str = include_str!("../migrations/v065_runtime_attempts.sql");
-const V66_UP: &str = include_str!("../migrations/v066_attempt_guard.sql");
+const V66_UP: &str = include_str!("../migrations/v066_claim_routes.sql");
+const V69_UP: &str = include_str!("../migrations/v069_attempt_guard.sql");
 
 /// Old version numbers from pre-0.4 releases that used V3/V4/V5 numbering.
 /// Also tolerates the unreleased inline-V6 branch numbering used during review.

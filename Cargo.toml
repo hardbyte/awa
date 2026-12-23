@@ -36,7 +36,7 @@ awa = { path = "awa", version = "0.7.0-alpha.2" }
 
 # Database
 sea-orm = { version = "2.0.2", default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls", "with-chrono", "with-json"] }
-sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-ring", "postgres", "chrono", "json", "migrate", "uuid"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls-ring", "postgres", "chrono", "json", "migrate", "uuid"] }
 
 # UUID
 uuid = { version = "1", features = ["v4", "serde"] }

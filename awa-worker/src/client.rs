@@ -1054,30 +1054,20 @@ impl ClientBuilder {
         self
     }
 
-    /// Override the PostgreSQL `lock_timeout` the maintenance leader applies to
-    /// the exclusive-lock steps of queue, lease and claim ring prune and of
-    /// terminal-delta rollup (default 10 ms).
+    /// Set the base lock timeout for ring prune and terminal delta rollup
+    /// (default 10 ms). Queue prune doubles the exclusive wait up to 310 ms
+    /// and claim prune up to 320 ms. A longer base takes precedence. If the
+    /// base is below 310 ms, queue prune can retry twice at the ceiling
+    /// with reader gaps of 310 and 450 ms. Queue prune waits only on the
+    /// segment and takes the remaining partitions with `NOWAIT`. A segment
+    /// timeout or busy child during the upgrade releases the exclusive
+    /// locks before retrying from the segment.
     ///
-    /// Queue ring prune waits only on its `ready_segments` lock; its other
-    /// partition locks use `NOWAIT`, so a reader holding one of them makes it
-    /// `blocked` immediately whatever the timeout.
-    ///
-    /// Each lock acquisition gets its own timeout; this does not bound the
-    /// whole prune. A lock timeout rolls back the prune and records `blocked`
-    /// in `awa.maintenance.prune.attempts`; the maintenance loop retries on a
-    /// later tick. The short default keeps the pending `ACCESS EXCLUSIVE`
-    /// request from stalling claims and enqueues behind it.
-    /// Raise it when `blocked` outcomes persist and the rings stop recycling
-    /// because short-lived readers (admin queries, dashboards) repeatedly hold
-    /// the ring partitions at the moment prune tries. Keep it well below
-    /// PostgreSQL's `deadlock_timeout` (default 1 s), so that a waiting prune
-    /// is abandoned before deadlock detection can pick a claim as the victim,
-    /// and below any `statement_timeout`; [`Self::start`] logs a warning when
-    /// it is not. A zero timeout, or one above
-    /// PostgreSQL's `lock_timeout` maximum (`i32::MAX` ms), makes
-    /// [`Self::build`] fail. Only takes effect when queue storage is active.
-    /// May be set before or after [`Self::queue_storage`]; retained across
-    /// storage configuration changes.
+    /// Each acquisition gets its own timeout. A claim prune statement can
+    /// wait for four partitions. [`Self::start`] warns if a single wait can
+    /// reach `deadlock_timeout` or a statement can reach `statement_timeout`.
+    /// [`Self::build`] rejects zero and values above `i32::MAX` milliseconds.
+    /// Only applies to queue storage, in either builder order.
     pub fn prune_lock_timeout(mut self, timeout: Duration) -> Self {
         self.prune_lock_timeout = Some(timeout);
         self
@@ -1810,9 +1800,8 @@ impl Client {
         let Some(runtime) = self.storage.queue_storage() else {
             return;
         };
-        let timeout = runtime.store.prune_lock_timeout();
-        let timeout_ms = timeout.as_millis().max(1) as u64;
-        let risks = match crate::storage::check_prune_lock_timeout(&self.pool, timeout).await {
+        let store = &runtime.store;
+        let risks = match crate::storage::check_prune_lock_timeout(&self.pool, store).await {
             Ok(risks) => risks,
             Err(err) => {
                 debug!(error = %err, "Could not read lock settings to check the prune lock timeout");
@@ -1822,17 +1811,16 @@ impl Client {
         for risk in risks {
             match risk {
                 crate::storage::PruneLockTimeoutRisk::DeadlockTimeout { limit_ms } => warn!(
-                    prune_lock_timeout_ms = timeout_ms,
+                    prune_lock_timeout_ms = store.prune_lock_timeout().as_millis() as u64,
+                    prune_lock_wait_ceiling_ms = store.prune_lock_wait_ceiling().as_millis() as u64,
                     deadlock_timeout_ms = limit_ms,
-                    "Prune lock timeout is at or above deadlock_timeout; a waiting prune can \
-                     make PostgreSQL run deadlock detection and cancel a concurrent claim. \
-                     Keep the timeout well below deadlock_timeout"
+                    "Prune's longest lock wait reaches deadlock_timeout. PostgreSQL may cancel a concurrent claim during deadlock detection."
                 ),
                 crate::storage::PruneLockTimeoutRisk::StatementTimeout { limit_ms } => warn!(
-                    prune_lock_timeout_ms = timeout_ms,
+                    prune_lock_timeout_ms = store.prune_lock_timeout().as_millis() as u64,
+                    prune_lock_statement_wait_ms = store.prune_lock_statement_wait_ceiling().as_millis() as u64,
                     statement_timeout_ms = limit_ms,
-                    "Prune lock timeout is at or above statement_timeout; prune is cancelled \
-                     by the statement timeout and fails instead of reporting blocked"
+                    "A prune lock statement can reach statement_timeout while locking multiple partitions. Cancellation fails the prune instead of reporting blocked."
                 ),
             }
         }
@@ -2064,7 +2052,7 @@ impl Client {
         // Start heartbeat service (uses service_cancel — stays alive during drain)
         let heartbeat = HeartbeatService::new(
             self.pool.clone(),
-            self.storage.clone(),
+            effective_storage.clone(),
             self.in_flight.clone(),
             self.heartbeat_interval,
             self.heartbeat_alive.clone(),
@@ -3264,13 +3252,12 @@ mod tests {
             .queue("q", QueueConfig::default())
             .build()
             .unwrap();
+        let store = client.storage.queue_storage_store().unwrap();
+        assert_eq!(store.prune_lock_timeout(), Duration::from_millis(10));
+        assert_eq!(store.prune_lock_wait_ceiling(), Duration::from_millis(320));
         assert_eq!(
-            client
-                .storage
-                .queue_storage_store()
-                .unwrap()
-                .prune_lock_timeout(),
-            Duration::from_millis(10)
+            store.prune_lock_statement_wait_ceiling(),
+            Duration::from_millis(1280)
         );
     }
 
@@ -3297,20 +3284,16 @@ mod tests {
             .await
             .expect("connect with session limits");
 
-        assert!(check_prune_lock_timeout(&pool, Duration::from_millis(100))
-            .await
-            .unwrap()
-            .is_empty());
+        let mut store = awa_model::QueueStorage::new(QueueStorageConfig::default()).unwrap();
         assert_eq!(
-            check_prune_lock_timeout(&pool, Duration::from_millis(300))
-                .await
-                .unwrap(),
+            check_prune_lock_timeout(&pool, &store).await.unwrap(),
             vec![PruneLockTimeoutRisk::DeadlockTimeout { limit_ms: 200 }]
         );
+        store
+            .set_prune_lock_timeout(Duration::from_millis(750))
+            .unwrap();
         assert_eq!(
-            check_prune_lock_timeout(&pool, Duration::from_secs(5))
-                .await
-                .unwrap(),
+            check_prune_lock_timeout(&pool, &store).await.unwrap(),
             vec![
                 PruneLockTimeoutRisk::DeadlockTimeout { limit_ms: 200 },
                 PruneLockTimeoutRisk::StatementTimeout { limit_ms: 3000 },

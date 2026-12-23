@@ -63,6 +63,15 @@ ALTER DEFAULT PRIVILEGES FOR ROLE awa_owner IN SCHEMA awa
 
 If an existing installation created objects as `awa_migrator` without first setting the owner role, transfer every existing schema object to `awa_owner` before relying on owner-scoped defaults. New migrations should use the effective-role command above.
 
+### Optional claim routing
+
+For [compact routing](../upgrade-0.6-to-0.7.md#optional-compact-claim-routing-v066),
+keep producer-only roles off `route_ends`. The late-write trigger runs as
+the schema owner with a pinned search path and no public execute grant.
+Only maintenance needs to replace directory rows. Maintenance uses the
+schema owner's `sync_route_guards(boolean)` function for trigger DDL.
+Keep table ownership and `TRIGGER` with the owner.
+
 ## Lane sequences
 
 Each queue lane, `(queue, priority, enqueue_shard)`, has an enqueue and a claim sequence. From schema v053 they are created by the schema owner, whichever role first enqueues into, claims from or promotes into the lane: the lane helpers call `provision_lane` and `provision_lane_sequences` in the queue-storage schema. These are `SECURITY DEFINER` functions owned by the schema owner with a pinned `search_path`. Like the other runtime-callable functions they are executable by `PUBLIC`, so schema `USAGE` is what gates them, and they only create lanes, after checking that the queue, priority and shard are set and the shard is 0–63. A runtime therefore needs neither schema `CREATE` nor default privileges to start using a new queue, priority or shard. Their inserts into `queue_lanes`, `queue_enqueue_heads` and `queue_claim_heads` fire those tables' triggers as the schema owner, so don't grant `TRIGGER` on them to any other role.
@@ -130,7 +139,7 @@ From schema v054 each queue-storage schema has `ensure_claim_batch_job_index(slo
 
 ## Attempt guard
 
-From schema v066 each queue-storage schema has `assert_attempt(...)`, the attempt guard of [ADR-042](../adr/042-caller-owned-finalization-transactions.md). It is `SECURITY DEFINER`, owned by the owner of `leases`, with a pinned `search_path` and every table it reads schema-qualified. `PUBLIC` cannot execute it. Each time the migration or installer runs, `EXECUTE` is granted to every role that then holds `UPDATE` on `leases`, which includes `awa_runtime`; grants made by hand are kept. If the owner of `leases` cannot read the receipt and closure tables, the installer warns and leaves the function out.
+From schema v069 each queue-storage schema has `assert_attempt(...)`, the attempt guard of [ADR-042](../adr/042-caller-owned-finalization-transactions.md). It is `SECURITY DEFINER`, owned by the owner of `leases`, with a pinned `search_path` and every table it reads schema-qualified. `PUBLIC` cannot execute it. Each time the migration or installer runs, `EXECUTE` is granted to every role that then holds `UPDATE` on `leases`, which includes `awa_runtime`; grants made by hand are kept. If the owner of `leases` cannot read the receipt and closure tables, the installer warns and leaves the function out.
 
 A handler calls the guard on its worker's pool, so the runtime role needs nothing more. A separate application role that guards attempts from its own connections needs `EXECUTE` on the function in each queue-storage schema it guards (the default is `awa`):
 

@@ -3,6 +3,95 @@
 The 0.6 → 0.7 upgrade is short: **the storage step is "be finalized."** Everything else in
 0.7 is additive.
 
+## Optional compact claim routing (v066)
+
+No change is required during rollout. Both the built-in and exported v066
+migration install the configuration functions. They leave every existing
+claim function and writer on its current path. Keep already-applied files
+unchanged in checksum-based migration systems. Apply the new bundle as
+a unit, including its discovery bootstrap and search-path epilogue.
+
+This is an opt-in for receipt-mode schemas. The directory helps claims
+avoid unrelated sealed queue partitions during prune. It covers neither
+legacy leases nor lifecycle queries. Ready segments remain authoritative.
+Claims read any slot without a summary directly. Ordinary writes to the
+active slot need no directory access. Rehearse with your largest slot
+and normal rotation frequency before opting in.
+
+Run as the schema owner after completing the fleet rollout. The function
+checks all runtime heartbeats from the last 90 seconds. A missing version
+on a live row, a prerelease, malformed version or version below
+`awa.claim_routes_min_version()` (0.7.0) blocks activation. An empty
+fleet can initialize a fresh database. Runtime registration and snapshot
+updates are excluded briefly at cutover. The normal job and lease
+heartbeat tables are independent.
+
+Activation changes the claim functions without scanning or locking the
+segment map against writers. Use the actual storage schema in place of
+`awa`. Grant runtime roles access in the same transaction. Omit the
+grants in a single-role deployment. Producer-only roles, including
+returning older producers, need no directory grants. A trigger owned by
+the schema owner publishes late inserts on their behalf.
+
+```sql
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT awa.configure_claim_routes('awa', true);
+GRANT SELECT, INSERT, DELETE ON awa.route_ends TO awa_runtime;
+GRANT SELECT, UPDATE ON awa.route_slots TO awa_runtime;
+GRANT EXECUTE ON FUNCTION awa.sync_route_guards(boolean) TO awa_runtime;
+COMMIT;
+```
+
+The rotator takes care of setup after rotation. To warm the directory
+sooner, run the following between rotations, each statement in **its own
+autocommit transaction** at `READ COMMITTED`. The first
+tries to install a trigger on each inactive segment child with a nonwaiting
+writer lock. It skips busy children. Committing before the second statement
+releases those locks before the scan. The second records a maximum segment
+end per lane and slot. A late writer adds a bound in its own transaction.
+A trigger can remain on a newly opened slot if disabling it conflicts with
+a writer or a summary holds the slot row. Writes remain safe but pay
+for a marker until maintenance retries after commit or on the next
+queue tick, even if the cursor stays in place.
+
+```sql
+SELECT awa.sync_route_guards();
+SELECT awa.summarize_routes();
+```
+
+Check `SELECT enabled FROM awa.claim_route_state`. The table is absent
+before first activation. Inspect progress with the following query.
+
+```sql
+SELECT s.slot, s.guarded, s.covered, s.slot = c.slot AS current
+FROM awa.route_slots s CROSS JOIN awa.ring_cursor('queue') c
+ORDER BY s.slot;
+```
+
+Normally only the current slot is unguarded and uncovered. Retry both
+statements separately if other slots stay uncovered. Check for long-lived
+transactions writing to those slots. Avoid changing the slot count or
+manually altering the directory or its triggers.
+
+Each refresh replaces the previous summary for the same physical slot
+outside the prune lock. Budget for scanning the rotated segment child,
+the number of distinct lanes per slot and any late writes. Monitor rotation
+duration, `pg_total_relation_size('awa.route_ends')` and the table's
+`n_dead_tup` in `pg_stat_user_tables`. Long snapshots delay vacuum.
+Once the oldest snapshot ends, vacuum can make space reusable while the
+allocated size stays high.
+
+To switch readers back as owner, run
+`SELECT awa.configure_claim_routes('awa', false)`. Maintenance and late
+write capture continue for in-flight claims. Keep the grants in place.
+Re-enabling uses the same directory.
+
+The [released-artifact rehearsal](https://github.com/hardbyte/awa/blob/main/awa/tests/rolling_upgrade_rehearsal_test.rs)
+covers the mixed fleet on the default read path. Its separate producer
+case uses the released Python client before activation, after rotation
+with compact reads, and after reader rollback. It exercises compatibility
+of the old insert path, not mixed maintenance leadership with routing enabled.
+
 ## Restricted runtime roles and v049
 
 v049 refreshes lane-sequence helpers in the default and existing custom
@@ -396,9 +485,9 @@ The old read was wrong for any lane whose unclaimed rows in its target slot were
 
 v065 creates `awa.runtime_attempts`, where each runtime will publish the long-running attempts it holds ([ADR-055](adr/055-attempt-instance.md)), and adds a nullable `attempts_unpublished_since` column to `awa.runtime_instances`. The table is new, with no foreign key and no trigger. The column has no default, so adding it is a catalog change; it takes an `ACCESS EXCLUSIVE` lock on `runtime_instances` for that moment, which waits only for snapshot writes and admin reads of a table with one row per instance. Nothing is scanned or rewritten, and no job, queue-storage or claim function is touched. Binaries before v065 never read or write either, and their snapshot upserts name their columns, so they run before or after the migration and rolling back binaries needs no schema change. Admin reads treat a missing table or column as "not reported". The runtime role needs `SELECT, INSERT, UPDATE, DELETE` on the new table: the [default privileges](security/database-roles.md#runtime-grants) granted to `awa_runtime` cover it; if you granted on `ALL TABLES` once instead, run that grant again after migrating. External migration runners apply `awa migrate --sql --from 64 --to 65`.
 
-## v066: attempt guard
+## v069: attempt guard
 
-v066 installs `<schema>.assert_attempt` in the default and every discovered custom queue-storage schema ([ADR-042](adr/042-caller-owned-finalization-transactions.md)). It creates one function per schema and grants `EXECUTE` on it; it touches no table and takes no lock on any `awa` or queue-storage table. Binaries before v066 never call it, so they run before or after the migration and rolling back binaries needs no schema change. Before v066 a current binary's `assert_attempt_in_tx` fails with a validation error naming the schema version, and nothing else changes. Runtimes of every version respect a held guard. A runtime before this release that completes a materialized attempt under a guard holds its whole completion batch until the guard's transaction ends; from this release it defers that one attempt and completes the rest. If the owner of `leases` cannot read the receipt and closure tables, the migration warns and leaves the function out of that schema. External migration runners apply `awa migrate --sql --from 65 --to 66` as the owner of the queue-storage tables, or as a role that can `SET ROLE` to it. See [database roles](security/database-roles.md#attempt-guard) for granting it to an application role.
+v069 installs `<schema>.assert_attempt` in the default and every discovered custom queue-storage schema ([ADR-042](adr/042-caller-owned-finalization-transactions.md)). It creates one function per schema and grants `EXECUTE` on it; it touches no table and takes no lock on any `awa` or queue-storage table. Binaries before v066 never call it, so they run before or after the migration and rolling back binaries needs no schema change. Before v066 a current binary's `assert_attempt_in_tx` fails with a validation error naming the schema version, and nothing else changes. Runtimes of every version respect a held guard. A runtime before this release that completes a materialized attempt under a guard holds its whole completion batch until the guard's transaction ends; from this release it defers that one attempt and completes the rest. If the owner of `leases` cannot read the receipt and closure tables, the migration warns and leaves the function out of that schema. External migration runners apply `awa migrate --sql --from 65 --to 66` as the owner of the queue-storage tables, or as a role that can `SET ROLE` to it. See [database roles](security/database-roles.md#attempt-guard) for granting it to an application role.
 
 ## Tag indexes (ADR-049)
 

@@ -2545,3 +2545,103 @@ async fn futures_join<F: std::future::Future<Output = i64>>(
     }
     ids
 }
+
+#[tokio::test]
+#[ignore = "requires a released awa-pg environment"]
+async fn test_released_producer_across_claim_route_activation() {
+    let _guard = REHEARSAL_LOCK.lock().await;
+    let mut report = RehearsalReport::new("released_producer_claim_routes");
+    let pool = pool().await;
+    reset_database(&pool).await;
+    let queue = format!("routes_{}", Uuid::new_v4().simple());
+    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
+    let mut installer = spawn_released_worker(&queue).await;
+    installer.shutdown().await;
+    sqlx::query("UPDATE awa.runtime_instances SET last_seen_at = now() - interval '10 minutes'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut seen = HashSet::new();
+    let mut markers = HashSet::new();
+    let mut expected = HashSet::new();
+    let mut rotated_slot = None;
+    for phase in ["released", "compact", "rollback"] {
+        if phase == "compact" {
+            assert_eq!(schema_version(&pool).await, 40);
+            migrations::run(&pool).await.unwrap();
+            sqlx::query("SELECT awa.configure_claim_routes('awa',true)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let awa::model::RotateOutcome::Rotated { slot, .. } =
+                store.rotate(&pool).await.unwrap()
+            else {
+                panic!("expected a rotation after the released batch");
+            };
+            rotated_slot = Some(slot);
+            report.fact("rotated_slot", slot);
+        } else if phase == "rollback" {
+            sqlx::query("SELECT awa.configure_claim_routes('awa',false)")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let mut command = Command::new(released_python());
+        command
+            .arg(mixed_fleet_helper())
+            .env("DATABASE_URL", database_url())
+            .env("MIXED_MODE", "insert_chaos_probe_batch")
+            .env("MIXED_QUEUE", &queue)
+            .env("MIXED_PREFIX", phase)
+            .env("MIXED_COUNT", "8");
+        command.env("MIXED_SKIP_MIGRATE", "1");
+        let output = command.output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        expected.extend((0..8).map(|index| format!("{phase}-{index}")));
+        report.phase(phase);
+        if phase == "released" {
+            continue;
+        }
+        let compact: bool = sqlx::query_scalar(
+            "SELECT position('awa.next_run' IN pg_get_functiondef(
+                'awa.claim_ready_runtime(text,bigint,double precision,double precision)'::regprocedure)) > 0"
+        ).fetch_one(&pool).await.unwrap();
+        assert_eq!(compact, phase == "compact");
+        report.fact(&format!("{phase}_uses_next_run"), compact);
+        loop {
+            let batch = store
+                .claim_runtime_batch(&pool, &queue, 8, Duration::ZERO)
+                .await
+                .unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            for job in &batch {
+                assert!(seen.insert(job.job.id));
+                let marker = job.job.args["marker"].as_str().unwrap();
+                assert_eq!(
+                    Some(job.claim.ready_slot) == rotated_slot,
+                    !marker.starts_with("released-"),
+                    "{marker}"
+                );
+                assert!(markers.insert(marker.to_owned()), "duplicate {marker}");
+            }
+            assert_eq!(
+                store
+                    .complete_runtime_batch(&pool, &batch)
+                    .await
+                    .unwrap()
+                    .len(),
+                batch.len()
+            );
+        }
+        assert_eq!(markers, expected);
+        report.fact(&format!("{phase}_matched_markers"), markers.len());
+    }
+    report.fact("unique_completed", seen.len());
+    report.finish();
+}
