@@ -1088,6 +1088,8 @@
       
         
       
+        
+      
     
     
     
@@ -1297,6 +1299,34 @@
     
   
     Callback receivers
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../external-resources/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    External resources
   
 
     
@@ -2565,7 +2595,7 @@
 <li>Raises the default rotation intervals so default demand is at most half the cap. The rehearsal compares candidate defaults (for example 5 s, 10 s and 30 s) and the operator guidance states their cost: rows per slot grow with the interval, and retained history spans about the slot count multiplied by the interval.</li>
 <li>Computes configured demand at leader start and on configuration change. Demand above half the cap logs a warning and is exported as a metric; demand at or above the cap fails validation, because the backlog would then grow without bound.</li>
 <li>Keeps the cap fixed rather than scaling it with configuration, so the strong-lock ceiling stays predictable.</li>
-<li>Ships the cap only after prune can win its locks under sustained claim load (<a href="https://github.com/hardbyte/awa/issues/721">#721</a>). While claims starve prune of its 10 ms lock window, every blocked attempt spends an admission, and a cap would slow reclamation further.</li>
+<li>Ships the cap only after prune can win its locks under sustained claim load (<a href="https://github.com/hardbyte/awa/issues/721">#721</a>). When overlapping claims outlast every bounded lock attempt, every blocked attempt spends an admission, and a cap would slow reclamation further.</li>
 </ul>
 <p>Install one <code>maintenance.prune</code> row in ordinary table <code>awa.runtime_controls</code>, with revision, halt ID, mode, reason, actor and update time. Support drain-only halt and halt-ID-checked resume through operator-only functions. Gate rotation, pruning, retention, terminal rollups, ledger folds, automatic storage-authority changes and the housekeeping assigned to this scope below. Other duties continue normally; unsupported scope or cancel requests fail explicitly.</p>
 <p>Use the existing leader session in an independently scheduled observer: read every 1 s with ±20% jitter and a 1 s query deadline. Require an initial read before gated work; stop new admissions when permission is 5 s old. Control-read failure is distinct from loss of the leader session. Keep observation and truthful requested/observed/draining status active while halted, with no extra observer connection.</p>

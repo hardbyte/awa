@@ -23,9 +23,17 @@ awa dlq depth --queue billing
 awa dlq list --limit 20
 awa dlq list --queue billing --kind charge_card --limit 50
 awa dlq list --tag urgent --before-dlq-at 2026-04-30T00:00:00Z
+
+# Rows dead-lettered for one reason, or enqueued by one cron schedule
+awa dlq list --queue billing --reason heartbeat_stale
+awa dlq list --kind nightly_report --cron nightly-report
 ```
 
-The web UI's **DLQ** tab (the one served by `awa serve`) shows the same data with filters and per-row drill-down.
+`--reason` matches `dlq_reason` exactly and `--cron` matches the schedule's name; both take the other filter flags beside them, and so do `awa dlq retry-bulk` and `awa dlq purge`. See [Finding jobs](../finding-jobs/index.md#the-filter) for the full filter.
+
+`GET /api/dlq/reasons` groups the DLQ by reason, queue and kind, largest groups first: `[{"reason", "queue", "kind", "count", "oldest", "newest"}]`, where `oldest` and `newest` are the earliest and latest `dlq_at` in the group. `queue=` and `kind=` narrow the rows grouped and `limit=` caps the groups (20 by default, at most 100); other parameters are refused. It reads every matching DLQ row, through the `(queue, dlq_at)` index when `queue=` is given.
+
+The web UI's **Dead letters** page (served by `awa serve`), and the Dead letters tab on each queue, show the same data with filters and per-row drill-down. Above the list, the Dead letters page shows the most common reasons with their counts, each a link that filters the list with `reason:`.
 
 Each DLQ row carries:
 
@@ -84,6 +92,9 @@ The `--reason` is recorded in `dlq_reason` so you can distinguish bulk historica
 # Purge by filter
 awa dlq purge --queue billing --kind charge_card
 
+# Purge the rows dead-lettered for one reason
+awa dlq purge --queue billing --reason terminal_error
+
 # Purge everything (safety guard requires --all)
 awa dlq purge --all
 ```
@@ -107,9 +118,9 @@ awa batch-ops submit --op-kind purge_dlq --filter '{"kind":"charge_card"}'
 awa batch-ops submit --op-kind move_to_dlq --filter '{"queue":"billing"}' --spec '{"reason":"triage"}'
 ```
 
-The same kinds are in the admin UI's batch operations page, `POST /api/batch-ops` and the Python client's `submit_batch_operation`. See [ADR-030](../adr/030-batch-operations/index.md#bulk-action-operations) for each kind's eligible jobs.
+The same kinds are on the admin UI's Bulk operations page (`/batch-ops/new`), `POST /api/batch-ops` and the Python client's `submit_batch_operation`. See [ADR-030](../adr/030-batch-operations/index.md#bulk-action-operations) for each kind's eligible jobs.
 
-The admin UI's DLQ page submits its **Retry matching** and **Purge matching** actions as `retry_from_dlq` and `purge_dlq` batch operations, and links to the batch operations page to follow them. `POST /api/dlq/retry-matching` and `/api/dlq/purge-matching` do the same: they take `{"filter": {...}}` (or `{"filter": {}, "all": true}` for the whole DLQ), answer `202 Accepted` with the submitted operation, and leave the rows to the maintenance leader, so the DLQ changes only while a worker runs maintenance. The 0.6 endpoints `/api/dlq/bulk-retry` and `/bulk-purge` and the Python client's `purge_dlq_before` still act in one transaction and report a count.
+The admin UI's Dead letters page, and each queue's Dead letters tab, offer **Retry** and **Purge** on all the rows a filter matches: the dialog shows the count and some of the rows (Purge also asks you to type the count), submits a `retry_from_dlq` or `purge_dlq` batch operation, and opens the operation's page to follow it. `POST /api/dlq/retry-matching` and `/api/dlq/purge-matching` submit the same operations: they take `{"filter": {...}}` (or `{"filter": {}, "all": true}` for the whole DLQ), answer `202 Accepted` with the submitted operation, and leave the rows to the maintenance leader, so the DLQ changes only while a worker runs maintenance. The 0.6 endpoints `/api/dlq/bulk-retry` and `/bulk-purge` and the Python client's `purge_dlq_before` still act in one transaction and report a count.
 
 ## Retention
 

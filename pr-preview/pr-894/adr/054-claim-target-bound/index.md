@@ -33,6 +33,23 @@ At worst the bound turns a silent loss into a short or empty claim: the next cla
 
 `AwaClaimTargetBound` models the claim as resolve, lock, re-resolve, head and read statements, with enqueues into either slot, movers that relocate a prefix or the whole of a lane's unclaimed rows, and prune gated on the cursor, all interleaving between any two statements. It checks that the cursor never passes an unclaimed row and that prune never removes one. The hardened claim passes with prefix moves. The current claim fails with interleaved enqueues alone, with prefix moves, and with whole-range moves. In the model the bound alone is sufficient; the re-resolve keeps the claim from starting on a target that is already stale. The model's head step scans two segments and its read `Limit + 1`, as the SQL does. It does not cover everything a mover meets; see [Mover obligations](#mover-obligations).
 
+### Optional compact routing
+
+With [v066 compact routing](../../upgrade-0.6-to-0.7/index.md#optional-compact-claim-routing-v066),
+the claim applies the same argument separately to each candidate child.
+A slot can be excluded only if its summary is complete and its lane has
+no segment ending past the cursor. Slots without a summary, including the
+active slot, are always candidates. A summary is an upper bound. It cannot
+identify the first segment after a gap or supply an aging timestamp.
+
+The lookup reads the first segment past the cursor in each candidate.
+For a bound it reads up to the limit plus one in the target slot to
+account for other generations there. One segment suffices in every
+other slot. The smallest start of a different target bounds the same
+statement that reads the rows. Failure to lock a candidate fences the
+read at the cursor. See the
+[model and PostgreSQL tests](https://github.com/hardbyte/awa/blob/main/correctness/storage/claim-routing.md#compact-directory-928).
+
 ### Mixed versions
 
 The change replaces function bodies only; arguments and results are unchanged, so binaries before it call the functions as before. An older `prepare_schema` can reinstall an older claim body, which drops the bound. A mover that depends on the bound (batched moves in #779) must therefore check that the installed `claim_ready_runtime` and `claim_ready_slot_N` carry it, and fall back to whole-range moves, or not move, when they do not. Even whole-range moves are only safe for a stale claim while no new row can land in the source slot.

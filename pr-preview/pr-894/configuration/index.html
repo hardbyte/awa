@@ -1094,6 +1094,8 @@
       
         
       
+        
+      
     
     
     
@@ -1303,6 +1305,34 @@
     
   
     Callback receivers
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../external-resources/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    External resources
   
 
     
@@ -4359,7 +4389,7 @@ pool waits and database errors; a retry count does not prove recovery.</p>
 <tr>
 <td><code>prune_lock_timeout</code></td>
 <td><code>10ms</code></td>
-<td>The PostgreSQL <code>lock_timeout</code> the maintenance leader applies when it takes the exclusive locks to reclaim a queue, lease or claim ring partition (and when it folds terminal-count deltas); among queue prune's initial partition locks, only <code>ready_segments</code> waits under it; later reads and writes also run under it. The timeout applies separately to each lock acquisition, not to the whole prune. A lock timeout rolls the prune back, is counted as <code>blocked</code>, and is retried on a later maintenance tick. Set with <code>ClientBuilder::prune_lock_timeout</code> (Rust) or <code>queue_storage_prune_lock_timeout_ms</code> (Python). Must be greater than zero and at most <code>2147483647</code> ms; keep it well below <code>deadlock_timeout</code> and <code>statement_timeout</code>. The short default keeps prune's pending <code>ACCESS EXCLUSIVE</code> request from stalling claims and enqueues queued behind it. See below for when to raise it. When overlapping claims keep prune <code>blocked</code>, see <a href="../troubleshooting/#ring-prune-stays-blocked-under-claim-load">ring prune stays blocked under claim load</a>.</td>
+<td>Base PostgreSQL lock wait for ring prune and terminal-delta rollup. Queue and claim prune retry exclusive locks with increasing waits. Set with <code>ClientBuilder::prune_lock_timeout</code> (Rust) or <code>queue_storage_prune_lock_timeout_ms</code> (Python). Must be positive and at most <code>2147483647</code> ms. See <a href="../troubleshooting/#ring-prune-stays-blocked-under-claim-load">ring prune stays blocked under claim load</a>.</td>
 </tr>
 <tr>
 <td><code>ring_rotation_cadence</code></td>
@@ -4378,12 +4408,15 @@ no claim interval override, the claim ring uses the queue decision interval.</p>
 <li>Increase <code>lease_slot_count</code> if lease churn is high enough that dead tuples in the lease ring stop collapsing promptly.</li>
 <li>Increase <code>claim_slot_count</code> if the rotation cadence (<code>claim_rotate_interval</code>) plus the slot count combine to a partition retention window shorter than your longest in-flight zero-deadline short job; running out of empty slots forces <code>rotate_claims</code> to return <code>SkippedBusy</code> and the receipt-plane churn falls back onto a smaller working set of partitions.</li>
 <li>Do not raise <code>queue_stripe_count</code> for new deployments. It is planned for deprecation in 0.7 (<a href="https://github.com/hardbyte/awa/issues/752">#752</a>); for a hot queue, use <code>enqueue_shards</code> or <code>PartitionedQueue</code> instead (see <a href="../concepts/scaling-a-hot-queue/">Scaling a hot queue</a>). Deployments already using it should keep producers and workers on the same count.</li>
-<li>Increase <code>prune_lock_timeout</code> when <code>increase(awa_maintenance_prune_attempts_total{awa_ring_outcome="blocked"}[15m])</code> stays above zero and the rings stop recycling, typically because frequent short reads of the ring partitions (admin or dashboard queries over the queue-storage tables) hold a conflicting lock at the instant prune tries. A stalled ring grows its current slot, which makes those queries slower and the contention worse. Among its initial partition locks, queue ring prune waits under the timeout only on <code>ready_segments</code> and takes the others with <code>NOWAIT</code>, so a longer timeout does not help when readers hold those. Later reads and writes also run under the timeout. Raise it in small steps (for example <code>50ms</code>, then <code>100ms</code>, then <code>250ms</code>) and keep it well below PostgreSQL's <code>deadlock_timeout</code> (default <code>1s</code>) and below any <code>statement_timeout</code> on the pool's connections. A single lock wait that reaches <code>deadlock_timeout</code> makes PostgreSQL run its deadlock detector, and if claims or enqueues are part of a lock cycle with it, the detector can cancel them rather than the prune; a short <code>lock_timeout</code> abandons the prune first, so the prune is always the one that gives way. A <code>statement_timeout</code> at or below the lock timeout cancels the prune statement before the lock timeout fires, so it fails with an error instead of reporting <code>blocked</code>. Startup logs a warning when the configured timeout is at or above either setting. While prune waits, new accesses to the same partition also queue behind its lock request, so a longer timeout trades claim latency for reclamation. Shortening the readers is the more durable fix when they run longer than a few hundred milliseconds. Watch <code>awa_maintenance_prune_attempts_total</code> by <code>awa_ring</code> and <code>awa_ring_outcome</code>: <code>pruned</code> should advance steadily, <code>blocked</code> means the lock timeout expired, <code>skipped_active</code> (with <code>awa_ring_reason</code>) means live rows kept the slot, <code>backed_off</code> means prune was skipped for a few ticks after repeated <code>skipped_active</code>, and <code>error</code> is a database failure.</li>
+<li>Start with the default <code>prune_lock_timeout</code>. Each acquisition gets a separate timeout. Queue prune doubles the exclusive wait up to 310 ms and claim prune up to 320 ms. A longer base takes precedence. If the base is below 310 ms, queue prune can retry twice at the ceiling after a segment timeout or a busy child, with reader gaps of 310 and 450 ms. Queue prune waits only on <code>ready_segments</code> during partition locking. The other seven partitions use <code>NOWAIT</code> in both phases. A conflict during the writer freeze ends the prune. During the exclusive upgrade, a busy child consumes one attempt. Prune releases all exclusive partition locks before the gap and starts again at the segment. Increasing the timeout does not make a <code>NOWAIT</code> request wait.</li>
+<li>The default queue waits are 10, 20, 40, 80, 160, 310, 310 and 310 ms. The gaps are 10, 10, 10, 20, 40, 310 and 450 ms. On one continuously contended segment this adds up to 1,240 ms waiting and 850 ms between attempts, excluding database and scheduling overhead. A reader queued behind an exclusive request can start when that request times out. The writer freeze stays in place across retries, so a writer to the sealed slot can wait through several attempts. Check claim p99 alongside successful prunes.</li>
+<li>Keep the longest wait below <code>deadlock_timeout</code> and allow room under any enabled <code>statement_timeout</code>. Claim prune can wait separately for four partitions in one statement (up to 1,280 ms of lock waits by default). Startup warns if either budget reaches the corresponding PostgreSQL setting. Neither budget bounds the whole prune. Statement cancellation counts as an error.</li>
+<li>Check <code>awa_maintenance_prune_attempts_total</code> by ring and outcome. A <code>blocked</code> prune rolls back and retries on a later tick. If <code>pruned</code> stops advancing, look for long transactions before increasing the timeout. A <code>skipped_active</code> outcome names the data keeping the slot live in <code>awa_ring_reason</code>. Repeated active skips can lead to <code>backed_off</code>.</li>
 <li>Consider increasing rotation intervals before raising <code>prune_lock_timeout</code>: longer intervals can reduce how often prune requests exclusive locks, while a longer timeout lets each request wait longer. Confirm the effect with workload measurements. This does not apply when overlapping claims keep prune <code>blocked</code>; see <a href="../troubleshooting/#ring-prune-stays-blocked-under-claim-load">ring prune stays blocked under claim load</a>.</li>
 <li>Decrease rotation intervals to tighten dead-tuple bounds at the cost of more frequent rotate/prune work.</li>
 </ul>
 <p>Longer rotation intervals accumulate more work in each slot. <code>queue_rotate_interval</code> is how often the leader decides whether to rotate, not how long a slot stays open: a non-empty slot rotates at the first decision after a <code>ring_rotation_cadence</code> gate passes, so with the default cadence it stays open about 5 s once it holds 256 rows, less if it reaches 2 MiB first, and up to 60 s under a trickle of writes. Only with <code>RingRotationCadence::EAGER</code> does the slot rotate on every decision. At a steady enqueue rate, ready rows per queue slot are roughly the enqueue rate multiplied by that rotation period; retries and blocked recycling can increase the retained footprint. Budget for larger partitions and indexes. Queue-ring history becomes coarser and generally spans about <code>queue_slot_count</code> rotation periods; active or blocked slots can retain it longer. The independent <code>claim_rotate_interval</code> changes claim-evidence retention, not completed-job history in the ready/terminal ring.</p>
-<p>A longer interval does not remove the locks required by each prune. <code>prune_lock_timeout</code> still applies separately to each acquisition; queue prune can lock up to eight partitions before its later reads and writes.</p>
+<p>A longer interval does not remove the locks required by each prune.</p>
 <h3 id="sharding-the-enqueue-head-per-queue">Sharding the enqueue head per queue<a class="headerlink" href="#sharding-the-enqueue-head-per-queue" title="Permanent link">&para;</a></h3>
 <p>Each queue's <code>awa.queue_meta.enqueue_shards</code> (default <code>1</code>, range <code>1..=64</code>) governs how many independent enqueue head rows the queue has. With the default value, the queue uses a single head row and the ordering contract is strict FIFO per <code>(queue, priority)</code> — identical to v016.</p>
 <p>Raising <code>enqueue_shards</code> is a <strong>semantic mode switch</strong>, not a hidden performance knob. The queue's contract becomes <strong>partitioned FIFO</strong> — strict order within <code>(queue, priority, enqueue_shard)</code>, no order promised across shards. It is the same kind of decision as choosing SQS Standard over SQS FIFO, raising Kafka partition count, or using Pub/Sub ordering keys.</p>
@@ -4492,7 +4525,7 @@ the participation path for SQL-native producers.</p>
 <h3 id="operator-workflow">Operator workflow<a class="headerlink" href="#operator-workflow" title="Permanent link">&para;</a></h3>
 <p>Once DLQ is on, operators interact with it through:</p>
 <ul>
-<li><strong>Web UI</strong> — DLQ tab with retry, purge, and per-row failure detail.</li>
+<li><strong>Web UI</strong> — Dead letters page (and a Dead letters tab on each queue) with retry, purge, and per-row failure detail.</li>
 <li><strong>CLI</strong> — <code>awa dlq list</code>, <code>awa dlq retry &lt;id&gt;</code>, <code>awa dlq purge</code>.</li>
 <li><strong>REST</strong> — <code>/api/dlq/*</code> endpoints (same actions as the UI).</li>
 <li><strong>Python / Rust</strong> — <code>client.dlq_*</code> admin methods for programmatic retry / purge.</li>
@@ -4564,7 +4597,7 @@ the participation path for SQL-native producers.</p>
 <p>The cache deduplicates repeated poll requests — multiple browser tabs or rapid refresh cycles within the TTL window hit memory rather than the database. The frontend polling interval is derived from the cache TTL (minimum 5s) and served via <code>/api/capabilities</code>, so clients automatically back off to match the server's refresh rate.</p>
 <p>If you're connecting to a read replica, increase <code>--cache-ttl</code> to reduce load. The dashboard will feel slightly less real-time but won't overwhelm the replica.</p>
 <h3 id="read-only-mode">Read-only mode<a class="headerlink" href="#read-only-mode" title="Permanent link">&para;</a></h3>
-<p><code>awa serve</code> disables mutation endpoints (retry, cancel, pause, drain) whenever the server is running in read-only mode. <code>/api/capabilities</code> reports <code>read_only: true</code> and the frontend hides the corresponding buttons. Mutation requests against a read-only server return <code>503 Service Unavailable</code> with a clear error body.</p>
+<p><code>awa serve</code> disables mutation endpoints (retry, cancel, pause, drain) whenever the server is running in read-only mode. <code>/api/capabilities</code> reports <code>read_only: true</code> and the frontend shows the corresponding actions disabled, with the reason. Mutation requests against a read-only server return <code>503 Service Unavailable</code> with a clear error body.</p>
 <p>There are two ways to opt in:</p>
 <table>
 <thead>
