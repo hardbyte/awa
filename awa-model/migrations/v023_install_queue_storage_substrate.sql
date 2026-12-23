@@ -4544,7 +4544,7 @@ BEGIN
     IF p_schema !~ '^[a-z_][a-z0-9_]*$' OR (p_use_routes AND NOT p_lease_claim_receipts) THEN
         RAISE EXCEPTION 'invalid claim function configuration';
     END IF;
-    -- Parked slots (ADR-056) are claimed like ring slots. A compact route
+    -- Parked slots (ADR-058) are claimed like ring slots. A compact route
     -- never names one, so routing would leave their rows unclaimed.
     IF to_regclass(format('%I.ring_parking_state', p_schema)) IS NOT NULL THEN
         IF p_use_routes THEN

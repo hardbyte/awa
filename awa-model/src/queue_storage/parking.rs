@@ -1,4 +1,4 @@
-//! Parked slots (ADR-056): partitions of the queue-ring tables that are not
+//! Parked slots (ADR-058): partitions of the queue-ring tables that are not
 //! part of the ring.
 //!
 //! A lane nobody claims keeps the oldest sealed ring slot, and so the whole

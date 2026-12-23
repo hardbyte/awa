@@ -2,7 +2,7 @@
 EXTENDS Naturals, FiniteSets, TLC
 
 \* One long-running attempt that maintenance moves out of the queue, claim and
-\* lease rings (ADR-056, #779), against the calls that can end it, its
+\* lease rings (ADR-058, #779), against the calls that can end it, its
 \* worker's heartbeat, and prune of the slots it leaves.
 \*
 \* claim   "open", "closed", or "pruned" once its claim slot is truncated

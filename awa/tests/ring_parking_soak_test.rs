@@ -1,4 +1,4 @@
-//! Ignored soak for parked slots (ADR-056): a busy queue beside a backlog that
+//! Ignored soak for parked slots (ADR-058): a busy queue beside a backlog that
 //! nobody serves, handlers that run for minutes and callbacks that wait for
 //! minutes, on the default `awa` schema and its default rings.
 //!

@@ -1,4 +1,4 @@
-//! Parking of long-running attempts (ADR-056).
+//! Parking of long-running attempts (ADR-058).
 //!
 //! An open attempt holds the ring slots of its ready row, its claim and its
 //! lease until it ends. Parking gives it a lease outside the lease ring, moves

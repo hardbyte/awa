@@ -1,4 +1,4 @@
-# ADR-056: Stalled lanes and long attempts are moved out of the rings
+# ADR-058: Stalled lanes and long attempts are moved out of the rings
 
 ## Status
 

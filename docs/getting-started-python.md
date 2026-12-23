@@ -181,6 +181,13 @@ They take the same arguments, validate the same way and run the same statement
 as the client methods. Sync forms are `upsert_cron_job_sync` and
 `delete_cron_job_sync`.
 
+If your users own the schedules, keep a table of them and change it in the same
+transaction. Read it for listings, limits and permissions, and don't query
+`awa.cron_jobs`, whose columns can change in any release. To let a user pause a
+schedule, mark your row and call `delete_cron_job`. To resume, call
+`upsert_cron_job` again. The new schedule doesn't catch up on fires it missed,
+except one due within the last minute.
+
 ## ORM Transaction Bridging
 
 Most applications should keep using their normal database stack for business tables. Use `AsyncClient`/`Client` for workers, admin calls, migrations, and queue-only producers; when a web request already has a transaction, enqueue through `awa.bridge` on that same connection/session.

@@ -7673,6 +7673,251 @@ impl QueueStorage {
         Ok(rows.len())
     }
 
+    /// Enqueue ready rows that take no uniqueness claims, in one statement
+    /// where it can: the lane reservations, the ring cursor, the job ids, the
+    /// ready rows and their segments.
+    ///
+    /// The statement can't serve a batch when the schema has no
+    /// `enqueue_ring_cursor()` this role may execute, or a lane is not
+    /// provisioned yet. The rows are routed to their shards once, so the rotor
+    /// advances the same either way.
+    ///
+    /// The statement runs in a transaction rather than autocommit so that a
+    /// caller that drops the enqueue, such as on a timeout, rolls it back:
+    /// the server finishes a statement whose client stopped waiting, and an
+    /// autocommit one would commit a batch the caller may then retry.
+    async fn enqueue_ready_rows_without_claims(
+        &self,
+        pool: &PgPool,
+        rows: Vec<RuntimeReadyRow>,
+    ) -> Result<usize, AwaError> {
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let grouped = self.group_ready_rows_by_shard(tx.as_mut(), rows).await?;
+        if self.enqueue_ring_cursor_callable(tx.as_mut()).await? {
+            match self
+                .enqueue_grouped_ready_rows_in_one_statement(tx.as_mut(), &grouped)
+                .await
+            {
+                Ok(true) => {
+                    tx.commit().await.map_err(map_sqlx_error)?;
+                    return Ok(grouped.values().map(Vec::len).sum());
+                }
+                Ok(false) => {}
+                Err(sqlx::Error::Database(err))
+                    if matches!(err.code().as_deref(), Some("42883" | "42501")) =>
+                {
+                    // A function the statement needs is gone or no longer
+                    // executable: probe again, in a transaction that has not
+                    // failed.
+                    self.enqueue_ring_cursor_present
+                        .store(false, Ordering::Relaxed);
+                    tx.rollback().await.map_err(map_sqlx_error)?;
+                    tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+                }
+                Err(err) => return Err(map_sqlx_error(err)),
+            }
+        }
+
+        let total = self
+            .insert_grouped_ready_rows_tx(&mut tx, grouped, true)
+            .await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(total)
+    }
+
+    /// Returns false, with nothing written, when the statement can't serve
+    /// the batch.
+    async fn enqueue_grouped_ready_rows_in_one_statement(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        grouped: &BTreeMap<(String, i16, i16), Vec<RuntimeReadyRow>>,
+    ) -> Result<bool, sqlx::Error> {
+        // `grouped` iterates in lane-lock order. Lane positions here are
+        // offsets from the start each lane's reservation returns.
+        let mut lane_numbers = Vec::new();
+        let mut lane_offsets = Vec::new();
+        let mut rows = Vec::new();
+        let mut segment_lanes = Vec::new();
+        let mut segment_first_offsets = Vec::new();
+        let mut segment_next_offsets = Vec::new();
+        let mut segment_run_ats = Vec::new();
+        for (index, lane_rows) in grouped.values().enumerate() {
+            let lane_number = index as i32 + 1;
+            // One segment for each run of rows with the same `run_at`, as
+            // `ready_segments_from_rows` splits them.
+            let mut first_offset = 0_i64;
+            for run in lane_rows.chunk_by(|row, next| row.run_at == next.run_at) {
+                let next_offset = first_offset + run.len() as i64;
+                segment_lanes.push(lane_number);
+                segment_first_offsets.push(first_offset);
+                segment_next_offsets.push(next_offset);
+                segment_run_ats.push(run[0].run_at);
+                lane_numbers.extend(std::iter::repeat_n(lane_number, run.len()));
+                lane_offsets.extend(first_offset..next_offset);
+                rows.extend(run);
+                first_offset = next_offset;
+            }
+        }
+
+        let schema = self.schema();
+        let job_id_sequence = self.job_id_sequence();
+        // `ring` reads the cursor after `reserved` has taken every lane lock,
+        // because it counts the reservations first. Both functions are
+        // volatile, so at READ COMMITTED each reads with a snapshot of its
+        // own, taken after the lock waits before it. `inserted_segments` reads
+        // the count of inserted rows so that it runs second: prune locks a
+        // slot's entries before its segments.
+        sqlx::query_scalar(audited_sql(format!(
+            r#"
+            WITH lanes AS MATERIALIZED (
+                SELECT lane.*
+                FROM unnest($1::text[], $2::smallint[], $3::smallint[], $4::bigint[])
+                    WITH ORDINALITY
+                    AS lane(queue, priority, enqueue_shard, row_count, lane_number)
+            ),
+            servable AS MATERIALIZED (
+                SELECT NOT EXISTS (
+                        SELECT 1
+                        FROM lanes
+                        WHERE NOT EXISTS (
+                                SELECT 1
+                                FROM {schema}.queue_enqueue_heads AS heads
+                                WHERE heads.queue = lanes.queue
+                                  AND heads.priority = lanes.priority
+                                  AND heads.enqueue_shard = lanes.enqueue_shard
+                            )
+                           OR NOT EXISTS (
+                                SELECT 1
+                                FROM {schema}.queue_lanes AS provisioned
+                                WHERE provisioned.queue = lanes.queue
+                                  AND provisioned.priority = lanes.priority
+                            )
+                ) AS ok
+            ),
+            reserved AS MATERIALIZED (
+                SELECT
+                    ordered.lane_number,
+                    {schema}.reserve_enqueue_seq(
+                        ordered.queue,
+                        ordered.priority,
+                        ordered.enqueue_shard,
+                        ordered.row_count
+                    ) AS start_seq
+                FROM (
+                    SELECT lanes.*
+                    FROM lanes
+                    WHERE (SELECT servable.ok FROM servable)
+                    ORDER BY lanes.lane_number
+                    OFFSET 0
+                ) AS ordered
+            ),
+            starts AS MATERIALIZED (
+                SELECT array_agg(reserved.start_seq ORDER BY reserved.lane_number) AS start_seqs
+                FROM reserved
+                HAVING count(*) > 0
+            ),
+            ring AS MATERIALIZED (
+                SELECT
+                    (located.cursor).slot,
+                    (located.cursor).generation,
+                    located.start_seqs
+                FROM (
+                    SELECT {schema}.enqueue_ring_cursor() AS cursor, starts.start_seqs
+                    FROM starts
+                    OFFSET 0
+                ) AS located
+            ),
+            inserted_rows AS (
+                INSERT INTO {schema}.ready_entries (ready_slot, ready_generation, job_id, kind, queue, args, priority, attempt, run_lease, max_attempts, lane_seq, enqueue_shard, run_at, attempted_at, created_at, unique_key, unique_states, payload)
+                SELECT
+                    ring.slot,
+                    ring.generation,
+                    nextval('{job_id_sequence}'),
+                    rows.kind,
+                    ($1::text[])[rows.lane_number],
+                    rows.args,
+                    ($2::smallint[])[rows.lane_number],
+                    rows.attempt,
+                    rows.run_lease,
+                    rows.max_attempts,
+                    ring.start_seqs[rows.lane_number] + rows.lane_offset,
+                    ($3::smallint[])[rows.lane_number],
+                    rows.run_at,
+                    rows.attempted_at,
+                    rows.created_at,
+                    rows.unique_key,
+                    rows.unique_states,
+                    rows.payload
+                FROM ring
+                CROSS JOIN unnest(
+                    $5::integer[], $6::bigint[], $7::text[], $8::jsonb[], $9::smallint[],
+                    $10::bigint[], $11::smallint[], $12::timestamptz[], $13::timestamptz[],
+                    $14::timestamptz[], $15::bytea[], $16::text[], $17::jsonb[]
+                ) AS rows(
+                    lane_number, lane_offset, kind, args, attempt, run_lease, max_attempts,
+                    run_at, attempted_at, created_at, unique_key, unique_states, payload
+                )
+                RETURNING 1
+            ),
+            inserted_segments AS (
+                INSERT INTO {schema}.ready_segments (ready_slot, ready_generation, queue, priority, enqueue_shard, first_lane_seq, next_lane_seq, first_run_at)
+                SELECT
+                    ring.slot,
+                    ring.generation,
+                    ($1::text[])[segments.lane_number],
+                    ($2::smallint[])[segments.lane_number],
+                    ($3::smallint[])[segments.lane_number],
+                    ring.start_seqs[segments.lane_number] + segments.first_offset,
+                    ring.start_seqs[segments.lane_number] + segments.next_offset,
+                    segments.first_run_at
+                FROM (SELECT count(*) FROM inserted_rows) AS first
+                CROSS JOIN ring
+                CROSS JOIN unnest($18::integer[], $19::bigint[], $20::bigint[], $21::timestamptz[])
+                    AS segments(lane_number, first_offset, next_offset, first_run_at)
+                ON CONFLICT (ready_slot, ready_generation, queue, priority, enqueue_shard, first_lane_seq) DO NOTHING
+            )
+            SELECT EXISTS (SELECT 1 FROM ring)
+            "#
+        )))
+        .bind(grouped.keys().map(|lane| lane.0.as_str()).collect::<Vec<_>>())
+        .bind(grouped.keys().map(|lane| lane.1).collect::<Vec<_>>())
+        .bind(grouped.keys().map(|lane| lane.2).collect::<Vec<_>>())
+        .bind(grouped.values().map(|rows| rows.len() as i64).collect::<Vec<_>>())
+        .bind(&lane_numbers)
+        .bind(&lane_offsets)
+        .bind(rows.iter().map(|row| row.kind.as_str()).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| &row.args).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.attempt).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.run_lease).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.max_attempts).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.run_at).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.attempted_at).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.created_at).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.unique_key.as_deref()).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.unique_states.as_deref()).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| storage_payload(&row.payload)).collect::<Vec<_>>())
+        .bind(&segment_lanes)
+        .bind(&segment_first_offsets)
+        .bind(&segment_next_offsets)
+        .bind(&segment_run_ats)
+        .fetch_one(conn)
+        .await
+    }
+
+    /// Whether every job in a batch is ready and none takes a uniqueness
+    /// claim.
+    fn all_ready_without_claims(
+        ready_rows: &[RuntimeReadyRow],
+        deferred_rows: &[DeferredJobRow],
+    ) -> bool {
+        !ready_rows.is_empty()
+            && deferred_rows.is_empty()
+            && !ready_rows.iter().any(|row| {
+                row.unique_key.is_some()
+                    && unique_state_claims(row.unique_states.as_deref(), JobState::Available)
+            })
+    }
+
     async fn insert_ready_rows_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
@@ -7683,7 +7928,17 @@ impl QueueStorage {
             return Ok(0);
         }
 
-        let grouped = self.group_ready_rows_by_shard(tx, rows).await?;
+        let grouped = self.group_ready_rows_by_shard(tx.as_mut(), rows).await?;
+        self.insert_grouped_ready_rows_tx(tx, grouped, unique_claims_synced)
+            .await
+    }
+
+    async fn insert_grouped_ready_rows_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        grouped: BTreeMap<(String, i16, i16), Vec<RuntimeReadyRow>>,
+        unique_claims_synced: bool,
+    ) -> Result<usize, AwaError> {
         let total_rows: usize = grouped.values().map(Vec::len).sum();
         let missing_job_ids = grouped
             .values()
@@ -7784,9 +8039,9 @@ impl QueueStorage {
     /// order callers reserve lanes in. It is the canonical lane-lock order
     /// that `insert_many` and `insert_many_copy` also follow, so batches
     /// from either path cannot deadlock on each other's lane locks.
-    async fn group_ready_rows_by_shard<'a>(
+    async fn group_ready_rows_by_shard(
         &self,
-        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        conn: &mut sqlx::PgConnection,
         rows: Vec<RuntimeReadyRow>,
     ) -> Result<BTreeMap<(String, i16, i16), Vec<RuntimeReadyRow>>, AwaError> {
         // Partition by (queue, priority) first so the rotor pick for
@@ -7806,7 +8061,7 @@ impl QueueStorage {
             for row in bucket {
                 if row.ordering_key.is_some() {
                     let shard = self
-                        .shard_for_enqueue(tx.as_mut(), &queue, row.ordering_key.as_deref())
+                        .shard_for_enqueue(&mut *conn, &queue, row.ordering_key.as_deref())
                         .await?;
                     grouped
                         .entry((queue.clone(), priority, shard))
@@ -7817,7 +8072,7 @@ impl QueueStorage {
                 }
             }
             if !rotor_rows.is_empty() {
-                let shard = self.shard_for_enqueue(tx.as_mut(), &queue, None).await?;
+                let shard = self.shard_for_enqueue(&mut *conn, &queue, None).await?;
                 grouped
                     .entry((queue.clone(), priority, shard))
                     .or_default()
@@ -7837,7 +8092,7 @@ impl QueueStorage {
             return Ok(0);
         }
 
-        let grouped = self.group_ready_rows_by_shard(tx, rows).await?;
+        let grouped = self.group_ready_rows_by_shard(tx.as_mut(), rows).await?;
 
         let total_rows: usize = grouped.values().map(Vec::len).sum();
         let missing_job_ids = grouped
@@ -9055,6 +9310,14 @@ impl QueueStorage {
         let queues_to_notify: Vec<String> =
             ready_rows.iter().map(|row| row.queue.clone()).collect();
 
+        if Self::all_ready_without_claims(&ready_rows, &deferred_rows) {
+            let total = self
+                .enqueue_ready_rows_without_claims(pool, ready_rows)
+                .await?;
+            self.wake_queues_after_commit(pool, queues_to_notify);
+            return Ok(total);
+        }
+
         let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let job_ids = self
             .next_job_ids(&mut tx, ready_rows.len() + deferred_rows.len())
@@ -9167,6 +9430,16 @@ impl QueueStorage {
 
         let queues_to_notify: Vec<String> =
             ready_rows.iter().map(|row| row.queue.clone()).collect();
+
+        if Self::all_ready_without_claims(&ready_rows, &deferred_rows)
+            && ready_rows.len() < COPY_MIN_ROWS
+        {
+            let total = self
+                .enqueue_ready_rows_without_claims(pool, ready_rows)
+                .await?;
+            self.wake_queues_after_commit(pool, queues_to_notify);
+            return Ok(total);
+        }
 
         let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let mut total = 0usize;

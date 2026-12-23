@@ -1,6 +1,6 @@
 -- v071: optional parked slots for lanes that pin the queue ring.
 -- Tracking: https://github.com/hardbyte/awa/issues/779
--- Design: docs/adr/056-parked-slots.md
+-- Design: docs/adr/058-parked-slots.md
 --
 -- A ready lane that nobody claims keeps the oldest sealed queue-ring slot from
 -- being reclaimed, and with it the ring of every queue in the schema.

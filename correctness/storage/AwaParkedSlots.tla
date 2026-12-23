@@ -2,7 +2,7 @@
 EXTENDS Naturals, FiniteSets, TLC
 
 \* A ready lane whose unclaimed rows maintenance moves out of the queue ring
-\* into parked slots (ADR-056, #779). It covers the mover obligations that
+\* into parked slots (ADR-058, #779). It covers the mover obligations that
 \* AwaClaimTargetBound leaves out: a claim's evidence is committed before the
 \* cursor passes it, and a cancel finds a row before it tombstones it.
 \* AwaClaimTargetBound covers the statements inside a claim, so a claim is one
