@@ -4,7 +4,17 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ## [Unreleased]
 
+## [0.7.0-alpha.2] — 2026-12-23
+
+The first published 0.7 build. The 0.7.0-alpha.1 section below was dated but
+never tagged, so read both when upgrading from 0.6.
+
 ### Upgrading
+
+This release adds migrations v053 to v067. Finalize the storage transition on
+0.6 first, then run `awa migrate` as the migrator role; the
+[0.6→0.7 upgrade guide](docs/upgrade-0.6-to-0.7.md) has the details for each
+step.
 
 - **Schema v067 needs runtime access to `awa.runtime_controls`** (#784). A runtime
   that cannot read the table does not prune. Installations with one database
