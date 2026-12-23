@@ -124,6 +124,14 @@ pub(crate) struct PinReading {
     pub oldest_pending: HashMap<String, Duration>,
 }
 
+impl PinReading {
+    /// Whether the lane's queue is paused and whether a live runtime serves
+    /// it, when that could be read.
+    fn serving_state(&self, lane: &LaneReading) -> Option<(bool, bool)> {
+        self.serving.as_ref()?.get(&lane.key.0).copied()
+    }
+}
+
 /// Reads what [`RingPinWatch::publish`] needs beyond `pin`: whether the
 /// lanes' queues are served, and how old each queue's oldest pending row is.
 /// Two queries; a failed one leaves its part empty, so the lanes are not
@@ -273,6 +281,20 @@ impl Observation {
             Some(_) => None,
         }
     }
+
+    /// [`Self::cursor_moved`] for a reading older than the one recorded. It
+    /// records nothing. The baseline may come from the newer read, so a cursor
+    /// on either side of it has moved.
+    fn cursor_differs(&self, slot: i32, lane: &LaneReading, read_at: Instant) -> Option<bool> {
+        if self.slot != Some(slot) {
+            return None;
+        }
+        let (seq, at) = self.baselines.get(&lane.key).copied()?;
+        if lane.head_lane_seq != seq {
+            return Some(true);
+        }
+        (read_at.saturating_duration_since(at) >= MIN_CURSOR_COMPARE_INTERVAL).then_some(false)
+    }
 }
 
 /// The lanes pinning the queue ring as last read by this runtime, shared by
@@ -294,9 +316,10 @@ impl RingPinWatch {
     }
 
     /// Records `reading`, whose pin read began at `read_at`, and returns each
-    /// lane's cause. A reading older than the one recorded changes nothing and
-    /// returns no causes: the refresher and the maintenance leader read
-    /// concurrently, and the earlier read can finish last.
+    /// lane's cause. The refresher and the maintenance leader read
+    /// concurrently, and the earlier read can finish last. A reading older
+    /// than the one recorded changes nothing, and its causes are still
+    /// returned for the leader to report.
     pub(crate) fn publish(
         &self,
         reading: PinReading,
@@ -305,7 +328,15 @@ impl RingPinWatch {
         let mut guard = self.lock();
         let observation = &mut *guard;
         if observation.is_newer_than(read_at) {
-            return HashMap::new();
+            return reading
+                .lanes
+                .iter()
+                .map(|lane| {
+                    let moved = observation.cursor_differs(reading.slot, lane, read_at);
+                    let cause = PinCause::classify(reading.serving_state(lane), moved);
+                    (lane.key.clone(), cause)
+                })
+                .collect();
         }
         observation.observed_at = Some(read_at);
         if observation.slot != Some(reading.slot) {
@@ -323,12 +354,7 @@ impl RingPinWatch {
         let mut causes = HashMap::with_capacity(reading.lanes.len());
         for lane in &reading.lanes {
             let moved = observation.cursor_moved(&lane.key, lane.head_lane_seq, read_at);
-            let serving = reading
-                .serving
-                .as_ref()
-                .and_then(|states| states.get(&lane.key.0))
-                .copied();
-            let cause = PinCause::classify(serving, moved);
+            let cause = PinCause::classify(reading.serving_state(lane), moved);
             match cause {
                 PinCause::Starved => {
                     observation.escalating.insert(lane.key.clone());
@@ -345,10 +371,7 @@ impl RingPinWatch {
         for lane in &reading.lanes {
             // A lane whose queue's serving state could not be read keeps its
             // place in `escalating` but is not escalated by this reading.
-            let serving_known = reading
-                .serving
-                .as_ref()
-                .is_some_and(|states| states.contains_key(&lane.key.0));
+            let serving_known = reading.serving_state(lane).is_some();
             if !serving_known || !observation.escalating.contains(&lane.key) {
                 continue;
             }
@@ -953,6 +976,41 @@ mod tests {
     }
 
     #[test]
+    fn a_superseded_reading_still_reports_its_causes() {
+        let watch = RingPinWatch::default();
+        let start = Instant::now();
+        let key = ("emails".to_string(), 4, 0);
+        let lanes = |head| vec![lane("emails", 4, head, 600)];
+        watch.publish(reading(0, lanes(7), 600), start);
+        watch.publish(reading(0, lanes(7), 600), start + secs(10));
+
+        let mut paused = reading(0, lanes(7), 600);
+        paused.serving = Some(HashMap::from([("emails".to_string(), (true, true))]));
+        assert_eq!(
+            watch.publish(paused, start + secs(9))[&key],
+            PinCause::Paused
+        );
+        assert_eq!(
+            watch.publish(reading(0, lanes(7), 600), start + secs(9))[&key],
+            PinCause::Starved
+        );
+        assert_eq!(
+            watch.publish(reading(0, lanes(6), 600), start + secs(9))[&key],
+            PinCause::Advancing,
+            "the lane was claimed between this read and the recorded one"
+        );
+        assert_eq!(
+            watch.publish(reading(0, lanes(7), 600), start + secs(1))[&key],
+            PinCause::Unknown,
+            "too soon after the first read to tell"
+        );
+        assert!(
+            interval(&watch, "emails", start + secs(10)).is_some(),
+            "the newer reading's escalation stands"
+        );
+    }
+
+    #[test]
     fn a_reading_that_began_before_the_recorded_one_changes_nothing() {
         let watch = RingPinWatch::default();
         let start = Instant::now();
@@ -962,7 +1020,11 @@ mod tests {
         assert!(escalated.is_some());
 
         let causes = watch.publish(reading(0, lanes(), 600), start + secs(19));
-        assert!(causes.is_empty());
+        assert_eq!(
+            causes[&("emails".to_string(), 4, 0)],
+            PinCause::Unknown,
+            "the recorded cursor is from another slot"
+        );
         watch.clear(start + secs(19));
         assert_eq!(interval(&watch, "emails", start + secs(20)), escalated);
     }
