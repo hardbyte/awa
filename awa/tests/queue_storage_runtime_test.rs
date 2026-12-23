@@ -4983,6 +4983,10 @@ async fn measure_queue_ring_release_after_cancelling_a_large_lane() {
         "[release-measure] jobs={jobs_wanted} cancelled_in={:?}",
         cancel_started.elapsed()
     );
+    let release_timeout = Duration::from_secs(1_800);
+    // Outlives the run, so no abandoned probe is rescued and claimed in place
+    // of a later one.
+    let claim_deadline = release_timeout * 2;
     let cancelled_at = Instant::now();
     let mut claim_latencies = Vec::new();
     let released_after = loop {
@@ -5008,7 +5012,7 @@ async fn measure_queue_ring_release_after_cancelling_a_large_lane() {
         let enqueued = Instant::now();
         loop {
             let claimed = store
-                .claim_runtime_batch(&pool, claim_queue, 1, Duration::from_secs(60))
+                .claim_runtime_batch(&pool, claim_queue, 1, claim_deadline)
                 .await
                 .expect("claim");
             if !claimed.is_empty() {
@@ -5022,7 +5026,7 @@ async fn measure_queue_ring_release_after_cancelling_a_large_lane() {
         }
         claim_latencies.push(enqueued.elapsed());
         assert!(
-            cancelled_at.elapsed() < Duration::from_secs(1_800),
+            cancelled_at.elapsed() < release_timeout,
             "the ring is released"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
