@@ -245,13 +245,13 @@ async fn the_released_spent_prefix_costs_an_empty_claim_per_gap(pool: PgPool) ->
     let store = setup(&pool).await?;
     let current = claim_function(&pool).await?;
     let start = current
-        .find("count(*) FILTER (WHERE NOT selected_with_spent.attempt_spent)")
+        .find("-- bool_and, not a count compared with zero")
         .ok_or("no v061 prefix")?;
     let end = current[start..]
-        .find("WHERE unspent_through = 0;")
+        .find("WHERE spent_through;")
         .ok_or("no v061 prefix end")?
         + start
-        + "WHERE unspent_through = 0;".len();
+        + "WHERE spent_through;".len();
     let line_start = current[..start].rfind('\n').ok_or("no line start")? + 1;
     let old = format!(
         "{}{}{}",

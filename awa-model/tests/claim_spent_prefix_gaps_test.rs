@@ -14,7 +14,8 @@ const OLD_PREFIX: &str = "                    selected_with_spent.lane_seq
             FROM spent_prefix
             WHERE prefix_group = v_lane_claim_seq - 1;";
 /// The spent prefix 0.6.19's claim_spent_prefix_gaps schema patch installs,
-/// which crosses gaps without the generation bound.
+/// which crosses gaps without the generation bound and which PostgreSQL 15 and
+/// 16 fail to plan.
 const GAP_PREFIX: &str =
     "                    count(*) FILTER (WHERE NOT selected_with_spent.attempt_spent)
                         OVER (ORDER BY selected_with_spent.lane_seq) AS unspent_through
@@ -25,12 +26,21 @@ const GAP_PREFIX: &str =
             FROM spent_prefix
             WHERE unspent_through = 0;";
 
+/// The window column PostgreSQL 15 and 16 cannot plan, and its replacement.
+const UNSPENT_THROUGH: &str = "count(*) FILTER (WHERE NOT selected_with_spent.attempt_spent)
+                        OVER (ORDER BY selected_with_spent.lane_seq) AS unspent_through";
+const SPENT_THROUGH: &str = "-- bool_and, not a count compared with zero: PostgreSQL 15
+                    -- and 16 push that comparison into the WindowAgg as a run
+                    -- condition and then fail to plan the statement when the
+                    -- argument holds a subquery.
+                    bool_and(selected_with_spent.attempt_spent)
+                        OVER (ORDER BY selected_with_spent.lane_seq) AS spent_through";
+
 /// The v061 spent prefix: the leading run of spent rows, up to the first
 /// segment of another generation that ends inside it.
 fn new_prefix(schema: &str) -> String {
     format!(
-        "                    count(*) FILTER (WHERE NOT selected_with_spent.attempt_spent)
-                        OVER (ORDER BY selected_with_spent.lane_seq) AS unspent_through
+        "                    {SPENT_THROUGH}
                 FROM selected_with_spent
             )
             SELECT LEAST(
@@ -49,7 +59,7 @@ fn new_prefix(schema: &str) -> String {
             )
             INTO v_spent_next_seq
             FROM spent_prefix
-            WHERE unspent_through = 0;"
+            WHERE spent_through;"
     )
 }
 
@@ -181,6 +191,20 @@ async fn v061_lets_a_claim_cross_rolled_back_reservations(pool: PgPool) -> TestR
             claim_function(&pool, schema).await?,
             (oid, installed.clone()),
             "{schema}: v061 bounds the 0.6.19 prefix in place"
+        );
+
+        // Replaying v061 repairs a function that carries the bounded prefix as
+        // a count, from a build of main before the count was replaced.
+        let counted = installed
+            .replace(SPENT_THROUGH, UNSPENT_THROUGH)
+            .replace("WHERE spent_through;", "WHERE unspent_through = 0;");
+        assert_ne!(counted, installed);
+        sqlx::raw_sql(audited_sql(counted)).execute(&pool).await?;
+        apply_v061(&pool).await?;
+        assert_eq!(
+            claim_function(&pool, schema).await?,
+            (oid, installed.clone()),
+            "{schema}: v061 replaces the bounded count in place"
         );
 
         // Put the released body back, so the migration is exercised on an
