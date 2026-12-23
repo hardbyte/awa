@@ -2,6 +2,13 @@
 
 Notable changes between releases. Detailed migration notes for storage transitions live in [`docs/upgrade-0.5-to-0.6.md`](docs/upgrade-0.5-to-0.6.md).
 
+## [Unreleased]
+
+### Fixed
+
+- A Python handler abandoned by the runtime now stops when it is inside an `asyncio.timeout` that has just expired or a `TaskGroup` that is aborting. Awa skipped its one cancellation request when the task was already being cancelled. The timeout or group then absorbed its own cancellation, so a handler that caught the resulting error carried on and could overlap the job's next attempt (#962). Before Python 3.13, `TaskGroup` itself drops a cancellation that arrives while it aborts.
+- Admin available counts no longer read a whole bulk insert. The per-queue `available` count is meant to read at most about 5,000 unclaimed rows per lane, but when one bulk insert put a lane's backlog in a single ready segment, Postgres read and sorted all of it. Rows tombstoned by a cancel, move or priority change are still passed over at one index probe each. No schema change.
+
 ## [0.6.21] — 2026-12-23
 
 Recommended for everyone on 0.6.19 or 0.6.20 using queue storage, and most of all on PostgreSQL 15 or 16.

@@ -601,7 +601,8 @@ pub const AVAILABLE_LANE_EXACT_COUNT_CAP: i64 = 5_000;
 /// more to detect overflow. Within the cap its count is exact. Past it the
 /// lane contributes `next_seq - claim_seq`, the head-sequence depth the worker
 /// queue gauges publish, which also counts tombstoned rows, and the queue's
-/// `available_is_estimate` is set.
+/// `available_is_estimate` is set. Tombstoned rows don't count towards the
+/// cap, but passing each one costs an index probe.
 ///
 /// `oldest_run_at` is the earliest `run_at` among the rows walked, not the
 /// first row's: a queue move or priority aging appends an older job behind
@@ -748,16 +749,56 @@ fn queue_storage_lane_walk_sql(
     condition: &str,
     walk: Option<LaneWalk>,
 ) -> String {
-    let (direction, ready_order, limit) = match walk {
-        None => ("", String::new(), String::new()),
+    let from_seq = format!("GREATEST(segment.first_lane_seq, {heads}.claim_seq)");
+    let to_seq = format!("LEAST(segment.next_lane_seq, {heads}.next_seq)");
+    let (direction, bounded_from, bounded_to, limit) = match walk {
+        None => (
+            "",
+            "segment.from_seq".to_string(),
+            "segment.to_seq".to_string(),
+            String::new(),
+        ),
         Some(LaneWalk { direction, limit }) => {
-            let keyword = match direction {
-                LaneWalkDirection::FromClaimCursor => "ASC",
-                LaneWalkDirection::FromTail => "DESC",
+            // A segment holds every `lane_seq` in its range, and a row leaves
+            // it only by a tombstone, so this many positions from the walk's
+            // end hold `limit` unclaimed rows or the whole segment.
+            let window = format!(
+                "{limit} + (
+                    SELECT count(*) FROM {schema}.ready_tombstones AS tomb
+                    WHERE tomb.ready_slot = segment.ready_slot
+                      AND tomb.ready_generation = segment.ready_generation
+                      AND tomb.queue = {heads}.queue
+                      AND tomb.priority = {heads}.priority
+                      AND tomb.enqueue_shard = {heads}.enqueue_shard
+                      AND tomb.lane_seq >= segment.from_seq
+                      AND tomb.lane_seq < segment.to_seq
+                )"
+            );
+            let oversized = format!("segment.to_seq - segment.from_seq > {limit}");
+            let (keyword, bounded_from, bounded_to) = match direction {
+                LaneWalkDirection::FromClaimCursor => (
+                    "ASC",
+                    "segment.from_seq".to_string(),
+                    format!(
+                        "CASE WHEN {oversized} \
+                              THEN LEAST(segment.to_seq, segment.from_seq + {window}) \
+                              ELSE segment.to_seq END"
+                    ),
+                ),
+                LaneWalkDirection::FromTail => (
+                    "DESC",
+                    format!(
+                        "CASE WHEN {oversized} \
+                              THEN GREATEST(segment.from_seq, segment.to_seq - ({window})) \
+                              ELSE segment.from_seq END"
+                    ),
+                    "segment.to_seq".to_string(),
+                ),
             };
             (
                 keyword,
-                format!("ORDER BY ready.lane_seq {keyword}"),
+                bounded_from,
+                bounded_to,
                 format!("ORDER BY segment.next_lane_seq {keyword}, ready.lane_seq {keyword} LIMIT {limit}"),
             )
         }
@@ -773,8 +814,8 @@ fn queue_storage_lane_walk_sql(
                     segment.ready_slot,
                     segment.ready_generation,
                     segment.next_lane_seq,
-                    GREATEST(segment.first_lane_seq, {heads}.claim_seq) AS from_seq,
-                    LEAST(segment.next_lane_seq, {heads}.next_seq) AS to_seq
+                    {from_seq} AS from_seq,
+                    {to_seq} AS to_seq
                 FROM {schema}.ready_segments AS segment
                 WHERE segment.queue = {heads}.queue
                   AND segment.priority = {heads}.priority
@@ -787,6 +828,10 @@ fn queue_storage_lane_walk_sql(
             -- OFFSET 0 keeps this a per-segment probe: flattened into a
             -- join, a filter such as a creation bound can lead the planner
             -- to scan every retained ready row and match segments after.
+            -- Ordering the lane by segment and then row reads all the rows
+            -- this returns for a segment before the lane's LIMIT applies, and
+            -- one segment can hold the whole backlog, so a walk narrows the
+            -- range of a segment longer than its limit.
             CROSS JOIN LATERAL (
                 SELECT ready.*
                 FROM {schema}.ready_entries AS ready
@@ -795,9 +840,8 @@ fn queue_storage_lane_walk_sql(
                   AND ready.queue = {heads}.queue
                   AND ready.priority = {heads}.priority
                   AND ready.enqueue_shard = {heads}.enqueue_shard
-                  AND ready.lane_seq >= segment.from_seq
-                  AND ready.lane_seq < segment.to_seq
-                {ready_order}
+                  AND ready.lane_seq >= {bounded_from}
+                  AND ready.lane_seq < {bounded_to}
                 OFFSET 0
             ) AS ready
             WHERE ({condition})
@@ -7140,5 +7184,131 @@ mod callback_poll_delay_tests {
         assert_eq!(callback_poll_delay(5), Duration::from_millis(3200));
         assert_eq!(callback_poll_delay(6), CALLBACK_POLL_MAX_DELAY);
         assert_eq!(callback_poll_delay(u32::MAX), CALLBACK_POLL_MAX_DELAY);
+    }
+}
+
+#[cfg(test)]
+mod available_count_tests {
+    use super::{
+        queue_storage_available_lane_rows_sql, LaneWalk, LaneWalkDirection,
+        AVAILABLE_LANE_EXACT_COUNT_CAP,
+    };
+    use crate::queue_storage::{QueueStorage, QueueStorageConfig};
+    use crate::{migrations, InsertOpts, InsertParams};
+    use sqlx::PgPool;
+
+    /// Rows the plan reads from `ready_entries`, including those filtered out.
+    fn ready_rows_read(plan: &serde_json::Value) -> u64 {
+        let own = if plan["Relation Name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("ready_entries"))
+        {
+            let per_loop = plan["Actual Rows"].as_f64().unwrap_or(0.0)
+                + plan["Rows Removed by Filter"].as_f64().unwrap_or(0.0);
+            (plan["Actual Loops"].as_f64().unwrap_or(0.0) * per_loop).round() as u64
+        } else {
+            0
+        };
+        own + plan["Plans"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(ready_rows_read)
+            .sum::<u64>()
+    }
+
+    /// A lane's whole backlog can sit in one segment. Ordering the walk across
+    /// segments must not make Postgres read and sort all of it first.
+    #[sqlx::test(migrations = false)]
+    async fn bounded_walk_stops_inside_a_large_segment(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        migrations::run(&pool).await?;
+        let schema = "large_segment";
+        let store = QueueStorage::new(QueueStorageConfig {
+            schema: schema.into(),
+            queue_slot_count: 4,
+            lease_slot_count: 2,
+            claim_slot_count: 2,
+            ..Default::default()
+        })?;
+        store.install(&pool).await?;
+        let backlog = 4 * AVAILABLE_LANE_EXACT_COUNT_CAP;
+        // One bulk insert shares one `run_at`, so its jobs form one segment.
+        let jobs: Vec<InsertParams> = (0..backlog)
+            .map(|seq| InsertParams {
+                kind: "deep_job".into(),
+                args: serde_json::json!({ "seq": seq }),
+                opts: InsertOpts {
+                    queue: "deep".into(),
+                    priority: 1,
+                    ..Default::default()
+                },
+            })
+            .collect();
+        store.enqueue_params_batch(&pool, &jobs).await?;
+        // Tombstones at both ends: a bound that ignored them would come up
+        // short of the limit.
+        sqlx::raw_sql(&format!(
+            "INSERT INTO {schema}.ready_tombstones
+                 (ready_slot, ready_generation, queue, priority, enqueue_shard, lane_seq, job_id)
+             SELECT ready_slot, ready_generation, queue, priority, enqueue_shard, lane_seq, job_id
+             FROM (
+                 SELECT *, row_number() OVER (ORDER BY lane_seq) AS position
+                 FROM {schema}.ready_entries
+             ) AS ready
+             WHERE position <= 100 OR position > {backlog} - 100;
+             ANALYZE {schema}.ready_entries;
+             ANALYZE {schema}.ready_segments;
+             ANALYZE {schema}.ready_tombstones;"
+        ))
+        .execute(&pool)
+        .await?;
+        let segments: i64 =
+            sqlx::query_scalar(&format!("SELECT count(*) FROM {schema}.ready_segments"))
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(segments, 1, "the backlog is in one segment");
+
+        let heads = format!(
+            "SELECT claims.queue, claims.priority, claims.enqueue_shard,
+                    {schema}.sequence_next_value(claims.seq_name) AS claim_seq,
+                    {schema}.sequence_next_value(enqueues.seq_name) AS next_seq
+             FROM {schema}.queue_claim_heads AS claims
+             JOIN {schema}.queue_enqueue_heads AS enqueues
+               USING (queue, priority, enqueue_shard)"
+        );
+        for direction in [
+            LaneWalkDirection::FromClaimCursor,
+            LaneWalkDirection::FromTail,
+        ] {
+            let limit = AVAILABLE_LANE_EXACT_COUNT_CAP;
+            let walk = queue_storage_available_lane_rows_sql(
+                schema,
+                "heads",
+                "count(*)::bigint AS walked, min(ready.lane_seq) AS first, \
+                 max(ready.lane_seq) AS last",
+                "TRUE",
+                Some(LaneWalk { direction, limit }),
+            );
+            let sql = format!(
+                "SELECT lane.* FROM ({heads}) AS heads CROSS JOIN LATERAL ({walk}) AS lane"
+            );
+            let (walked, first, last): (i64, i64, i64) =
+                sqlx::query_as(&sql).fetch_one(&pool).await?;
+            assert_eq!(walked, limit);
+            assert_eq!(last - first + 1, limit, "the walk skips no rows");
+
+            let explained: serde_json::Value =
+                sqlx::query_scalar(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}"))
+                    .fetch_one(&pool)
+                    .await?;
+            let read = ready_rows_read(&explained[0]["Plan"]);
+            assert!(
+                (limit as u64..=limit as u64 + 200).contains(&read),
+                "{read} ready rows read for a walk of {limit}\n{explained:#}"
+            );
+        }
+        Ok(())
     }
 }
