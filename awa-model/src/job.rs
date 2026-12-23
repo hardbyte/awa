@@ -157,14 +157,64 @@ impl Default for InsertOpts {
     }
 }
 
+impl InsertOpts {
+    /// Make the job unique for the current `period`, as `unique` describes.
+    ///
+    /// Periods are fixed windows counted from the Unix epoch, so an hour runs
+    /// from one UTC hour to the next, and the window is the one containing
+    /// the time of this call. The key stays claimed until the window ends,
+    /// even when the job finishes and is pruned sooner. A job that leaves the
+    /// states `unique` names, such as one cancelled under the default states,
+    /// still releases its key at once.
+    ///
+    /// This sets [`UniqueOpts::by_period`] and records the end of the window
+    /// in the job's metadata under
+    /// [`UNIQUE_UNTIL_METADATA_KEY`](crate::unique_claims::UNIQUE_UNTIL_METADATA_KEY),
+    /// so set `metadata` first, to a JSON object: other metadata can't record
+    /// the end, and the key is then released when the job is pruned. Call it for each insert rather than reusing
+    /// the result, which stays in one window. A period is a whole number of
+    /// seconds, at least one.
+    pub fn unique_for_period(self, unique: UniqueOpts, period: std::time::Duration) -> Self {
+        self.unique_for_period_at(unique, period, Utc::now())
+    }
+
+    fn unique_for_period_at(
+        mut self,
+        mut unique: UniqueOpts,
+        period: std::time::Duration,
+        at: DateTime<Utc>,
+    ) -> Self {
+        unique.by_period = Some(crate::unique::period_bucket(period, at));
+        self.unique = Some(unique);
+        if self.metadata.is_null() {
+            self.metadata = serde_json::json!({});
+        }
+        if let Some(metadata) = self.metadata.as_object_mut() {
+            metadata.insert(
+                crate::unique_claims::UNIQUE_UNTIL_METADATA_KEY.to_string(),
+                crate::unique::period_end(period, at).into(),
+            );
+        }
+        self
+    }
+}
+
 /// Uniqueness constraint options.
+///
+/// A job holds its key while it is in one of `states` and still retained.
+/// Finished jobs are pruned, on a busy queue within seconds, and pruning
+/// releases the key. To refuse duplicates for a set time, use
+/// [`InsertOpts::unique_for_period`].
 #[derive(Debug, Clone)]
 pub struct UniqueOpts {
     /// Include queue in uniqueness calculation.
     pub by_queue: bool,
     /// Include args in uniqueness calculation.
     pub by_args: bool,
-    /// Period bucket for time-based uniqueness (epoch seconds / period).
+    /// A bucket number to include in the key, such as epoch seconds divided by
+    /// a period. It only separates the keys of different buckets; it does not
+    /// keep a key claimed until the bucket ends.
+    /// [`InsertOpts::unique_for_period`] does both.
     pub by_period: Option<i64>,
     /// States in which uniqueness is enforced.
     /// Default: scheduled, available, running, completed, retryable (bits 0-4).

@@ -170,13 +170,13 @@ impl PyTransaction {
         ordering_key: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let tx = self.tx.clone();
-        let prepared = Python::attach(|py| {
+        let mut prepared = Python::attach(|py| {
             prepare_insert(py, args.bind(py), kind, metadata.as_ref(), run_at.as_ref())
         })?;
         let unique = Python::attach(|py| {
             unique_opts
                 .as_ref()
-                .map(|value| parse_unique_opts(py, value.bind(py)))
+                .map(|value| parse_unique_opts(value.bind(py), &mut prepared.metadata_json))
                 .transpose()
         })?;
         let ordering_key = Python::attach(|py| {
@@ -403,9 +403,14 @@ fn parse_datetime_str(value: &str) -> PyResult<DateTime<Utc>> {
 
 /// Parse a Python dict into UniqueOpts.
 ///
-/// Accepted keys: by_queue (bool), by_args (bool), by_period (int), states (int bitmask).
-/// All keys are optional and default to UniqueOpts::default().
-pub fn parse_unique_opts(_py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<UniqueOpts> {
+/// Accepted keys: by_queue (bool), by_args (bool), by_period (int), states
+/// (int bitmask), period (seconds, or a timedelta). All keys are optional and
+/// default to UniqueOpts::default(). `period` also records when it ends in
+/// `metadata`, the job's metadata.
+pub fn parse_unique_opts(
+    value: &Bound<'_, PyAny>,
+    metadata: &mut serde_json::Value,
+) -> PyResult<UniqueOpts> {
     let dict = value
         .cast::<PyDict>()
         .map_err(|_| validation_error("unique_opts must be a dict"))?;
@@ -424,8 +429,43 @@ pub fn parse_unique_opts(_py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<
     if let Some(val) = dict.get_item("states")? {
         opts.states = val.extract::<u8>()?;
     }
+    let Some(period) = dict.get_item("period")? else {
+        return Ok(opts);
+    };
+    if opts.by_period.is_some() {
+        return Err(validation_error(
+            "unique_opts takes 'period' or 'by_period', not both",
+        ));
+    }
+    if !metadata.is_object() {
+        return Err(validation_error(
+            "unique_opts['period'] needs metadata to be a dict",
+        ));
+    }
+    let insert = InsertOpts {
+        metadata: metadata.take(),
+        ..Default::default()
+    }
+    .unique_for_period(opts, parse_period(&period)?);
+    *metadata = insert.metadata;
+    Ok(insert.unique.unwrap_or_default())
+}
 
-    Ok(opts)
+/// A whole number of seconds, at least one, from an int or a timedelta.
+fn parse_period(value: &Bound<'_, PyAny>) -> PyResult<std::time::Duration> {
+    let seconds = match value.extract::<chrono::Duration>() {
+        Ok(delta) if delta.subsec_nanos() == 0 => delta.num_seconds(),
+        Ok(_) => 0,
+        Err(_) => value.extract::<i64>().map_err(|_| {
+            validation_error("unique_opts['period'] must be an int of seconds or a timedelta")
+        })?,
+    };
+    match u64::try_from(seconds) {
+        Ok(seconds) if seconds > 0 => Ok(std::time::Duration::from_secs(seconds)),
+        _ => Err(validation_error(
+            "unique_opts['period'] must be a whole number of seconds, at least 1",
+        )),
+    }
 }
 
 pub fn parse_ordering_key(_py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
@@ -672,10 +712,11 @@ impl PySyncTransaction {
         unique_opts: Option<Py<PyAny>>,
         ordering_key: Option<Py<PyAny>>,
     ) -> PyResult<PyJob> {
-        let prepared = prepare_insert(py, args.bind(py), kind, metadata.as_ref(), run_at.as_ref())?;
+        let mut prepared =
+            prepare_insert(py, args.bind(py), kind, metadata.as_ref(), run_at.as_ref())?;
         let unique = unique_opts
             .as_ref()
-            .map(|value| parse_unique_opts(py, value.bind(py)))
+            .map(|value| parse_unique_opts(value.bind(py), &mut prepared.metadata_json))
             .transpose()?;
         let ordering_key = ordering_key
             .as_ref()

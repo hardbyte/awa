@@ -575,6 +575,8 @@ Ready rows are not deleted for unclaimed cancellation, priority aging, or SQL co
 
 `completed_retention` is canonical-only: it bounds how long completed jobs stay queryable on the compatibility path. Queue storage keeps ordinary completed terminal history in the rotating ring and reclaims it by queue-ring prune; use the queue-ring sizing and rotation knobs below to control how much remains queryable.
 
+Retention also decides how long a unique key stays claimed. A job holds its key while it is retained in a state its `unique_states` names, so on queue storage the default options refuse a duplicate of a completed job only until prune reclaims it, on a busy queue within seconds. To refuse duplicates for a set time, use `InsertOpts::default().unique_for_period(UniqueOpts::default(), Duration::from_secs(3600))` in Rust or `unique_opts={"period": 3600}` in Python (seconds, or a `timedelta`). The key then stays claimed until the current window ends, even after the job is pruned. Windows are fixed and count from the Unix epoch: an hour runs from one UTC hour to the next. `by_period` only puts a number of your choosing in the key and holds nothing. See [ADR-057](adr/057-unique-claim-lifetime.md).
+
 DLQ rows are different: `dlq_entries` is a separate hold table and the maintenance leader deletes rows older than `dlq_retention` in bounded cleanup passes.
 
 | Knob | Default | What it does |

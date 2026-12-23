@@ -1130,11 +1130,28 @@ const PRUNE_BRANCH_LEASE: &str = "lease";
 const PRUNE_BRANCH_CLAIM: &str = "claim";
 const PRUNE_BRANCH_QUEUE: &str = "queue";
 
+/// Claims checked per statement of the stale unique claim cleanup, how long
+/// one cleanup tick may spend on it, and the rest between whole passes.
+const UNIQUE_CLAIM_CLEANUP_BATCH: i64 = 1000;
+const UNIQUE_CLAIM_CLEANUP_BUDGET: Duration = Duration::from_secs(1);
+const UNIQUE_CLAIM_CLEANUP_REST: Duration = Duration::from_secs(3600);
+
+/// Progress of [`MaintenanceService::cleanup_unique_claims`] through the
+/// claims, in key order.
+#[derive(Default)]
+struct UniqueClaimPass {
+    after: Option<Vec<u8>>,
+    orphaned: i64,
+    expired: i64,
+    rest_until: Option<Instant>,
+}
+
 /// Maintenance service: runs leader-elected background tasks.
 ///
 /// Tasks: heartbeat rescue, deadline rescue, scheduled promotion, cleanup,
 /// periodic job sync and evaluation.
 pub struct MaintenanceService {
+    unique_claim_pass: tokio::sync::Mutex<UniqueClaimPass>,
     control: Arc<PruneControl>,
     instance_id: Option<uuid::Uuid>,
     /// The `(queue, state)` keys the last queue-health pass recorded due
@@ -1626,6 +1643,7 @@ impl MaintenanceService {
             standby_queue_storage: None,
             enqueue_specs,
             lifecycle_handlers,
+            unique_claim_pass: tokio::sync::Mutex::default(),
             lifecycle_event_capacity: Arc::new(tokio::sync::Semaphore::new(
                 MAINTENANCE_LIFECYCLE_EVENT_CAPACITY,
             )),
@@ -2165,6 +2183,7 @@ impl MaintenanceService {
                                             admission.run(async {
                                                 self.cleanup_completed().await;
                                                 self.cleanup_dlq_rows().await;
+                                                self.cleanup_unique_claims().await;
                                                 self.cleanup_batch_operations().await;
                                                 self.cleanup_stale_runtime_snapshots().await;
                                                 self.cleanup_stale_descriptors().await;
@@ -2452,6 +2471,66 @@ impl MaintenanceService {
             Err(err) => {
                 branch_failed(&err);
                 warn!(error = %err, "failed to process batch operation chunk");
+            }
+        }
+    }
+
+    /// Continue the pass over `awa.job_unique_claims` that deletes claims
+    /// whose job no longer exists or whose period has ended. A pass spreads
+    /// over as many ticks as its time budget needs, then rests.
+    async fn cleanup_unique_claims(&self) {
+        if self.storage.queue_storage().is_none() {
+            return;
+        }
+        let started = Instant::now();
+        let mut pass = self.unique_claim_pass.lock().await;
+        if pass.rest_until.is_some_and(|until| started < until) {
+            return;
+        }
+        while started.elapsed() < UNIQUE_CLAIM_CLEANUP_BUDGET && !self.cancel.is_cancelled() {
+            let batch = awa_model::unique_claims::release_stale_unique_claims(
+                &self.pool,
+                pass.after.as_deref(),
+                UNIQUE_CLAIM_CLEANUP_BATCH,
+                false,
+            )
+            .await;
+            match batch {
+                Ok(batch) => {
+                    pass.orphaned += batch.orphaned;
+                    pass.expired += batch.expired;
+                    pass.after = batch.next;
+                    if pass.after.is_none() {
+                        if pass.orphaned > 0 {
+                            info!(
+                                orphaned = pass.orphaned,
+                                expired = pass.expired,
+                                "Released unique claims whose jobs no longer exist"
+                            );
+                        }
+                        *pass = UniqueClaimPass {
+                            rest_until: Some(Instant::now() + UNIQUE_CLAIM_CLEANUP_REST),
+                            ..Default::default()
+                        };
+                        return;
+                    }
+                }
+                // A queue prune holds the job tables: the next tick goes on
+                // from the same key.
+                Err(awa_model::AwaError::Database(err))
+                    if err
+                        .as_database_error()
+                        .is_some_and(|db| db.code().as_deref() == Some("55P03")) =>
+                {
+                    debug!(error = %err, "Unique claim cleanup waited out by a prune");
+                    return;
+                }
+                Err(err) => {
+                    branch_failed(&err);
+                    warn!(error = %err, "Failed to clean up stale unique claims");
+                    pass.rest_until = Some(Instant::now() + UNIQUE_CLAIM_CLEANUP_REST);
+                    return;
+                }
             }
         }
     }
@@ -5961,6 +6040,76 @@ mod tests {
             .execute(pool)
             .await
             .expect("Failed to drop awa schema");
+    }
+
+    #[tokio::test]
+    async fn cleanup_releases_orphaned_unique_claims_then_rests() {
+        let _guard = db_test_mutex().lock().await;
+        let pool = setup_pool(4).await;
+        reset_schema(&pool).await;
+        migrations::run(&pool).await.expect("migrations");
+        let runtime = crate::storage::QueueStorageRuntime::new(
+            QueueStorageConfig::default(),
+            Duration::from_millis(1000),
+            Duration::from_millis(250),
+        )
+        .expect("queue storage runtime");
+        runtime.store.install(&pool).await.expect("install");
+        let service = MaintenanceService::new(
+            pool.clone(),
+            metrics_for_test(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            CancellationToken::new(),
+            Arc::new(Vec::new()),
+            InFlightMap::default(),
+            RuntimeStorage::QueueStorage(runtime),
+            Arc::new(HashMap::new()),
+            Arc::new(HashMap::new()),
+        );
+        let job = awa_model::InsertParams {
+            kind: "unique".to_string(),
+            args: serde_json::json!({}),
+            opts: awa_model::InsertOpts {
+                unique: Some(awa_model::UniqueOpts::default()),
+                ..Default::default()
+            },
+        };
+        let live = awa_model::insert_many(&pool, &[job]).await.expect("insert")[0].id;
+        let orphan = |count: i64| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO awa.job_unique_claims (unique_key, job_id)
+                     SELECT decode(md5(n::text), 'hex'), 1000000 + n
+                     FROM generate_series(1, $1) AS n",
+                )
+                .bind(count)
+                .execute(&pool)
+                .await
+                .expect("orphan claims");
+            }
+        };
+        let owners = || async {
+            sqlx::query_scalar::<_, i64>("SELECT job_id FROM awa.job_unique_claims ORDER BY 1")
+                .fetch_all(&pool)
+                .await
+                .expect("owners")
+        };
+
+        // More than one batch.
+        orphan(UNIQUE_CLAIM_CLEANUP_BATCH + 500).await;
+        for _ in 0..20 {
+            service.cleanup_unique_claims().await;
+        }
+        assert_eq!(owners().await, [live]);
+
+        orphan(1).await;
+        service.cleanup_unique_claims().await;
+        assert_eq!(owners().await.len(), 2, "a finished pass rests");
+        service.unique_claim_pass.lock().await.rest_until = None;
+        service.cleanup_unique_claims().await;
+        assert_eq!(owners().await, [live]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

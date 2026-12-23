@@ -46,6 +46,7 @@ Template: `Status / Context / Decision / Consequences (positive, negative) / Alt
 | 036 | [Public surface stability policy](036-public-surface-stability-policy.md) | Proposed | Surface-by-surface compatibility map and deprecation policy, published as `docs/stability.md` (#369) | Governs ADR-016 and the #342 SQL producer contract |
 | 037 | [Canonical engine deprecation](037-canonical-engine-deprecation.md) | Proposed | 0.7 migrate gate requires a finalized queue-storage transition; canonical paths removed in 0.8 (#370) | Completes ADR-019's supersession of the pre-0.6 model |
 | 051 | [Maintenance recovery loop](051-maintenance-recovery-loop.md) | Accepted | Promotion and the three rescues run in their own loop within the leader term, so a hygiene branch waiting on a lock or scanning cannot delay them (#303). Numbered to avoid `main`'s 038–050 | Composes with ADR-028; runs ADR-030 batch operations in the hygiene loop |
+| 057 | [A unique key lasts as long as its job, or until a chosen period ends](057-unique-claim-lifetime.md) | Accepted | Queue prune releases the keys of the jobs it removes; `unique_for_period` holds a key until its window ends; a sweep collects ended holds and orphaned claims (#577). Same number as on `main` | Refines ADR-002; composes with ADR-032 |
 
 ## Validation artifacts
 

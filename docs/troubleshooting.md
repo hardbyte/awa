@@ -216,6 +216,21 @@ Cancel a `stuck_job` whose mask leaves out `cancelled`. When the mask claims `ca
 
 Prevention: choose `unique_states` masks that are *closed under runtime transitions* — retry/rescue move `running -> retryable`, snooze moves `running -> scheduled`, and promotion moves `retryable -> available` or `scheduled -> available`. A mask a transition can enter from outside (for example `{scheduled, available, retryable}` without `running`) intentionally permits a newer enqueue during execution, so the superseded old attempt can end in a fallback cancellation. `{}` (no dedup) and the full non-terminal set `{scheduled, available, running, retryable}` avoid that race; pair the full mask with a short `by_period` bucket if you need "a change during a run still gets a fresh run" semantics.
 
+## Unique Insert Refused but No Job Holds the Key
+
+Symptom: an insert fails with a unique conflict, and no job with that key exists.
+
+Before the fix for [#577](https://github.com/hardbyte/awa/issues/577), queue prune left the claim of each unique job it removed. Once the maintenance leader runs a release with the fix, it deletes those claims in the background. To see how many there are, or to delete them now:
+
+```bash
+awa storage release-unique-claims --dry-run
+awa storage release-unique-claims
+```
+
+It is safe on a live fleet. If an older worker is still the maintenance leader, it goes on leaving claims behind, so finish the rollout first.
+
+A row in `awa.job_unique_claims` with a negative `job_id` is not a leak. It holds a key inserted with `unique_for_period` until that epoch second.
+
 ## Producer Enqueue Is Slower Than Expected
 
 ### What It Usually Means
