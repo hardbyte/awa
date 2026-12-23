@@ -92,8 +92,11 @@ class PackageLayerTests(unittest.TestCase):
     def test_layer_without_a_package(self):
         self.assert_inverts({"high/Cargo.toml": "[workspace]"}, "high, which has no manifest")
 
-    def test_build_output_is_ignored(self):
-        self.assertEqual(self.check({"target/package/new/Cargo.toml": crate("new")}), [])
+    def test_directories_without_packages_are_ignored(self):
+        for path in ["target/package/new", "correctness/new"]:
+            with self.subTest(path):
+                self.assertEqual(self.check({f"{path}/Cargo.toml": crate("new")}), [])
+        self.assert_inverts({"low/docs/Cargo.toml": crate("new")}, "new has no layer")
 
     def test_repository(self):
         self.assertEqual(module.findings(Path(__file__).parents[2]), [])

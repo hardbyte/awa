@@ -34,9 +34,10 @@ LAYERS = [
     ("demos", ["awa-rust-demo-shop", "awa-demo-shop"]),
 ]
 
-# Manifests that take awa from a registry on purpose, so a dependency there is
-# on a published release and not on a package in this tree.
-EXEMPT = {"correctness/cron-compat/Cargo.toml"}
+# Top-level directories that hold no package of awa's. They match `not_code` in
+# .github/workflows/ci.yml, whose paths never re-run the job that runs this
+# check. correctness/ has a crate that uses a published awa release on purpose.
+NOT_PACKAGES = {"benchmarks", "correctness", "docs", "skills"}
 
 SKIPPED_DIRECTORIES = {"target", "node_modules"}
 CARGO_TABLES = ["dependencies", "dev-dependencies", "build-dependencies"]
@@ -50,11 +51,10 @@ def normalize(name: str) -> str:
 def manifests(root: Path) -> list[Path]:
     found = []
     for directory, children, files in os.walk(root):
-        children[:] = sorted(
-            c for c in children if c not in SKIPPED_DIRECTORIES and not c.startswith(".")
-        )
+        skipped = SKIPPED_DIRECTORIES | (NOT_PACKAGES if Path(directory) == root else set())
+        children[:] = sorted(c for c in children if c not in skipped and not c.startswith("."))
         found += [Path(directory, f) for f in ("Cargo.toml", "pyproject.toml") if f in files]
-    return [m for m in found if m.relative_to(root).as_posix() not in EXEMPT]
+    return found
 
 
 def cargo_package(manifest: dict, workspace: dict) -> tuple[str, list[tuple[str, str]]] | None:
