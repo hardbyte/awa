@@ -5165,6 +5165,112 @@ async fn assert_queue_prune_reclaims(store: &QueueStorage, pool: &sqlx::PgPool, 
     );
 }
 
+/// One open attempt holds the queue slot its ready row is in and the claim
+/// slot it was claimed into, so neither ring can wrap for any queue until the
+/// attempt ends. A callback wait is part of its attempt and holds them too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_open_attempt_pins_the_queue_and_claim_rings_until_it_ends() {
+    let (_db_guard, pool) = setup_pool(6).await;
+    let queue = "qs_ring_pin_open_attempt";
+    let other = "qs_ring_pin_open_attempt_other";
+    let store = create_ring_pin_store(&pool, "awa_qs_ring_pin_open_attempt").await;
+
+    enqueue_lane(&pool, &store, queue, 2, 1).await;
+    let attempt = store
+        .claim_runtime_batch(&pool, queue, 1, Duration::from_secs(3600))
+        .await
+        .expect("claim the long attempt");
+    assert_eq!(attempt.len(), 1);
+    store
+        .rotate_claims(&pool)
+        .await
+        .expect("seal the claim slot");
+    for expected_slot in 1..=3 {
+        assert_rotated_to(&store, &pool, expected_slot).await;
+        enqueue_lane(&pool, &store, other, 2, 1).await;
+        assert_eq!(
+            claim_and_complete(&store, &pool, other, 1, Duration::ZERO)
+                .await
+                .len(),
+            1,
+            "other queues keep running"
+        );
+    }
+
+    let assert_pinned = |phase: &'static str, reason: SkipReason| {
+        let (store, pool) = (&store, &pool);
+        async move {
+            let queue_prune = store
+                .prune_oldest(pool, Duration::ZERO)
+                .await
+                .expect("prune the queue ring");
+            assert!(
+                matches!(
+                    queue_prune,
+                    PruneOutcome::SkippedActive { slot: 0, reason: skipped, .. }
+                        if skipped == reason
+                ),
+                "{phase}: {queue_prune:?}"
+            );
+            let rotation = store.rotate(pool).await.expect("rotate the queue ring");
+            assert!(
+                matches!(rotation, RotateOutcome::SkippedBusy { slot: 0, .. }),
+                "{phase}: {rotation:?}"
+            );
+            let claim_prune = store
+                .prune_oldest_claims(pool)
+                .await
+                .expect("prune the claim ring");
+            assert!(
+                matches!(
+                    claim_prune,
+                    PruneOutcome::SkippedActive {
+                        slot: 0,
+                        reason: SkipReason::ClaimOpen,
+                        ..
+                    }
+                ),
+                "{phase}: {claim_prune:?}"
+            );
+            assert!(
+                store
+                    .queue_ring_pin(pool)
+                    .await
+                    .expect("read queue ring pin")
+                    .is_none(),
+                "{phase}: no lane is waiting to be claimed"
+            );
+        }
+    };
+    assert_pinned("running", SkipReason::QueueUnclosedClaimRefs).await;
+
+    let (job_id, run_lease) = (attempt[0].job.id, attempt[0].job.run_lease);
+    let callback_id = store
+        .register_callback(&pool, job_id, run_lease, Duration::from_secs(3600))
+        .await
+        .expect("register callback");
+    assert!(store
+        .enter_callback_wait(&pool, job_id, run_lease, callback_id)
+        .await
+        .expect("enter callback wait"));
+    assert_pinned("waiting on a callback", SkipReason::QueueActiveLeases).await;
+
+    store
+        .cancel_job(&pool, job_id)
+        .await
+        .expect("cancel the job")
+        .expect("the parked job is cancelled");
+    assert_queue_prune_reclaims(&store, &pool, 0).await;
+    let claim_prune = store
+        .prune_oldest_claims(&pool)
+        .await
+        .expect("prune the claim ring");
+    assert!(
+        matches!(claim_prune, PruneOutcome::Pruned { slot: 0, .. }),
+        "{claim_prune:?}"
+    );
+}
+
 /// `queue_ring_pin` reports how long ago each lane's first pending row became
 /// ready and its last ready segment in the slot was written. The write time,
 /// not the last row's `run_at`, is what no row of the lane is younger than: a
