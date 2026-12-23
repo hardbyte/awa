@@ -1132,7 +1132,7 @@ fn queue_ring_pin_advance_budget(runtime: &QueueStorageRuntime) -> Duration {
 }
 
 /// A `(queue, priority, enqueue_shard)` ready lane.
-type ReadyLaneKey = (String, i16, i16);
+type ReadyLaneKey = crate::ring_pin::LaneKey;
 
 /// The lanes the leader last reported as pinning the queue ring, so their
 /// gauges can be zeroed once they stop, and when it last warned.
@@ -1266,6 +1266,9 @@ pub struct MaintenanceService {
     rescue_heartbeat_cadence: std::sync::Mutex<RescueHeartbeatCadence>,
     rescue_sweeps: std::sync::Mutex<HashMap<RescueKind, RescueSweep>>,
     queue_ring_pin: std::sync::Mutex<QueueRingPinReport>,
+    /// Where the leader's reads of the queue ring pin are shared with this
+    /// runtime's dispatchers.
+    ring_pin_watch: Arc<crate::ring_pin::RingPinWatch>,
     /// The connection the leader runs the ring idle checks on while it leads,
     /// detached from the pool so it does not take a pool slot.
     idle_check_conn: std::sync::Mutex<Option<sqlx::PgConnection>>,
@@ -1734,6 +1737,7 @@ impl MaintenanceService {
             rescue_heartbeat_cadence: std::sync::Mutex::new(RescueHeartbeatCadence::default()),
             rescue_sweeps: std::sync::Mutex::new(HashMap::new()),
             queue_ring_pin: std::sync::Mutex::new(QueueRingPinReport::default()),
+            ring_pin_watch: Arc::new(crate::ring_pin::RingPinWatch::default()),
             idle_check_conn: std::sync::Mutex::new(None),
             rescue_batches_started: std::sync::Mutex::new(HashMap::new()),
             queue_ring_advance_warned_at: std::sync::Mutex::new(None),
@@ -1846,6 +1850,11 @@ impl MaintenanceService {
     /// Set the leader connection health-check interval (default: 30s).
     pub fn leader_check_interval(mut self, interval: Duration) -> Self {
         self.leader_check_interval = interval;
+        self
+    }
+
+    pub(crate) fn ring_pin_watch(mut self, watch: Arc<crate::ring_pin::RingPinWatch>) -> Self {
+        self.ring_pin_watch = watch;
         self
     }
 
@@ -2332,7 +2341,7 @@ impl MaintenanceService {
             self.leader.store(false, Ordering::SeqCst);
             self.record_leader_metric(false);
             self.clear_due_work();
-            self.clear_queue_ring_pin();
+            self.clear_queue_ring_pin(Instant::now());
             self.release_idle_check_conn().await;
             Self::stop_cron_evaluator(&cron_eval_cancel, &cron_eval_task);
             if self.cancel.is_cancelled() {
@@ -4632,7 +4641,7 @@ impl MaintenanceService {
                         ..
                     } => self.observe_queue_ring_pin(runtime, prune_tracker).await,
                     PruneOutcome::Blocked { .. } => {}
-                    _ => self.clear_queue_ring_pin(),
+                    _ => self.clear_queue_ring_pin(Instant::now()),
                 }
                 match outcome {
                     PruneOutcome::Noop => {}
@@ -4690,10 +4699,11 @@ impl MaintenanceService {
         runtime: &QueueStorageRuntime,
         prune_tracker: &PruneBackoffTracker,
     ) {
+        let read_at = Instant::now();
         let pin = match runtime.store.queue_ring_pin(&self.pool).await {
             Ok(Some(pin)) => pin,
             Ok(None) => {
-                self.clear_queue_ring_pin();
+                self.clear_queue_ring_pin(read_at);
                 return;
             }
             Err(err) => {
@@ -4706,9 +4716,13 @@ impl MaintenanceService {
             prune_tracker.reset(PRUNE_BRANCH_QUEUE);
         }
         let Some(pin) = pin else {
-            self.clear_queue_ring_pin();
+            self.clear_queue_ring_pin(read_at);
             return;
         };
+        let causes = self.ring_pin_watch.publish(
+            crate::ring_pin::read_pin(&runtime.store, &self.pool, &pin).await,
+            read_at,
+        );
         let pinning: Vec<(ReadyLaneKey, Duration)> = pin
             .lanes
             .iter()
@@ -4730,7 +4744,12 @@ impl MaintenanceService {
         };
         if warn {
             let oldest = &pin.lanes[0];
+            let cause = causes
+                .get(&(oldest.queue.clone(), oldest.priority, oldest.enqueue_shard))
+                .copied()
+                .unwrap_or(crate::ring_pin::PinCause::Unknown);
             warn!(
+                cause = %cause.as_str(),
                 slot = pin.slot,
                 queue = %oldest.queue,
                 priority = oldest.priority,
@@ -4854,7 +4873,8 @@ impl MaintenanceService {
         due
     }
 
-    fn clear_queue_ring_pin(&self) {
+    fn clear_queue_ring_pin(&self, read_at: Instant) {
+        self.ring_pin_watch.clear(read_at);
         let cleared = self
             .queue_ring_pin
             .lock()
