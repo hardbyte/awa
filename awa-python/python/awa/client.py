@@ -97,8 +97,8 @@ class JobCount(TypedDict):
 def _warn_queue_stripes(count: int) -> None:
     if count > 1:
         warnings.warn(
-            "queue_storage_queue_stripe_count is deprecated and will be removed in a "
-            "later minor release; use enqueue shards or PartitionedQueue, and drain "
+            "queue_storage_queue_stripe_count is deprecated and will be removed in "
+            "0.8; use enqueue shards or PartitionedQueue, and drain "
             "the striped queues first (see the 0.6 to 0.7 upgrade guide)",
             DeprecationWarning,
             stacklevel=3,

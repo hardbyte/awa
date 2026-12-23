@@ -215,7 +215,7 @@ pub struct QueueStorageConfig {
     pub claim_slot_count: usize,
     /// Physical queues (`queue#0`, `queue#1`, …) behind each logical queue.
     ///
-    /// Deprecated since 0.7 and removed in a later minor release: leave it at
+    /// Deprecated since 0.7 and removed in 0.8: leave it at
     /// `1`. For a hot queue use enqueue shards (`awa.queue_meta.enqueue_shards`),
     /// or [`PartitionedQueue`](crate::PartitionedQueue) where partitions need
     /// their own policies. The upgrade guide has the steps to drain a striped
@@ -5019,8 +5019,8 @@ impl QueueStorage {
             STRIPES_DEPRECATED.call_once(|| {
                 tracing::warn!(
                     queue_stripe_count = config.queue_stripe_count,
-                    "queue_stripe_count is deprecated and will be removed in a later minor \
-                     release; use enqueue shards or PartitionedQueue, and drain the striped \
+                    "queue_stripe_count is deprecated and will be removed in 0.8; \
+                     use enqueue shards or PartitionedQueue, and drain the striped \
                      queues first (see the 0.6 to 0.7 upgrade guide)"
                 );
             });
