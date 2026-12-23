@@ -14,6 +14,7 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Fixed
 
+- **Preparing a schema that is already in use no longer deadlocks with the fleet** (migration v070). `QueueStorage::prepare_schema` and `install`, `awa storage prepare-queue-storage-schema` and the Python client's `prepare_queue_storage_schema` and `install_queue_storage` can run against a live database. The installer behind them locked about 200 tables in modes that block writes even when the schema was current, so it or a producer could fail with `deadlock detected`. It now looks in the catalog first and locks a table only when it has something to change there. An ordinary worker start was not affected: it does not run the installer once queue storage is active. See [v070](docs/upgrade-0.6-to-0.7.md#v070-repeat-installs-beside-a-live-fleet).
 - **`awa.jobs` lists running jobs that were claimed at an aged priority (schema v068)** ([#569](https://github.com/hardbyte/awa/issues/569)).
   With priority aging, a claim records the effective priority while the ready
   row keeps the lane's, and the view matched the two, so a long-waiting job

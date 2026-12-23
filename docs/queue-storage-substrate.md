@@ -38,7 +38,7 @@ awa storage prepare-queue-storage-schema \
   --lease-slot-count 16
 ```
 
-The command invokes the idempotent `awa.install_queue_storage_substrate(...)` helper under a per-schema advisory transaction lock. The helper is activation-neutral: preparing a schema does not route work to it. Activation is a separate staged transition described in [Upgrading from 0.5 to 0.6](upgrade-0.5-to-0.6.md).
+The command invokes the idempotent `awa.install_queue_storage_substrate(...)` helper under a per-schema advisory transaction lock. Running it again on a current schema is safe while producers and workers are using it: it locks a table only to make a change that is missing. The helper is activation-neutral: preparing a schema does not route work to it. Activation is a separate staged transition described in [Upgrading from 0.5 to 0.6](upgrade-0.5-to-0.6.md).
 
 A database has one active queue-storage schema. Producers write to it, and a runtime configured for any other schema refuses to start, so a custom schema replaces the default rather than running beside it. To isolate workloads from each other's ring stalls, use separate databases; see [storage isolation](deployment.md#storage-isolation).
 
