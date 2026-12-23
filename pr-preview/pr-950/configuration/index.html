@@ -16,7 +16,7 @@
         <link rel="prev" href="../operations/">
       
       
-        <link rel="next" href="../deployment/">
+        <link rel="next" href="../runtime-controls/">
       
       
         
@@ -1410,6 +1410,8 @@
       
         
       
+        
+      
     
     
     
@@ -1795,6 +1797,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#leader-election" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Maintenance leader election
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#reliability-timings-heartbeat-deadline-rescue" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2170,6 +2183,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../runtime-controls/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Runtime controls
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../deployment/" class="md-nav__link">
         
   
@@ -2250,10 +2291,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_5" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_6" >
         
           
-          <label class="md-nav__link" for="__nav_5_5" id="__nav_5_5_label" tabindex="">
+          <label class="md-nav__link" for="__nav_5_6" id="__nav_5_6_label" tabindex="">
             
   
   
@@ -2271,8 +2312,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_5_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_5_5">
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5_6">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -3322,6 +3363,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#leader-election" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Maintenance leader election
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#reliability-timings-heartbeat-deadline-rescue" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4058,7 +4110,7 @@
 <p>The escalated interval is used only when it is shorter than the configured <code>priority_aging_interval</code>, or the configured interval is zero. If the floor is at or above the configured interval, the queue is not escalated.</p>
 <p><strong>When it stops.</strong> The lane is escalated until it no longer pins that slot, whether or not claims have since moved its cursor, so a slot drains once started. It also stops when the queue is paused or no runtime on queue storage lists it, when the pin moves to another slot or clears, and, on a runtime that cannot read the pin, 45 seconds after its last read. The configured interval then applies again. A lane that pins a new slot has to be read as <code>starved</code> again.</p>
 <p><strong>What it costs.</strong> While escalated, rows of the queue older than the lane's last write are served oldest-first across priorities, a bounded priority inversion that strict-priority queues may not want. It helps only when the starved rows are older than the heads of the lanes above them; if a higher lane's head is older, that lane is claimed first, as under strict priority. It does nothing for a paused or unserved queue, and rate limits, permits and <code>max_workers</code> apply as before. Each runtime that serves a queue with escalation enabled reads the pin every 10 seconds. While a lane pins the ring, the read is three queries: the pin itself, which probes each lane's rows in the slot by index (about 17 ms warm for 256 lanes over 2 million ready rows), whether the pinned queues are served, and the age of each queue's oldest pending segment, an index probe per lane (about 4 ms for the same lanes). <code>awa.dispatch.ring_pin_escalated_claims</code> counts the claims that returned jobs with an escalated interval, by <code>awa_job_queue</code>.</p>
-<p>No schema change. Runtimes on 0.6 before 0.6.21, or on 0.7.0-alpha.2 or earlier, do not escalate.</p>
+<p>No schema change. Runtimes on 0.6 before 0.6.21, or on 0.7 before 0.7.0-alpha.2, do not escalate.</p>
 <p>To turn escalation off for a queue, call <code>ClientBuilder::queue_ring_pin_aging_escalation(queue, false)</code> (Rust), or set <code>"ring_pin_aging_escalation": False</code> in a Python queue dict or pass <code>ring_pin_aging_escalation=False</code> to <code>PartitionedQueue.queue_configs</code>. The queue then always claims with <code>priority_aging_interval</code>. See <a href="../troubleshooting/#queue-ring-stops-wrapping-behind-an-unclaimed-lane">queue ring stops wrapping behind an unclaimed lane</a>.</p>
 <p>There is a separate top-level <code>ClientBuilder::priority_aging_interval</code> that controls the legacy canonical-storage maintenance pass that physically rewrites stored priorities. With queue storage (the 0.6 default) it is a no-op; the per-queue setting above is the one to tune.</p>
 <h3 id="changing-priority-after-enqueue">Changing priority after enqueue<a class="headerlink" href="#changing-priority-after-enqueue" title="Permanent link">&para;</a></h3>
@@ -4163,6 +4215,51 @@
 </span><span id="__span-18-20"><a id="__codelineno-18-20" name="__codelineno-18-20" href="#__codelineno-18-20"></a><span class="k">await</span> <span class="n">client</span><span class="o">.</span><span class="n">start</span><span class="p">([(</span><span class="s2">"email"</span><span class="p">,</span> <span class="mi">8</span><span class="p">)])</span>
 </span></code></pre></div>
 <p>Both surfaces must be called before <code>start()</code> / <code>build()</code>. Declaring a descriptor for a queue the client doesn't run is an error, so dead references show up at startup instead of silently producing stale rows.</p>
+<h2 id="leader-election">Maintenance leader election<a class="headerlink" href="#leader-election" title="Permanent link">&para;</a></h2>
+<p>One runtime at a time is the maintenance leader. It promotes scheduled and retryable jobs, rescues stale heartbeats and expired deadlines and callbacks, rotates and prunes queue storage, cleans up retained rows and evaluates cron schedules. Leadership is a PostgreSQL session advisory lock: every runtime tries to take it, the one that does leads until its session ends, and the others retry.</p>
+<table>
+<thead>
+<tr>
+<th>Setting</th>
+<th>Default</th>
+<th>Effect</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ClientBuilder::leader_election_interval</code> (Rust) / <code>leader_election_interval_ms</code> (Python)</td>
+<td><code>10s</code></td>
+<td>How often a runtime that does not lead retries the lock. Lower values fail over faster.</td>
+</tr>
+<tr>
+<td><code>ClientBuilder::leader_check_interval</code> (Rust)</td>
+<td><code>30s</code></td>
+<td>How long the leader goes without a successful read on its lock session before it probes it. The leader reads the <a href="../runtime-controls/">prune control</a> there about every second and gives up leadership at once if the connection is gone; after three failed probes it gives up too.</td>
+</tr>
+<tr>
+<td><code>ClientBuilder::maintenance_leader</code> (Rust) / <code>maintenance_leader</code> (Python)</td>
+<td><code>true</code></td>
+<td>Whether the runtime contends for leadership at all.</td>
+</tr>
+</tbody>
+</table>
+<p>The intervals change how quickly leadership moves, not where it lands: any runtime can win the lock. To keep leadership off some deployments, such as GPU or bulk workers whose pools are sized for their jobs, start them with <code>maintenance_leader(false)</code>:</p>
+<div class="language-rust highlight"><pre><span></span><code><span id="__span-19-1"><a id="__codelineno-19-1" name="__codelineno-19-1" href="#__codelineno-19-1"></a><span class="kd">let</span><span class="w"> </span><span class="n">client</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Client</span><span class="p">::</span><span class="n">builder</span><span class="p">(</span><span class="n">pool</span><span class="p">)</span>
+</span><span id="__span-19-2"><a id="__codelineno-19-2" name="__codelineno-19-2" href="#__codelineno-19-2"></a><span class="w">    </span><span class="p">.</span><span class="n">queue</span><span class="p">(</span><span class="s">"bulk"</span><span class="p">,</span><span class="w"> </span><span class="n">QueueConfig</span><span class="p">::</span><span class="n">default</span><span class="p">())</span>
+</span><span id="__span-19-3"><a id="__codelineno-19-3" name="__codelineno-19-3" href="#__codelineno-19-3"></a><span class="w">    </span><span class="p">.</span><span class="n">register</span><span class="p">::</span><span class="o">&lt;</span><span class="n">BulkExport</span><span class="p">,</span><span class="w"> </span><span class="n">_</span><span class="p">,</span><span class="w"> </span><span class="n">_</span><span class="o">&gt;</span><span class="p">(</span><span class="n">handle_bulk_export</span><span class="p">)</span>
+</span><span id="__span-19-4"><a id="__codelineno-19-4" name="__codelineno-19-4" href="#__codelineno-19-4"></a><span class="w">    </span><span class="p">.</span><span class="n">maintenance_leader</span><span class="p">(</span><span class="kc">false</span><span class="p">)</span>
+</span><span id="__span-19-5"><a id="__codelineno-19-5" name="__codelineno-19-5" href="#__codelineno-19-5"></a><span class="w">    </span><span class="p">.</span><span class="n">build</span><span class="p">()</span><span class="o">?</span><span class="p">;</span>
+</span></code></pre></div>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-20-1"><a id="__codelineno-20-1" name="__codelineno-20-1" href="#__codelineno-20-1"></a><span class="k">await</span> <span class="n">client</span><span class="o">.</span><span class="n">start</span><span class="p">([(</span><span class="s2">"bulk"</span><span class="p">,</span> <span class="mi">8</span><span class="p">)],</span> <span class="n">maintenance_leader</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+</span></code></pre></div>
+<p>A runtime started this way never tries the lock, even when it is the only runtime. Everything else it does is unchanged: it claims and executes jobs, heartbeats them, publishes runtime snapshots, reports runtime-control observations and syncs its own periodic job declarations to <code>awa.cron_jobs</code>, where whichever runtime leads evaluates them.</p>
+<ul>
+<li><strong>Keep at least one runtime that may lead.</strong> With none live, nothing promotes scheduled or retryable jobs, rescues abandoned attempts or rotates queue storage; jobs that are already available still run. An opted-out runtime logs a warning when it sees no other live runtime that may lead, and records the count it sees as <code>awa.maintenance.leader_eligible_runtimes</code>. Every runtime records <code>awa.maintenance.leader_eligible</code> (<code>1</code> or <code>0</code>).</li>
+<li><strong>Register rescue follow-ups on the runtimes that may lead.</strong> Rescue runs on the leader, so <code>Rescued</code> lifecycle hooks and <code>Rescued</code> enqueue specs fire from the leader's registrations. One registered only on an opted-out runtime never fires. This already holds for any runtime that is not leading; opting out makes it permanent.</li>
+<li><strong>Keep periodic job declarations identical across runtimes that declare the same name.</strong> Every opted-out runtime writes its own declarations each <code>cron_sync_interval</code>, as the leader does. An unchanged declaration writes nothing, but two runtimes that declare one name differently, as during a rolling deploy that changes a schedule, overwrite each other until the old runtimes are gone.</li>
+<li><strong>Configure maintenance on the runtimes that may lead.</strong> Settings that only the leader uses, such as retention, rescue intervals, per-queue retention overrides and the queue-storage prune lock timeout, have no effect on an opted-out runtime.</li>
+<li><strong>Reporting needs access to <code>awa.runtime_maintenance_eligibility</code>.</strong> Migration v067 adds the table, which opted-out runtimes write to and <code>awa control status</code>, the admin API (<code>leader_eligible_instances</code>, and <code>maintenance_leader</code> per instance) and the admin UI read. The runtime role needs <code>SELECT, INSERT, DELETE</code> on it, which the default privileges in <a href="../security/database-roles/#runtime-grants">Database roles</a> grant. Without the grants, an opted-out runtime still never leads but is shown as eligible, and it logs a warning at startup. Runtimes from before the option always contend and are shown as eligible.</li>
+</ul>
 <h2 id="reliability-timings-heartbeat-deadline-rescue">Reliability timings: heartbeat, deadline, rescue<a class="headerlink" href="#reliability-timings-heartbeat-deadline-rescue" title="Permanent link">&para;</a></h2>
 <p>These knobs control <strong>how fast a stuck or crashed handler is noticed and rescued</strong>. They live on <code>ClientBuilder</code> (Rust) and <code>client.start()</code> kwargs (Python). All of them have <code>_ms</code>-suffixed kwargs on the Python side (e.g. <code>heartbeat_interval_ms=15000</code>).</p>
 <h3 id="heartbeat-detecting-crashed-workers">Heartbeat — detecting crashed workers<a class="headerlink" href="#heartbeat-detecting-crashed-workers" title="Permanent link">&para;</a></h3>
@@ -4294,7 +4391,7 @@ pool waits and database errors; a retry count does not prove recovery.</p>
 <p>Ready rows are not deleted for unclaimed cancellation, priority aging, or SQL compatibility deletes through <code>awa.jobs</code>. Those paths append to <code>{schema}.ready_tombstones_*</code>; claim treats tombstoned lanes as spent evidence, exact-count queries skip the tombstone ledger, and queue prune truncates it with the matching ready/done segment.</p>
 <p><code>failed_retention</code> is a retention floor for non-DLQ <code>failed</code> terminal rows in <strong>both</strong> storage engines: a failed terminal row stays retryable for at least <code>failed_retention</code> past the moment it failed. On the canonical compatibility path the floor is enforced by row cleanup leaving recent <code>failed</code> rows in place. In queue storage the floor is enforced by carry-forward at prune time: when a queue slot is reclaimed, <code>failed</code> rows still inside the floor are widened into self-contained terminal rows and re-inserted into the live segment before the old slot is truncated, so they survive rotation regardless of how fast the ring turns over. Failed rows that have aged past the floor are pruned; their count is recorded in <code>queue_terminal_rollups.pruned_failed_count</code> and surfaced as <code>QueueCounts.pruned_failed</code>, a cumulative, monotonic count of failed rows no longer retryable. See <a href="../adr/032-failed-terminal-retention/">ADR-032</a>. <code>cancelled</code> rows are not held by the floor — cancellation is an explicit decision and cancelled rows are reclaimed with their segment.</p>
 <p><code>completed_retention</code> is canonical-only: it bounds how long completed jobs stay queryable on the compatibility path. Queue storage keeps ordinary completed terminal history in the rotating ring and reclaims it by queue-ring prune; use the queue-ring sizing and rotation knobs below to control how much remains queryable.</p>
-<p>Retention also decides how long a unique key stays claimed. A job holds its key while it is retained in a state its <code>unique_states</code> names, so on queue storage the default options refuse a duplicate of a completed job only until prune reclaims it, on a busy queue within seconds. To refuse duplicates for a set time, use <code>InsertOpts::unique_for_period(UniqueOpts::default(), Duration::from_secs(3600))</code> in Rust or <code>unique_opts={"period": 3600}</code> in Python (seconds, or a <code>timedelta</code>). The key then stays claimed until the current window ends, even after the job is pruned. Windows are fixed and count from the Unix epoch: an hour runs from one UTC hour to the next. <code>by_period</code> only puts a number of your choosing in the key and holds nothing. See <a href="../adr/057-unique-claim-lifetime/">ADR-057</a>.</p>
+<p>Retention also decides how long a unique key stays claimed. A job holds its key while it is retained in a state its <code>unique_states</code> names, so on queue storage the default options refuse a duplicate of a completed job only until prune reclaims it, on a busy queue within seconds. To refuse duplicates for a set time, use <code>InsertOpts::default().unique_for_period(UniqueOpts::default(), Duration::from_secs(3600))</code> in Rust or <code>unique_opts={"period": 3600}</code> in Python (seconds, or a <code>timedelta</code>). The key then stays claimed until the current window ends, even after the job is pruned. Windows are fixed and count from the Unix epoch: an hour runs from one UTC hour to the next. <code>by_period</code> only puts a number of your choosing in the key and holds nothing. See <a href="../adr/057-unique-claim-lifetime/">ADR-057</a>.</p>
 <p>DLQ rows are different: <code>dlq_entries</code> is a separate hold table and the maintenance leader deletes rows older than <code>dlq_retention</code> in bounded cleanup passes.</p>
 <table>
 <thead>
@@ -4360,34 +4457,34 @@ pool waits and database errors; a retry count does not prove recovery.</p>
 <p>The maintenance leader folds pending <code>done_entries</code> deltas from sealed queue slots every <code>terminal_count_rollup_interval</code> (default <code>30s</code>) and processes at most four slots per tick. Rollup is MVCC-horizon aware: if another backend is holding a visible snapshot open, or is idle in a transaction with an assigned transaction id, maintenance leaves pending delta rows append-only and tries again on a later tick. Exact counts remain correct because they read folded counters, pending deltas, retained compact batches, compact tombstones, and permanent rollups.</p>
 <p>Raising the interval reduces folded-counter churn but leaves more pending delta rows for exact reads to sum. Lowering it folds counters sooner, which can help if exact-count reads are frequent and the <code>done_entries</code> delta ledger is growing faster than maintenance drains it. Under long reader transactions, lowering the interval does not force rollup; the useful fix is to release the pinned snapshot or let queue prune reclaim the whole sealed segment. Compact receipt successes are already retained as compact batch rows, so this interval does not change their hot-path write count.</p>
 <h3 id="rust_2">Rust<a class="headerlink" href="#rust_2" title="Permanent link">&para;</a></h3>
-<div class="language-rust highlight"><pre><span></span><code><span id="__span-19-1"><a id="__codelineno-19-1" name="__codelineno-19-1" href="#__codelineno-19-1"></a><span class="kd">let</span><span class="w"> </span><span class="n">client</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Client</span><span class="p">::</span><span class="n">builder</span><span class="p">(</span><span class="n">pool</span><span class="p">.</span><span class="n">clone</span><span class="p">())</span>
-</span><span id="__span-19-2"><a id="__codelineno-19-2" name="__codelineno-19-2" href="#__codelineno-19-2"></a><span class="w">    </span><span class="p">.</span><span class="n">queue</span><span class="p">(</span><span class="s">"email"</span><span class="p">,</span><span class="w"> </span><span class="n">QueueConfig</span><span class="p">::</span><span class="n">default</span><span class="p">())</span>
-</span><span id="__span-19-3"><a id="__codelineno-19-3" name="__codelineno-19-3" href="#__codelineno-19-3"></a><span class="w">    </span><span class="p">.</span><span class="n">queue_storage</span><span class="p">(</span>
-</span><span id="__span-19-4"><a id="__codelineno-19-4" name="__codelineno-19-4" href="#__codelineno-19-4"></a><span class="w">        </span><span class="n">QueueStorageConfig</span><span class="w"> </span><span class="p">{</span>
-</span><span id="__span-19-5"><a id="__codelineno-19-5" name="__codelineno-19-5" href="#__codelineno-19-5"></a><span class="w">            </span><span class="n">queue_slot_count</span><span class="p">:</span><span class="w"> </span><span class="mi">16</span><span class="p">,</span>
-</span><span id="__span-19-6"><a id="__codelineno-19-6" name="__codelineno-19-6" href="#__codelineno-19-6"></a><span class="w">            </span><span class="n">lease_slot_count</span><span class="p">:</span><span class="w"> </span><span class="mi">8</span><span class="p">,</span>
-</span><span id="__span-19-7"><a id="__codelineno-19-7" name="__codelineno-19-7" href="#__codelineno-19-7"></a><span class="w">            </span><span class="n">claim_slot_count</span><span class="p">:</span><span class="w"> </span><span class="mi">8</span><span class="p">,</span>
-</span><span id="__span-19-8"><a id="__codelineno-19-8" name="__codelineno-19-8" href="#__codelineno-19-8"></a><span class="w">            </span><span class="o">..</span><span class="nb">Default</span><span class="p">::</span><span class="n">default</span><span class="p">()</span>
-</span><span id="__span-19-9"><a id="__codelineno-19-9" name="__codelineno-19-9" href="#__codelineno-19-9"></a><span class="w">        </span><span class="p">},</span>
-</span><span id="__span-19-10"><a id="__codelineno-19-10" name="__codelineno-19-10" href="#__codelineno-19-10"></a><span class="w">        </span><span class="n">Duration</span><span class="p">::</span><span class="n">from_millis</span><span class="p">(</span><span class="mi">1_000</span><span class="p">),</span>
-</span><span id="__span-19-11"><a id="__codelineno-19-11" name="__codelineno-19-11" href="#__codelineno-19-11"></a><span class="w">        </span><span class="n">Duration</span><span class="p">::</span><span class="n">from_millis</span><span class="p">(</span><span class="mi">1_000</span><span class="p">),</span>
-</span><span id="__span-19-12"><a id="__codelineno-19-12" name="__codelineno-19-12" href="#__codelineno-19-12"></a><span class="w">    </span><span class="p">)</span>
-</span><span id="__span-19-13"><a id="__codelineno-19-13" name="__codelineno-19-13" href="#__codelineno-19-13"></a><span class="w">    </span><span class="p">.</span><span class="n">claim_rotate_interval</span><span class="p">(</span><span class="n">Duration</span><span class="p">::</span><span class="n">from_millis</span><span class="p">(</span><span class="mi">1_000</span><span class="p">))</span>
-</span><span id="__span-19-14"><a id="__codelineno-19-14" name="__codelineno-19-14" href="#__codelineno-19-14"></a><span class="w">    </span><span class="p">.</span><span class="n">prune_lock_timeout</span><span class="p">(</span><span class="n">Duration</span><span class="p">::</span><span class="n">from_millis</span><span class="p">(</span><span class="mi">10</span><span class="p">))</span>
-</span><span id="__span-19-15"><a id="__codelineno-19-15" name="__codelineno-19-15" href="#__codelineno-19-15"></a><span class="w">    </span><span class="p">.</span><span class="n">build</span><span class="p">()</span><span class="o">?</span><span class="p">;</span>
+<div class="language-rust highlight"><pre><span></span><code><span id="__span-21-1"><a id="__codelineno-21-1" name="__codelineno-21-1" href="#__codelineno-21-1"></a><span class="kd">let</span><span class="w"> </span><span class="n">client</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Client</span><span class="p">::</span><span class="n">builder</span><span class="p">(</span><span class="n">pool</span><span class="p">.</span><span class="n">clone</span><span class="p">())</span>
+</span><span id="__span-21-2"><a id="__codelineno-21-2" name="__codelineno-21-2" href="#__codelineno-21-2"></a><span class="w">    </span><span class="p">.</span><span class="n">queue</span><span class="p">(</span><span class="s">"email"</span><span class="p">,</span><span class="w"> </span><span class="n">QueueConfig</span><span class="p">::</span><span class="n">default</span><span class="p">())</span>
+</span><span id="__span-21-3"><a id="__codelineno-21-3" name="__codelineno-21-3" href="#__codelineno-21-3"></a><span class="w">    </span><span class="p">.</span><span class="n">queue_storage</span><span class="p">(</span>
+</span><span id="__span-21-4"><a id="__codelineno-21-4" name="__codelineno-21-4" href="#__codelineno-21-4"></a><span class="w">        </span><span class="n">QueueStorageConfig</span><span class="w"> </span><span class="p">{</span>
+</span><span id="__span-21-5"><a id="__codelineno-21-5" name="__codelineno-21-5" href="#__codelineno-21-5"></a><span class="w">            </span><span class="n">queue_slot_count</span><span class="p">:</span><span class="w"> </span><span class="mi">16</span><span class="p">,</span>
+</span><span id="__span-21-6"><a id="__codelineno-21-6" name="__codelineno-21-6" href="#__codelineno-21-6"></a><span class="w">            </span><span class="n">lease_slot_count</span><span class="p">:</span><span class="w"> </span><span class="mi">8</span><span class="p">,</span>
+</span><span id="__span-21-7"><a id="__codelineno-21-7" name="__codelineno-21-7" href="#__codelineno-21-7"></a><span class="w">            </span><span class="n">claim_slot_count</span><span class="p">:</span><span class="w"> </span><span class="mi">8</span><span class="p">,</span>
+</span><span id="__span-21-8"><a id="__codelineno-21-8" name="__codelineno-21-8" href="#__codelineno-21-8"></a><span class="w">            </span><span class="o">..</span><span class="nb">Default</span><span class="p">::</span><span class="n">default</span><span class="p">()</span>
+</span><span id="__span-21-9"><a id="__codelineno-21-9" name="__codelineno-21-9" href="#__codelineno-21-9"></a><span class="w">        </span><span class="p">},</span>
+</span><span id="__span-21-10"><a id="__codelineno-21-10" name="__codelineno-21-10" href="#__codelineno-21-10"></a><span class="w">        </span><span class="n">Duration</span><span class="p">::</span><span class="n">from_millis</span><span class="p">(</span><span class="mi">1_000</span><span class="p">),</span>
+</span><span id="__span-21-11"><a id="__codelineno-21-11" name="__codelineno-21-11" href="#__codelineno-21-11"></a><span class="w">        </span><span class="n">Duration</span><span class="p">::</span><span class="n">from_millis</span><span class="p">(</span><span class="mi">1_000</span><span class="p">),</span>
+</span><span id="__span-21-12"><a id="__codelineno-21-12" name="__codelineno-21-12" href="#__codelineno-21-12"></a><span class="w">    </span><span class="p">)</span>
+</span><span id="__span-21-13"><a id="__codelineno-21-13" name="__codelineno-21-13" href="#__codelineno-21-13"></a><span class="w">    </span><span class="p">.</span><span class="n">claim_rotate_interval</span><span class="p">(</span><span class="n">Duration</span><span class="p">::</span><span class="n">from_millis</span><span class="p">(</span><span class="mi">1_000</span><span class="p">))</span>
+</span><span id="__span-21-14"><a id="__codelineno-21-14" name="__codelineno-21-14" href="#__codelineno-21-14"></a><span class="w">    </span><span class="p">.</span><span class="n">prune_lock_timeout</span><span class="p">(</span><span class="n">Duration</span><span class="p">::</span><span class="n">from_millis</span><span class="p">(</span><span class="mi">10</span><span class="p">))</span>
+</span><span id="__span-21-15"><a id="__codelineno-21-15" name="__codelineno-21-15" href="#__codelineno-21-15"></a><span class="w">    </span><span class="p">.</span><span class="n">build</span><span class="p">()</span><span class="o">?</span><span class="p">;</span>
 </span></code></pre></div>
 <h3 id="python_2">Python<a class="headerlink" href="#python_2" title="Permanent link">&para;</a></h3>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-20-1"><a id="__codelineno-20-1" name="__codelineno-20-1" href="#__codelineno-20-1"></a><span class="k">await</span> <span class="n">client</span><span class="o">.</span><span class="n">start</span><span class="p">(</span>
-</span><span id="__span-20-2"><a id="__codelineno-20-2" name="__codelineno-20-2" href="#__codelineno-20-2"></a>    <span class="p">[(</span><span class="s2">"email"</span><span class="p">,</span> <span class="mi">8</span><span class="p">)],</span>
-</span><span id="__span-20-3"><a id="__codelineno-20-3" name="__codelineno-20-3" href="#__codelineno-20-3"></a>    <span class="n">queue_storage_schema</span><span class="o">=</span><span class="s2">"awa"</span><span class="p">,</span>
-</span><span id="__span-20-4"><a id="__codelineno-20-4" name="__codelineno-20-4" href="#__codelineno-20-4"></a>    <span class="n">queue_storage_queue_slot_count</span><span class="o">=</span><span class="mi">16</span><span class="p">,</span>
-</span><span id="__span-20-5"><a id="__codelineno-20-5" name="__codelineno-20-5" href="#__codelineno-20-5"></a>    <span class="n">queue_storage_lease_slot_count</span><span class="o">=</span><span class="mi">8</span><span class="p">,</span>
-</span><span id="__span-20-6"><a id="__codelineno-20-6" name="__codelineno-20-6" href="#__codelineno-20-6"></a>    <span class="n">queue_storage_claim_slot_count</span><span class="o">=</span><span class="mi">8</span><span class="p">,</span>
-</span><span id="__span-20-7"><a id="__codelineno-20-7" name="__codelineno-20-7" href="#__codelineno-20-7"></a>    <span class="n">queue_storage_queue_rotate_interval_ms</span><span class="o">=</span><span class="mi">1000</span><span class="p">,</span>
-</span><span id="__span-20-8"><a id="__codelineno-20-8" name="__codelineno-20-8" href="#__codelineno-20-8"></a>    <span class="n">queue_storage_lease_rotate_interval_ms</span><span class="o">=</span><span class="mi">1000</span><span class="p">,</span>
-</span><span id="__span-20-9"><a id="__codelineno-20-9" name="__codelineno-20-9" href="#__codelineno-20-9"></a>    <span class="n">queue_storage_claim_rotate_interval_ms</span><span class="o">=</span><span class="mi">1000</span><span class="p">,</span>
-</span><span id="__span-20-10"><a id="__codelineno-20-10" name="__codelineno-20-10" href="#__codelineno-20-10"></a>    <span class="n">queue_storage_prune_lock_timeout_ms</span><span class="o">=</span><span class="mi">10</span><span class="p">,</span>
-</span><span id="__span-20-11"><a id="__codelineno-20-11" name="__codelineno-20-11" href="#__codelineno-20-11"></a><span class="p">)</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-22-1"><a id="__codelineno-22-1" name="__codelineno-22-1" href="#__codelineno-22-1"></a><span class="k">await</span> <span class="n">client</span><span class="o">.</span><span class="n">start</span><span class="p">(</span>
+</span><span id="__span-22-2"><a id="__codelineno-22-2" name="__codelineno-22-2" href="#__codelineno-22-2"></a>    <span class="p">[(</span><span class="s2">"email"</span><span class="p">,</span> <span class="mi">8</span><span class="p">)],</span>
+</span><span id="__span-22-3"><a id="__codelineno-22-3" name="__codelineno-22-3" href="#__codelineno-22-3"></a>    <span class="n">queue_storage_schema</span><span class="o">=</span><span class="s2">"awa"</span><span class="p">,</span>
+</span><span id="__span-22-4"><a id="__codelineno-22-4" name="__codelineno-22-4" href="#__codelineno-22-4"></a>    <span class="n">queue_storage_queue_slot_count</span><span class="o">=</span><span class="mi">16</span><span class="p">,</span>
+</span><span id="__span-22-5"><a id="__codelineno-22-5" name="__codelineno-22-5" href="#__codelineno-22-5"></a>    <span class="n">queue_storage_lease_slot_count</span><span class="o">=</span><span class="mi">8</span><span class="p">,</span>
+</span><span id="__span-22-6"><a id="__codelineno-22-6" name="__codelineno-22-6" href="#__codelineno-22-6"></a>    <span class="n">queue_storage_claim_slot_count</span><span class="o">=</span><span class="mi">8</span><span class="p">,</span>
+</span><span id="__span-22-7"><a id="__codelineno-22-7" name="__codelineno-22-7" href="#__codelineno-22-7"></a>    <span class="n">queue_storage_queue_rotate_interval_ms</span><span class="o">=</span><span class="mi">1000</span><span class="p">,</span>
+</span><span id="__span-22-8"><a id="__codelineno-22-8" name="__codelineno-22-8" href="#__codelineno-22-8"></a>    <span class="n">queue_storage_lease_rotate_interval_ms</span><span class="o">=</span><span class="mi">1000</span><span class="p">,</span>
+</span><span id="__span-22-9"><a id="__codelineno-22-9" name="__codelineno-22-9" href="#__codelineno-22-9"></a>    <span class="n">queue_storage_claim_rotate_interval_ms</span><span class="o">=</span><span class="mi">1000</span><span class="p">,</span>
+</span><span id="__span-22-10"><a id="__codelineno-22-10" name="__codelineno-22-10" href="#__codelineno-22-10"></a>    <span class="n">queue_storage_prune_lock_timeout_ms</span><span class="o">=</span><span class="mi">10</span><span class="p">,</span>
+</span><span id="__span-22-11"><a id="__codelineno-22-11" name="__codelineno-22-11" href="#__codelineno-22-11"></a><span class="p">)</span>
 </span></code></pre></div>
 <h3 id="what-the-knobs-mean">What the knobs mean<a class="headerlink" href="#what-the-knobs-mean" title="Permanent link">&para;</a></h3>
 <table>
@@ -4473,11 +4570,11 @@ no claim interval override, the claim ring uses the queue decision interval.</p>
 <h3 id="sharding-the-enqueue-head-per-queue">Sharding the enqueue head per queue<a class="headerlink" href="#sharding-the-enqueue-head-per-queue" title="Permanent link">&para;</a></h3>
 <p>Each queue's <code>awa.queue_meta.enqueue_shards</code> (default <code>1</code>, range <code>1..=64</code>) governs how many independent enqueue head rows the queue has. With the default value, the queue uses a single head row and the ordering contract is strict FIFO per <code>(queue, priority)</code> — identical to v016.</p>
 <p>Raising <code>enqueue_shards</code> is a <strong>semantic mode switch</strong>, not a hidden performance knob. The queue's contract becomes <strong>partitioned FIFO</strong> — strict order within <code>(queue, priority, enqueue_shard)</code>, no order promised across shards. It is the same kind of decision as choosing SQS Standard over SQS FIFO, raising Kafka partition count, or using Pub/Sub ordering keys.</p>
-<div class="language-sql highlight"><pre><span></span><code><span id="__span-21-1"><a id="__codelineno-21-1" name="__codelineno-21-1" href="#__codelineno-21-1"></a><span class="c1">-- Opt a contended queue into 4 shards.</span>
-</span><span id="__span-21-2"><a id="__codelineno-21-2" name="__codelineno-21-2" href="#__codelineno-21-2"></a><span class="k">INSERT</span><span class="w"> </span><span class="k">INTO</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">queue_meta</span><span class="w"> </span><span class="p">(</span><span class="n">queue</span><span class="p">,</span><span class="w"> </span><span class="n">enqueue_shards</span><span class="p">)</span>
-</span><span id="__span-21-3"><a id="__codelineno-21-3" name="__codelineno-21-3" href="#__codelineno-21-3"></a><span class="k">VALUES</span><span class="w"> </span><span class="p">(</span><span class="s1">'my_hot_queue'</span><span class="p">,</span><span class="w"> </span><span class="mi">4</span><span class="p">)</span>
-</span><span id="__span-21-4"><a id="__codelineno-21-4" name="__codelineno-21-4" href="#__codelineno-21-4"></a><span class="k">ON</span><span class="w"> </span><span class="n">CONFLICT</span><span class="w"> </span><span class="p">(</span><span class="n">queue</span><span class="p">)</span>
-</span><span id="__span-21-5"><a id="__codelineno-21-5" name="__codelineno-21-5" href="#__codelineno-21-5"></a><span class="k">DO</span><span class="w"> </span><span class="k">UPDATE</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="n">enqueue_shards</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">EXCLUDED</span><span class="p">.</span><span class="n">enqueue_shards</span><span class="p">;</span>
+<div class="language-sql highlight"><pre><span></span><code><span id="__span-23-1"><a id="__codelineno-23-1" name="__codelineno-23-1" href="#__codelineno-23-1"></a><span class="c1">-- Opt a contended queue into 4 shards.</span>
+</span><span id="__span-23-2"><a id="__codelineno-23-2" name="__codelineno-23-2" href="#__codelineno-23-2"></a><span class="k">INSERT</span><span class="w"> </span><span class="k">INTO</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">queue_meta</span><span class="w"> </span><span class="p">(</span><span class="n">queue</span><span class="p">,</span><span class="w"> </span><span class="n">enqueue_shards</span><span class="p">)</span>
+</span><span id="__span-23-3"><a id="__codelineno-23-3" name="__codelineno-23-3" href="#__codelineno-23-3"></a><span class="k">VALUES</span><span class="w"> </span><span class="p">(</span><span class="s1">'my_hot_queue'</span><span class="p">,</span><span class="w"> </span><span class="mi">4</span><span class="p">)</span>
+</span><span id="__span-23-4"><a id="__codelineno-23-4" name="__codelineno-23-4" href="#__codelineno-23-4"></a><span class="k">ON</span><span class="w"> </span><span class="n">CONFLICT</span><span class="w"> </span><span class="p">(</span><span class="n">queue</span><span class="p">)</span>
+</span><span id="__span-23-5"><a id="__codelineno-23-5" name="__codelineno-23-5" href="#__codelineno-23-5"></a><span class="k">DO</span><span class="w"> </span><span class="k">UPDATE</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="n">enqueue_shards</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">EXCLUDED</span><span class="p">.</span><span class="n">enqueue_shards</span><span class="p">;</span>
 </span></code></pre></div>
 <p>Use an upsert rather than a plain <code>UPDATE</code>: the first enqueue can create queue-storage lane rows before an operator-owned <code>queue_meta</code> row exists, so a plain <code>UPDATE</code> may quietly affect zero rows.</p>
 <p>A 16-producer same-queue reference sweep measured 1.0× / 1.60× / 2.75× / 3.69× at S=1/2/4/8. Application authors who need per-key FIFO at S&gt;1 (per-customer, per-order, per-account) pass <code>InsertOpts::ordering_key</code> (Rust) or <code>ordering_key=...</code> (Python) on insert — jobs sharing the key always land on the same shard regardless of which producer batch emitted them.</p>
@@ -4493,15 +4590,15 @@ no claim interval override, the claim ring uses the queue decision interval.</p>
 <p>The terminal write path is already narrow for running/waiting jobs: successful receipt completions use compact <code>receipt_completion_batches_*</code> rows, and other retained terminal facts use <code>done_entries_*</code> without duplicating immutable ready body fields when the ready row is still retained. Both surfaces hydrate through <code>terminal_jobs</code>, so the default completion settings stay conservative without giving up durable terminal history.</p>
 <h2 id="live-tuning-per-queue-runtime-overrides">Live tuning: per-queue runtime overrides<a class="headerlink" href="#live-tuning-per-queue-runtime-overrides" title="Permanent link">&para;</a></h2>
 <p>The dispatch knobs can be changed on a <strong>running fleet</strong> (<a href="../adr/038-queue-runtime-overrides/">ADR-038</a>) — no restart:</p>
-<div class="language-console highlight"><pre><span></span><code><span id="__span-22-1"><a id="__codelineno-22-1" name="__codelineno-22-1" href="#__codelineno-22-1"></a><span class="gp">$ </span>awa<span class="w"> </span>queue<span class="w"> </span>overrides<span class="w"> </span><span class="nb">set</span><span class="w"> </span>email<span class="w"> </span>--poll-interval-ms<span class="w"> </span><span class="m">1000</span><span class="w"> </span>--claim-batch-size<span class="w"> </span><span class="m">64</span>
-</span><span id="__span-22-2"><a id="__codelineno-22-2" name="__codelineno-22-2" href="#__codelineno-22-2"></a><span class="gp">$ </span>awa<span class="w"> </span>queue<span class="w"> </span>overrides<span class="w"> </span>show<span class="w"> </span>email
-</span><span id="__span-22-3"><a id="__codelineno-22-3" name="__codelineno-22-3" href="#__codelineno-22-3"></a><span class="gp">$ </span>awa<span class="w"> </span>queue<span class="w"> </span>overrides<span class="w"> </span>clear<span class="w"> </span>email
+<div class="language-console highlight"><pre><span></span><code><span id="__span-24-1"><a id="__codelineno-24-1" name="__codelineno-24-1" href="#__codelineno-24-1"></a><span class="gp">$ </span>awa<span class="w"> </span>queue<span class="w"> </span>overrides<span class="w"> </span><span class="nb">set</span><span class="w"> </span>email<span class="w"> </span>--poll-interval-ms<span class="w"> </span><span class="m">1000</span><span class="w"> </span>--claim-batch-size<span class="w"> </span><span class="m">64</span>
+</span><span id="__span-24-2"><a id="__codelineno-24-2" name="__codelineno-24-2" href="#__codelineno-24-2"></a><span class="gp">$ </span>awa<span class="w"> </span>queue<span class="w"> </span>overrides<span class="w"> </span>show<span class="w"> </span>email
+</span><span id="__span-24-3"><a id="__codelineno-24-3" name="__codelineno-24-3" href="#__codelineno-24-3"></a><span class="gp">$ </span>awa<span class="w"> </span>queue<span class="w"> </span>overrides<span class="w"> </span>clear<span class="w"> </span>email
 </span></code></pre></div>
 <p>Overridable: <code>poll_interval</code>, <code>claim_batch_size</code>, <code>rate_limit</code> (retunes a queue built with a rate limit; enabling limiting live is not supported), and <code>deadline_duration</code> (must stay on the same side of zero — the claim mode is fixed at startup). Semantics: the builder value is the default, a set override wins, clearing reverts. <code>set</code> replaces the whole override state, so <code>show</code> first when adjusting a single knob. Workers apply changes within their refresh cadence (10s by default; <code>AWA_OVERRIDE_REFRESH_MS</code> tunes it).</p>
 <h2 id="worker-health-listener">Worker health listener<a class="headerlink" href="#worker-health-listener" title="Permanent link">&para;</a></h2>
 <p>Set <code>AWA_HEALTH_ADDR</code> (or <code>ClientBuilder::health_addr</code>) to serve <code>GET /healthz</code> and
 <code>GET /readyz</code> from the worker runtime for infrastructure probes:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-23-1"><a id="__codelineno-23-1" name="__codelineno-23-1" href="#__codelineno-23-1"></a><span class="nv">AWA_HEALTH_ADDR</span><span class="o">=</span><span class="m">0</span>.0.0.0:8321
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-25-1"><a id="__codelineno-25-1" name="__codelineno-25-1" href="#__codelineno-25-1"></a><span class="nv">AWA_HEALTH_ADDR</span><span class="o">=</span><span class="m">0</span>.0.0.0:8321
 </span></code></pre></div>
 <p>Port <code>0</code> binds an ephemeral port (read it back with <code>Client::health_listener_addr()</code>).
 Unset means no listener. Endpoint semantics, response fields, and Kubernetes probe
@@ -4563,15 +4660,15 @@ the participation path for SQL-native producers.</p>
 <li><strong>Default to disabled</strong> unless you've decided either way; the builder's <code>dlq_enabled_by_default</code> is the global switch and <code>queue_dlq_enabled</code> is the per-queue override.</li>
 </ul>
 <h3 id="configuring">Configuring<a class="headerlink" href="#configuring" title="Permanent link">&para;</a></h3>
-<div class="language-rust highlight"><pre><span></span><code><span id="__span-24-1"><a id="__codelineno-24-1" name="__codelineno-24-1" href="#__codelineno-24-1"></a><span class="k">use</span><span class="w"> </span><span class="n">std</span><span class="p">::</span><span class="n">time</span><span class="p">::</span><span class="n">Duration</span><span class="p">;</span>
-</span><span id="__span-24-2"><a id="__codelineno-24-2" name="__codelineno-24-2" href="#__codelineno-24-2"></a>
-</span><span id="__span-24-3"><a id="__codelineno-24-3" name="__codelineno-24-3" href="#__codelineno-24-3"></a><span class="kd">let</span><span class="w"> </span><span class="n">client</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Client</span><span class="p">::</span><span class="n">builder</span><span class="p">(</span><span class="n">pool</span><span class="p">.</span><span class="n">clone</span><span class="p">())</span>
-</span><span id="__span-24-4"><a id="__codelineno-24-4" name="__codelineno-24-4" href="#__codelineno-24-4"></a><span class="w">    </span><span class="p">.</span><span class="n">dlq_enabled_by_default</span><span class="p">(</span><span class="kc">true</span><span class="p">)</span><span class="w">            </span><span class="c1">// default for every queue</span>
-</span><span id="__span-24-5"><a id="__codelineno-24-5" name="__codelineno-24-5" href="#__codelineno-24-5"></a><span class="w">    </span><span class="p">.</span><span class="n">queue_dlq_enabled</span><span class="p">(</span><span class="s">"metrics_flush"</span><span class="p">,</span><span class="w"> </span><span class="kc">false</span><span class="p">)</span><span class="w"> </span><span class="c1">// exception: this one stays off</span>
-</span><span id="__span-24-6"><a id="__codelineno-24-6" name="__codelineno-24-6" href="#__codelineno-24-6"></a><span class="w">    </span><span class="p">.</span><span class="n">dlq_retention</span><span class="p">(</span><span class="n">Duration</span><span class="p">::</span><span class="n">from_secs</span><span class="p">(</span><span class="mi">60</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mi">60</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mi">24</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mi">30</span><span class="p">))</span><span class="w">  </span><span class="c1">// 30 days</span>
-</span><span id="__span-24-7"><a id="__codelineno-24-7" name="__codelineno-24-7" href="#__codelineno-24-7"></a><span class="w">    </span><span class="p">.</span><span class="n">dlq_cleanup_batch_size</span><span class="p">(</span><span class="mi">1000</span><span class="p">)</span>
-</span><span id="__span-24-8"><a id="__codelineno-24-8" name="__codelineno-24-8" href="#__codelineno-24-8"></a><span class="w">    </span><span class="p">.</span><span class="n">build</span><span class="p">()</span>
-</span><span id="__span-24-9"><a id="__codelineno-24-9" name="__codelineno-24-9" href="#__codelineno-24-9"></a><span class="w">    </span><span class="p">.</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+<div class="language-rust highlight"><pre><span></span><code><span id="__span-26-1"><a id="__codelineno-26-1" name="__codelineno-26-1" href="#__codelineno-26-1"></a><span class="k">use</span><span class="w"> </span><span class="n">std</span><span class="p">::</span><span class="n">time</span><span class="p">::</span><span class="n">Duration</span><span class="p">;</span>
+</span><span id="__span-26-2"><a id="__codelineno-26-2" name="__codelineno-26-2" href="#__codelineno-26-2"></a>
+</span><span id="__span-26-3"><a id="__codelineno-26-3" name="__codelineno-26-3" href="#__codelineno-26-3"></a><span class="kd">let</span><span class="w"> </span><span class="n">client</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Client</span><span class="p">::</span><span class="n">builder</span><span class="p">(</span><span class="n">pool</span><span class="p">.</span><span class="n">clone</span><span class="p">())</span>
+</span><span id="__span-26-4"><a id="__codelineno-26-4" name="__codelineno-26-4" href="#__codelineno-26-4"></a><span class="w">    </span><span class="p">.</span><span class="n">dlq_enabled_by_default</span><span class="p">(</span><span class="kc">true</span><span class="p">)</span><span class="w">            </span><span class="c1">// default for every queue</span>
+</span><span id="__span-26-5"><a id="__codelineno-26-5" name="__codelineno-26-5" href="#__codelineno-26-5"></a><span class="w">    </span><span class="p">.</span><span class="n">queue_dlq_enabled</span><span class="p">(</span><span class="s">"metrics_flush"</span><span class="p">,</span><span class="w"> </span><span class="kc">false</span><span class="p">)</span><span class="w"> </span><span class="c1">// exception: this one stays off</span>
+</span><span id="__span-26-6"><a id="__codelineno-26-6" name="__codelineno-26-6" href="#__codelineno-26-6"></a><span class="w">    </span><span class="p">.</span><span class="n">dlq_retention</span><span class="p">(</span><span class="n">Duration</span><span class="p">::</span><span class="n">from_secs</span><span class="p">(</span><span class="mi">60</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mi">60</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mi">24</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mi">30</span><span class="p">))</span><span class="w">  </span><span class="c1">// 30 days</span>
+</span><span id="__span-26-7"><a id="__codelineno-26-7" name="__codelineno-26-7" href="#__codelineno-26-7"></a><span class="w">    </span><span class="p">.</span><span class="n">dlq_cleanup_batch_size</span><span class="p">(</span><span class="mi">1000</span><span class="p">)</span>
+</span><span id="__span-26-8"><a id="__codelineno-26-8" name="__codelineno-26-8" href="#__codelineno-26-8"></a><span class="w">    </span><span class="p">.</span><span class="n">build</span><span class="p">()</span>
+</span><span id="__span-26-9"><a id="__codelineno-26-9" name="__codelineno-26-9" href="#__codelineno-26-9"></a><span class="w">    </span><span class="p">.</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
 </span></code></pre></div>
 <p>DLQ policy is per-queue, not per-job-kind. If you need a single queue to handle some kinds with DLQ and some without, split them onto two queues (the same shape recommended for <a href="#targeting-specific-job-kinds-within-a-queue">worker scope by kind</a>).</p>
 <p>Per-queue retention overrides go through <code>RetentionPolicy.dlq</code> on <code>queue_retention(queue, policy)</code> — handy if one queue's failures need to live longer than the global <code>dlq_retention</code>.</p>
@@ -4587,7 +4684,7 @@ the participation path for SQL-native producers.</p>
 <h2 id="cli-and-awa-serve">CLI and <code>awa serve</code><a class="headerlink" href="#cli-and-awa-serve" title="Permanent link">&para;</a></h2>
 <p>The CLI resolves its database target in this order: <code>--database-url</code> &gt; <code>--context</code>/<code>AWA_CONTEXT</code> &gt; the <code>DATABASE_URL</code> environment variable &gt; <code>default_context</code> from the config file (see <a href="#named-contexts">Named contexts</a> below). The resolved target is echoed, password-stripped, to stderr before any command acts. All subcommands except <code>serve</code> use a single database connection.</p>
 <p><code>awa serve</code> starts the admin UI and API. It has its own connection pool and response cache, configurable via CLI flags or environment variables:</p>
-<div class="language-text highlight"><pre><span></span><code><span id="__span-25-1"><a id="__codelineno-25-1" name="__codelineno-25-1" href="#__codelineno-25-1"></a>awa serve --pool-max 10 --cache-ttl 5
+<div class="language-text highlight"><pre><span></span><code><span id="__span-27-1"><a id="__codelineno-27-1" name="__codelineno-27-1" href="#__codelineno-27-1"></a>awa serve --pool-max 10 --cache-ttl 5
 </span></code></pre></div>
 <p>Every flag has a corresponding <code>AWA_*</code> environment variable (shown in <code>--help</code>):</p>
 <table>
@@ -4673,22 +4770,22 @@ the participation path for SQL-native producers.</p>
 </tr>
 </tbody>
 </table>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-26-1"><a id="__codelineno-26-1" name="__codelineno-26-1" href="#__codelineno-26-1"></a><span class="c1"># Auto-detect (current behaviour)</span>
-</span><span id="__span-26-2"><a id="__codelineno-26-2" name="__codelineno-26-2" href="#__codelineno-26-2"></a>awa<span class="w"> </span>--database-url<span class="w"> </span><span class="s2">"</span><span class="nv">$DATABASE_URL</span><span class="s2">"</span><span class="w"> </span>serve
-</span><span id="__span-26-3"><a id="__codelineno-26-3" name="__codelineno-26-3" href="#__codelineno-26-3"></a>
-</span><span id="__span-26-4"><a id="__codelineno-26-4" name="__codelineno-26-4" href="#__codelineno-26-4"></a><span class="c1"># Explicit — force read-only regardless of DB privileges</span>
-</span><span id="__span-26-5"><a id="__codelineno-26-5" name="__codelineno-26-5" href="#__codelineno-26-5"></a>awa<span class="w"> </span>--database-url<span class="w"> </span><span class="s2">"</span><span class="nv">$DATABASE_URL</span><span class="s2">"</span><span class="w"> </span>serve<span class="w"> </span>--read-only
-</span><span id="__span-26-6"><a id="__codelineno-26-6" name="__codelineno-26-6" href="#__codelineno-26-6"></a>
-</span><span id="__span-26-7"><a id="__codelineno-26-7" name="__codelineno-26-7" href="#__codelineno-26-7"></a><span class="c1"># Same via env var</span>
-</span><span id="__span-26-8"><a id="__codelineno-26-8" name="__codelineno-26-8" href="#__codelineno-26-8"></a><span class="nv">AWA_READ_ONLY</span><span class="o">=</span><span class="m">1</span><span class="w"> </span>awa<span class="w"> </span>--database-url<span class="w"> </span><span class="s2">"</span><span class="nv">$DATABASE_URL</span><span class="s2">"</span><span class="w"> </span>serve
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-28-1"><a id="__codelineno-28-1" name="__codelineno-28-1" href="#__codelineno-28-1"></a><span class="c1"># Auto-detect (current behaviour)</span>
+</span><span id="__span-28-2"><a id="__codelineno-28-2" name="__codelineno-28-2" href="#__codelineno-28-2"></a>awa<span class="w"> </span>--database-url<span class="w"> </span><span class="s2">"</span><span class="nv">$DATABASE_URL</span><span class="s2">"</span><span class="w"> </span>serve
+</span><span id="__span-28-3"><a id="__codelineno-28-3" name="__codelineno-28-3" href="#__codelineno-28-3"></a>
+</span><span id="__span-28-4"><a id="__codelineno-28-4" name="__codelineno-28-4" href="#__codelineno-28-4"></a><span class="c1"># Explicit — force read-only regardless of DB privileges</span>
+</span><span id="__span-28-5"><a id="__codelineno-28-5" name="__codelineno-28-5" href="#__codelineno-28-5"></a>awa<span class="w"> </span>--database-url<span class="w"> </span><span class="s2">"</span><span class="nv">$DATABASE_URL</span><span class="s2">"</span><span class="w"> </span>serve<span class="w"> </span>--read-only
+</span><span id="__span-28-6"><a id="__codelineno-28-6" name="__codelineno-28-6" href="#__codelineno-28-6"></a>
+</span><span id="__span-28-7"><a id="__codelineno-28-7" name="__codelineno-28-7" href="#__codelineno-28-7"></a><span class="c1"># Same via env var</span>
+</span><span id="__span-28-8"><a id="__codelineno-28-8" name="__codelineno-28-8" href="#__codelineno-28-8"></a><span class="nv">AWA_READ_ONLY</span><span class="o">=</span><span class="m">1</span><span class="w"> </span>awa<span class="w"> </span>--database-url<span class="w"> </span><span class="s2">"</span><span class="nv">$DATABASE_URL</span><span class="s2">"</span><span class="w"> </span>serve
 </span></code></pre></div>
 <p>Once forced, there is no way for a frontend user to flip back to writable without restarting the server — that's the whole point.</p>
 <h3 id="instance-identity">Instance identity<a class="headerlink" href="#instance-identity" title="Permanent link">&para;</a></h3>
 <p>The UI is single-backend by design — run one <code>awa serve</code> per database (<a href="https://github.com/hardbyte/awa/issues/437">#437</a>). When you operate several databases (say Cloud SQL and AlloyDB production instances), give each UI a name so open tabs — and mutation targets — are distinguishable at a glance:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-27-1"><a id="__codelineno-27-1" name="__codelineno-27-1" href="#__codelineno-27-1"></a>awa<span class="w"> </span>--database-url<span class="w"> </span><span class="s2">"</span><span class="nv">$AWA_CLOUDSQL_URL</span><span class="s2">"</span><span class="w"> </span>serve<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-27-2"><a id="__codelineno-27-2" name="__codelineno-27-2" href="#__codelineno-27-2"></a><span class="w">  </span>--instance-name<span class="w"> </span>cloudsql-prod<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-27-3"><a id="__codelineno-27-3" name="__codelineno-27-3" href="#__codelineno-27-3"></a><span class="w">  </span>--instance-color<span class="w"> </span><span class="s1">'#0ea5e9'</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-27-4"><a id="__codelineno-27-4" name="__codelineno-27-4" href="#__codelineno-27-4"></a><span class="w">  </span>--peer<span class="w"> </span><span class="nv">alloydb</span><span class="o">=</span>https://awa-alloydb.internal
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-29-1"><a id="__codelineno-29-1" name="__codelineno-29-1" href="#__codelineno-29-1"></a>awa<span class="w"> </span>--database-url<span class="w"> </span><span class="s2">"</span><span class="nv">$AWA_CLOUDSQL_URL</span><span class="s2">"</span><span class="w"> </span>serve<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-29-2"><a id="__codelineno-29-2" name="__codelineno-29-2" href="#__codelineno-29-2"></a><span class="w">  </span>--instance-name<span class="w"> </span>cloudsql-prod<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-29-3"><a id="__codelineno-29-3" name="__codelineno-29-3" href="#__codelineno-29-3"></a><span class="w">  </span>--instance-color<span class="w"> </span><span class="s1">'#0ea5e9'</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-29-4"><a id="__codelineno-29-4" name="__codelineno-29-4" href="#__codelineno-29-4"></a><span class="w">  </span>--peer<span class="w"> </span><span class="nv">alloydb</span><span class="o">=</span>https://awa-alloydb.internal
 </span></code></pre></div>
 <table>
 <thead>
@@ -4721,18 +4818,18 @@ the participation path for SQL-native producers.</p>
 <p>If peers are reachable from less-trusted networks, pair this with read-only mode (above) so instance links don't encourage exposing writable UIs.</p>
 <h3 id="named-contexts">Named contexts<a class="headerlink" href="#named-contexts" title="Permanent link">&para;</a></h3>
 <p>Operating several Awa databases from one workstation with a bare <code>DATABASE_URL</code> is a foot-gun: nothing tells you <em>which</em> database <code>awa migrate</code> or <code>awa dlq purge</code> is about to hit. Named contexts (<a href="https://github.com/hardbyte/awa/issues/437">#437</a>) fix that with a kubectl-style config file at <code>~/.config/awa/config.toml</code> (override with <code>$AWA_CONFIG</code>; <code>$XDG_CONFIG_HOME</code> is honored) — but deliberately <strong>without</strong> a sticky "use-context" for mutations, because a sticky current context is exactly how people mutate the wrong production cluster:</p>
-<div class="language-toml highlight"><pre><span></span><code><span id="__span-28-1"><a id="__codelineno-28-1" name="__codelineno-28-1" href="#__codelineno-28-1"></a><span class="n">default_context</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"cloudsql"</span><span class="w">   </span><span class="c1"># honored by read-only commands only</span>
-</span><span id="__span-28-2"><a id="__codelineno-28-2" name="__codelineno-28-2" href="#__codelineno-28-2"></a>
-</span><span id="__span-28-3"><a id="__codelineno-28-3" name="__codelineno-28-3" href="#__codelineno-28-3"></a><span class="k">[contexts.cloudsql]</span>
-</span><span id="__span-28-4"><a id="__codelineno-28-4" name="__codelineno-28-4" href="#__codelineno-28-4"></a><span class="n">url_env</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"AWA_CLOUDSQL_URL"</span><span class="w">   </span><span class="c1"># indirection: no secret in the file</span>
-</span><span id="__span-28-5"><a id="__codelineno-28-5" name="__codelineno-28-5" href="#__codelineno-28-5"></a><span class="n">production</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
-</span><span id="__span-28-6"><a id="__codelineno-28-6" name="__codelineno-28-6" href="#__codelineno-28-6"></a>
-</span><span id="__span-28-7"><a id="__codelineno-28-7" name="__codelineno-28-7" href="#__codelineno-28-7"></a><span class="k">[contexts.alloydb]</span>
-</span><span id="__span-28-8"><a id="__codelineno-28-8" name="__codelineno-28-8" href="#__codelineno-28-8"></a><span class="n">url_env</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"AWA_ALLOYDB_URL"</span>
-</span><span id="__span-28-9"><a id="__codelineno-28-9" name="__codelineno-28-9" href="#__codelineno-28-9"></a><span class="n">production</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
-</span><span id="__span-28-10"><a id="__codelineno-28-10" name="__codelineno-28-10" href="#__codelineno-28-10"></a>
-</span><span id="__span-28-11"><a id="__codelineno-28-11" name="__codelineno-28-11" href="#__codelineno-28-11"></a><span class="k">[contexts.local]</span>
-</span><span id="__span-28-12"><a id="__codelineno-28-12" name="__codelineno-28-12" href="#__codelineno-28-12"></a><span class="n">url</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"postgres://postgres:test@localhost:15432/awa_test"</span>
+<div class="language-toml highlight"><pre><span></span><code><span id="__span-30-1"><a id="__codelineno-30-1" name="__codelineno-30-1" href="#__codelineno-30-1"></a><span class="n">default_context</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"cloudsql"</span><span class="w">   </span><span class="c1"># honored by read-only commands only</span>
+</span><span id="__span-30-2"><a id="__codelineno-30-2" name="__codelineno-30-2" href="#__codelineno-30-2"></a>
+</span><span id="__span-30-3"><a id="__codelineno-30-3" name="__codelineno-30-3" href="#__codelineno-30-3"></a><span class="k">[contexts.cloudsql]</span>
+</span><span id="__span-30-4"><a id="__codelineno-30-4" name="__codelineno-30-4" href="#__codelineno-30-4"></a><span class="n">url_env</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"AWA_CLOUDSQL_URL"</span><span class="w">   </span><span class="c1"># indirection: no secret in the file</span>
+</span><span id="__span-30-5"><a id="__codelineno-30-5" name="__codelineno-30-5" href="#__codelineno-30-5"></a><span class="n">production</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
+</span><span id="__span-30-6"><a id="__codelineno-30-6" name="__codelineno-30-6" href="#__codelineno-30-6"></a>
+</span><span id="__span-30-7"><a id="__codelineno-30-7" name="__codelineno-30-7" href="#__codelineno-30-7"></a><span class="k">[contexts.alloydb]</span>
+</span><span id="__span-30-8"><a id="__codelineno-30-8" name="__codelineno-30-8" href="#__codelineno-30-8"></a><span class="n">url_env</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"AWA_ALLOYDB_URL"</span>
+</span><span id="__span-30-9"><a id="__codelineno-30-9" name="__codelineno-30-9" href="#__codelineno-30-9"></a><span class="n">production</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
+</span><span id="__span-30-10"><a id="__codelineno-30-10" name="__codelineno-30-10" href="#__codelineno-30-10"></a>
+</span><span id="__span-30-11"><a id="__codelineno-30-11" name="__codelineno-30-11" href="#__codelineno-30-11"></a><span class="k">[contexts.local]</span>
+</span><span id="__span-30-12"><a id="__codelineno-30-12" name="__codelineno-30-12" href="#__codelineno-30-12"></a><span class="n">url</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"postgres://postgres:test@localhost:15432/awa_test"</span>
 </span></code></pre></div>
 <p>Each context sets exactly one of <code>url</code> (inline) or <code>url_env</code> (the named environment variable is read at resolution time — fits Cloud SQL / AlloyDB IAM connector auth, and keeps secrets out of the file). If a plaintext <code>url</code> embeds a password and the file is group/other-readable, the CLI warns and suggests <code>chmod 600</code> or <code>url_env</code>.</p>
 <p>Resolution order: <code>--database-url</code> &gt; <code>--context</code>/<code>AWA_CONTEXT</code> &gt; <code>DATABASE_URL</code> env &gt; <code>default_context</code>. Three safety rules carry the weight:</p>
@@ -4753,16 +4850,16 @@ the participation path for SQL-native producers.</p>
 its database schedule. Opt in only when a client declares an owner's <strong>complete</strong>
 desired set. Owners are stable deployment identifiers; revisions are opaque
 release labels. Schedule names remain globally unique across owners.</p>
-<div class="language-rust highlight"><pre><span></span><code><span id="__span-29-1"><a id="__codelineno-29-1" name="__codelineno-29-1" href="#__codelineno-29-1"></a><span class="k">use</span><span class="w"> </span><span class="n">awa</span><span class="p">::</span><span class="n">PeriodicReconciliation</span><span class="p">;</span>
-</span><span id="__span-29-2"><a id="__codelineno-29-2" name="__codelineno-29-2" href="#__codelineno-29-2"></a><span class="k">use</span><span class="w"> </span><span class="n">std</span><span class="p">::</span><span class="n">time</span><span class="p">::</span><span class="n">Duration</span><span class="p">;</span>
-</span><span id="__span-29-3"><a id="__codelineno-29-3" name="__codelineno-29-3" href="#__codelineno-29-3"></a>
-</span><span id="__span-29-4"><a id="__codelineno-29-4" name="__codelineno-29-4" href="#__codelineno-29-4"></a><span class="kd">let</span><span class="w"> </span><span class="n">ownership</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">PeriodicReconciliation</span><span class="p">::</span><span class="n">authoritative</span><span class="p">(</span>
-</span><span id="__span-29-5"><a id="__codelineno-29-5" name="__codelineno-29-5" href="#__codelineno-29-5"></a><span class="w">    </span><span class="s">"billing-workers"</span><span class="p">,</span><span class="w"> </span><span class="s">"release-2026-09"</span><span class="p">,</span><span class="w"> </span><span class="n">Duration</span><span class="p">::</span><span class="n">from_secs</span><span class="p">(</span><span class="mi">60</span><span class="p">),</span>
-</span><span id="__span-29-6"><a id="__codelineno-29-6" name="__codelineno-29-6" href="#__codelineno-29-6"></a><span class="p">)</span><span class="o">?</span><span class="p">;</span>
-</span><span id="__span-29-7"><a id="__codelineno-29-7" name="__codelineno-29-7" href="#__codelineno-29-7"></a><span class="c1">// Client::builder(pool).periodic_reconciliation(ownership).periodic(invoice)</span>
+<div class="language-rust highlight"><pre><span></span><code><span id="__span-31-1"><a id="__codelineno-31-1" name="__codelineno-31-1" href="#__codelineno-31-1"></a><span class="k">use</span><span class="w"> </span><span class="n">awa</span><span class="p">::</span><span class="n">PeriodicReconciliation</span><span class="p">;</span>
+</span><span id="__span-31-2"><a id="__codelineno-31-2" name="__codelineno-31-2" href="#__codelineno-31-2"></a><span class="k">use</span><span class="w"> </span><span class="n">std</span><span class="p">::</span><span class="n">time</span><span class="p">::</span><span class="n">Duration</span><span class="p">;</span>
+</span><span id="__span-31-3"><a id="__codelineno-31-3" name="__codelineno-31-3" href="#__codelineno-31-3"></a>
+</span><span id="__span-31-4"><a id="__codelineno-31-4" name="__codelineno-31-4" href="#__codelineno-31-4"></a><span class="kd">let</span><span class="w"> </span><span class="n">ownership</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">PeriodicReconciliation</span><span class="p">::</span><span class="n">authoritative</span><span class="p">(</span>
+</span><span id="__span-31-5"><a id="__codelineno-31-5" name="__codelineno-31-5" href="#__codelineno-31-5"></a><span class="w">    </span><span class="s">"billing-workers"</span><span class="p">,</span><span class="w"> </span><span class="s">"release-2026-09"</span><span class="p">,</span><span class="w"> </span><span class="n">Duration</span><span class="p">::</span><span class="n">from_secs</span><span class="p">(</span><span class="mi">60</span><span class="p">),</span>
+</span><span id="__span-31-6"><a id="__codelineno-31-6" name="__codelineno-31-6" href="#__codelineno-31-6"></a><span class="p">)</span><span class="o">?</span><span class="p">;</span>
+</span><span id="__span-31-7"><a id="__codelineno-31-7" name="__codelineno-31-7" href="#__codelineno-31-7"></a><span class="c1">// Client::builder(pool).periodic_reconciliation(ownership).periodic(invoice)</span>
 </span></code></pre></div>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-30-1"><a id="__codelineno-30-1" name="__codelineno-30-1" href="#__codelineno-30-1"></a><span class="n">client</span><span class="o">.</span><span class="n">periodic_reconciliation</span><span class="p">(</span><span class="s2">"billing-workers"</span><span class="p">,</span> <span class="s2">"release-2026-09"</span><span class="p">,</span> <span class="n">grace_seconds</span><span class="o">=</span><span class="mi">60</span><span class="p">)</span>
-</span><span id="__span-30-2"><a id="__codelineno-30-2" name="__codelineno-30-2" href="#__codelineno-30-2"></a><span class="n">client</span><span class="o">.</span><span class="n">periodic</span><span class="p">(</span><span class="s2">"invoice"</span><span class="p">,</span> <span class="s2">"0 9 * * *"</span><span class="p">,</span> <span class="n">Invoice</span><span class="p">,</span> <span class="n">Invoice</span><span class="p">(</span><span class="o">...</span><span class="p">))</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-32-1"><a id="__codelineno-32-1" name="__codelineno-32-1" href="#__codelineno-32-1"></a><span class="n">client</span><span class="o">.</span><span class="n">periodic_reconciliation</span><span class="p">(</span><span class="s2">"billing-workers"</span><span class="p">,</span> <span class="s2">"release-2026-09"</span><span class="p">,</span> <span class="n">grace_seconds</span><span class="o">=</span><span class="mi">60</span><span class="p">)</span>
+</span><span id="__span-32-2"><a id="__codelineno-32-2" name="__codelineno-32-2" href="#__codelineno-32-2"></a><span class="n">client</span><span class="o">.</span><span class="n">periodic</span><span class="p">(</span><span class="s2">"invoice"</span><span class="p">,</span> <span class="s2">"0 9 * * *"</span><span class="p">,</span> <span class="n">Invoice</span><span class="p">,</span> <span class="n">Invoice</span><span class="p">(</span><span class="o">...</span><span class="p">))</span>
 </span></code></pre></div>
 <p>Calling <code>periodic_reconciliation</code> with no schedules deliberately declares an
 empty complete set. Omitting it never authorizes retirement. Rust validates the
@@ -4787,17 +4884,17 @@ participant's grace period. Freshness uses database time and the larger of
 resets the grace clock even between leader passes. Evidence gaps reset it too.
 Zero live declarations never decommission an owner. Grace is not a guarantee of
 instant retirement: the next leader sync pass applies the decision.</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-31-1"><a id="__codelineno-31-1" name="__codelineno-31-1" href="#__codelineno-31-1"></a>awa<span class="w"> </span>cron<span class="w"> </span>plan<span class="w"> </span>billing-workers
-</span><span id="__span-31-2"><a id="__codelineno-31-2" name="__codelineno-31-2" href="#__codelineno-31-2"></a><span class="c1"># Optional JSON array of full PeriodicJob definitions; does not publish it:</span>
-</span><span id="__span-31-3"><a id="__codelineno-31-3" name="__codelineno-31-3" href="#__codelineno-31-3"></a>awa<span class="w"> </span>cron<span class="w"> </span>plan<span class="w"> </span>billing-workers<span class="w"> </span>--manifest<span class="w"> </span>desired-schedules.json
-</span><span id="__span-31-4"><a id="__codelineno-31-4" name="__codelineno-31-4" href="#__codelineno-31-4"></a>awa<span class="w"> </span>cron<span class="w"> </span>adopt<span class="w"> </span>invoice<span class="w"> </span>billing-workers<span class="w">                 </span><span class="c1"># preview</span>
-</span><span id="__span-31-5"><a id="__codelineno-31-5" name="__codelineno-31-5" href="#__codelineno-31-5"></a>awa<span class="w"> </span>cron<span class="w"> </span>adopt<span class="w"> </span>invoice<span class="w"> </span>billing-workers<span class="w"> </span>--apply<span class="w">         </span><span class="c1"># explicit adoption</span>
-</span><span id="__span-31-6"><a id="__codelineno-31-6" name="__codelineno-31-6" href="#__codelineno-31-6"></a>awa<span class="w"> </span>cron<span class="w"> </span>adopt<span class="w"> </span>invoice<span class="w"> </span>new-owner<span class="w"> </span>--expected-owner<span class="w"> </span>billing-workers<span class="w"> </span>--apply
-</span><span id="__span-31-7"><a id="__codelineno-31-7" name="__codelineno-31-7" href="#__codelineno-31-7"></a>awa<span class="w"> </span>cron<span class="w"> </span>retire<span class="w"> </span>invoice<span class="w">                               </span><span class="c1"># preview</span>
-</span><span id="__span-31-8"><a id="__codelineno-31-8" name="__codelineno-31-8" href="#__codelineno-31-8"></a>awa<span class="w"> </span>cron<span class="w"> </span>retire<span class="w"> </span>invoice<span class="w"> </span>--apply
-</span><span id="__span-31-9"><a id="__codelineno-31-9" name="__codelineno-31-9" href="#__codelineno-31-9"></a>awa<span class="w"> </span>cron<span class="w"> </span>retire-owner<span class="w"> </span>billing-workers<span class="w"> </span>--apply<span class="w">          </span><span class="c1"># explicit decommission</span>
-</span><span id="__span-31-10"><a id="__codelineno-31-10" name="__codelineno-31-10" href="#__codelineno-31-10"></a>awa<span class="w"> </span>cron<span class="w"> </span>restore<span class="w"> </span>invoice<span class="w"> </span>--apply
-</span><span id="__span-31-11"><a id="__codelineno-31-11" name="__codelineno-31-11" href="#__codelineno-31-11"></a>awa<span class="w"> </span>cron<span class="w"> </span>restore-owner<span class="w"> </span>billing-workers<span class="w"> </span>--apply<span class="w">          </span><span class="c1"># restore all retired owned names</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-33-1"><a id="__codelineno-33-1" name="__codelineno-33-1" href="#__codelineno-33-1"></a>awa<span class="w"> </span>cron<span class="w"> </span>plan<span class="w"> </span>billing-workers
+</span><span id="__span-33-2"><a id="__codelineno-33-2" name="__codelineno-33-2" href="#__codelineno-33-2"></a><span class="c1"># Optional JSON array of full PeriodicJob definitions; does not publish it:</span>
+</span><span id="__span-33-3"><a id="__codelineno-33-3" name="__codelineno-33-3" href="#__codelineno-33-3"></a>awa<span class="w"> </span>cron<span class="w"> </span>plan<span class="w"> </span>billing-workers<span class="w"> </span>--manifest<span class="w"> </span>desired-schedules.json
+</span><span id="__span-33-4"><a id="__codelineno-33-4" name="__codelineno-33-4" href="#__codelineno-33-4"></a>awa<span class="w"> </span>cron<span class="w"> </span>adopt<span class="w"> </span>invoice<span class="w"> </span>billing-workers<span class="w">                 </span><span class="c1"># preview</span>
+</span><span id="__span-33-5"><a id="__codelineno-33-5" name="__codelineno-33-5" href="#__codelineno-33-5"></a>awa<span class="w"> </span>cron<span class="w"> </span>adopt<span class="w"> </span>invoice<span class="w"> </span>billing-workers<span class="w"> </span>--apply<span class="w">         </span><span class="c1"># explicit adoption</span>
+</span><span id="__span-33-6"><a id="__codelineno-33-6" name="__codelineno-33-6" href="#__codelineno-33-6"></a>awa<span class="w"> </span>cron<span class="w"> </span>adopt<span class="w"> </span>invoice<span class="w"> </span>new-owner<span class="w"> </span>--expected-owner<span class="w"> </span>billing-workers<span class="w"> </span>--apply
+</span><span id="__span-33-7"><a id="__codelineno-33-7" name="__codelineno-33-7" href="#__codelineno-33-7"></a>awa<span class="w"> </span>cron<span class="w"> </span>retire<span class="w"> </span>invoice<span class="w">                               </span><span class="c1"># preview</span>
+</span><span id="__span-33-8"><a id="__codelineno-33-8" name="__codelineno-33-8" href="#__codelineno-33-8"></a>awa<span class="w"> </span>cron<span class="w"> </span>retire<span class="w"> </span>invoice<span class="w"> </span>--apply
+</span><span id="__span-33-9"><a id="__codelineno-33-9" name="__codelineno-33-9" href="#__codelineno-33-9"></a>awa<span class="w"> </span>cron<span class="w"> </span>retire-owner<span class="w"> </span>billing-workers<span class="w"> </span>--apply<span class="w">          </span><span class="c1"># explicit decommission</span>
+</span><span id="__span-33-10"><a id="__codelineno-33-10" name="__codelineno-33-10" href="#__codelineno-33-10"></a>awa<span class="w"> </span>cron<span class="w"> </span>restore<span class="w"> </span>invoice<span class="w"> </span>--apply
+</span><span id="__span-33-11"><a id="__codelineno-33-11" name="__codelineno-33-11" href="#__codelineno-33-11"></a>awa<span class="w"> </span>cron<span class="w"> </span>restore-owner<span class="w"> </span>billing-workers<span class="w"> </span>--apply<span class="w">          </span><span class="c1"># restore all retired owned names</span>
 </span></code></pre></div>
 <p>Owner operations print JSON and default to dry-run; <code>--apply</code> commits after
 rechecking current state. <code>--actor</code> records an operator label. Plan output reports
@@ -4884,13 +4981,13 @@ manifest bodies are neither re-encoded under the protocol lock nor rewritten.</p
         
         
           
-          <a href="../deployment/" class="md-footer__link md-footer__link--next" aria-label="Next: Deployment">
+          <a href="../runtime-controls/" class="md-footer__link md-footer__link--next" aria-label="Next: Runtime controls">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Deployment
+                Runtime controls
               </div>
             </div>
             <div class="md-footer__button md-icon">

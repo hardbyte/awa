@@ -294,6 +294,8 @@ In Prometheus they appear under the OpenTelemetry [OTLP-to-Prometheus translatio
 | `awa.maintenance.rescue.pass_size` | Histogram | rescue_kind, rescue_pass_end | Attempts rescued per queue-storage rescue pass, and why the pass stopped (`drained`, `time_budget`, `row_limit`, `owners_unconfirmed`, `error`) |
 | `awa.maintenance.rescue.oldest_attempt_age` | Gauge (s) | rescue_kind | Age of the oldest attempt the latest queue-storage rescue pass on this process rescued; `0` when it rescued none. A former leader retains its last value until it runs another pass; filter to the current leader |
 | `awa.maintenance.leader` | Gauge | runtime.instance_id | `1` on the runtime holding the maintenance leader lock, `0` on every other runtime, one series per runtime even when several clients share a process. Summed over a fleet it is `1`: `0` means nothing promotes, rescues or prunes, and more than `1` past a handover means two leaders |
+| `awa.maintenance.leader_eligible` | Gauge | `awa.runtime.instance_id` | `1` when this runtime contends for maintenance leadership, `0` when it was started with `maintenance_leader(false)` |
+| `awa.maintenance.leader_eligible_runtimes` | Gauge | — | Recorded only by runtimes started with `maintenance_leader(false)`: how many other live runtimes may take leadership. `0` means none will |
 
 `error.type` is a low-cardinality class, never an error message: `bind_limit` (more bind parameters than Postgres accepts), `timeout` (`statement_timeout`, a cancelled statement, or no pool connection in time), `lock_not_available` (`lock_timeout` or `NOWAIT`), `deadlock`, `serialization_failure`, `connection`, `database` for any other database error, or the `AwaError` variant (`validation`, `serialization`, …).
 

@@ -71,7 +71,8 @@ the changelog and upgrade guide.
 reserved for awa itself (today: `awa:traceparent`,
 [ADR-039](../adr/039-trace-propagation/index.md), and `awa:unique_until`,
 [ADR-057](../adr/057-unique-claim-lifetime/index.md)). A caller-supplied value under a
-documented reserved key is honored as authoritative, but awa may add,
+documented reserved key is honored as authoritative, except that asking for a
+period with `unique_for_period` or `period` sets `awa:unique_until`. Awa may add,
 interpret, or stop writing reserved keys in any release. Keys without the
 prefix are user-owned and pass through untouched.
 

@@ -1402,6 +1402,8 @@
       
         
       
+        
+      
     
     
     
@@ -1471,6 +1473,34 @@
     
   
     Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../runtime-controls/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Runtime controls
   
 
     
@@ -1568,10 +1598,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_5" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_6" >
         
           
-          <label class="md-nav__link" for="__nav_5_5" id="__nav_5_5_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_5_6" id="__nav_5_6_label" tabindex="0">
             
   
   
@@ -1589,8 +1619,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_5_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_5_5">
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5_6">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -2520,8 +2550,11 @@ at once, and <code>--dry-run</code> counts.</p>
 <p>A column or a table for holds would need a migration, which the 0.6 line can't
 take: its schema versions are already followed by 0.7's. A negative <code>job_id</code>
 needs none, and job ids are positive, so every release's enqueue already treats
-the row as another job's claim. A fleet that mixes releases honours holds
-throughout, though only a leader with this change creates them.</p>
+the row as another job's claim, so a fleet that mixes releases honours a hold
+once it exists. Only a leader with this change creates one. If an older leader
+prunes a job that has a period, the end of the period is lost with the job, and
+a later sweep deletes the claim as an orphan. Periods are therefore reliable
+from the first window that starts after every worker has the change.</p>
 <p>Late collection of a hold is harmless. The window is part of the key, so no
 later insert asks for the old one.</p>
 <h2 id="why-the-sweep-is-safe">Why the sweep is safe<a class="headerlink" href="#why-the-sweep-is-safe" title="Permanent link">&para;</a></h2>
@@ -2542,8 +2575,16 @@ not read.</p>
 <li>Prune does more work: one indexed lookup and delete per unique job removed.</li>
 <li>On the deprecated canonical engine, row cleanup still releases the key when it
   deletes the job, whatever the period.</li>
-<li>Another tool that reads <code>awa.job_unique_claims.job_id</code> must expect negative
-  values.</li>
+<li>
+<p>Another tool that reads <code>awa.job_unique_claims.job_id</code> must expect negative
+  values.</p>
+</li>
+<li>
+<p>Job ids are unique per schema, not per database. In a database with several
+  queue-storage schemas, the sweep keeps an orphaned claim while another schema
+  retains a job with the same id. Matching the key as well would need each
+  row's body, and keeping a claim too long is the safe error.</p>
+</li>
 </ul>
 <h2 id="alternatives-considered">Alternatives considered<a class="headerlink" href="#alternatives-considered" title="Permanent link">&para;</a></h2>
 <ul>

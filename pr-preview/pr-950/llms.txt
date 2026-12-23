@@ -46,6 +46,7 @@ These links are curated for agents. Each target is the Markdown representation o
 
 - [Operations index](operations/index.md): AWA keeps its control plane in PostgreSQL, so safe operation begins with database privileges, migrations, compatibility, and observability.
 - [Configuration](configuration/index.md): AWA has three configuration surfaces: the Rust runtime (ClientBuilder + QueueConfig), the Python runtime (client.start()), and the CLI (awa serve, awa job, etc). This guide explains how they work rather than listing every option — use.
+- [Runtime controls](runtime-controls/index.md): An operator can halt maintenance pruning for a whole database without stopping its workers. The durable maintenance.prune control stops runtimes from starting reclamation and housekeeping. Enqueue, dispatch, handlers, cron, promotion.
 - [Deployment](deployment/index.md): This guide covers how to deploy Awa workers and the web UI with Docker or Kubernetes.
 - [Managed Postgres](deploying-on-managed-postgres/index.md): This page collects the operational gotchas and sizing data we learned running awa workers against Google Cloud SQL and AlloyDB in staging. Most of it applies to any managed Postgres (Amazon RDS / Aurora, Azure Database for PostgreSQL.
 - [Migration overview](migrations/index.md): This guide explains how to install and upgrade the Awa schema, integrate an external migration runner, and plan rollback. Release-specific prerequisites and transition procedures live in the relevant upgrade guide.

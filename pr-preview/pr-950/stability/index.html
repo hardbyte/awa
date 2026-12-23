@@ -1408,6 +1408,8 @@
       
         
       
+        
+      
     
     
     
@@ -1477,6 +1479,34 @@
     
   
     Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../runtime-controls/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Runtime controls
   
 
     
@@ -1574,10 +1604,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_5" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_6" >
         
           
-          <label class="md-nav__link" for="__nav_5_5" id="__nav_5_5_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_5_6" id="__nav_5_6_label" tabindex="0">
             
   
   
@@ -1595,8 +1625,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_5_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_5_5">
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5_6">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -2791,7 +2821,8 @@ the changelog and upgrade guide.</p>
 reserved for awa itself (today: <code>awa:traceparent</code>,
 <a href="../adr/039-trace-propagation/">ADR-039</a>, and <code>awa:unique_until</code>,
 <a href="../adr/057-unique-claim-lifetime/">ADR-057</a>). A caller-supplied value under a
-documented reserved key is honored as authoritative, but awa may add,
+documented reserved key is honored as authoritative, except that asking for a
+period with <code>unique_for_period</code> or <code>period</code> sets <code>awa:unique_until</code>. Awa may add,
 interpret, or stop writing reserved keys in any release. Keys without the
 prefix are user-owned and pass through untouched.</p>
 <h2 id="what-supported-means-for-binaryschema-skew">What "supported" means for binary/schema skew<a class="headerlink" href="#what-supported-means-for-binaryschema-skew" title="Permanent link">&para;</a></h2>

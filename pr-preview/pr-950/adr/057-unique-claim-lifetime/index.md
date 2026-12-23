@@ -48,8 +48,11 @@ at once, and `--dry-run` counts.
 A column or a table for holds would need a migration, which the 0.6 line can't
 take: its schema versions are already followed by 0.7's. A negative `job_id`
 needs none, and job ids are positive, so every release's enqueue already treats
-the row as another job's claim. A fleet that mixes releases honours holds
-throughout, though only a leader with this change creates them.
+the row as another job's claim, so a fleet that mixes releases honours a hold
+once it exists. Only a leader with this change creates one. If an older leader
+prunes a job that has a period, the end of the period is lost with the job, and
+a later sweep deletes the claim as an orphan. Periods are therefore reliable
+from the first window that starts after every worker has the change.
 
 Late collection of a hold is harmless. The window is part of the key, so no
 later insert asks for the old one.
@@ -76,6 +79,11 @@ not read.
   deletes the job, whatever the period.
 - Another tool that reads `awa.job_unique_claims.job_id` must expect negative
   values.
+
+- Job ids are unique per schema, not per database. In a database with several
+  queue-storage schemas, the sweep keeps an orphaned claim while another schema
+  retains a job with the same id. Matching the key as well would need each
+  row's body, and keeping a claim too long is the safe error.
 
 ## Alternatives considered
 
