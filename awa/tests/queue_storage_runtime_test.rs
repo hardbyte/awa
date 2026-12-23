@@ -7750,13 +7750,7 @@ fn ring_pin_escalated_claims_for(
 }
 
 async fn queue_ring_generation(pool: &sqlx::PgPool, store: &QueueStorage) -> i64 {
-    sqlx::query_scalar(audited_sql(format!(
-        "SELECT generation FROM {}.queue_ring_state WHERE singleton = TRUE",
-        store.schema()
-    )))
-    .fetch_one(pool)
-    .await
-    .expect("read queue ring generation")
+    ring_cursor(pool, store.schema(), "queue").await.1
 }
 
 /// Enqueue one `priority` job into `queue` every 30ms until the returned flag
@@ -7849,6 +7843,7 @@ fn strict_priority_client_with<W: Worker + 'static>(
             Duration::from_millis(100),
             Duration::from_millis(100),
         )
+        .ring_rotation_cadence(RingRotationCadence::EAGER)
         .register_worker(worker)
         .promote_interval(Duration::from_millis(25))
         .leader_election_interval(Duration::from_millis(100))
