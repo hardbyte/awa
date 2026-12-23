@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use awa::model::{migrations, runtime_control, QueueStorage, RingRotationCadence};
 use awa::{Client, InsertOpts, JobArgs, JobResult, QueueConfig, QueueStorageConfig};
 use serde::{Deserialize, Serialize};

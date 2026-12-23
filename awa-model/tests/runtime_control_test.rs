@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use awa_model::{audited_sql, migrations, runtime_control};
 use sqlx::{Executor, PgPool};
 use uuid::Uuid;

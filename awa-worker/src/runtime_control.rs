@@ -1,3 +1,4 @@
+use crate::sync::MutexExt;
 use awa_model::isolation::BeginReadCommitted;
 use awa_model::runtime_control::{self, RuntimeControl};
 use chrono::{DateTime, Utc};
@@ -151,13 +152,13 @@ impl PruneControl {
     }
 
     pub(crate) fn allowed(&self) -> bool {
-        self.allowed_observation(&self.observation.lock().expect("control observation"))
+        self.allowed_observation(&self.observation.lock_unpoisoned())
     }
 
     pub(crate) fn admit(self: &Arc<Self>, branch: MaintenanceBranch) -> Option<Admission> {
         let (_, scope) = branch.classification();
         if scope == Scope::Prune {
-            let observation = self.observation.lock().expect("control observation");
+            let observation = self.observation.lock_unpoisoned();
             if !self.allowed_observation(&observation) {
                 return None;
             }
@@ -220,7 +221,7 @@ impl PruneControl {
                 let _ = self
                     .capability
                     .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
-                let mut observation = self.observation.lock().expect("control observation");
+                let mut observation = self.observation.lock_unpoisoned();
                 if self.capability.load(Ordering::SeqCst) == 1
                     && observation
                         .last_read_started
@@ -250,7 +251,7 @@ impl PruneControl {
                          `awa migrate` restores it"
                     );
                 }
-                let mut observation = self.observation.lock().expect("control observation");
+                let mut observation = self.observation.lock_unpoisoned();
                 if observation
                     .last_read_started
                     .is_none_or(|last| started >= last)
@@ -271,7 +272,7 @@ impl PruneControl {
             || value.mode != "drain"
             || value.revision < 0
         {
-            let mut observation = self.observation.lock().expect("control observation");
+            let mut observation = self.observation.lock_unpoisoned();
             if observation
                 .last_read_started
                 .is_none_or(|last| started >= last)
@@ -283,7 +284,7 @@ impl PruneControl {
                 "malformed maintenance.prune control".into(),
             ));
         }
-        let mut observation = self.observation.lock().expect("control observation");
+        let mut observation = self.observation.lock_unpoisoned();
         // An earlier, slower read cannot renew permission or overwrite a halt.
         if observation
             .last_read_started
@@ -317,12 +318,12 @@ impl PruneControl {
     }
 
     fn record_uncertainty(&self) {
-        *self.uncertain_since.lock().expect("settlement uncertainty") = Some(Instant::now());
+        *self.uncertain_since.lock_unpoisoned() = Some(Instant::now());
         self.abandoned.fetch_add(1, Ordering::SeqCst);
     }
 
     pub(crate) fn status(&self) -> serde_json::Value {
-        let observation = self.observation.lock().expect("control observation");
+        let observation = self.observation.lock_unpoisoned();
         let allowed = self.allowed_observation(&observation);
         let fresh = observation
             .read_started
@@ -331,8 +332,7 @@ impl PruneControl {
         let abandoned = self.abandoned.load(Ordering::SeqCst);
         let remaining = self
             .uncertain_since
-            .lock()
-            .expect("settlement uncertainty")
+            .lock_unpoisoned()
             .and_then(|since| SETTLEMENT_UNCERTAINTY.checked_sub(since.elapsed()))
             .filter(|remaining| !remaining.is_zero());
         let settlement_unknown = remaining.is_some();
@@ -427,7 +427,7 @@ impl LeaderObserver {
         fallback_liveness_interval: Duration,
     ) -> Result<Self, sqlx::Error> {
         {
-            let mut observation = control.observation.lock().expect("control observation");
+            let mut observation = control.observation.lock_unpoisoned();
             observation.read_started = None;
             observation.last_read_started = Some(Instant::now());
         }

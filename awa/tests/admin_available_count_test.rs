@@ -1,5 +1,6 @@
 //! The admin views count a lane's available rows exactly up to a per-lane
 //! cap, and from the lane's head sequences beyond it.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use awa::model::admin::{self, QueueOverview, AVAILABLE_LANE_EXACT_COUNT_CAP};
 use awa::model::{migrations, QueueStorage};

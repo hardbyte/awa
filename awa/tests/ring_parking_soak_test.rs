@@ -12,6 +12,8 @@
 //!   cargo test --release -p awa --test ring_parking_soak_test -- --ignored --nocapture
 //! ```
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use async_trait::async_trait;
 use awa::audited_sql;
 use awa::model::{admin, insert, migrations};

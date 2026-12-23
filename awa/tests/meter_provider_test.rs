@@ -3,6 +3,8 @@
 //!
 //! This binary must not set the global meter provider anywhere.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use awa::model::{insert_with, migrations, InsertOpts};
 use awa::{Client, JobArgs, JobResult, QueueConfig};
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};

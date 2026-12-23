@@ -1,6 +1,8 @@
 //! `awa dlq retry-bulk` and `awa dlq purge` submit a batch operation and
 //! leave the rows to the maintenance leader.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use assert_cmd::Command;
 use awa_model::batch_operations::{self, BatchOperationKind, BatchOperationState};
 use std::time::Duration;

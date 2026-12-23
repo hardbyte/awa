@@ -1,5 +1,7 @@
 //! A job claimed at an aged priority completes once, whatever its handler did.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use async_trait::async_trait;
 use awa::model::{insert, migrations, QueueStorage, QueueStorageConfig, UniqueOpts};
 use awa::{Client, InsertOpts, JobArgs, JobContext, JobError, JobResult, QueueConfig, Worker};

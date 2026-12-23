@@ -2,6 +2,8 @@
 //! the fleet using it: `prepare_schema` used to take strong locks on every
 //! table it had nothing to change on, and deadlocked with producers.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use awa_model::{audited_sql, migrations, InsertOpts, InsertParams};
 use awa_model::{QueueStorage, QueueStorageConfig};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};

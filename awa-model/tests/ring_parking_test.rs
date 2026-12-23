@@ -1,6 +1,8 @@
 //! #779: a lane nobody claims is moved to a parked slot, so that the queue
 //! ring keeps reclaiming storage, and its jobs still run once each, in order.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use awa_model::insert::params_with;
 use awa_model::queue_storage::ClaimHeartbeatRef;
 use awa_model::unique_claims::release_stale_unique_claims;

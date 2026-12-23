@@ -2,6 +2,7 @@ use crate::executor::{DispatchedJob, JobExecutor};
 use crate::runtime::InFlightMap;
 use crate::runtime_overrides::SharedOverrides;
 use crate::storage::RuntimeStorage;
+use crate::sync::MutexExt;
 use awa_model::JobRow;
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -191,7 +192,7 @@ impl QueueRateControl {
 
     /// Take up to `wanted` tokens, all of them when the queue is unlimited.
     fn take(&self, wanted: usize) -> usize {
-        let mut bucket = self.bucket.lock().expect("rate limiter lock poisoned");
+        let mut bucket = self.bucket.lock_unpoisoned();
         match bucket.as_mut() {
             None => wanted,
             Some(bucket) => {
@@ -205,12 +206,7 @@ impl QueueRateControl {
     }
 
     fn refund(&self, n: usize) {
-        if let Some(bucket) = self
-            .bucket
-            .lock()
-            .expect("rate limiter lock poisoned")
-            .as_mut()
-        {
+        if let Some(bucket) = self.bucket.lock_unpoisoned().as_mut() {
             bucket.refund(n as u32);
         }
     }
@@ -224,37 +220,32 @@ impl QueueRateControl {
         revision: i64,
     ) {
         {
-            let mut bucket = self.bucket.lock().expect("rate limiter lock poisoned");
+            let mut bucket = self.bucket.lock_unpoisoned();
             match (bucket.as_mut(), effective.as_ref()) {
                 (Some(current), Some(limit)) => current.reconfigure(limit),
                 (None, Some(limit)) => *bucket = Some(TokenBucket::new(limit)),
                 (_, None) => *bucket = None,
             }
         }
-        *self.applied.lock().expect("rate control lock poisoned") =
-            awa_model::admin::QueueRateControlSnapshot {
-                weight,
-                applied_overrides_revision: revision,
-                fleet_share,
-                effective_rate_limit: effective.as_ref().map(rate_limit_snapshot),
-            };
+        *self.applied.lock_unpoisoned() = awa_model::admin::QueueRateControlSnapshot {
+            weight,
+            applied_overrides_revision: revision,
+            fleet_share,
+            effective_rate_limit: effective.as_ref().map(rate_limit_snapshot),
+        };
     }
 
     #[cfg(test)]
     fn available_tokens(&self) -> Option<u32> {
         self.bucket
-            .lock()
-            .expect("rate limiter lock poisoned")
+            .lock_unpoisoned()
             .as_mut()
             .map(TokenBucket::available)
     }
 
     /// What this runtime applied, for its snapshot.
     pub(crate) fn snapshot(&self) -> awa_model::admin::QueueRateControlSnapshot {
-        self.applied
-            .lock()
-            .expect("rate control lock poisoned")
-            .clone()
+        self.applied.lock_unpoisoned().clone()
     }
 }
 
@@ -414,7 +405,7 @@ impl OverflowPool {
     ///
     /// Calling with wanted=0 is valid — it clears this queue's demand signal.
     pub fn try_acquire(&self, queue: &str, wanted: u32) -> u32 {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock_unpoisoned();
 
         // Always update demand — this is the key signal for fairness
         state.demand.insert(queue.to_string(), wanted);
@@ -461,7 +452,7 @@ impl OverflowPool {
 
     /// Release `n` overflow permits back to the pool.
     pub fn release(&self, queue: &str, n: u32) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock_unpoisoned();
         if let Some(held) = state.held.get_mut(queue) {
             *held = held.saturating_sub(n);
         }
@@ -474,7 +465,7 @@ impl OverflowPool {
 
     /// Get the number of overflow permits currently held by a queue.
     pub fn held(&self, queue: &str) -> u32 {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock_unpoisoned();
         state.held.get(queue).copied().unwrap_or(0)
     }
 }

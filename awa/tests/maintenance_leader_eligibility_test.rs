@@ -6,6 +6,8 @@
 //! so a test can kill one without a shutdown handshake, as a crashed process
 //! would end.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod ci_timing;
 
 use awa::model::{admin, audited_sql, migrations, runtime_control, QueueStorage};

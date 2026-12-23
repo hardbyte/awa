@@ -22,6 +22,8 @@
 //! grants, as every upgrade applies one, is covered by installing the control
 //! and eligibility tables again and relying on the guide's default privileges.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod ci_timing;
 
 use awa::model::{

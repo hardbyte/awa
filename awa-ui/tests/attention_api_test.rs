@@ -4,6 +4,8 @@
 //! engine; where the heartbeat interval comes from; and parameter
 //! validation.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use awa_model::admin::{
     self, QueueRuntimeConfigSnapshot, QueueRuntimeMode, QueueRuntimeSnapshot, RuntimeSnapshotInput,
     StorageCapability, TransitionRole,
