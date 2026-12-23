@@ -49,9 +49,9 @@
 -- Live load: one sequence and one function per schema, and three function
 -- replacements. Its only table lock is ACCESS SHARE on each schema's
 -- queue_ring_state, read to seed the floor, which blocks no claim, enqueue or
--- rotation. The exception is a floor ahead of the ring, as a logical restore
--- can leave it: seeding then locks the ring row FOR SHARE to repair it, and a
--- rotation in that schema waits until the migration commits. Its work scales
+-- rotation. A floor ahead of the ring, as a logical restore can leave it, is
+-- repaired under a FOR SHARE lock on the ring row that is released at once,
+-- so it holds up no rotation either. Its work scales
 -- with the number of schemas, not with job count. An enqueue in flight
 -- finishes on the old body; the next call uses the new one. It does not
 -- wait for a schema's install lock, which prepare_schema() holds while it runs
@@ -218,8 +218,17 @@ BEGIN
                     FROM %1$I.queue_ring_state AS state
                     WHERE state.singleton
                     FOR SHARE;
-                EXCEPTION WHEN serialization_failure THEN
-                    v_latest_generation := NULL;
+                    -- The row lock has told what it can. Kept to the end of
+                    -- the caller's transaction it would stop every rotation
+                    -- until then, minutes for a large insert. Raising undoes
+                    -- this block and so releases the lock; the variables keep
+                    -- their values.
+                    RAISE EXCEPTION 'release the ring row' USING ERRCODE = 'AWRRL';
+                EXCEPTION
+                    WHEN SQLSTATE 'AWRRL' THEN
+                        NULL;
+                    WHEN serialization_failure THEN
+                        v_latest_generation := NULL;
                 END;
 
                 IF v_latest_generation IS NOT NULL AND v_floor > v_latest_generation THEN
@@ -238,10 +247,16 @@ BEGIN
                                 PERFORM setval(%2$L::regclass, v_latest_generation, true);
                             END IF;
                             v_lowered := TRUE;
-                        EXCEPTION WHEN serialization_failure THEN
-                            -- A rotation committed meanwhile; the floor is
-                            -- not ahead of the ring any more.
-                            NULL;
+                            -- Release the ring row, as above. setval is not
+                            -- undone.
+                            RAISE EXCEPTION 'release the ring row' USING ERRCODE = 'AWRRL';
+                        EXCEPTION
+                            WHEN SQLSTATE 'AWRRL' THEN
+                                NULL;
+                            WHEN serialization_failure THEN
+                                -- A rotation committed meanwhile; the floor is
+                                -- not ahead of the ring any more.
+                                NULL;
                         END;
                         PERFORM pg_advisory_unlock(v_lock_key);
                     EXCEPTION WHEN OTHERS OR query_canceled THEN

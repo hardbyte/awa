@@ -975,6 +975,88 @@ async fn the_latest_ring_a_cursor_returns_raises_the_floor(pool: PgPool) -> Test
     Ok(())
 }
 
+/// A cursor call that has to look at the latest ring gives the ring row up
+/// before it returns. Held to the end of the caller's transaction, it stopped
+/// every rotation while a large insert ran.
+#[sqlx::test(migrations = false)]
+async fn a_cursor_call_does_not_keep_the_ring_row_locked(pool: PgPool) -> TestResult {
+    let store = setup(&pool).await?;
+    let raise_floor = format!("SELECT setval('{SCHEMA}.queue_ring_generation_floor', $1, true)");
+    let cursor = format!("SELECT slot, generation FROM {SCHEMA}.enqueue_ring_cursor()");
+    let ring_row_is_free = format!(
+        "SELECT generation FROM {SCHEMA}.queue_ring_state WHERE singleton FOR UPDATE NOWAIT"
+    );
+
+    // A floor ahead of the ring, as a restore can leave it: the call locks the
+    // row twice, to compare and to lower the floor.
+    sqlx::query(&raise_floor).bind(1i64).execute(&pool).await?;
+    let mut producer = pool.begin().await?;
+    let (_, generation): (i32, i64) = sqlx::query_as(&cursor).fetch_one(&mut *producer).await?;
+    assert_eq!(generation, 0);
+    sqlx::query(&ring_row_is_free).execute(&pool).await?;
+    let rotated = store.rotate(&pool).await?;
+    assert!(
+        matches!(
+            rotated,
+            awa_model::RotateOutcome::Rotated { generation: 1, .. }
+        ),
+        "the ring rotates while the producer is still open: {rotated:?}"
+    );
+    producer.commit().await?;
+
+    // A rotation that commits between the call's read of the ring and its read
+    // of the floor, as happens in one call or another of a large insert. An
+    // uncommitted ALTER SEQUENCE holds the call between the two.
+    let mut rotation = pool.begin().await?;
+    sqlx::query(&format!(
+        "ALTER SEQUENCE {SCHEMA}.queue_ring_generation_floor CACHE 1"
+    ))
+    .execute(&mut *rotation)
+    .await?;
+    let mut producer = pool.begin().await?;
+    let call = async {
+        sqlx::query_as::<_, (i32, i64)>(&cursor)
+            .fetch_one(&mut *producer)
+            .await
+    };
+    let rotate = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks
+                 WHERE NOT granted AND locktype = 'relation' AND relation = $1::text::regclass)",
+            )
+            .bind(format!("{SCHEMA}.queue_ring_generation_floor"))
+            .fetch_one(&pool)
+            .await?;
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        sqlx::query(&format!(
+            "UPDATE {SCHEMA}.queue_ring_state
+             SET generation = generation + 1, current_slot = (current_slot + 1) % slot_count
+             WHERE singleton"
+        ))
+        .execute(&mut *rotation)
+        .await?;
+        sqlx::query(&raise_floor)
+            .bind(2i64)
+            .execute(&mut *rotation)
+            .await?;
+        rotation.commit().await
+    };
+    let (called, rotated) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(call, rotate)
+    })
+    .await?;
+    rotated?;
+    assert_eq!(called?.1, 2, "the call returns the rotated ring");
+    sqlx::query(&ring_row_is_free).execute(&pool).await?;
+    producer.commit().await?;
+    Ok(())
+}
+
 /// An attempt passed to `complete_runtime_batch` twice is closed once: queue
 /// prune proves a slot's claims closed by counting closures, so a second
 /// closure for one claim could hide another claim in the slot still open.

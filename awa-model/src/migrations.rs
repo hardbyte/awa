@@ -547,7 +547,8 @@ macro_rules! sequence_lock_cancel_release_pending_sql {
 /// the patch runs after `insert_jobs_compat_batch` creates it), and each
 /// installed queue-storage substrate (found as for
 /// `sequence_lock_cancel_release`, by its queue ring) without the floor or
-/// without a cancel-safe `enqueue_ring_cursor()`.
+/// without an `enqueue_ring_cursor()` that is cancel-safe and releases the ring
+/// row before it returns.
 macro_rules! ring_generation_floor_pending_sql {
     () => {
         "SELECT 'awa.refresh_ring_generation_floor_helper'::text AS target \
@@ -603,7 +604,8 @@ macro_rules! ring_generation_floor_pending_sql {
                                  AND p.proname = 'enqueue_ring_cursor' \
                                  AND p.pronargs = 0 \
                                  AND p.prosecdef \
-                                 AND p.prosrc LIKE '%query_canceled%'))"
+                                 AND p.prosrc LIKE '%query_canceled%' \
+                                 AND p.prosrc LIKE '%AWRRL%'))"
     };
 }
 

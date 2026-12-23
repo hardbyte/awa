@@ -885,6 +885,26 @@ async fn the_probe_names_what_lacks_the_patch(pool: PgPool) -> TestResult {
     let (_, batch) = awa_function(&pool, "insert_jobs_compat_batch").await?;
     assert!(batch.contains("enqueue_ring_cursor()"));
     assert_eq!(floor(&pool, "awa").await?, Some(0));
+
+    // The function 0.6.20 installs keeps the ring row locked for the rest of
+    // the caller's transaction.
+    let cursor_sql = "SELECT pg_get_functiondef('awa.enqueue_ring_cursor()'::regprocedure)";
+    let current: String = sqlx::query_scalar(cursor_sql).fetch_one(&pool).await?;
+    let released = current.replace(
+        "RAISE EXCEPTION 'release the ring row' USING ERRCODE = 'AWRRL';",
+        "",
+    );
+    let released = released.replace("SQLSTATE 'AWRRL'", "no_data_found");
+    assert!(!released.contains("AWRRL"));
+    sqlx::raw_sql(&released).execute(&pool).await?;
+    assert_eq!(
+        pending_targets(&pool).await?,
+        vec!["generation floor in schema awa".to_string()]
+    );
+    let report = migrations::run_with_report(&pool).await?;
+    assert!(report.complete(), "{:?}", report.patches);
+    let migrated: String = sqlx::query_scalar(cursor_sql).fetch_one(&pool).await?;
+    assert_eq!(migrated, current);
     Ok(())
 }
 
