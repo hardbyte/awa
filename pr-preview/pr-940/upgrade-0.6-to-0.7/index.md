@@ -495,7 +495,7 @@ v067 adds the `maintenance.prune` control, so an operator can [halt maintenance 
 
 A pruning halt that is in force when you upgrade stays in force. 0.6.16 and later runtimes honour it, so a mixed fleet from those versions does too.
 
-If you grant privileges on all tables or all functions in `awa` after this migration, run the `REVOKE` statements in [Database roles](../security/database-roles/index.md#runtime-grants) again, or runtimes can halt and resume pruning.
+If you grant privileges on all tables or all functions in `awa` after this migration, run the last three statements in [Database roles](../security/database-roles/index.md#runtime-grants) again, or runtimes can halt and resume pruning. Run all three: the `REVOKE` on `awa.runtime_controls` also removes the `SELECT` that the next statement restores, and a runtime without it does not prune.
 
 Rolling back binaries needs no schema change. Runtimes without `maintenance_leader(false)` contend for leadership again.
 
@@ -847,7 +847,10 @@ WHERE datname = current_database()
 This needs membership in the runtime role or `pg_signal_backend`. The pools
 reconnect and the maintenance leader may be re-elected. It closes idle
 connections of anything else that uses the role, so run it where a reconnect
-is acceptable. Replacing the 0.6 runtimes promptly has the same effect.
+is acceptable. A connection that was busy at that moment keeps its old plan
+until it is replaced, so check the log and run it again if the error continues.
+Only replacing the 0.6 runtimes removes the problem for certain; do that if
+cron must stay on time.
 
 ### v048 claim cursor compatibility
 
