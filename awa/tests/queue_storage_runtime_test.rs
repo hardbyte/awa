@@ -59,6 +59,15 @@ fn sum_counter_metric_with_attribute(
     attr_name: &str,
     attr_value: &str,
 ) -> u64 {
+    sum_counter_metric_with_attributes(resource_metrics, name, &[(attr_name, attr_value)])
+}
+
+/// Sums the data points of a counter that carry every given attribute.
+fn sum_counter_metric_with_attributes(
+    resource_metrics: &[opentelemetry_sdk::metrics::data::ResourceMetrics],
+    name: &str,
+    attributes: &[(&str, &str)],
+) -> u64 {
     let mut total = 0;
     for rm in resource_metrics {
         for scope_metrics in rm.scope_metrics() {
@@ -70,8 +79,10 @@ fn sum_counter_metric_with_attribute(
                     total += sum
                         .data_points()
                         .filter(|dp| {
-                            dp.attributes().any(|kv| {
-                                kv.key.as_str() == attr_name && kv.value.as_str() == attr_value
+                            attributes.iter().all(|(key, value)| {
+                                dp.attributes().any(|kv| {
+                                    kv.key.as_str() == *key && kv.value.as_str() == *value
+                                })
                             })
                         })
                         .map(|dp| dp.value())
@@ -5475,9 +5486,36 @@ async fn test_spent_claim_head_advance_racing_drain_queue() {
         assert!(Instant::now() < deadline, "the advance loop runs");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    // Hold the lane's claim head until the drain waits for it and the advance
+    // has run beside the waiting drain, then let the two race.
+    let mut gate = pool.begin().await.expect("begin");
+    sqlx::query(&format!(
+        "SELECT 1 FROM {}.queue_claim_heads WHERE queue = $1 FOR UPDATE",
+        store.schema()
+    ))
+    .bind(queue)
+    .execute(&mut *gate)
+    .await
+    .expect("hold the claim head");
+    let drain = {
+        let pool = pool.clone();
+        tokio::spawn(async move { admin::drain_queue(&pool, queue).await })
+    };
+    wait_for_lock_waiter(&pool, "queue_claim_heads").await;
     let passes_before = passes.load(Ordering::SeqCst);
-    let drained = admin::drain_queue(&pool, queue).await.expect("drain queue");
-    let passes_during = passes.load(Ordering::SeqCst) - passes_before;
+    let deadline = Instant::now() + ci_timing::scaled_timeout(Duration::from_secs(10));
+    // The pass in flight when the count was read may have started before the
+    // drain did, so wait for the one after it.
+    while passes.load(Ordering::SeqCst) < passes_before + 2 {
+        assert!(!advancer.is_finished(), "the advance loop keeps running");
+        assert!(
+            Instant::now() < deadline,
+            "the advance runs while the drain does"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    gate.rollback().await.expect("release the claim head");
+    let drained = drain.await.expect("drain task").expect("drain queue");
     stop.store(true, Ordering::SeqCst);
     advancer.await.expect("advancer");
     assert_eq!(
@@ -5485,7 +5523,6 @@ async fn test_spent_claim_head_advance_racing_drain_queue() {
         JOBS - 1,
         "every available job is drained once"
     );
-    assert!(passes_during >= 1, "the advance ran while the drain did");
 
     let next = enqueue_lane(&pool, &store, queue, 2, 1).await;
     let mut claimed = Vec::new();
@@ -5663,11 +5700,22 @@ async fn test_spent_claim_head_advance_racing_claims_and_moves_claims_each_job_o
     }
     moved.extend(mover.await.expect("mover"));
     stop.store(true, Ordering::SeqCst);
+    // The claimers run until the advancer reports done, so join it first: its
+    // panic would otherwise leave them looping.
+    let join_timeout = ci_timing::scaled_timeout(Duration::from_secs(60));
+    tokio::time::timeout(join_timeout, advancer)
+        .await
+        .expect("the advancer stops")
+        .expect("advancer");
     let mut claimed = Vec::new();
     for claimer in claimers {
-        claimed.extend(claimer.await.expect("claimer"));
+        claimed.extend(
+            tokio::time::timeout(join_timeout, claimer)
+                .await
+                .expect("the claimer stops")
+                .expect("claimer"),
+        );
     }
-    advancer.await.expect("advancer");
 
     let claimed_set: HashSet<i64> = claimed.iter().copied().collect();
     assert_eq!(claimed_set.len(), claimed.len(), "no job is claimed twice");
@@ -6224,11 +6272,10 @@ fn claim_cursor_advances_for(
     let Some(latest) = metrics.last() else {
         return 0;
     };
-    sum_counter_metric_with_attribute(
+    sum_counter_metric_with_attributes(
         std::slice::from_ref(latest),
         "awa.maintenance.prune.claim_cursor_advances",
-        "awa.job.queue",
-        queue,
+        &[("awa.job.queue", queue), ("awa.ring.outcome", "advanced")],
     )
 }
 
