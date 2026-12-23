@@ -20,6 +20,7 @@ pub mod partitioned_queue;
 pub mod queue_storage;
 mod read_transaction;
 pub mod reschedule;
+pub mod runtime_control;
 pub mod storage;
 mod storage_footprint_sql;
 pub mod tag_index;

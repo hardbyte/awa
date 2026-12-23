@@ -4,7 +4,7 @@
 
 Proposed. Phase 1 can be accepted independently. Timing defaults require rehearsal and measurement.
 
-The durable `maintenance.prune` control of Phase 1 (drain-only halt and resume, leader observation and `awa control`) shipped on 0.6 in 0.6.16 as the repeatable `prune_controls` schema patch. `main` does not have it yet. The permanent reclamation cap is not implemented on either line.
+The durable `maintenance.prune` control of Phase 1 (drain-only halt and resume, leader observation and `awa control`) shipped on 0.6 in 0.6.16 as the repeatable `prune_controls` schema patch, and on 0.7 in schema v067. The permanent reclamation cap is not implemented on either line.
 
 ## Context
 
