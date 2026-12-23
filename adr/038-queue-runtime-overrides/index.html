@@ -2522,8 +2522,10 @@ applied live. The database is already the fleet's control plane.</p>
 <ul>
 <li>The <strong>builder value is the default</strong>; a non-NULL override wins; NULL (or clearing)
   reverts to the builder value. Whole-state writes: <code>set</code> replaces the full override row.</li>
-<li>Dispatchers refresh overrides on a <strong>slow cadence (10s)</strong> — one single-row read per
-  claimer per cadence, not a per-poll control query — and apply them in the dispatch loop.
+<li>Each runtime refreshes overrides on a <strong>slow cadence (10s)</strong> — one read covering all its
+  queues per cadence, not a per-poll control query — and publishes changes to its
+  dispatchers, which apply them in the dispatch loop. One read per dispatcher made idle
+  load grow with the queue count (<a href="https://github.com/hardbyte/awa/issues/957">#957</a>).
   A change is fleet-consistent within roughly one cadence.</li>
 <li>Mutation surfaces: <code>awa_model::admin::{set,clear,queue}_runtime_overrides</code> and
   <code>awa queue overrides set|clear|show</code>.</li>
