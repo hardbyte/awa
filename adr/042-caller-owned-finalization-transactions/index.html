@@ -2632,6 +2632,78 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#amendment-attempt-guard" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Amendment: attempt guard
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Amendment: attempt guard">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#decision_1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Decision
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#waits-this-adds-and-why-they-cannot-cycle" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Waits this adds, and why they cannot cycle
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#liveness" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Liveness
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#surfaces-and-order" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Surfaces and order
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#validation_1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Validation
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -2667,6 +2739,7 @@ contract and validation boundary; it does not claim that the Rust or SQL surface
 The 0.7 implementation scope includes the narrow ADR-043 substrate required by this function: the
 bounded execution owner, its exact <code>complete_job</code> manifest/ACL entry, ownership transfer, and strict
 <code>awa doctor</code> checks. The broader ordinary-runtime capability split remains deferred under #452.</p>
+<p>Amended for 0.7: a non-terminal attempt guard shares the token and its resolver, and ships first (see <a href="#amendment-attempt-guard">Amendment: attempt guard</a>).</p>
 <h2 id="context">Context<a class="headerlink" href="#context" title="Permanent link">&para;</a></h2>
 <p>Transactional enqueue makes creation of business state and future work atomic, but the consumer
 side still has a common crash window:</p>
@@ -3017,6 +3090,79 @@ does not introduce a distributed transaction coordinator.</p>
 <li><strong>ADR-036/041:</strong> the Rust and SQL surfaces are versioned public contracts delivered through an
   additive, capability-gated rollout; <code>docs/security.md</code> defines the definer-function grant
   boundary and keeps the application role out of <code>awa_runtime</code>.</li>
+</ul>
+<h2 id="amendment-attempt-guard">Amendment: attempt guard<a class="headerlink" href="#amendment-attempt-guard" title="Permanent link">&para;</a></h2>
+<p>Tracked in <a href="https://github.com/hardbyte/awa/issues/920">#920</a>. A job that holds a resource outside Postgres, such as a sandbox or VM across a parked callback wait, writes application rows about that resource from the handler, from a <code>Rescued</code> hook and from a periodic reaper. Those writes need the stale-writer protection of ADR-013 without completing the attempt. Today an application can only read the job and then write, which races with rescue.</p>
+<p>The guard covers writes made while the attempt is current: from the handler, and from an observer such as a reaper that acts only if the attempt is still current. A <code>Rescued</code> hook runs after rescue has committed and receives the post-rescue row, so its attempt is no longer current and the guard would raise. Its writes need no attempt lock: they compare and set on the rescued attempt's <code>run_lease</code>, which every later attempt exceeds, so a hook write that loses the race to a newer attempt matches nothing. An observer needs the attempt's full token, which a <code>JobRow</code> does not carry: the handler stores the token from <code>JobContext</code> or the Python job object with the resource row it creates, and the observer passes the stored token. A token with only <code>job_id</code> and <code>run_lease</code> resolves a materialized attempt and raises the stale-token error for a receipt-backed one.</p>
+<h3 id="decision_1">Decision<a class="headerlink" href="#decision_1" title="Permanent link">&para;</a></h3>
+<p>Add a non-terminal sibling of <code>complete_job</code> to the SQL worker contract:</p>
+<div class="language-sql highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="k">SELECT</span><span class="w"> </span><span class="o">&lt;</span><span class="n">queue_storage_schema</span><span class="o">&gt;</span><span class="p">.</span><span class="n">assert_attempt</span><span class="p">(</span>
+</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="w">    </span><span class="n">job_id</span><span class="w">      </span><span class="o">=&gt;</span><span class="w"> </span><span class="err">$</span><span class="mi">1</span><span class="p">,</span>
+</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="w">    </span><span class="n">run_lease</span><span class="w">   </span><span class="o">=&gt;</span><span class="w"> </span><span class="err">$</span><span class="mi">2</span><span class="p">,</span>
+</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="w">    </span><span class="n">claim_slot</span><span class="w">  </span><span class="o">=&gt;</span><span class="w"> </span><span class="err">$</span><span class="mi">3</span><span class="p">,</span>
+</span><span id="__span-2-5"><a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="w">    </span><span class="n">receipt_id</span><span class="w">  </span><span class="o">=&gt;</span><span class="w"> </span><span class="err">$</span><span class="mi">4</span><span class="p">,</span>
+</span><span id="__span-2-6"><a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="w">    </span><span class="n">batch_id</span><span class="w">    </span><span class="o">=&gt;</span><span class="w"> </span><span class="err">$</span><span class="mi">5</span><span class="p">,</span>
+</span><span id="__span-2-7"><a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a><span class="w">    </span><span class="n">batch_index</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="err">$</span><span class="mi">6</span><span class="p">,</span>
+</span><span id="__span-2-8"><a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a><span class="w">    </span><span class="n">callback_id</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="err">$</span><span class="mi">7</span><span class="w">  </span><span class="c1">-- NULL accepts any callback</span>
+</span><span id="__span-2-9"><a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a><span class="p">);</span>
+</span></code></pre></div>
+<p>It takes the same portable token as <code>complete_job</code>, resolves it with the same representation-aware resolver, writes nothing, and returns the attempt's state (<code>running</code> or <code>waiting_external</code>). A token that no longer names the current attempt, or a non-NULL <code>callback_id</code> that is not the attempt's current callback, raises the stale-token SQLSTATE that <code>complete_job</code> raises (<code>WA001</code>), for the same reason: a boolean result lets a caller commit writes it should have abandoned. The guard requires READ COMMITTED, so that each statement after it sees closures committed while it waited, and raises <code>0A000</code> under any other isolation level.</p>
+<p>The guard holds the attempt until the caller's transaction ends. It always takes the per-attempt advisory key <code>awa.receipt.complete:&lt;job_id&gt;:&lt;run_lease&gt;</code> (ADR-023) with <code>pg_advisory_xact_lock</code>, whatever the representation, and for a materialized attempt it also takes the row lock that row-locking rescue skips:</p>
+<table>
+<thead>
+<tr>
+<th>Authority</th>
+<th>Guard takes</th>
+<th>Rescue path</th>
+<th>Effect while the guard is held</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Receipt claim</td>
+<td>The advisory key</td>
+<td><code>pg_try_advisory_xact_lock</code> on the same key</td>
+<td>Rescue skips the attempt and retries next pass</td>
+</tr>
+<tr>
+<td>Materialized <code>leases</code> row, <code>running</code> or <code>waiting_external</code></td>
+<td>The advisory key, then <code>FOR KEY SHARE NOWAIT</code> on the row, or <code>FOR SHARE NOWAIT</code> when <code>callback_id</code> is given</td>
+<td><code>FOR UPDATE OF lease SKIP LOCKED</code></td>
+<td>Rescue skips the attempt and retries next pass</td>
+</tr>
+</tbody>
+</table>
+<p>Advisory locks and row locks do not conflict, so the advisory key is what lets every runtime path detect a guard with one non-blocking check, and the row lock is what row-locking rescue sees.</p>
+<p>Without a <code>callback_id</code> the guard takes <code>FOR KEY SHARE</code>, so that non-key updates of the <code>leases</code> row are not blocked. With one it takes <code>FOR SHARE</code>, which also blocks the non-key update that <code>resume_external</code> and <code>cancel_callback</code> make when they clear <code>callback_id</code>, so the callback the guard checked stays current until the guard's transaction ends. The guard takes nothing that blocks enqueue, claim or the hot-path triggers.</p>
+<p>The guard waits only for the advisory key and never for a row. The paths that close an attempt do not share one lock order: stale-heartbeat rescue and the slow path of materialized completion lock or delete the <code>leases</code> row before they take the advisory key, and <code>resolve_callback_in_tx</code> locks the row <code>FOR UPDATE</code> before it takes the key. A guard that waited on the row could deadlock with any of them. It takes the row <code>NOWAIT</code> instead: if a closer already holds the row, the guard fails with <code>55P03</code>, its transaction rolls back and releases the key, and the closer finishes. The caller runs its transaction again, and the guard then raises the stale-token error or, if the closer gave up, succeeds. No closer changes its lock order.</p>
+<p>Heartbeats skip a guarded attempt. Receipt heartbeats take the advisory key with a try-lock and skip on failure, and materialized heartbeats lock the row <code>FOR UPDATE SKIP LOCKED</code>. A guard is therefore a short critical section, not a hold for the length of a provider call: see <a href="#liveness">Liveness</a>.</p>
+<h3 id="waits-this-adds-and-why-they-cannot-cycle">Waits this adds, and why they cannot cycle<a class="headerlink" href="#waits-this-adds-and-why-they-cannot-cycle" title="Permanent link">&para;</a></h3>
+<p>ADR-053 requires an argument for any new wait on a job transition. The guard adds two:</p>
+<ul>
+<li><strong>The attempt's own completion.</strong> Completion takes the per-attempt advisory lock, or deletes the <code>leases</code> row, and both wait for an open guard on that attempt. A single-job completion waiting behind its own attempt's guard is the intended order. A batched completion (ADR-013) must not let one guarded attempt hold back the others, so the batch takes the per-attempt advisory key with <code>pg_try_advisory_xact_lock</code> before it touches any attempt, for both representations, completes the attempts it locked, and defers the rest to the next flush with their local capacity still held. Because the guard always holds the advisory key, a materialized attempt is deferred before the batch reaches the blocking <code>DELETE</code> of its <code>leases</code> row. A deferred completion retries under the executor's existing finalization deadline (<code>COMPLETION_RECONNECT_WINDOW</code>, 120 s). A guard that opened before the completion began ends inside that window, because the guard's bound is shorter than it, so the deferred completion is retried after the guard ends. The window is not reset by a guard: a guard that opens after the completion began, or guards opened one after another, can outlast what remains of it. If the deadline passes anyway, the executor behaves as it does today for an unacknowledged finalization: it stops heartbeating the attempt and rescue closes it. Rescue retries the job if attempts remain, and fails it or moves it to the DLQ if the attempt was the last, so a successful handler's result can be lost on its final attempt. The guard does not add this outcome, but an unbounded guard makes it reachable, which is why the helpers enforce the budget by rolling back rather than only documenting it. A direct SQL caller that holds a guard past the deadline accepts this outcome.</li>
+<li><strong>Callback resolution of a parked attempt.</strong> <code>resume_external</code>, <code>cancel_callback</code>, <code>complete_external</code>, <code>fail_external</code> and <code>retry_external</code> change the <code>leases</code> row. Whichever of them changes a key column or deletes the row waits for an open guard, and <code>resume_external</code> and <code>cancel_callback</code> wait for a guard that was given a <code>callback_id</code>. This is bounded by the guard's time bound. If the resolution locks the row first, the guard fails with <code>55P03</code> rather than waiting. The two cannot cycle unless the guarding transaction itself waits on the resolving one. The supported shapes never do that: a caller that resolves the callback in the same transaction already holds both locks.</li>
+</ul>
+<p>Neither wait is on the claim or enqueue path, and maintenance never waits.</p>
+<h3 id="liveness">Liveness<a class="headerlink" href="#liveness" title="Permanent link">&para;</a></h3>
+<p>While a guard is held, the attempt can be neither rescued nor heartbeated. The transaction discipline above applies unchanged: guard, write the application rows, and commit, with provider calls outside the transaction. The guard's budget is <code>heartbeat_staleness</code> minus twice <code>heartbeat_interval</code>, less a margin, and never more than the finalization deadline. On a healthy worker the last heartbeat is at most one interval old when the guard starts, and the next one comes at most one interval after the guard ends, so the longest gap between heartbeats is the budget plus two intervals, which stays inside <code>heartbeat_staleness</code>. With the recommended <code>heartbeat_staleness</code> of at least three intervals the budget is about one interval, less the margin. The helpers refuse to open a guard when the configured values leave no budget. The helpers enforce the budget over the whole transaction by setting <code>transaction_timeout</code>, which every supported PostgreSQL version has. PostgreSQL does not re-arm a running transaction timer when the setting changes, so the helpers disarm the timer and set it to the smaller of the budget and the time left on any timer the transaction already had. Deployments that call the SQL function directly own that bound.</p>
+<p>The budget is per guard and assumes a heartbeat lands between guards. Guards opened one after another with no heartbeat between them share one budget, and the helpers do not check this: a caller that guards repeatedly spaces its guards at least one heartbeat interval apart. The guarantee is therefore conditional: a guard within budget, after a heartbeat, on a worker that is heartbeating on schedule never leads to stale-heartbeat rescue of its attempt. Deadline rescue does not look at heartbeats: an attempt whose <code>deadline_at</code> passes during a guard is rescued after the guard ends. A guard over budget, or one that starts after missed heartbeats, costs liveness, not safety. Its attempt missed heartbeats, so rescue may close it after the guard ends, and the attempt's later writes and completion fail as stale. Rescue of an attempt whose guard ended is not bounded by a number of passes: each pass has a time and row budget and takes the stalest leases first, so a backlog of older eligible attempts can delay it.</p>
+<h3 id="surfaces-and-order">Surfaces and order<a class="headerlink" href="#surfaces-and-order" title="Permanent link">&para;</a></h3>
+<ul>
+<li>The function is a hardened <code>SECURITY DEFINER</code> capability with the same ownership, <code>search_path</code>, <code>PUBLIC</code> revocation, manifest entry and exact grant as <code>complete_job</code> (ADR-043). It is installed in every queue-storage schema.</li>
+<li>Rust exposes the attempt token on <code>JobContext</code> and an <code>assert_attempt_in_tx</code> helper that calls the function; Python exposes the token on the job object and a thin helper over any driver's connection, as for <code>complete_job</code>.</li>
+<li>The token resolver, the guard and the batched-completion change ship first. <code>complete_job</code> reuses the resolver when #401 lands.</li>
+<li>The suspend-while-waiting transition in #920 follows the same pattern: a SQL capability that compares and sets an epoch on the <code>leases</code> row, with no lock held across the provider call.</li>
+</ul>
+<h3 id="validation_1">Validation<a class="headerlink" href="#validation_1" title="Permanent link">&para;</a></h3>
+<ul>
+<li>Interleavings of the guard against heartbeat, deadline and callback-timeout rescue, for both representations: rescue skips while the guard is held and rescues after it ends, and a guard that starts after rescue commits raises.</li>
+<li>A guard held within its bound leaves the attempt live: heartbeats resume after it ends and stale-heartbeat rescue does not close it. A guard held past <code>heartbeat_staleness</code> leads to rescue and a stale-token failure, never a duplicate completion.</li>
+<li>A guard that finds a closer holding the attempt's row fails with <code>55P03</code> instead of waiting, and a rerun after the closer commits raises the stale-token error. A guard and a concurrent rescue, completion or callback resolution of the same attempt finish in either order without a deadlock.</li>
+<li>A deferred completion that waits on one guard opened before it began is retried and acknowledged within the finalization deadline, including on the attempt's final try: a helper guard that overruns its budget is rolled back before the deadline, and the completion then succeeds rather than the job failing; a completion batch containing a guarded attempt completes the others and defers that attempt, tested separately for a receipt-backed and a materialized attempt.</li>
+<li>Callback resolution waits for the guard and then commits; <code>resume_external</code> waits for a guard given that callback, and a guard that finds a resume in flight fails with <code>55P03</code> and then raises the stale-token error; a guard and a resolution in the same transaction do not wait.</li>
+<li>Consecutive guards with no heartbeat between them, and a guard during which the attempt's deadline passes, are rescued after the guards end; a guard opened after a completion began can exhaust the finalization deadline.</li>
+<li>The search-path and definer-call coverage that <code>complete_job</code> has, and a TLA+ extension of the attempt lock order with the guard as a reader that never waits on a row.</li>
+<li><code>docs/stability.md</code> lists the function, its signature and its SQLSTATE.</li>
 </ul>
 
 
