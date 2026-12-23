@@ -4,6 +4,32 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ## [Unreleased]
 
+### Upgrading
+
+- **A new database starts on queue storage as soon as `awa migrate` finishes**
+  (v075). Before, an application that enqueued before its first worker started
+  left the database on the deprecated canonical engine (#935). A worker
+  configured for a custom storage schema takes over a new database that has
+  not been used yet. See the
+  [upgrade guide](docs/upgrade-0.6-to-0.7.md#v075-new-databases-start-on-queue-storage).
+- **Only roles that write lanes may create them** (v073, #677). A role given
+  the lane table privileges after the migration also needs `EXECUTE` on
+  `provision_lane` and `provision_lane_sequences`. See the
+  [upgrade guide](docs/upgrade-0.6-to-0.7.md#v073-who-may-create-lanes).
+- **Schema v071 adds [optional parked slots](docs/upgrade-0.6-to-0.7.md#optional-parked-slots-v071)**
+  ([ADR-058](docs/adr/058-parked-slots.md), #779). Once an owner enables
+  them, a backlog nobody claims and an attempt that runs or waits on a
+  callback for a long time no longer stop storage reclamation for every other
+  queue. When a ring is full, the maintenance leader moves the stalled jobs
+  out of it, in order, and the attempts without interrupting them. The
+  migration leaves parking off. New metrics
+  `awa.maintenance.prune.parked_rows` and
+  `awa.maintenance.prune.parked_attempts`.
+
+### Deprecated
+
+- **`queue_stripe_count` (Python `queue_storage_queue_stripe_count`) is deprecated and will be removed in 0.8** ([#752](https://github.com/hardbyte/awa/issues/752)). A value above 1 logs a warning. Use `enqueue_shards` or `PartitionedQueue`, and [drain the striped queues](docs/upgrade-0.6-to-0.7.md#queue-stripes-are-deprecated) first.
+
 ### Added
 
 - **Fleet rate limits, set live (ADR-056, #718, migration v069).** `QueueConfig::fleet_rate_limit` caps the rate at which every live runtime serving a queue starts jobs. Each runtime enforces its share, its worker capacity for the queue over the live total, recomputed on the override refresh, so the fleet holds the limit as it scales; `rate_limit` keeps its per-runtime meaning. `awa queue overrides set` gains `--fleet-rate-limit`, `--fleet-rate-burst`, `--rate-burst`, `--reason` and `--by`. A rate override now enables a limit on a queue built without one, and clearing it removes the limit again; before, it could only retune an existing limit. Every override write records who made it and why and advances an override revision, and each runtime publishes the revision, share and rate it applied in its snapshot, which `awa queue overrides show` reports as "applied by N of M live runtimes". The HTTP API, admin UI and Python bindings follow. See [v069](docs/upgrade-0.6-to-0.7.md#v069-fleet-rate-limit-overrides).
@@ -30,18 +56,8 @@ Notable changes between releases. Detailed migration notes for storage transitio
 - Python handlers receive an asyncio cancellation request when the Rust executor abandons their attempt after its deadline grace or shutdown exceeds its worker timeout (#697). Previously, dropping the Rust result receiver left the Python coroutine running, so repeated abandoned attempts leaked live handlers and could produce late effects. Shutdown also waits up to one additional second for that client's Python handlers to finish cancellation cleanup, then warns if any remain. Cancellable handlers receive `asyncio.CancelledError` and can release resources in `finally`; cancellation is cooperative and cannot stop blocking code, spawned threads, child tasks or handlers that suppress cancellation. No schema change.
 - A Python handler abandoned by the runtime now stops when it is inside an `asyncio.timeout` that has just expired or a `TaskGroup` that is aborting. Awa skipped its one cancellation request when the task was already being cancelled. The timeout or group then absorbed its own cancellation, so a handler that caught the resulting error carried on and could overlap the job's next attempt (#962). Before Python 3.13, `TaskGroup` itself drops a cancellation that arrives while it aborts.
 - **Idle load no longer grows with the number of queues because of live queue settings** ([#957](https://github.com/hardbyte/awa/issues/957)). Every dispatcher read its own queue's overrides (`awa queue overrides`) every 10 seconds, so a worker with 200 queues ran 20 extra transactions per second while idle. A worker now reads the overrides of all its queues in one query per interval, and its dispatchers apply a change as soon as it is read. A queue whose poll interval is longer than the refresh interval no longer wakes early to check for changes. `admin::queue_runtime_override_states_for` returns the override rows of several queues.
-
-### Upgrading
-
-- **Schema v071 adds [optional parked slots](docs/upgrade-0.6-to-0.7.md#optional-parked-slots-v071)**
-  ([ADR-058](docs/adr/058-parked-slots.md), #779). Once an owner enables
-  them, a backlog nobody claims and an attempt that runs or waits on a
-  callback for a long time no longer stop storage reclamation for every other
-  queue. When a ring is full, the maintenance leader moves the stalled jobs
-  out of it, in order, and the attempts without interrupting them. The
-  migration leaves parking off. New metrics
-  `awa.maintenance.prune.parked_rows` and
-  `awa.maintenance.prune.parked_attempts`.
+- **Inserting into a queue whose name is longer than 59 bytes works on queue storage** (v074, [#560](https://github.com/hardbyte/awa/issues/560)). The insert failed because the notification channel exceeded PostgreSQL's 63 bytes. A longer name now uses a shortened channel with a hash.
+- **Not every role with schema `USAGE` can call the lane-creating functions, and they refuse a priority outside 1–4** (v073, [#677](https://github.com/hardbyte/awa/issues/677)).
 
 ## [0.7.0-alpha.2] — 2026-12-23
 

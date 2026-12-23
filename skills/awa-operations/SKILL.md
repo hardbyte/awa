@@ -237,7 +237,7 @@ Health signals:
   [sizing workers from utilization](../../docs/configuration.md#sizing-workers-from-utilization).
   For a queue short of lanes rather than workers, follow
   [scaling a hot queue](../../docs/concepts/scaling-a-hot-queue.md); do not
-  adopt `queue_stripe_count` for new deployments (deprecation planned, #752).
+  raise `queue_stripe_count` above 1, which is deprecated (#752).
 
 On Kubernetes, set `terminationGracePeriodSeconds` above the shutdown drain
 timeout (e.g. 40s for a 30s drain) so a leader finishes draining before SIGKILL.

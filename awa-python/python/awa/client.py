@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 
 import datetime as dt
+import warnings
 from typing import Any, Awaitable, Callable, Literal, TypedDict, TypeVar
 
 from awa._awa import (
@@ -91,6 +92,17 @@ class JobCount(TypedDict):
 
     count: int
     exact: bool
+
+
+def _warn_queue_stripes(count: int) -> None:
+    if count > 1:
+        warnings.warn(
+            "queue_storage_queue_stripe_count is deprecated and will be removed in "
+            "0.8; use enqueue shards or PartitionedQueue, and drain "
+            "the striped queues first (see the 0.6 to 0.7 upgrade guide)",
+            DeprecationWarning,
+            stacklevel=3,
+        )
 
 
 def _merge_filter(filter: JobFilter | None, fields: dict[str, Any]) -> JobFilter | None:
@@ -305,7 +317,11 @@ class AsyncClient:
 
         Batch-level keyword arguments are defaults. ``opts`` can override
         ``queue`` and ``ordering_key`` per job.
+
+        ``queue_storage_queue_stripe_count`` is deprecated. Leave it at 1 and
+        use enqueue shards for a hot queue.
         """
+        _warn_queue_stripes(queue_storage_queue_stripe_count)
         return await self._raw.enqueue_many_copy(
             jobs,
             kind=kind,
@@ -965,7 +981,6 @@ class AsyncClient:
         queue: str = "default",
     ) -> Callable[[Callable[[Job[T]], Awaitable[Any]]], Callable[[Job[T]], Awaitable[Any]]]:
         """Deprecated: use ``task()`` instead."""
-        import warnings
         warnings.warn(
             "client.worker() is deprecated, use client.task() instead",
             DeprecationWarning,
@@ -1195,7 +1210,11 @@ class AsyncClient:
         shorter priority-aging interval so that the lane's rows in that slot
         are served; ``False`` always claims with
         ``priority_aging_interval_ms``.
+
+        ``queue_storage_queue_stripe_count`` is deprecated. Leave it at 1 and
+        use enqueue shards or ``PartitionedQueue`` for a hot queue.
         """
+        _warn_queue_stripes(queue_storage_queue_stripe_count)
         return await self._raw.start(
             queues,
             poll_interval_ms=poll_interval_ms,
@@ -1370,7 +1389,11 @@ class Client:
 
         Batch-level keyword arguments are defaults. ``opts`` can override
         ``queue`` and ``ordering_key`` per job.
+
+        ``queue_storage_queue_stripe_count`` is deprecated. Leave it at 1 and
+        use enqueue shards for a hot queue.
         """
+        _warn_queue_stripes(queue_storage_queue_stripe_count)
         return self._raw.enqueue_many_copy_sync(
             jobs,
             kind=kind,

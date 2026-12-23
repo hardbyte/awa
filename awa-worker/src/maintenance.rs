@@ -6875,9 +6875,7 @@ mod tests {
         let _guard = db_test_mutex().lock().await;
         let pool = setup_pool(4).await;
         reset_schema(&pool).await;
-        migrations::run(&pool)
-            .await
-            .expect("migrations should succeed");
+        crate::test_support::migrate_to_canonical(&pool).await;
 
         let queue = "canonical_promote_backlog";
         let due = Utc::now() - chrono::Duration::seconds(60);
@@ -6992,9 +6990,7 @@ mod tests {
         let _guard = db_test_mutex().lock().await;
         let pool = setup_pool(4).await;
         reset_schema(&pool).await;
-        migrations::run(&pool)
-            .await
-            .expect("migrations should succeed");
+        crate::test_support::migrate_to_canonical(&pool).await;
 
         let queue = "canonical_promote_postponed";
         let unique = Some(awa_model::UniqueOpts {

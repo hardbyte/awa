@@ -528,6 +528,9 @@ async fn ensure_template(name: String) -> String {
         awa_model::migrations::run(&pool)
             .await
             .expect("migrating the template database should succeed");
+        // A migrated empty database is on queue storage. `canonical()` clones
+        // the template as it is, and `queue_storage()` activates its clone.
+        reset_to_canonical(&pool).await;
         pool.close().await;
         sqlx::raw_sql(audited_sql(format!(
             "ALTER DATABASE {build_name} RENAME TO {name}"

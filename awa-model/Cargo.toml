@@ -32,6 +32,7 @@ tracing-opentelemetry.workspace = true
 opentelemetry.workspace = true
 uuid.workspace = true
 hex = "0.4"
+sha2 = "0.11"
 cel = { workspace = true, optional = true }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"], optional = true }
 
