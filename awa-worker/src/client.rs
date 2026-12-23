@@ -164,6 +164,7 @@ pub struct ClientBuilder {
     cleanup_interval: Option<Duration>,
     queue_retention_overrides: HashMap<String, RetentionPolicy>,
     runtime_snapshot_interval: Duration,
+    meter: Option<opentelemetry::metrics::Meter>,
     queue_stats_interval: Option<Duration>,
     max_concurrent_claims: Option<usize>,
     max_concurrent_finalizes: Option<usize>,
@@ -228,6 +229,7 @@ impl ClientBuilder {
             cleanup_interval: None,
             queue_retention_overrides: HashMap::new(),
             runtime_snapshot_interval: Duration::from_secs(10),
+            meter: None,
             queue_stats_interval: None,
             max_concurrent_claims: None,
             max_concurrent_finalizes: None,
@@ -880,6 +882,21 @@ impl ClientBuilder {
         self
     }
 
+    /// Record awa's metrics with `provider`, under the meter name `awa`.
+    ///
+    /// Without this the client records to the global meter provider of the
+    /// `opentelemetry` crate awa is built against. If the application's
+    /// `opentelemetry` is a different 0.x version, that is a different
+    /// provider and awa's metrics never reach the application's exporter;
+    /// passing the provider here makes that mismatch a compile error instead.
+    pub fn meter_provider<P>(mut self, provider: &P) -> Self
+    where
+        P: opentelemetry::metrics::MeterProvider + ?Sized,
+    {
+        self.meter = Some(provider.meter("awa"));
+        self
+    }
+
     /// Set how often runtime observability snapshots are published (default: 10s).
     pub fn runtime_snapshot_interval(mut self, interval: Duration) -> Self {
         self.runtime_snapshot_interval = interval;
@@ -1021,20 +1038,14 @@ impl ClientBuilder {
     /// the exclusive-lock steps of queue, lease and claim ring prune and of
     /// terminal-delta rollup (default 10 ms).
     ///
-    /// Each lock acquisition gets its own timeout; this does not bound the
-    /// whole prune. Queue prune locks up to eight partitions, so its
-    /// partition-lock waits alone can approach eight times this value. A lock
-    /// timeout rolls back the prune and records `blocked` in
-    /// `awa.maintenance.prune.attempts`; the maintenance loop retries on a
-    /// later tick. The short default keeps the pending `ACCESS EXCLUSIVE`
-    /// request from stalling claims and enqueues behind it.
-    /// Raise it when `blocked` outcomes persist and the rings stop recycling
-    /// because short-lived readers (admin queries, dashboards) repeatedly hold
-    /// the ring partitions at the moment prune tries. Keep it well below
-    /// PostgreSQL's `deadlock_timeout` (default 1 s), so that a waiting prune
-    /// is abandoned before deadlock detection can pick a claim as the victim,
-    /// and below any `statement_timeout`; [`Self::start`] logs a warning when
-    /// it is not. A zero timeout, or one above
+    /// Queue prune doubles the exclusive wait up to 310 ms and claim prune
+    /// up to 320 ms. A longer base takes precedence. If the base is below
+    /// 310 ms, queue prune can retry twice at the ceiling after lock
+    /// timeouts, with reader gaps of 310 and 450 ms. Queue prune can wait
+    /// separately for eight partitions in one statement. Startup warns if a
+    /// single wait reaches `deadlock_timeout` or the statement can reach
+    /// `statement_timeout`. Neither limit bounds the entire prune. A zero
+    /// timeout, or one above
     /// PostgreSQL's `lock_timeout` maximum (`i32::MAX` ms), makes
     /// [`Self::build`] fail. Only takes effect when queue storage is active.
     /// May be set before or after [`Self::queue_storage`]; retained across
@@ -1177,7 +1188,10 @@ impl ClientBuilder {
             }
         }
 
-        let metrics = crate::metrics::AwaMetrics::from_global();
+        let metrics = match &self.meter {
+            Some(meter) => crate::metrics::AwaMetrics::new(meter),
+            None => crate::metrics::AwaMetrics::from_global(),
+        };
         let queue_in_flight = Arc::new(
             self.queues
                 .iter()
@@ -1694,7 +1708,7 @@ impl Client {
                     deadlock_timeout_ms = limit_ms,
                     "Prune's longest lock wait is at or above deadlock_timeout; a waiting prune can \
                      make PostgreSQL run deadlock detection and cancel a concurrent claim. \
-                     Keep the prune lock timeout and its 320 ms retry ceiling well below \
+                     Keep the longest per-lock wait well below \
                      deadlock_timeout"
                 ),
                 crate::storage::PruneLockTimeoutRisk::StatementTimeout { limit_ms } => warn!(
@@ -2735,8 +2749,11 @@ impl RuntimeReporterState {
 
     async fn publish_snapshot(&self) {
         if !self.leader.load(Ordering::SeqCst) {
-            if let Err(err) = self.runtime_control.observe_pool(&self.pool).await {
-                warn!(error = %err, "Reporter control read failed");
+            match self.runtime_control.observe_pool(&self.pool).await {
+                Err(err) if !crate::runtime_control::missing_control_row(&err) => {
+                    warn!(error = %err, "Reporter control read failed");
+                }
+                _ => {}
             }
         }
         let queue_descriptors = self.declared_queue_descriptors();
@@ -3255,13 +3272,12 @@ mod tests {
             .queue("q", QueueConfig::default())
             .build()
             .unwrap();
+        let store = client.storage.queue_storage_store().unwrap();
+        assert_eq!(store.prune_lock_timeout(), Duration::from_millis(10));
+        assert_eq!(store.prune_lock_wait_ceiling(), Duration::from_millis(320));
         assert_eq!(
-            client
-                .storage
-                .queue_storage_store()
-                .unwrap()
-                .prune_lock_timeout(),
-            Duration::from_millis(10)
+            store.prune_lock_statement_wait_ceiling(),
+            Duration::from_millis(2480)
         );
     }
 

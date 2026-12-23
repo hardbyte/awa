@@ -312,7 +312,7 @@ fn spawn_persona(
     persona: Persona,
     shared: Arc<Shared>,
 ) -> tokio::task::JoinHandle<Result<(), String>> {
-    tokio::spawn(async move {
+    let run = async move {
         match persona {
             Persona::Mia => personas::mia::run(shared).await,
             Persona::Tom => personas::tom::run(shared).await,
@@ -330,7 +330,14 @@ fn spawn_persona(
             Persona::ClaimAbandon => personas::abandon::run(shared).await,
             Persona::Txn => personas::txn::run(shared).await,
         }
-    })
+    };
+    // Migrating the bulk producer can leave a batch's worth of free pages
+    // in each executor thread's allocator arena. Workers own separate runtimes.
+    if persona == Persona::Priya {
+        tokio::task::spawn_local(run)
+    } else {
+        tokio::spawn(run)
+    }
 }
 
 fn progress(shared: &Arc<Shared>) {

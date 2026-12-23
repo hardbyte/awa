@@ -73,6 +73,14 @@ fn is_unique_claim_conflict(err: &awa_model::AwaError) -> bool {
     }
 }
 
+/// What still makes a canonical attempt eligible for each rescue, rechecked
+/// by the duplicate cancellation that follows a conflicted per-row rescue.
+/// `$4` is the heartbeat staleness in milliseconds.
+const HEARTBEAT_RESCUE_ELIGIBLE: &str = "heartbeat_at < now() - ($4 * interval '1 millisecond')";
+const DEADLINE_RESCUE_ELIGIBLE: &str = "deadline_at IS NOT NULL AND deadline_at < now()";
+const CALLBACK_RESCUE_ELIGIBLE: &str =
+    "callback_timeout_at IS NOT NULL AND callback_timeout_at < now()";
+
 /// Canonical rescue statements write the physical tables directly — the
 /// same `DELETE` from `awa.jobs_hot` + `INSERT` into `awa.scheduled_jobs`
 /// move the `awa.jobs` view's canonical UPDATE branch performs. The view
@@ -1025,9 +1033,22 @@ const QUEUE_RING_PIN_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 /// advances past per pin read.
 const QUEUE_RING_PIN_ADVANCE_LANES: usize = 32;
 
-/// The most windows of a lane's positions the leader advances past per pin
-/// read; each window is at most 1,000 positions.
-const QUEUE_RING_PIN_ADVANCE_WINDOWS: usize = 4;
+/// The longest one pin read keeps advancing lanes' claim cursors, in windows
+/// of at most 1,000 positions, each its own short transaction. A read that
+/// uses its whole budget and moved a cursor is followed by another on the
+/// next tick, not after [`QUEUE_RING_PIN_REFRESH_INTERVAL`].
+const QUEUE_RING_PIN_ADVANCE_BUDGET: Duration = Duration::from_millis(400);
+
+/// The budget of one pin read: [`QUEUE_RING_PIN_ADVANCE_BUDGET`], or half the
+/// queue rotation interval when that is shorter, so the read fits in the
+/// tick that runs it.
+fn queue_ring_pin_advance_budget(runtime: &QueueStorageRuntime) -> Duration {
+    #[cfg(test)]
+    if let Some(budget) = runtime.ring_pin_advance_budget_override {
+        return budget;
+    }
+    QUEUE_RING_PIN_ADVANCE_BUDGET.min(runtime.queue_rotate_interval / 2)
+}
 
 /// A `(queue, priority, enqueue_shard)` ready lane.
 type ReadyLaneKey = crate::ring_pin::LaneKey;
@@ -1039,6 +1060,9 @@ struct QueueRingPinReport {
     lanes: HashSet<ReadyLaneKey>,
     last_warned_at: Option<Instant>,
     last_observed_at: Option<Instant>,
+    /// The last advance used its whole budget and moved a cursor, so spent
+    /// rows remain at lane heads and the next read is due.
+    advance_pending: bool,
 }
 
 impl QueueRingPinReport {
@@ -1076,18 +1100,21 @@ impl QueueRingPinReport {
         warn
     }
 
-    /// Whether lanes were pinning the ring when last read and that read is
+    /// Whether lanes were pinning the ring when last read and either the
+    /// advance left spent rows behind or that read is
     /// [`QUEUE_RING_PIN_REFRESH_INTERVAL`] old.
     fn refresh_due(&self, now: Instant) -> bool {
         !self.lanes.is_empty()
-            && self
-                .last_observed_at
-                .is_none_or(|at| now.duration_since(at) >= QUEUE_RING_PIN_REFRESH_INTERVAL)
+            && (self.advance_pending
+                || self
+                    .last_observed_at
+                    .is_none_or(|at| now.duration_since(at) >= QUEUE_RING_PIN_REFRESH_INTERVAL))
     }
 
     /// Zeroes the gauges of the lanes last reported. Returns whether any were.
     fn clear(&mut self, metrics: &AwaMetrics) -> bool {
         self.last_observed_at = None;
+        self.advance_pending = false;
         for (queue, priority, enqueue_shard) in self.lanes.drain() {
             metrics.record_queue_ring_pinned_ready_age(
                 &queue,
@@ -1113,6 +1140,9 @@ const PRUNE_BRANCH_QUEUE: &str = "queue";
 pub struct MaintenanceService {
     control: Arc<PruneControl>,
     instance_id: Option<uuid::Uuid>,
+    /// The `(queue, state)` keys the last queue-health pass recorded due
+    /// gauges for; see [`DueWork::points`].
+    due_recorded: std::sync::Mutex<HashSet<(String, String)>>,
     pool: PgPool,
     metrics: crate::metrics::AwaMetrics,
     cancel: CancellationToken,
@@ -1224,6 +1254,42 @@ impl DueWork {
         let entry = self.0.entry((queue, state)).or_insert((0, 0.0));
         entry.0 += depth;
         entry.1 = entry.1.max(lag.max(0.0));
+    }
+
+    /// The `(queue, state, depth, lag)` points to record: both states of
+    /// every queue in `queues` and every queue with due work, with zeroes
+    /// where none is due, and zeroes for each key in `recorded`, the keys the
+    /// previous pass recorded, that this pass would leave out. Without the
+    /// last, a queue that drops out of the queue list, such as a canonical
+    /// queue once a storage transition has drained it, would keep its last
+    /// depth and lag. `recorded` becomes this pass's keys.
+    fn points(
+        mut self,
+        queues: impl Iterator<Item = String>,
+        recorded: &mut HashSet<(String, String)>,
+    ) -> Vec<(String, String, i64, f64)> {
+        let mut points = Vec::new();
+        for queue in queues {
+            for state in ["scheduled", "retryable"] {
+                let key = (queue.clone(), state.to_string());
+                let (depth, lag) = self.0.remove(&key).unwrap_or((0, 0.0));
+                points.push((key.0, key.1, depth, lag));
+            }
+        }
+        for ((queue, state), (depth, lag)) in self.0 {
+            points.push((queue, state, depth, lag));
+        }
+        let current: HashSet<(String, String)> = points
+            .iter()
+            .map(|(queue, state, _, _)| (queue.clone(), state.clone()))
+            .collect();
+        for (queue, state) in recorded.drain() {
+            if !current.contains(&(queue.clone(), state.clone())) {
+                points.push((queue, state, 0, 0.0));
+            }
+        }
+        *recorded = current;
+        points
     }
 }
 
@@ -1551,6 +1617,7 @@ impl MaintenanceService {
         Self {
             control: Arc::new(PruneControl::default()),
             instance_id: None,
+            due_recorded: std::sync::Mutex::new(HashSet::new()),
             pool,
             metrics,
             cancel,
@@ -2260,9 +2327,18 @@ impl MaintenanceService {
                 };
                 tokio::join!(recovery, hygiene);
             };
-            run_leader_term(observer, &self.cancel, work).await;
+            // The leader and due gauges drop to 0 as soon as the term
+            // relinquishes leadership, not after the branch in flight
+            // drains. The due gauges are cleared again below, in case the
+            // draining branch recorded them once more.
+            run_leader_term(observer, &self.cancel, work, || {
+                self.record_leader_metric(false);
+                self.clear_due_work();
+            })
+            .await;
             self.record_leader_metric(false);
-            self.clear_queue_ring_pin();
+            self.clear_due_work();
+            self.clear_queue_ring_pin(Instant::now());
             self.release_idle_check_conn().await;
             if self.cancel.is_cancelled() {
                 return;
@@ -2891,6 +2967,7 @@ impl MaintenanceService {
                     HEARTBEAT_RESCUE_PER_ROW_SQL,
                     Some(staleness_ms),
                     "running",
+                    HEARTBEAT_RESCUE_ELIGIBLE,
                     RESCUED_STALE_DUPLICATE_ERROR,
                     "heartbeat",
                 )
@@ -3079,6 +3156,7 @@ impl MaintenanceService {
                     DEADLINE_RESCUE_PER_ROW_SQL,
                     None,
                     "running",
+                    DEADLINE_RESCUE_ELIGIBLE,
                     RESCUED_EXPIRED_DUPLICATE_ERROR,
                     "deadline",
                 )
@@ -3250,6 +3328,7 @@ impl MaintenanceService {
                     CALLBACK_RESCUE_PER_ROW_SQL,
                     None,
                     "waiting_external",
+                    CALLBACK_RESCUE_ELIGIBLE,
                     RESCUED_TIMED_OUT_DUPLICATE_ERROR,
                     "callback_timeout",
                 )
@@ -3399,12 +3478,14 @@ impl MaintenanceService {
     /// wins), and a row that can't even be cancelled (its mask claims
     /// `cancelled` too) is skipped with a loud log so it never blocks the
     /// rest of the batch.
+    #[allow(clippy::too_many_arguments)]
     async fn rescue_canonical_per_row(
         &self,
         candidates_sql: &str,
         per_row_sql: &str,
         staleness_ms: Option<i64>,
         from_state: &str,
+        still_eligible: &'static str,
         duplicate_error: &str,
         rescue_kind: &'static str,
     ) -> Result<Vec<JobRow>, awa_model::AwaError> {
@@ -3448,7 +3529,13 @@ impl MaintenanceService {
                          cancelling the superseded job (#388)"
                     );
                     match self
-                        .cancel_unique_conflicted_job(id, from_state, duplicate_error)
+                        .cancel_unique_conflicted_job(
+                            id,
+                            from_state,
+                            still_eligible,
+                            staleness_ms,
+                            duplicate_error,
+                        )
                         .await
                     {
                         Ok(Some(row)) => rescued.push(row),
@@ -3551,13 +3638,21 @@ impl MaintenanceService {
     /// so the cancellation claims nothing even when the mask names it, and
     /// the original mask is recorded in the error entry for a retry to
     /// restore; the row keeps its unique key.
+    ///
+    /// The failed rescue statement released its row lock, so the attempt can
+    /// change before this runs: a worker can heartbeat again, or the job can
+    /// be rescued and claimed anew. `still_eligible` is the rescue's own
+    /// condition (`$4` is the staleness in milliseconds, when given), so an
+    /// attempt that no longer meets it is left alone.
     async fn cancel_unique_conflicted_job(
         &self,
         job_id: i64,
         from_state: &str,
+        still_eligible: &'static str,
+        staleness_ms: Option<i64>,
         error_message: &str,
     ) -> Result<Option<JobRow>, awa_model::AwaError> {
-        let row = sqlx::query_as::<_, JobRow>(
+        let sql = format!(
             r#"
             UPDATE awa.jobs_hot
             SET state = 'cancelled',
@@ -3574,19 +3669,23 @@ impl MaintenanceService {
                     'error', $3::text,
                     'attempt', attempt,
                     'at', now(),
+                    'terminal', true,
                     'duplicate_unique_states', unique_states::text
                 )::jsonb,
                 unique_states = set_bit(unique_states, 6, 0)
-            WHERE id = $1 AND state = $2::awa.job_state
+            WHERE id = $1 AND state = $2::awa.job_state AND ({still_eligible})
             RETURNING *
             "#,
-        )
-        .bind(job_id)
-        .bind(from_state)
-        .bind(error_message)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row)
+        );
+        let query = sqlx::query_as::<_, JobRow>(&sql)
+            .bind(job_id)
+            .bind(from_state)
+            .bind(error_message);
+        let query = match staleness_ms {
+            Some(ms) => query.bind(ms),
+            None => query,
+        };
+        Ok(query.fetch_optional(&self.pool).await?)
     }
 
     /// Signal cancellation to any rescued jobs that are still running on this instance.
@@ -4023,6 +4122,7 @@ impl MaintenanceService {
                     'error', $2::text,
                     'attempt', attempt,
                     'at', now(),
+                    'terminal', true,
                     'duplicate_unique_states', unique_states::text
                 )::jsonb,
                 metadata,
@@ -4046,6 +4146,9 @@ impl MaintenanceService {
     /// Promote one batch of due `state` rows a statement per row, cancelling
     /// each row whose promotion conflicts with a unique key another job
     /// holds. Returns the rows promoted, their queues and the cancelled rows.
+    /// Like the batched selection, it passes over rows another transaction
+    /// holds, so a locked prefix cannot fill the batch; its row locks end
+    /// with the selecting statement.
     async fn promote_canonical_per_row(
         &self,
         state: &'static str,
@@ -4058,6 +4161,7 @@ impl MaintenanceService {
               AND run_at <= now()
             ORDER BY run_at ASC, id ASC
             LIMIT $1
+            FOR UPDATE SKIP LOCKED
             "#
         ))
         .bind(PROMOTE_BATCH_SIZE)
@@ -4282,7 +4386,7 @@ impl MaintenanceService {
                 self.metrics
                     .record_rotate_skipped_idle("queue", slot, generation);
                 debug!(slot, generation, "Skipped idle queue storage queue ring");
-                self.clear_queue_ring_pin();
+                self.clear_queue_ring_pin(Instant::now());
                 return;
             }
             Ok(GatedRotateOutcome::Attempted(outcome)) => {
@@ -4323,8 +4427,7 @@ impl MaintenanceService {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .refresh_due(Instant::now());
             if refresh_due {
-                self.observe_queue_ring_pin(&runtime.store, prune_tracker)
-                    .await;
+                self.observe_queue_ring_pin(runtime, prune_tracker).await;
             }
             return;
         }
@@ -4346,12 +4449,9 @@ impl MaintenanceService {
                     PruneOutcome::SkippedActive {
                         reason: SkipReason::QueuePendingReady | SkipReason::QueueActiveLeases,
                         ..
-                    } => {
-                        self.observe_queue_ring_pin(&runtime.store, prune_tracker)
-                            .await
-                    }
+                    } => self.observe_queue_ring_pin(runtime, prune_tracker).await,
                     PruneOutcome::Blocked { .. } => {}
-                    _ => self.clear_queue_ring_pin(),
+                    _ => self.clear_queue_ring_pin(Instant::now()),
                 }
                 match outcome {
                     PruneOutcome::Noop => {}
@@ -4399,13 +4499,14 @@ impl MaintenanceService {
     /// the next tick.
     async fn observe_queue_ring_pin(
         &self,
-        store: &QueueStorage,
+        runtime: &QueueStorageRuntime,
         prune_tracker: &PruneBackoffTracker,
     ) {
-        let pin = match store.queue_ring_pin(&self.pool).await {
+        let read_at = Instant::now();
+        let pin = match runtime.store.queue_ring_pin(&self.pool).await {
             Ok(Some(pin)) => pin,
             Ok(None) => {
-                self.clear_queue_ring_pin();
+                self.clear_queue_ring_pin(read_at);
                 return;
             }
             Err(err) => {
@@ -4413,21 +4514,21 @@ impl MaintenanceService {
                 return;
             }
         };
-        let (pin, released) = if self.control.allowed() {
-            self.release_spent_pinning_lanes(store, pin).await
+        let (pin, released, advance_pending) = if self.control.allowed() {
+            self.release_spent_pinning_lanes(runtime, pin).await
         } else {
-            (Some(pin), false)
+            (Some(pin), false, false)
         };
         if released {
             prune_tracker.reset(PRUNE_BRANCH_QUEUE);
         }
         let Some(pin) = pin else {
-            self.clear_queue_ring_pin();
+            self.clear_queue_ring_pin(read_at);
             return;
         };
         let causes = self.ring_pin_watch.publish(
-            crate::ring_pin::read_pin(store, &self.pool, &pin).await,
-            Instant::now(),
+            crate::ring_pin::read_pin(&runtime.store, &self.pool, &pin).await,
+            read_at,
         );
         let pinning: Vec<(ReadyLaneKey, Duration)> = pin
             .lanes
@@ -4439,11 +4540,15 @@ impl MaintenanceService {
                 )
             })
             .collect();
-        let warn = self
-            .queue_ring_pin
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .observe(&pinning, &self.metrics, Instant::now());
+        let warn = {
+            let mut report = self
+                .queue_ring_pin
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let warn = report.observe(&pinning, &self.metrics, Instant::now());
+            report.advance_pending = advance_pending;
+            warn
+        };
         if warn {
             let oldest = &pin.lanes[0];
             let cause = causes
@@ -4465,16 +4570,19 @@ impl MaintenanceService {
 
     /// Advances the claim cursors of `pin`'s lanes over spent head rows.
     /// Returns the pin as it stands afterwards, `None` once no lane pins the
-    /// oldest sealed slot, and whether an advanced lane stopped pinning the
-    /// slot `pin` names, which it logs.
+    /// oldest sealed slot, whether an advanced lane stopped pinning the
+    /// slot `pin` names, which it logs, and whether the advance used its
+    /// whole budget and moved a cursor, so the next read should not wait.
     async fn release_spent_pinning_lanes(
         &self,
-        store: &QueueStorage,
+        runtime: &QueueStorageRuntime,
         pin: QueueRingPin,
-    ) -> (Option<QueueRingPin>, bool) {
+    ) -> (Option<QueueRingPin>, bool, bool) {
         let lanes = &pin.lanes[..pin.lanes.len().min(QUEUE_RING_PIN_ADVANCE_LANES)];
+        let store = &runtime.store;
+        let budget = queue_ring_pin_advance_budget(runtime);
         let outcome = match store
-            .advance_spent_claim_heads(&self.pool, lanes, QUEUE_RING_PIN_ADVANCE_WINDOWS)
+            .advance_spent_claim_heads_within(&self.pool, lanes, budget)
             .await
         {
             Ok(outcome) => outcome,
@@ -4488,7 +4596,7 @@ impl MaintenanceService {
                         "Failed to advance the claim cursors of lanes pinning the queue ring",
                     );
                 }
-                return (Some(pin), false);
+                return (Some(pin), false, false);
             }
         };
         for lane in &outcome.failed {
@@ -4512,9 +4620,10 @@ impl MaintenanceService {
                 );
             }
         }
+        let advance_pending = outcome.budget_exhausted && !outcome.advanced.is_empty();
         let advanced = outcome.advanced;
         if advanced.is_empty() {
-            return (Some(pin), false);
+            return (Some(pin), false, false);
         }
         for lane in &advanced {
             self.metrics.record_queue_ring_claim_cursor_advance(
@@ -4528,7 +4637,9 @@ impl MaintenanceService {
             Ok(after) => after,
             Err(err) => {
                 debug!(error = %err, "Failed to read the lanes pinning the queue ring");
-                return (Some(pin), false);
+                // The advanced windows are committed, so a read that used
+                // its whole budget still makes the next read due.
+                return (Some(pin), false, advance_pending);
             }
         };
         let still_pinning = |lane: &SpentClaimHeadAdvance| {
@@ -4554,7 +4665,7 @@ impl MaintenanceService {
                 "Queue ring prune is no longer pinned by this lane: its claim cursor moved over cancelled, moved or claimed rows",
             );
         }
-        (after, released)
+        (after, released, advance_pending)
     }
 
     /// Whether to warn about a failed claim-cursor advance: the first time,
@@ -4572,8 +4683,8 @@ impl MaintenanceService {
         due
     }
 
-    fn clear_queue_ring_pin(&self) {
-        self.ring_pin_watch.clear(Instant::now());
+    fn clear_queue_ring_pin(&self, read_at: Instant) {
+        self.ring_pin_watch.clear(read_at);
         let cleared = self
             .queue_ring_pin
             .lock()
@@ -4942,10 +5053,14 @@ impl MaintenanceService {
 
 struct MaintenanceAliveGuard(Arc<AtomicBool>);
 
+/// Run `work` for one leader term. When the leader session is lost or the
+/// service shuts down, the term relinquishes leadership at once, calling
+/// `relinquished`, and then drains the branch in flight.
 async fn run_leader_term(
     observer: LeaderObserver,
     shutdown: &CancellationToken,
     work: impl std::future::Future<Output = ()>,
+    relinquished: impl FnOnce(),
 ) {
     tokio::pin!(work);
     tokio::select! {
@@ -4956,6 +5071,7 @@ async fn run_leader_term(
         _ = &mut work => return,
     }
     drop(observer);
+    relinquished();
     tokio::select! {
         _ = &mut work => {},
         _ = shutdown.cancelled() => {
@@ -5323,21 +5439,37 @@ impl MaintenanceService {
         Ok(())
     }
 
-    /// Record `due` for every queue in `queues` and every queue with due work,
-    /// with zeroes where none is due, so a gauge falls back to 0 once its
-    /// backlog is promoted.
-    fn record_due_work(&self, queues: impl Iterator<Item = String>, mut due: DueWork) {
-        for queue in queues {
-            for state in ["scheduled", "retryable"] {
-                let (depth, lag) = due
-                    .0
-                    .remove(&(queue.clone(), state.to_string()))
-                    .unwrap_or((0, 0.0));
-                self.metrics.record_queue_due(&queue, state, depth, lag);
-            }
+    /// Record `due` for every queue in `queues`, every queue with due work
+    /// and every queue recorded last pass, with zeroes where none is due, so
+    /// a gauge falls back to 0 once its backlog is promoted or its queue is
+    /// gone. See [`DueWork::points`].
+    ///
+    /// Nothing is recorded once this runtime has stopped leading. The leader
+    /// flag is read and the gauges written under the `due_recorded` lock, so
+    /// a pass still draining after leadership is relinquished cannot record
+    /// values after [`Self::clear_due_work`] zeroed them.
+    fn record_due_work(&self, queues: impl Iterator<Item = String>, due: DueWork) {
+        let mut recorded = self
+            .due_recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.leader.load(Ordering::SeqCst) {
+            return;
         }
-        for ((queue, state), (depth, lag)) in due.0 {
+        for (queue, state, depth, lag) in due.points(queues, &mut recorded) {
             self.metrics.record_queue_due(&queue, &state, depth, lag);
+        }
+    }
+
+    /// Record 0 for every due gauge this runtime recorded, when it stops
+    /// leading and so stops updating them.
+    fn clear_due_work(&self) {
+        let mut recorded = self
+            .due_recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (queue, state) in std::mem::take(&mut *recorded) {
+            self.metrics.record_queue_due(&queue, &state, 0, 0.0);
         }
     }
 
@@ -5598,19 +5730,26 @@ mod tests {
         let (committed, committed_rx) = tokio::sync::oneshot::channel();
         let (finish, finish_rx) = tokio::sync::oneshot::channel();
         let worker = pool.clone();
+        let relinquished = Arc::new(AtomicBool::new(false));
+        let relinquished_in_term = relinquished.clone();
         let task = tokio::spawn(async move {
-            run_leader_term(observer, &CancellationToken::new(), async move {
-                sqlx::query("INSERT INTO committed_effects VALUES (1)")
-                    .execute(&worker)
-                    .await
-                    .unwrap();
-                committed.send(()).unwrap();
-                finish_rx.await.unwrap();
-                sqlx::query("INSERT INTO committed_effects VALUES (2)")
-                    .execute(&worker)
-                    .await
-                    .unwrap();
-            })
+            run_leader_term(
+                observer,
+                &CancellationToken::new(),
+                async move {
+                    sqlx::query("INSERT INTO committed_effects VALUES (1)")
+                        .execute(&worker)
+                        .await
+                        .unwrap();
+                    committed.send(()).unwrap();
+                    finish_rx.await.unwrap();
+                    sqlx::query("INSERT INTO committed_effects VALUES (2)")
+                        .execute(&worker)
+                        .await
+                        .unwrap();
+                },
+                move || relinquished_in_term.store(true, Ordering::SeqCst),
+            )
             .await;
         });
         committed_rx.await.unwrap();
@@ -5619,6 +5758,10 @@ mod tests {
         assert!(
             !task.is_finished(),
             "leadership loss must drain post-commit effects"
+        );
+        assert!(
+            relinquished.load(Ordering::SeqCst),
+            "the term must relinquish leadership before the branch in flight drains"
         );
         let mut next = pool.acquire().await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -5879,6 +6022,86 @@ mod tests {
             .rollback()
             .await
             .expect("release receipt table locks");
+    }
+
+    /// A conflicted per-row rescue releases its row lock before the
+    /// duplicate cancellation runs, so the attempt can heartbeat in between.
+    /// The cancellation rechecks the rescue's condition and leaves a
+    /// refreshed attempt running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn canonical_rescue_duplicate_cancellation_leaves_a_refreshed_attempt_running() {
+        let _guard = db_test_mutex().lock().await;
+        let pool = setup_pool(4).await;
+        reset_schema(&pool).await;
+        migrations::run(&pool)
+            .await
+            .expect("migrations should succeed");
+
+        let id: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO awa.jobs_hot (
+                kind, queue, args, state, priority, attempt, max_attempts,
+                run_at, heartbeat_at, attempted_at, created_at, errors, metadata,
+                tags, unique_key, unique_states, run_lease
+            )
+            VALUES (
+                'rescue_recheck', 'rescue_recheck', '{}'::jsonb, 'running', 2, 1, 25,
+                now(), now(), now(), now(), ARRAY[]::jsonb[], '{}'::jsonb,
+                ARRAY[]::text[], NULL, NULL, 1
+            )
+            RETURNING id
+            "#,
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("seed running attempt");
+
+        let service = MaintenanceService::new(
+            pool.clone(),
+            metrics_for_test(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            CancellationToken::new(),
+            Arc::new(Vec::new()),
+            InFlightMap::default(),
+            RuntimeStorage::Canonical,
+            Arc::new(HashMap::new()),
+            Arc::new(HashMap::new()),
+        );
+        let cancel = || {
+            service.cancel_unique_conflicted_job(
+                id,
+                "running",
+                HEARTBEAT_RESCUE_ELIGIBLE,
+                Some(60_000),
+                RESCUED_STALE_DUPLICATE_ERROR,
+            )
+        };
+        let state = || async {
+            sqlx::query_scalar::<_, String>("SELECT state::text FROM awa.jobs_hot WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("job state")
+        };
+
+        let refreshed = cancel().await.expect("cancel a refreshed attempt");
+        assert!(refreshed.is_none(), "a fresh heartbeat is not rescued");
+        assert_eq!(state().await, "running");
+
+        sqlx::query(
+            "UPDATE awa.jobs_hot SET heartbeat_at = now() - interval '10 minutes' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("make the heartbeat stale");
+        let stale = cancel()
+            .await
+            .expect("cancel a stale attempt")
+            .expect("a stale attempt is cancelled");
+        assert_eq!(stale.state, JobState::Cancelled);
+        assert_eq!(state().await, "cancelled");
     }
 
     /// A canonical promotion pass whose first batch meets a unique duplicate
@@ -6390,6 +6613,49 @@ mod tests {
                 .await
                 .expect("count leftover canonical hot rows");
         assert_eq!(leftover, 0, "no stuck canonical rows may remain");
+    }
+
+    /// A queue/state whose due work was recorded, and which then drops out
+    /// of both the queue list and the due rows, is recorded once more at 0,
+    /// so its gauges do not keep the last depth and lag.
+    #[test]
+    fn due_gauges_of_a_vanished_queue_fall_back_to_zero() {
+        let mut recorded = HashSet::new();
+        let mut due = DueWork::default();
+        due.add("canonical_only".into(), "scheduled".into(), 3, 600.0);
+        let mut first = due.points(std::iter::once("kept".to_string()), &mut recorded);
+        first.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        assert_eq!(
+            first,
+            vec![
+                ("canonical_only".into(), "scheduled".into(), 3, 600.0),
+                ("kept".into(), "retryable".into(), 0, 0.0),
+                ("kept".into(), "scheduled".into(), 0, 0.0),
+            ]
+        );
+
+        let mut second =
+            DueWork::default().points(std::iter::once("kept".to_string()), &mut recorded);
+        second.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        assert_eq!(
+            second,
+            vec![
+                ("canonical_only".into(), "scheduled".into(), 0, 0.0),
+                ("kept".into(), "retryable".into(), 0, 0.0),
+                ("kept".into(), "scheduled".into(), 0, 0.0),
+            ],
+            "the vanished queue is set back to 0"
+        );
+
+        let third = DueWork::default().points(std::iter::empty(), &mut recorded);
+        assert_eq!(
+            third.len(),
+            2,
+            "each key is zeroed once after it vanishes: {third:?}"
+        );
+        assert!(DueWork::default()
+            .points(std::iter::empty(), &mut recorded)
+            .is_empty());
     }
 
     #[test]
@@ -7594,12 +7860,163 @@ mod tests {
         assert!(!report.refresh_due(observed + Duration::from_secs(1)));
         assert!(report.refresh_due(observed + QUEUE_RING_PIN_REFRESH_INTERVAL));
 
+        report.advance_pending = true;
+        assert!(
+            report.refresh_due(observed + Duration::from_secs(1)),
+            "an advance that used its budget is followed by a read on the next tick"
+        );
+        report.advance_pending = false;
+
         assert!(report.clear(&metrics), "clearing a reported pin says so");
         assert!(!report.refresh_due(start + QUEUE_RING_PIN_WARN_INTERVAL));
         assert!(!report.clear(&metrics));
         assert!(
             report.observe(std::slice::from_ref(&paused), &metrics, start),
             "a pin after a clear warns again"
+        );
+    }
+
+    #[test]
+    fn queue_ring_pin_advance_budget_fits_the_rotation_tick() {
+        let runtime = |rotate_ms| {
+            QueueStorageRuntime::new(
+                QueueStorageConfig::default(),
+                Duration::from_millis(rotate_ms),
+                Duration::from_secs(1),
+            )
+            .expect("queue storage runtime")
+        };
+        assert_eq!(
+            queue_ring_pin_advance_budget(&runtime(1_000)),
+            QUEUE_RING_PIN_ADVANCE_BUDGET
+        );
+        assert_eq!(
+            queue_ring_pin_advance_budget(&runtime(800)),
+            QUEUE_RING_PIN_ADVANCE_BUDGET
+        );
+        assert_eq!(
+            queue_ring_pin_advance_budget(&runtime(300)),
+            Duration::from_millis(150)
+        );
+    }
+
+    /// A lane that needs several budgets is released on consecutive rotation
+    /// ticks: each read that uses its budget and moves a cursor makes the next
+    /// read due on the next tick, instead of after
+    /// [`QUEUE_RING_PIN_REFRESH_INTERVAL`].
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn queue_ring_pin_advance_releases_a_large_cancelled_lane_on_consecutive_ticks() {
+        const JOBS: usize = 3_500;
+        let _guard = db_test_mutex().lock().await;
+        let pool = setup_pool(6).await;
+        reset_schema(&pool).await;
+        migrations::run(&pool).await.expect("migrations");
+        let config = QueueStorageConfig::default();
+        let store = QueueStorage::new(config.clone()).expect("queue storage");
+        store.install(&pool).await.expect("install");
+
+        let queue = "ring_pin_advance_pacing";
+        for start in (0..JOBS).step_by(1_000) {
+            let jobs: Vec<_> = (start..JOBS.min(start + 1_000))
+                .map(|id| awa_model::InsertParams {
+                    kind: "ring_pin_advance_pacing".into(),
+                    args: serde_json::json!({ "id": id }),
+                    opts: awa_model::InsertOpts {
+                        queue: queue.into(),
+                        ..Default::default()
+                    },
+                })
+                .collect();
+            store
+                .enqueue_params_batch(&pool, &jobs)
+                .await
+                .expect("enqueue");
+        }
+        let job_ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT job_id FROM awa.ready_entries WHERE queue = $1 ORDER BY lane_seq",
+        )
+        .bind(queue)
+        .fetch_all(&pool)
+        .await
+        .expect("read lane job ids");
+        assert_eq!(job_ids.len(), JOBS);
+        let rotated = store.rotate(&pool).await.expect("rotate queue ring");
+        assert!(
+            matches!(rotated, RotateOutcome::Rotated { .. }),
+            "{rotated:?}"
+        );
+
+        // Newest first leaves every tombstone behind the claim cursor, which
+        // only follows the call that cancels the lane's first job.
+        for chunk in job_ids.rchunks(500) {
+            awa_model::admin::bulk_cancel(&pool, chunk)
+                .await
+                .expect("bulk cancel");
+        }
+        assert!(
+            store
+                .queue_ring_pin(&pool)
+                .await
+                .expect("read queue ring pin")
+                .is_some(),
+            "the cancelled lane pins the sealed slot"
+        );
+
+        // A zero budget runs one 1,000-position window per read, so the lane
+        // needs one read per window.
+        let runtime =
+            QueueStorageRuntime::new(config, Duration::from_secs(1), Duration::from_secs(1))
+                .expect("queue storage runtime")
+                .with_ring_pin_advance_budget(Duration::ZERO);
+        let service = MaintenanceService::new(
+            pool.clone(),
+            metrics_for_test(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            CancellationToken::new(),
+            Arc::new(Vec::new()),
+            InFlightMap::default(),
+            RuntimeStorage::QueueStorage(runtime),
+            Arc::new(HashMap::new()),
+            Arc::new(HashMap::new()),
+        );
+        service
+            .control
+            .observe_pool(&pool)
+            .await
+            .expect("observe the runtime control");
+        assert!(service.control.allowed(), "pruning is allowed");
+        let prune_tracker = PruneBackoffTracker::new();
+        let started = Instant::now();
+        let mut ticks = 0;
+        while ticks < 8 {
+            service.rotate_queue_storage_queue(&prune_tracker).await;
+            ticks += 1;
+            if store
+                .queue_ring_pin(&pool)
+                .await
+                .expect("read queue ring pin")
+                .is_none()
+            {
+                break;
+            }
+        }
+        assert!(
+            store
+                .queue_ring_pin(&pool)
+                .await
+                .expect("read queue ring pin")
+                .is_none(),
+            "the lane still pins the ring after {ticks} ticks"
+        );
+        assert!(
+            ticks >= 3,
+            "the lane needed at least three budgets, took {ticks} ticks"
+        );
+        assert!(
+            started.elapsed() < QUEUE_RING_PIN_REFRESH_INTERVAL,
+            "released in {:?}, not on the refresh cadence",
+            started.elapsed()
         );
     }
 

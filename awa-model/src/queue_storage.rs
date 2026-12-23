@@ -761,6 +761,13 @@ pub struct PendingReadyLane {
     pub last_write_age: Duration,
 }
 
+/// What bounds one spent-claim-head advance call.
+#[derive(Debug, Clone, Copy)]
+enum SpentClaimAdvanceLimit {
+    WindowsPerLane(usize),
+    Budget(Duration),
+}
+
 /// A lane whose claim cursor [`QueueStorage::advance_spent_claim_heads`]
 /// moved over spent rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -795,6 +802,13 @@ pub struct SpentClaimHeadFailure {
 pub struct SpentClaimHeadAdvances {
     pub advanced: Vec<SpentClaimHeadAdvance>,
     pub failed: Vec<SpentClaimHeadFailure>,
+    /// Windows of [`DRAIN_BATCH_SIZE`] positions the call ran, one
+    /// transaction each, including windows that moved nothing.
+    pub windows: usize,
+    /// The call stopped at its time budget while a lane still had spent
+    /// rows to step over. Always `false` for a call bounded by a window
+    /// count.
+    pub budget_exhausted: bool,
 }
 
 /// The oldest sealed queue ring slot and the lanes whose pending ready rows
@@ -875,6 +889,9 @@ async fn set_lock_timeout_tx(
 
 /// The longest single wait for prune's `ACCESS EXCLUSIVE` upgrade when the
 /// prune lock timeout is shorter than this.
+const QUEUE_PRUNE_UPGRADE_CEILING: Duration = Duration::from_millis(310);
+const QUEUE_PRUNE_RETRY_GAPS: [Duration; 2] =
+    [QUEUE_PRUNE_UPGRADE_CEILING, Duration::from_millis(450)];
 const PRUNE_LOCK_UPGRADE_CEILING: Duration = Duration::from_millis(320);
 
 /// Partitions of a queue ring slot that queue prune locks in one statement.
@@ -890,7 +907,8 @@ fn prune_lock_upgrade_ceiling(base: Duration) -> Duration {
 /// A pending `ACCESS EXCLUSIVE` request stalls every new reader of the
 /// tables, so each attempt waits a bounded time and then lets the readers
 /// through before the next, longer attempt. The first attempt waits `base`
-/// and each later one twice as long, up to [`prune_lock_upgrade_ceiling`].
+/// and later attempts double the wait up to the ring's ceiling. Queue
+/// prune can repeat the capped wait twice after letting readers run.
 /// A deadlock reported for the request counts as contention: PostgreSQL
 /// raises it at once when a transaction that already reads one of the tables
 /// is waiting to write a table the prune holds in `SHARE ROW EXCLUSIVE`. The
@@ -898,9 +916,20 @@ fn prune_lock_upgrade_ceiling(base: Duration) -> Duration {
 async fn acquire_prune_exclusive_lock_tx(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     tables: &str,
+    queue: bool,
     base: Duration,
 ) -> Result<(), AwaError> {
-    let ceiling = prune_lock_upgrade_ceiling(base);
+    let ceiling = if queue {
+        QUEUE_PRUNE_UPGRADE_CEILING
+    } else {
+        PRUNE_LOCK_UPGRADE_CEILING
+    };
+    let mut retry_gaps = if queue && base < ceiling {
+        QUEUE_PRUNE_RETRY_GAPS.as_slice()
+    } else {
+        &[]
+    }
+    .iter();
     let mut timeout = base;
     loop {
         sqlx::query("SAVEPOINT awa_prune_lock_upgrade")
@@ -919,12 +948,24 @@ async fn acquire_prune_exclusive_lock_tx(
                     .map_err(map_sqlx_error)?;
                 return set_lock_timeout_tx(tx, base).await;
             }
-            Err(err) if is_prune_contention_error(&err) && timeout < ceiling => {
+            Err(err) if is_prune_contention_error(&err) => {
+                let pause = if timeout < ceiling {
+                    base.max(timeout / 4)
+                } else if err.as_database_error().and_then(|db| db.code()).as_deref()
+                    == Some("55P03")
+                {
+                    let Some(&gap) = retry_gaps.next() else {
+                        return Err(map_sqlx_error(err));
+                    };
+                    gap
+                } else {
+                    return Err(map_sqlx_error(err));
+                };
                 sqlx::query("ROLLBACK TO SAVEPOINT awa_prune_lock_upgrade")
                     .execute(tx.as_mut())
                     .await
                     .map_err(map_sqlx_error)?;
-                tokio::time::sleep(base).await;
+                tokio::time::sleep(pause).await;
                 timeout = timeout.saturating_mul(2).min(ceiling);
             }
             Err(err) => return Err(map_sqlx_error(err)),
@@ -1630,6 +1671,23 @@ fn oldest_initialized_ring_slot(
     Some((oldest_slot, oldest_generation))
 }
 
+/// The generation at which `slot` was last the claim ring's current slot,
+/// given the ring cursor: the ring advances one slot and one generation per
+/// rotation. -1 for a slot the ring has not reached yet, `None` for a slot
+/// outside the ring.
+fn claim_slot_generation(
+    current_slot: i32,
+    generation: i64,
+    slot_count: i32,
+    slot: i32,
+) -> Option<i64> {
+    if slot_count <= 0 || !(0..slot_count).contains(&slot) {
+        return None;
+    }
+    let behind = (current_slot - slot).rem_euclid(slot_count) as i64;
+    Some((generation - behind).max(-1))
+}
+
 #[cfg(test)]
 mod identifier_tests {
     use super::{validate_ident, QueueStorage, QueueStorageConfig};
@@ -1731,7 +1789,24 @@ mod shard_routing_tests {
 
 #[cfg(test)]
 mod ring_slot_tests {
-    use super::oldest_initialized_ring_slot;
+    use super::{claim_slot_generation, oldest_initialized_ring_slot};
+
+    #[test]
+    fn claim_slot_generation_follows_the_cursor() {
+        // Fresh ring: only slot 0 has been current.
+        assert_eq!(claim_slot_generation(0, 0, 4, 0), Some(0));
+        assert_eq!(claim_slot_generation(0, 0, 4, 1), Some(-1));
+        assert_eq!(claim_slot_generation(0, 0, 4, 3), Some(-1));
+        // Two rotations in: slots 0 and 1 are sealed, 3 never current.
+        assert_eq!(claim_slot_generation(2, 2, 4, 1), Some(1));
+        assert_eq!(claim_slot_generation(2, 2, 4, 0), Some(0));
+        assert_eq!(claim_slot_generation(2, 2, 4, 3), Some(-1));
+        // Past a full lap, every slot has a generation below the cursor's.
+        assert_eq!(claim_slot_generation(1, 9, 4, 2), Some(6));
+        assert_eq!(claim_slot_generation(1, 9, 4, 1), Some(9));
+        assert_eq!(claim_slot_generation(1, 9, 4, 4), None);
+        assert_eq!(claim_slot_generation(1, 9, 4, -1), None);
+    }
 
     #[test]
     fn oldest_initialized_ring_slot_is_none_until_second_slot_exists() {
@@ -3788,22 +3863,14 @@ impl QueueStorage {
     /// Set the PostgreSQL `lock_timeout` applied to the exclusive-lock steps of
     /// ring prune (queue, lease and claim rings) and terminal-delta rollup.
     ///
-    /// Each lock acquisition gets its own timeout; this does not bound the
-    /// whole prune. Queue prune locks up to eight partitions, so its
-    /// partition-lock
-    /// waits alone can approach eight times this value. A lock timeout rolls
-    /// back
-    /// the prune and reports [`PruneOutcome::Blocked`]; the maintenance loop
-    /// retries on a later tick. The default is 10 ms, which keeps prune from
-    /// queueing behind readers and so from stalling claims and enqueues behind
-    /// its pending
-    /// `ACCESS EXCLUSIVE` request. Raise it when prune is persistently
-    /// `Blocked` by short-lived readers of the ring partitions. Keep it well
-    /// below `deadlock_timeout` (default 1 s) and any `statement_timeout`: a
-    /// prune that waits as long as `deadlock_timeout` triggers deadlock
-    /// detection, which may cancel a concurrent claim instead of the prune.
-    /// The
-    /// timeout is applied at millisecond granularity.
+    /// The default is 10 ms per acquisition. Queue prune doubles the
+    /// exclusive wait up to 310 ms and claim prune up to 320 ms. A longer
+    /// base takes precedence. If the base is below 310 ms, queue prune can
+    /// retry twice at the ceiling after lock timeouts, with reader gaps of
+    /// 310 and 450 ms. Exhausting the attempts rolls back the prune and
+    /// reports [`PruneOutcome::Blocked`]. Keep the single wait below
+    /// `deadlock_timeout` and the statement budget below
+    /// `statement_timeout`.
     ///
     /// Returns a validation error for a zero timeout or one above PostgreSQL's
     /// `lock_timeout` maximum (`i32::MAX` milliseconds, about 24.8 days).
@@ -3836,11 +3903,8 @@ impl QueueStorage {
 
     /// The longest single lock wait of a prune.
     ///
-    /// Queue and claim prune first wait [`Self::prune_lock_timeout`] for the
-    /// `ACCESS EXCLUSIVE` lock they truncate under, then retry with twice the
-    /// wait each time up to this value before reporting
-    /// [`PruneOutcome::Blocked`]. It is 320 ms, or the prune lock timeout
-    /// when that is longer.
+    /// The claim ceiling is 320 ms and the queue ceiling is 310 ms. A
+    /// longer [`Self::prune_lock_timeout`] takes precedence.
     pub fn prune_lock_wait_ceiling(&self) -> Duration {
         prune_lock_upgrade_ceiling(self.prune_lock_timeout)
     }
@@ -3849,11 +3913,12 @@ impl QueueStorage {
     ///
     /// `lock_timeout` applies to each relation a `LOCK TABLE` statement
     /// acquires, and queue prune locks eight partitions in one statement, so
-    /// the statement can wait eight times [`Self::prune_lock_wait_ceiling`].
+    /// the statement can wait eight times the queue ceiling.
     /// A `statement_timeout` at or below this can cancel the prune before
     /// its lock timeout fires.
     pub fn prune_lock_statement_wait_ceiling(&self) -> Duration {
-        self.prune_lock_wait_ceiling()
+        self.prune_lock_timeout
+            .max(QUEUE_PRUNE_UPGRADE_CEILING)
             .saturating_mul(QUEUE_PRUNE_LOCKED_PARTITIONS)
     }
 
@@ -4879,6 +4944,12 @@ impl QueueStorage {
         self.claimer_gates
             .lock()
             .expect("claimer gate cache poisoned")
+            .clear();
+        // Generations restart at zero, so a proof kept from before the reset
+        // could match a slot's new generation.
+        self.claim_slot_proofs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         Ok(())
     }
@@ -11489,6 +11560,50 @@ impl QueueStorage {
         lanes: &[PendingReadyLane],
         max_windows: usize,
     ) -> Result<SpentClaimHeadAdvances, AwaError> {
+        self.advance_spent_claim_heads_limited(
+            pool,
+            lanes,
+            SpentClaimAdvanceLimit::WindowsPerLane(max_windows),
+        )
+        .await
+    }
+
+    /// Like [`Self::advance_spent_claim_heads`], bounded by time instead of a
+    /// window count: a lane keeps advancing, one transaction per window,
+    /// while each window moves a full [`DRAIN_BATCH_SIZE`] positions, until
+    /// `budget` has elapsed. Lanes take one window each in turn, in
+    /// (queue, priority, shard) order, so a lane with a long spent prefix
+    /// does not keep the lanes after it waiting. Every lane gets its first
+    /// window whatever the budget, and the window in flight when the budget
+    /// elapses finishes, so a call can overrun the budget by up to one
+    /// window per lane. [`SpentClaimHeadAdvances::budget_exhausted`] says
+    /// whether spent rows remain.
+    #[tracing::instrument(skip_all, name = "queue_storage.advance_spent_claim_heads_within")]
+    pub async fn advance_spent_claim_heads_within(
+        &self,
+        pool: &PgPool,
+        lanes: &[PendingReadyLane],
+        budget: Duration,
+    ) -> Result<SpentClaimHeadAdvances, AwaError> {
+        self.advance_spent_claim_heads_limited(pool, lanes, SpentClaimAdvanceLimit::Budget(budget))
+            .await
+    }
+
+    async fn advance_spent_claim_heads_limited(
+        &self,
+        pool: &PgPool,
+        lanes: &[PendingReadyLane],
+        limit: SpentClaimAdvanceLimit,
+    ) -> Result<SpentClaimHeadAdvances, AwaError> {
+        let started = std::time::Instant::now();
+        let max_windows = match limit {
+            SpentClaimAdvanceLimit::WindowsPerLane(max_windows) => max_windows,
+            SpentClaimAdvanceLimit::Budget(_) => usize::MAX,
+        };
+        let over_budget = || match limit {
+            SpentClaimAdvanceLimit::Budget(budget) => started.elapsed() >= budget,
+            SpentClaimAdvanceLimit::WindowsPerLane(_) => false,
+        };
         let mut outcome = SpentClaimHeadAdvances::default();
         if lanes.is_empty() || max_windows == 0 {
             return Ok(outcome);
@@ -11590,67 +11705,106 @@ impl QueueStorage {
         };
         probe.commit().await.map_err(map_sqlx_error)?;
 
+        struct LaneProgress {
+            queue: String,
+            priority: i16,
+            enqueue_shard: i16,
+            moved: Option<SpentClaimHeadAdvance>,
+            windows: usize,
+            active: bool,
+        }
+
         let sql = self.spent_claim_prefix_advance_sql(&claimed);
-        for (queue, priority, enqueue_shard) in candidates {
-            let mut moved: Option<SpentClaimHeadAdvance> = None;
-            for _ in 0..max_windows {
+        let mut lanes: Vec<LaneProgress> = candidates
+            .into_iter()
+            .map(|(queue, priority, enqueue_shard)| LaneProgress {
+                queue,
+                priority,
+                enqueue_shard,
+                moved: None,
+                windows: 0,
+                active: true,
+            })
+            .collect();
+        // Lanes take one window each in turn, and every lane gets its first
+        // window before the budget is checked, so a lane with a long spent
+        // prefix cannot hold the whole budget, call after call, while the
+        // lanes after it wait.
+        let mut first_round = true;
+        'rounds: while lanes.iter().any(|lane| lane.active) {
+            for lane in lanes.iter_mut().filter(|lane| lane.active) {
+                if lane.windows == max_windows {
+                    lane.active = false;
+                    continue;
+                }
+                if !first_round && over_budget() {
+                    outcome.budget_exhausted = true;
+                    break 'rounds;
+                }
+                outcome.windows += 1;
+                lane.windows += 1;
                 let step = self
                     .advance_spent_claim_head_window(
                         pool,
                         &sql,
                         receipts,
-                        &queue,
-                        priority,
-                        enqueue_shard,
+                        &lane.queue,
+                        lane.priority,
+                        lane.enqueue_shard,
                     )
                     .await;
                 let step = match step {
                     Ok(step) => step,
                     Err(AwaError::Database(err)) if is_prune_contention_error(&err) => {
                         tracing::debug!(
-                            queue = %queue,
-                            priority,
-                            enqueue_shard,
+                            queue = %lane.queue,
+                            priority = lane.priority,
+                            enqueue_shard = lane.enqueue_shard,
                             error = %err,
                             "Skipped a claim-cursor advance on a locked queue-storage table"
                         );
-                        break;
+                        lane.active = false;
+                        continue;
                     }
                     Err(AwaError::Database(err)) if is_connection_error(&err) => {
                         return Err(AwaError::Database(err));
                     }
                     Err(err) => {
                         outcome.failed.push(SpentClaimHeadFailure {
-                            queue: queue.clone(),
-                            priority,
-                            enqueue_shard,
+                            queue: lane.queue.clone(),
+                            priority: lane.priority,
+                            enqueue_shard: lane.enqueue_shard,
                             error: err.to_string(),
                         });
-                        break;
+                        lane.active = false;
+                        continue;
                     }
                 };
                 let Some(step) = step else {
-                    break;
+                    lane.active = false;
+                    continue;
                 };
-                let unfinished = step.unfinished;
-                match moved.as_mut() {
-                    Some(lane) => lane.to_seq = step.next_seq,
+                match lane.moved.as_mut() {
+                    Some(moved) => moved.to_seq = step.next_seq,
                     None => {
-                        moved = Some(SpentClaimHeadAdvance {
-                            queue: queue.clone(),
-                            priority,
-                            enqueue_shard,
+                        lane.moved = Some(SpentClaimHeadAdvance {
+                            queue: lane.queue.clone(),
+                            priority: lane.priority,
+                            enqueue_shard: lane.enqueue_shard,
                             from_seq: step.claim_seq,
                             to_seq: step.next_seq,
                         })
                     }
                 }
-                if !unfinished {
-                    break;
+                if !step.unfinished {
+                    lane.active = false;
                 }
             }
-            outcome.advanced.extend(moved);
+            first_round = false;
         }
+        outcome
+            .advanced
+            .extend(lanes.into_iter().filter_map(|lane| lane.moved));
         Ok(outcome)
     }
 
@@ -14033,6 +14187,14 @@ impl QueueStorage {
     ) -> Result<(), AwaError> {
         let mut remaining = RECEIPT_RESCUE_BATCH_LIMIT;
         for slot in self.rescue_slot_order_tx(tx, options).await? {
+            // The compact batch bound reads batches first. Match claim
+            // prune's partition order before starting the cursor scan.
+            let claims = claim_child_name(self.schema(), ring_slot_number(slot, "claim")?);
+            sqlx::query(&format!("LOCK TABLE {claims} IN ACCESS SHARE MODE"))
+                .persistent(false)
+                .execute(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
             let (slot_rescued, scan_full, cursor) = self
                 .rescue_stale_receipt_claims_for_slot_tx(
                     tx,
@@ -14116,34 +14278,38 @@ impl QueueStorage {
     /// for the rest of the rescue transaction. A proof is kept for its slot's
     /// generation for [`CLAIM_SLOT_PROOF_TTL`]. The current slot is never
     /// skipped.
+    ///
+    /// Each slot's generation comes from the claim ring cursor, read once at
+    /// the start: claim rotation advances only `claim_ring_state`, never
+    /// `claim_ring_slots.generation`. A slot the ring rotates into, during
+    /// this call or after it, therefore gets a newer generation than any
+    /// proof kept for it, and is proven again once sealed. Without a cursor,
+    /// nothing is skipped.
     async fn closed_sealed_claim_slots_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         slots: &[i32],
     ) -> Result<HashSet<i32>, AwaError> {
         let schema = self.schema();
-        let current_slot: Option<i32> = sqlx::query_scalar(&format!(
-            "SELECT current_slot FROM {schema}.claim_ring_state WHERE singleton = TRUE"
+        let cursor: Option<(i32, i64, i32)> = sqlx::query_as(&format!(
+            "SELECT current_slot, generation, slot_count FROM {schema}.claim_ring_state \
+             WHERE singleton = TRUE"
         ))
         .fetch_optional(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
-        let generations: HashMap<i32, i64> = sqlx::query_as::<_, (i32, i64)>(&format!(
-            "SELECT slot, generation FROM {schema}.claim_ring_slots WHERE slot = ANY($1)"
-        ))
-        .bind(slots)
-        .fetch_all(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?
-        .into_iter()
-        .collect();
+        let Some((current_slot, current_generation, slot_count)) = cursor else {
+            return Ok(HashSet::new());
+        };
 
         let mut closed = HashSet::new();
         for &slot in slots {
-            if Some(slot) == current_slot {
+            if slot == current_slot {
                 continue;
             }
-            let Some(&generation) = generations.get(&slot) else {
+            let Some(generation) =
+                claim_slot_generation(current_slot, current_generation, slot_count, slot)
+            else {
                 continue;
             };
             let cached = self
@@ -17276,6 +17442,7 @@ impl QueueStorage {
         row: JobRow,
         unique_states: Option<String>,
         duplicate_error: &str,
+        ran_attempt: i16,
     ) -> Result<JobRow, AwaError> {
         let payload = Self::payload_from_parts(row.metadata, row.tags, row.errors, row.progress)?;
         let deferred = DeferredJobRow {
@@ -17316,7 +17483,7 @@ impl QueueStorage {
         }
 
         let mut cancelled_payload = RuntimePayload::from_json(deferred.payload.clone())?;
-        cancelled_payload.push_error(lifecycle_error(duplicate_error, deferred.attempt, true));
+        cancelled_payload.push_error(lifecycle_error(duplicate_error, ran_attempt, true));
         let (ready_slot, ready_generation) = self.current_queue_ring(tx).await?;
         let mut done = DoneJobRow {
             ready_slot,
@@ -17327,7 +17494,9 @@ impl QueueStorage {
             args: deferred.args,
             state: JobState::Cancelled,
             priority: deferred.priority,
-            attempt: deferred.attempt,
+            // The cancelled row records the attempt that ran, not a snooze
+            // successor's decremented one.
+            attempt: ran_attempt,
             run_lease: deferred.run_lease,
             max_attempts: deferred.max_attempts,
             // The successor never entered a ready lane. Mirror deferred-job
@@ -21386,7 +21555,7 @@ impl QueueStorage {
             .await
             .map_err(map_sqlx_error)?;
 
-            acquire_prune_exclusive_lock_tx(&mut tx, &slot_children, self.prune_lock_timeout).await?;
+            acquire_prune_exclusive_lock_tx(&mut tx, &slot_children, true, self.prune_lock_timeout).await?;
 
             // A receipt claim inserts its attempt batch into this slot, so
             // it cannot have started after the slot was frozen, and closures
@@ -22127,8 +22296,13 @@ impl QueueStorage {
             // update, and the request for ACCESS EXCLUSIVE would deadlock
             // with every one of them. Claim prune therefore takes
             // ACCESS EXCLUSIVE before the proof.
-            acquire_prune_exclusive_lock_tx(&mut tx, &slot_children, self.prune_lock_timeout)
-                .await?;
+            acquire_prune_exclusive_lock_tx(
+                &mut tx,
+                &slot_children,
+                false,
+                self.prune_lock_timeout,
+            )
+            .await?;
 
             sqlx::query(&format!(
                 "SELECT slot FROM {schema}.claim_ring_slots WHERE slot = $1 FOR UPDATE"

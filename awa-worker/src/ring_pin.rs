@@ -22,6 +22,11 @@ use crate::storage::QueueStorageRuntime;
 /// How often a runtime reads the lanes pinning the queue ring.
 pub(crate) const RING_PIN_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
+/// A reading at least this old is due to be replaced. Below the refresh
+/// interval, so that a runtime's own previous read, which began just after its
+/// tick, does not make it skip the next one.
+const RING_PIN_READ_DUE_AFTER: Duration = Duration::from_secs(5);
+
 /// An observation older than this is ignored, so a runtime that cannot read
 /// the pin claims with the configured aging interval.
 const RING_PIN_STALE_AFTER: Duration = Duration::from_secs(45);
@@ -246,6 +251,10 @@ struct Observation {
 }
 
 impl Observation {
+    fn is_newer_than(&self, read_at: Instant) -> bool {
+        self.observed_at.is_some_and(|at| at > read_at)
+    }
+
     /// Whether the lane's cursor moved since an earlier read in this slot,
     /// when a read at least [`MIN_CURSOR_COMPARE_INTERVAL`] old can say.
     fn cursor_moved(&mut self, lane: &LaneKey, head_lane_seq: i64, now: Instant) -> Option<bool> {
@@ -284,11 +293,21 @@ impl RingPinWatch {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Records `reading` and returns each lane's cause.
-    pub(crate) fn publish(&self, reading: PinReading, now: Instant) -> HashMap<LaneKey, PinCause> {
+    /// Records `reading`, whose pin read began at `read_at`, and returns each
+    /// lane's cause. A reading older than the one recorded changes nothing and
+    /// returns no causes: the refresher and the maintenance leader read
+    /// concurrently, and the earlier read can finish last.
+    pub(crate) fn publish(
+        &self,
+        reading: PinReading,
+        read_at: Instant,
+    ) -> HashMap<LaneKey, PinCause> {
         let mut guard = self.lock();
         let observation = &mut *guard;
-        observation.observed_at = Some(now);
+        if observation.is_newer_than(read_at) {
+            return HashMap::new();
+        }
+        observation.observed_at = Some(read_at);
         if observation.slot != Some(reading.slot) {
             observation.slot = Some(reading.slot);
             observation.baselines.clear();
@@ -303,7 +322,7 @@ impl RingPinWatch {
 
         let mut causes = HashMap::with_capacity(reading.lanes.len());
         for lane in &reading.lanes {
-            let moved = observation.cursor_moved(&lane.key, lane.head_lane_seq, now);
+            let moved = observation.cursor_moved(&lane.key, lane.head_lane_seq, read_at);
             let serving = reading
                 .serving
                 .as_ref()
@@ -324,7 +343,13 @@ impl RingPinWatch {
 
         let mut queues: HashMap<String, QueueEscalation> = HashMap::new();
         for lane in &reading.lanes {
-            if !observation.escalating.contains(&lane.key) {
+            // A lane whose queue's serving state could not be read keeps its
+            // place in `escalating` but is not escalated by this reading.
+            let serving_known = reading
+                .serving
+                .as_ref()
+                .is_some_and(|states| states.contains_key(&lane.key.0));
+            if !serving_known || !observation.escalating.contains(&lane.key) {
                 continue;
             }
             let (Some(wanted), Some(oldest_pending)) = (
@@ -381,18 +406,24 @@ impl RingPinWatch {
         due
     }
 
-    /// Records that no lane pins the queue ring.
-    pub(crate) fn clear(&self, now: Instant) {
-        *self.lock() = Observation {
-            observed_at: Some(now),
+    /// Records that no lane pinned the queue ring at `read_at`, unless a later
+    /// read is recorded.
+    pub(crate) fn clear(&self, read_at: Instant) {
+        let mut observation = self.lock();
+        if observation.is_newer_than(read_at) {
+            return;
+        }
+        *observation = Observation {
+            observed_at: Some(read_at),
             ..Observation::default()
         };
     }
 
-    fn observed_within(&self, age: Duration, now: Instant) -> bool {
+    /// Whether no reading newer than [`RING_PIN_READ_DUE_AFTER`] is recorded.
+    fn read_due(&self, now: Instant) -> bool {
         self.lock()
             .observed_at
-            .is_some_and(|at| now.saturating_duration_since(at) < age)
+            .is_none_or(|at| now.saturating_duration_since(at) >= RING_PIN_READ_DUE_AFTER)
     }
 
     /// The aging interval to claim `queue` with while its lanes are
@@ -418,7 +449,7 @@ impl RingPinWatch {
 
 /// Reads the lanes pinning the queue ring every [`RING_PIN_REFRESH_INTERVAL`]
 /// until `cancel` fires, one read per runtime. A read the maintenance leader
-/// published within the interval stands in for it. A failed read is logged
+/// began less than [`RING_PIN_READ_DUE_AFTER`] ago stands in for it. A failed read is logged
 /// and leaves the last observation to go stale.
 pub(crate) async fn run_refresher(
     watch: Arc<RingPinWatch>,
@@ -438,15 +469,16 @@ pub(crate) async fn run_refresher(
             _ = cancel.cancelled() => return,
             _ = ticker.tick() => {}
         }
-        if watch.observed_within(RING_PIN_REFRESH_INTERVAL, Instant::now()) {
+        if !watch.read_due(Instant::now()) {
             continue;
         }
+        let read_at = Instant::now();
         match runtime.store.queue_ring_pin(&pool).await {
             Ok(Some(pin)) => {
                 let reading = read_pin(&runtime.store, &pool, &pin).await;
-                watch.publish(reading, Instant::now());
+                watch.publish(reading, read_at);
             }
-            Ok(None) => watch.clear(Instant::now()),
+            Ok(None) => watch.clear(read_at),
             Err(err) => {
                 debug!(error = %err, "Failed to read the lanes pinning the queue ring for aging escalation");
             }
@@ -904,7 +936,56 @@ mod tests {
             None,
             "a stale observation falls back to the configured interval"
         );
-        assert!(watch.observed_within(RING_PIN_REFRESH_INTERVAL, start + secs(15)));
-        assert!(!watch.observed_within(RING_PIN_REFRESH_INTERVAL, start + secs(25)));
+    }
+
+    #[test]
+    fn a_runtimes_own_last_read_does_not_skip_its_next_tick() {
+        let watch = RingPinWatch::default();
+        let tick = Instant::now();
+        assert!(watch.read_due(tick));
+        let read_at = tick + Duration::from_millis(1);
+        watch.publish(reading(0, vec![lane("emails", 4, 7, 600)], 600), read_at);
+        assert!(watch.read_due(tick + RING_PIN_REFRESH_INTERVAL));
+        assert!(
+            !watch.read_due(tick + secs(4)),
+            "a read the leader has just made stands in"
+        );
+    }
+
+    #[test]
+    fn a_reading_that_began_before_the_recorded_one_changes_nothing() {
+        let watch = RingPinWatch::default();
+        let start = Instant::now();
+        let lanes = || vec![lane("emails", 4, 7, 600)];
+        publish_starved_in_slot(&watch, 1, lanes, start + secs(10));
+        let escalated = interval(&watch, "emails", start + secs(20));
+        assert!(escalated.is_some());
+
+        let causes = watch.publish(reading(0, lanes(), 600), start + secs(19));
+        assert!(causes.is_empty());
+        watch.clear(start + secs(19));
+        assert_eq!(interval(&watch, "emails", start + secs(20)), escalated);
+    }
+
+    #[test]
+    fn an_escalated_lane_falls_back_while_its_serving_state_is_unknown() {
+        let watch = RingPinWatch::default();
+        let start = Instant::now();
+        let lanes = || vec![lane("emails", 4, 7, 600)];
+        publish_starved(&watch, lanes, start);
+        assert!(interval(&watch, "emails", start + secs(10)).is_some());
+
+        let mut unread = reading(0, lanes(), 600);
+        unread.serving = None;
+        watch.publish(unread, start + secs(20));
+        assert_eq!(interval(&watch, "emails", start + secs(20)), None);
+
+        // The lane moved since, so it would not be read as starved afresh.
+        let moved = vec![lane("emails", 4, 9, 600)];
+        watch.publish(reading(0, moved, 600), start + secs(30));
+        assert!(
+            interval(&watch, "emails", start + secs(30)).is_some(),
+            "the lane is still escalated once its queue is known to be served"
+        );
     }
 }
