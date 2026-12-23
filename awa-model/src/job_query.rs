@@ -399,7 +399,8 @@ fn ready_join(schema: &str, alias: &str, id: &str, run_lease: &str, lane_seq: &s
                    AND tomb.queue = rp.queue \
                    AND tomb.priority = rp.priority \
                    AND tomb.enqueue_shard = rp.enqueue_shard \
-                   AND tomb.lane_seq = rp.lane_seq) \
+                   AND tomb.lane_seq = rp.lane_seq \
+                 OFFSET 0) \
            OFFSET 0) AS r"
     )
 }
@@ -473,7 +474,8 @@ fn queue_storage_branches(schema: &str, filter: &JobFilter) -> Vec<Branch> {
                    AND tomb.ready_generation = r.ready_generation \
                    AND tomb.queue = r.queue AND tomb.priority = r.priority \
                    AND tomb.enqueue_shard = r.enqueue_shard \
-                   AND tomb.lane_seq = r.lane_seq)"
+                   AND tomb.lane_seq = r.lane_seq \
+                 OFFSET 0)"
         )],
         id: "r.job_id",
         kind: "r.kind",

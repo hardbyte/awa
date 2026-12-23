@@ -1492,18 +1492,31 @@ fn receipt_evidence_sql(
     )
 }
 
-/// Each queue's available rows, exactly, and the oldest of them, as
-/// `(queue, available, oldest_run_at)`.
+/// The most unclaimed rows the admin queue views walk in one lane to count it
+/// exactly. A lane holding more is counted from its head sequences instead, so
+/// the cost of those views is bounded per lane rather than following the
+/// backlog.
+pub const AVAILABLE_LANE_EXACT_COUNT_CAP: i64 = 5_000;
+
+/// Each queue's available rows and the oldest of them, as
+/// `(queue, available, available_is_estimate, oldest_run_at)`.
 ///
 /// Each lane's unclaimed rows are found the way a claim finds them: through
 /// `ready_segments` from the lane's claim cursor, then along the ready
 /// primary key within each segment's ring slot. The ready key leads with the
 /// ring slot, so a lane range without it cannot use the index and would scan
-/// every retained ready row. The cost follows the backlog.
+/// every retained ready row.
 ///
-/// `oldest_run_at` is the earliest `run_at` among those rows, not the first
-/// row's: a queue move or priority aging appends an older job behind newer
-/// ones.
+/// A lane is walked for at most [`AVAILABLE_LANE_EXACT_COUNT_CAP`] rows, one
+/// more to detect overflow. Within the cap its count is exact. Past it the
+/// lane contributes `next_seq - claim_seq`, the head-sequence depth the worker
+/// queue gauges publish, which also counts tombstoned rows, and the queue's
+/// `available_is_estimate` is set.
+///
+/// `oldest_run_at` is the earliest `run_at` among the rows walked, not the
+/// first row's: a queue move or priority aging appends an older job behind
+/// newer ones. Beyond the cap it is the oldest among the first rows in lane
+/// order.
 ///
 /// This form reads each lane's head sequences live; the admin reads bind
 /// heads captured earlier in their snapshot through
@@ -1550,7 +1563,13 @@ pub(crate) fn available_by_queue_sql_from(schema: &str, heads: &str) -> String {
         r#"
         SELECT
             heads.queue,
-            COALESCE(sum(lane.available), 0)::bigint AS available,
+            COALESCE(sum(
+                CASE WHEN lane.walked > {cap}
+                     THEN GREATEST(heads.next_seq - heads.claim_seq, 0)
+                     ELSE lane.walked
+                END
+            ), 0)::bigint AS available,
+            COALESCE(bool_or(lane.walked > {cap}), FALSE) AS available_is_estimate,
             min(lane.oldest_run_at) AS oldest_run_at
         FROM ({heads}) AS heads
         CROSS JOIN LATERAL (
@@ -1558,13 +1577,34 @@ pub(crate) fn available_by_queue_sql_from(schema: &str, heads: &str) -> String {
         ) AS lane
         GROUP BY heads.queue
         "#,
+        cap = AVAILABLE_LANE_EXACT_COUNT_CAP,
         lane_rows = available_lane_rows_sql(
             schema,
             "heads",
-            "count(*)::bigint AS available, min(ready.run_at) AS oldest_run_at",
+            "count(*)::bigint AS walked, min(ready.run_at) AS oldest_run_at",
             "TRUE",
+            Some(LaneWalk {
+                direction: LaneWalkDirection::FromClaimCursor,
+                limit: AVAILABLE_LANE_EXACT_COUNT_CAP + 1,
+            }),
         ),
     )
+}
+
+/// Which end of a lane's backlog a bounded walk starts from.
+#[derive(Clone, Copy)]
+pub(crate) enum LaneWalkDirection {
+    /// Oldest first, from the lane's claim cursor.
+    FromClaimCursor,
+    /// Newest first, from the lane's enqueue head.
+    FromTail,
+}
+
+/// A bound on how many unclaimed rows a lane walk reads.
+#[derive(Clone, Copy)]
+pub(crate) struct LaneWalk {
+    pub(crate) direction: LaneWalkDirection,
+    pub(crate) limit: i64,
 }
 
 /// A `SELECT {columns} FROM ready_segments JOIN ready_entries` over the
@@ -1572,12 +1612,52 @@ pub(crate) fn available_by_queue_sql_from(schema: &str, heads: &str) -> String {
 /// `queue`, `priority`, `enqueue_shard`, `claim_seq` and `next_seq`) that
 /// satisfy `condition` on `ready`. See [`available_by_queue_sql`] for why it
 /// walks segments.
+///
+/// With a `walk`, only the first `limit` rows from its end of the lane are
+/// read, and `condition` applies to those rows rather than choosing them.
 pub(crate) fn available_lane_rows_sql(
     schema: &str,
     heads: &str,
     columns: &str,
     condition: &str,
+    walk: Option<LaneWalk>,
 ) -> String {
+    match walk {
+        None => lane_walk_sql(schema, heads, columns, condition, None),
+        Some(walk) => {
+            let walked = lane_walk_sql(schema, heads, "ready.*", "TRUE", Some(walk));
+            format!(
+                r#"
+            SELECT {columns}
+            FROM ({walked}) AS ready
+            WHERE ({condition})
+            "#
+            )
+        }
+    }
+}
+
+fn lane_walk_sql(
+    schema: &str,
+    heads: &str,
+    columns: &str,
+    condition: &str,
+    walk: Option<LaneWalk>,
+) -> String {
+    let (direction, ready_order, limit) = match walk {
+        None => ("", String::new(), String::new()),
+        Some(LaneWalk { direction, limit }) => {
+            let keyword = match direction {
+                LaneWalkDirection::FromClaimCursor => "ASC",
+                LaneWalkDirection::FromTail => "DESC",
+            };
+            (
+                keyword,
+                format!("ORDER BY ready.lane_seq {keyword}"),
+                format!("ORDER BY segment.next_lane_seq {keyword}, ready.lane_seq {keyword} LIMIT {limit}"),
+            )
+        }
+    };
     format!(
         r#"
             SELECT {columns}
@@ -1588,6 +1668,7 @@ pub(crate) fn available_lane_rows_sql(
                 SELECT
                     segment.ready_slot,
                     segment.ready_generation,
+                    segment.next_lane_seq,
                     GREATEST(segment.first_lane_seq, {heads}.claim_seq) AS from_seq,
                     LEAST(segment.next_lane_seq, {heads}.next_seq) AS to_seq
                 FROM {schema}.ready_segments AS segment
@@ -1596,7 +1677,7 @@ pub(crate) fn available_lane_rows_sql(
                   AND segment.enqueue_shard = {heads}.enqueue_shard
                   AND segment.next_lane_seq > {heads}.claim_seq
                   AND segment.first_lane_seq < {heads}.next_seq
-                ORDER BY segment.next_lane_seq
+                ORDER BY segment.next_lane_seq {direction}
             ) AS segment
             -- Each segment's rows along the ready key within its ring slot.
             -- OFFSET 0 keeps this a per-segment probe: flattened into a
@@ -1612,9 +1693,14 @@ pub(crate) fn available_lane_rows_sql(
                   AND ready.enqueue_shard = {heads}.enqueue_shard
                   AND ready.lane_seq >= segment.from_seq
                   AND ready.lane_seq < segment.to_seq
+                {ready_order}
                 OFFSET 0
             ) AS ready
             WHERE ({condition})
+              -- OFFSET 0 keeps the tombstone check a probe per row checked.
+              -- Flattened into an anti join, Postgres can sort and merge
+              -- the whole tombstone table against each lane's rows, so the
+              -- cost follows the tombstones rather than the rows walked.
               AND NOT EXISTS (
                   SELECT 1 FROM {schema}.ready_tombstones AS tomb
                   WHERE tomb.ready_slot = ready.ready_slot
@@ -1623,7 +1709,9 @@ pub(crate) fn available_lane_rows_sql(
                     AND tomb.priority = ready.priority
                     AND tomb.enqueue_shard = ready.enqueue_shard
                     AND tomb.lane_seq = ready.lane_seq
+                    OFFSET 0
               )
+            {limit}
         "#
     )
 }
@@ -1635,7 +1723,8 @@ pub enum QueueSignalReads {
     /// locks never block it: `running` counts materialised leases only, and
     /// `completed_last_hour` is 0. For gauges polled by the maintenance loop.
     Gauge,
-    /// Counts available rows exactly, and also counts receipt-backed running
+    /// Counts available rows, exactly up to
+    /// [`AVAILABLE_LANE_EXACT_COUNT_CAP`] per lane, and also counts receipt-backed running
     /// claims and completions in the last hour from completion batches and
     /// `done_entries`. For the admin queue views.
     ///
@@ -1647,7 +1736,7 @@ pub enum QueueSignalReads {
 }
 
 /// Per-queue counts that never expand terminal history, ending in a
-/// `signals` CTE with `queue`, `available`, `running`, `waiting_external`,
+/// `signals` CTE with `queue`, `available`, `available_is_estimate`, `running`, `waiting_external`,
 /// `scheduled`, `retryable`, `failed_done`, `failed_dlq`, `lag_seconds`,
 /// `completed_last_hour`, and the due, unpromoted deferred jobs:
 /// `due_scheduled`, `due_retryable` and the age of the oldest of each,
@@ -1655,7 +1744,8 @@ pub enum QueueSignalReads {
 ///
 /// With [`QueueSignalReads::Gauge`], `available` is the sequence-head signal,
 /// an upper bound as in [`QueueStorage::queue_counts_fast`]; with
-/// [`QueueSignalReads::Admin`] it is exact. Nothing here reads `terminal_jobs`,
+/// [`QueueSignalReads::Admin`] it is exact up to a per-lane cap, past which
+/// `available_is_estimate` is set (see [`available_by_queue_sql`]). Nothing here reads `terminal_jobs`,
 /// whose completion batches expand and join back to `ready_entries`, so the
 /// cost follows live work rather than retained history.
 pub fn queue_signals_sql(schema: &str, reads: QueueSignalReads) -> String {
@@ -1684,7 +1774,8 @@ pub fn queue_signals_sql(schema: &str, reads: QueueSignalReads) -> String {
                 COALESCE(
                     sum(GREATEST(head_signal.next_seq - head_signal.claim_seq, 0)),
                     0
-                )::bigint AS available
+                )::bigint AS available,
+                TRUE AS available_is_estimate
             FROM head_signal
             GROUP BY head_signal.queue
             "#
@@ -1907,6 +1998,7 @@ pub fn queue_signals_sql(schema: &str, reads: QueueSignalReads) -> String {
             SELECT
                 queues.queue,
                 COALESCE(ready.available, 0)::bigint AS available,
+                COALESCE(ready.available_is_estimate, FALSE) AS available_is_estimate,
                 (COALESCE(leases.running, 0) + COALESCE(receipt_running.running, 0))::bigint
                     AS running,
                 COALESCE(leases.waiting_external, 0)::bigint AS waiting_external,

@@ -2446,7 +2446,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 println!(
                                     "{:<15} {:<10} {:<10} {:<10} {:<15} {:<10} {:<8}",
                                     stat.queue,
-                                    stat.available,
+                                    if stat.available_is_estimate {
+                                        format!("~{}", stat.available)
+                                    } else {
+                                        stat.available.to_string()
+                                    },
                                     stat.running,
                                     stat.failed,
                                     stat.completed_last_hour,

@@ -3,6 +3,11 @@ export function formatNumber(value: number): string {
   return value.toLocaleString();
 }
 
+/** A count that may be an estimate, e.g. "3,000" or "≈1,000,000". */
+export function formatCount(value: number, isEstimate?: boolean): string {
+  return `${isEstimate ? "≈" : ""}${formatNumber(value)}`;
+}
+
 /** "1 job", "3,000 jobs". */
 export function plural(count: number, singular: string, pluralForm = `${singular}s`): string {
   return `${formatNumber(count)} ${count === 1 ? singular : pluralForm}`;

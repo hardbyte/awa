@@ -279,13 +279,14 @@ export function attentionItems(input: AttentionInput): AttentionItem[] {
     items.push({ ...item, order, weight, member: family && { family, name } });
 
   if (runtime) {
-    const ready = queues?.reduce((sum, q) => sum + (q.paused ? 0 : q.available), 0) ?? 0;
+    const claimable = readyIn((queues ?? []).filter((q) => !q.paused));
+    const ready = claimable.jobs;
     if (runtime.live_instances === 0) {
       push(0, ready, {
         id: "fleet:none-live",
         severity: ready > 0 ? "action" : "warning",
         title: "No live workers",
-        detail: ready > 0 ? `${plural(ready, "ready job")} waiting and nothing is claiming them` : "Nothing is claiming jobs",
+        detail: ready > 0 ? `${pluralReady(ready, claimable.isEstimate)} waiting and nothing is claiming them` : "Nothing is claiming jobs",
         target: { to: "/runtime" },
       });
     } else {
@@ -460,7 +461,7 @@ export function attentionItems(input: AttentionInput): AttentionItem[] {
         push(5, q.available, {
           id: `queue:paused:${q.queue}`,
           severity: "warning",
-          title: `${queueName(queues, q.queue)} is paused with ${plural(q.available, "ready job")}`,
+          title: `${queueName(queues, q.queue)} is paused with ${pluralReady(q.available, q.available_is_estimate)}`,
           detail: [
             (q.paused_at || q.paused_by) && pausedLabel(q, now),
             q.lag_seconds !== null && `Oldest has waited ${formatDuration(q.lag_seconds)}`,
@@ -472,7 +473,7 @@ export function attentionItems(input: AttentionInput): AttentionItem[] {
           id: `queue:lag:${q.queue}`,
           severity: "warning",
           title: `${queueName(queues, q.queue)}: oldest ready job has waited ${formatDuration(q.lag_seconds)}`,
-          detail: `${plural(q.available, "ready job")}`,
+          detail: pluralReady(q.available, q.available_is_estimate),
           target: { to: "/queues/$name/jobs", params: { name: q.queue }, search: { state: "available" } },
         }, "queue:lag", queueName(queues, q.queue));
       }
@@ -551,14 +552,31 @@ export function attentionItems(input: AttentionInput): AttentionItem[] {
     .map(({ order: _order, weight: _weight, member: _member, ...item }) => item);
 }
 
+/** Ready jobs over some queues; an estimate when any queue's count is one. */
+export interface ReadyCount {
+  jobs: number;
+  isEstimate: boolean;
+}
+
+function readyIn(queues: QueueOverview[]): ReadyCount {
+  return {
+    jobs: queues.reduce((sum, q) => sum + q.available, 0),
+    isEstimate: queues.some((q) => q.available > 0 && q.available_is_estimate === true),
+  };
+}
+
+function pluralReady(jobs: number, isEstimate?: boolean): string {
+  return `${isEstimate ? "≈" : ""}${plural(jobs, "ready job")}`;
+}
+
 /** One figure of the health strip and the line under it; null where unknown. */
 export interface HealthFigures {
   /** Ready jobs in unpaused queues. */
-  ready: number | null;
+  ready: ReadyCount | null;
   /** The longest wait among unpaused queues' ready jobs. */
   oldestReady: { seconds: number; queue: string } | null;
   /** Ready jobs held in paused queues, and how many such queues. */
-  pausedReady: { jobs: number; queues: number } | null;
+  pausedReady: (ReadyCount & { queues: number }) | null;
   /** The queue with the most retryable jobs. */
   topRetrying: { queue: string; count: number } | null;
   /** Jobs completed in the last hour across queues. */
@@ -602,10 +620,10 @@ export function healthFigures(input: AttentionInput): HealthFigures {
     .filter((op) => op.state === "failed" && now - new Date(op.finalized_at ?? op.updated_at).getTime() < BATCH_FAILURE_WINDOW_MS)
     .sort((a, b) => (b.finalized_at ?? b.updated_at).localeCompare(a.finalized_at ?? a.updated_at));
   return {
-    ready: queues ? queues.reduce((sum, q) => sum + (q.paused ? 0 : q.available), 0) : null,
+    ready: queues ? readyIn(queues.filter((q) => !q.paused)) : null,
     oldestReady,
     pausedReady: queues
-      ? { jobs: pausedQueues.reduce((sum, q) => sum + q.available, 0), queues: pausedQueues.length }
+      ? { ...readyIn(pausedQueues), queues: pausedQueues.length }
       : null,
     topRetrying,
     completedLastHour: queues ? queues.reduce((sum, q) => sum + q.completed_last_hour, 0) : null,
