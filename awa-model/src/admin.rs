@@ -1274,9 +1274,9 @@ fn unique_key_candidate_sql(schema: &str, scoped: bool) -> String {
 
 /// The ready rows of the physical queues in `$2` that hold the key `$1`,
 /// probed one ring slot at a time: the ready key leads with `ready_slot`, so
-/// a filter on `queue` alone scans every retained ready row. The slot count
-/// is the schema's own; the admin store only knows the default.
+/// a filter on `queue` alone scans every retained ready row.
 fn keyed_ready_rows_sql(schema: &str) -> String {
+    let slots = crate::queue_storage::queue_slots_sql(schema);
     format!(
         r#"
             SELECT
@@ -1287,8 +1287,7 @@ fn keyed_ready_rows_sql(schema: &str) -> String {
                 ready.priority,
                 ready.enqueue_shard,
                 ready.lane_seq
-            FROM {schema}.queue_ring_state AS ring
-            CROSS JOIN LATERAL generate_series(0, ring.slot_count - 1) AS slot(ready_slot)
+            FROM {slots} AS slot(ready_slot)
             CROSS JOIN LATERAL (
                 SELECT ready.*
                 FROM {schema}.ready_entries AS ready
@@ -2391,6 +2390,10 @@ impl QueueDescriptor {
             "tags": self.tags,
             "extra": canonicalize_json(&self.extra),
         });
+        #[expect(
+            clippy::expect_used,
+            reason = "a serde_json::Value always serializes to JSON"
+        )]
         let encoded = serde_json::to_vec(&payload)
             .expect("queue descriptor JSON serialization should not fail");
         hex::encode(blake3::hash(&encoded).as_bytes())
@@ -2459,10 +2462,17 @@ impl JobKindDescriptor {
         // Only a declared output joins the hash, so descriptors without one
         // keep the hash earlier binaries computed.
         if let Some(output) = &self.output {
-            payload["output"] = canonicalize_json(
-                &serde_json::to_value(output).expect("output descriptor serializes"),
-            );
+            #[expect(
+                clippy::expect_used,
+                reason = "a derived Serialize descriptor always converts to a JSON value"
+            )]
+            let output_value = serde_json::to_value(output).expect("output descriptor serializes");
+            payload["output"] = canonicalize_json(&output_value);
         }
+        #[expect(
+            clippy::expect_used,
+            reason = "a serde_json::Value always serializes to JSON"
+        )]
         let encoded = serde_json::to_vec(&payload)
             .expect("job kind descriptor JSON serialization should not fail");
         hex::encode(blake3::hash(&encoded).as_bytes())

@@ -23,6 +23,7 @@ pub mod reschedule;
 pub mod runtime_control;
 pub mod storage;
 mod storage_footprint_sql;
+pub(crate) mod sync;
 pub mod tag_index;
 pub mod trace;
 pub mod unique;
@@ -66,7 +67,8 @@ pub use partitioned_queue::{
     partition_for_ordering_key, partition_hash64, PartitionedQueue, PartitionedQueueError,
 };
 pub use queue_storage::{
-    ClaimedEntry, ClaimedRuntimeJob, PendingReadyLane, PromoteOutcome, PromotionLane,
+    AttemptParkOutcome, ClaimedEntry, ClaimedRuntimeJob, LaneParkOutcome, ParkedSlots,
+    ParkedSlotsOutcome, ParkedSlotsUsage, PendingReadyLane, PromoteOutcome, PromotionLane,
     PruneDurations, PruneOutcome, QueueCounts, QueueRingPin, QueueServingState, QueueStorage,
     QueueStorageConfig, RescueBatch, RescueBatchOptions, RescueScanCursor, RescueScanProgress,
     RescueSlotOrder, RingLedgerFoldOutcome, RingRotationCadence, RotateOutcome,

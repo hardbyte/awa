@@ -31,6 +31,18 @@ Notable changes between releases. Detailed migration notes for storage transitio
 - A Python handler abandoned by the runtime now stops when it is inside an `asyncio.timeout` that has just expired or a `TaskGroup` that is aborting. Awa skipped its one cancellation request when the task was already being cancelled. The timeout or group then absorbed its own cancellation, so a handler that caught the resulting error carried on and could overlap the job's next attempt (#962). Before Python 3.13, `TaskGroup` itself drops a cancellation that arrives while it aborts.
 - **Idle load no longer grows with the number of queues because of live queue settings** ([#957](https://github.com/hardbyte/awa/issues/957)). Every dispatcher read its own queue's overrides (`awa queue overrides`) every 10 seconds, so a worker with 200 queues ran 20 extra transactions per second while idle. A worker now reads the overrides of all its queues in one query per interval, and its dispatchers apply a change as soon as it is read. A queue whose poll interval is longer than the refresh interval no longer wakes early to check for changes. `admin::queue_runtime_override_states_for` returns the override rows of several queues.
 
+### Upgrading
+
+- **Schema v071 adds [optional parked slots](docs/upgrade-0.6-to-0.7.md#optional-parked-slots-v071)**
+  ([ADR-058](docs/adr/058-parked-slots.md), #779). Once an owner enables
+  them, a backlog nobody claims and an attempt that runs or waits on a
+  callback for a long time no longer stop storage reclamation for every other
+  queue. When a ring is full, the maintenance leader moves the stalled jobs
+  out of it, in order, and the attempts without interrupting them. The
+  migration leaves parking off. New metrics
+  `awa.maintenance.prune.parked_rows` and
+  `awa.maintenance.prune.parked_attempts`.
+
 ## [0.7.0-alpha.2] — 2026-12-23
 
 The first published 0.7 build. The 0.7.0-alpha.1 section below was dated but

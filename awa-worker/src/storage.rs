@@ -11,6 +11,8 @@ pub(crate) struct QueueStorageRuntime {
     pub rotation_cadence: RingRotationCadence,
     #[cfg(test)]
     pub ring_pin_advance_budget_override: Option<Duration>,
+    #[cfg(test)]
+    pub ring_park_after_override: Option<Duration>,
 }
 
 impl QueueStorageRuntime {
@@ -32,12 +34,20 @@ impl QueueStorageRuntime {
             rotation_cadence: RingRotationCadence::default(),
             #[cfg(test)]
             ring_pin_advance_budget_override: None,
+            #[cfg(test)]
+            ring_park_after_override: None,
         })
     }
 
     #[cfg(test)]
     pub fn with_ring_pin_advance_budget(mut self, budget: Duration) -> Self {
         self.ring_pin_advance_budget_override = Some(budget);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_ring_park_after(mut self, after: Duration) -> Self {
+        self.ring_park_after_override = Some(after);
         self
     }
 

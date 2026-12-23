@@ -20,6 +20,8 @@ SUITE='
 AwaClaimCursorFold.tla         ;; -                                      ;; pass ;; mixed-version cursor folding and prefix ranges
 AwaClaimCursorFold.tla         ;; AwaClaimCursorFoldNonPrefix.cfg         ;; NoSkippedLive is violated ;; non-prefix evidence cannot justify max cursor
 AwaClaimTargetBound.tla        ;; -                                      ;; pass ;; bounded, re-resolved claim read with prefix moves, interleaved enqueues and prune
+AwaParkedSlots.tla             ;; -                                      ;; pass ;; a stalled lane moved to parked slots with lagging cursors, cancels, swaps and prune
+AwaParkedAttempts.tla          ;; -                                      ;; pass ;; a long attempt moved out of the rings against completion, cancel, heartbeat and prune
 AwaClaimRoutePublication.tla   ;; -                                      ;; pass ;; atomic segment and route publication
 AwaClaimRoutePublication.tla   ;; AwaClaimRoutePublicationLagging.cfg     ;; NoSkippedRow is violated ;; an ordered route prefix can miss an intervening slot
 AwaClaimRoutePublication.tla   ;; AwaClaimRoutePublicationFenced.cfg      ;; pass ;; bound reads at a contiguous publication watermark
@@ -45,6 +47,13 @@ AwaClaimRunReuse.tla           ;; AwaClaimRunReuseCached.cfg             ;; Exac
 AwaClaimTargetBound.tla        ;; AwaClaimTargetBoundUnbounded.cfg        ;; NoSkippedRow is violated ;; interleaved lane: claim cursor passes rows of another slot
 AwaClaimTargetBound.tla        ;; AwaClaimTargetBoundUnboundedPrefixMoves.cfg ;; NoSkippedRow is violated ;; stale target after a prefix move
 AwaClaimTargetBound.tla        ;; AwaClaimTargetBoundUnboundedWholeMoves.cfg ;; NoSkippedRow is violated ;; whole-range move, then a new row lands in the source slot
+AwaParkedSlots.tla             ;; AwaParkedSlotsNoEvidenceCheck.cfg       ;; RunOnce is violated ;; a claimed row moved before the cursor passes it is claimed again
+AwaParkedSlots.tla             ;; AwaParkedSlotsNoSourceLock.cfg          ;; CancelHolds is violated ;; a cancel tombstones the slot its row has left
+AwaParkedSlots.tla             ;; AwaParkedSlotsNoCursorCheck.cfg         ;; RunOnce is violated ;; a running attempt moved before the cursor passes it is claimed again
+AwaParkedAttempts.tla          ;; AwaParkedAttemptsNoTableLock.cfg       ;; NeverMissed is violated ;; a waiter on the lease reports a moved attempt lost
+AwaParkedAttempts.tla          ;; AwaParkedAttemptsBySlot.cfg            ;; NeverMissed is violated ;; a completion looks for the lease in the slot it claimed from
+AwaParkedAttempts.tla          ;; AwaParkedAttemptsNoParkedBeat.cfg      ;; CanBeat is violated ;; a moved attempt can no longer be heartbeaten
+AwaParkedAttempts.tla          ;; AwaParkedAttemptsUnlockedBeat.cfg      ;; NoOrphanState is violated ;; a heartbeat writes state after the attempt ended
 AwaClaimLaneScheduling.tla     ;; -                                      ;; pass ;; committed claim advances before next lane selection
 AwaClaimLaneScheduling.tla     ;; AwaClaimLaneSchedulingSkip.cfg          ;; NoEmptyWithEligibleLow is violated ;; skipped advance shadows another ready lane
 AwaAsyncClaimCursor.tla        ;; -                                      ;; pass ;; evidence-guarded async claim replay

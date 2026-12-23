@@ -1,6 +1,8 @@
 //! Schema and model reads for runtime long-running attempt lists (ADR-055,
 //! migration v065).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use awa_model::admin::{self, RuntimeSnapshotInput, StorageCapability};
 use awa_model::{audited_sql, migrations, QueueStorage, QueueStorageConfig};
 use chrono::{TimeDelta, Utc};

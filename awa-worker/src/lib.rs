@@ -21,6 +21,7 @@ mod runtime;
 mod runtime_control;
 mod runtime_overrides;
 mod storage;
+mod sync;
 
 // Re-exports
 pub use awa_model::{

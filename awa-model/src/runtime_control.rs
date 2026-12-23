@@ -278,7 +278,9 @@ fn aggregate_state(
     }
     let mut draining = false;
     for runtime in live {
-        let observation = runtime.observation.as_ref().expect("observing runtime");
+        let Some(observation) = runtime.observation.as_ref() else {
+            return RuntimeControlState::Unknown;
+        };
         if observation["settlement_unknown"].as_bool() != Some(false)
             || observation["admission_allowed"].as_bool() != Some(false)
         {

@@ -4653,6 +4653,8 @@ SET quote_all_identifiers = off
 AS $claims$
 DECLARE
     v_slot INT;
+    v_claim_slots INT[] := ARRAY(SELECT generate_series(0, p_queue_slot_count - 1));
+    v_parked_slots INT[];
     v_claimed_cte TEXT;
     v_claim_runtime REGPROCEDURE;
     v_probe_slots INT := CASE WHEN p_use_routes THEN p_queue_slot_count END;
@@ -4663,6 +4665,16 @@ DECLARE
 BEGIN
     IF p_schema !~ '^[a-z_][a-z0-9_]*$' OR (p_use_routes AND NOT p_lease_claim_receipts) THEN
         RAISE EXCEPTION 'invalid claim function configuration';
+    END IF;
+    -- Parked slots (ADR-058) are claimed like ring slots. A compact route
+    -- never names one, so routing would leave their rows unclaimed.
+    IF to_regclass(format('%I.ring_parking_state', p_schema)) IS NOT NULL THEN
+        IF p_use_routes THEN
+            RAISE EXCEPTION 'compact claim routing cannot be used in a schema with parked slots';
+        END IF;
+        EXECUTE format('SELECT array_agg(slot ORDER BY slot) FROM %I.parked_slots', p_schema)
+            INTO v_parked_slots;
+        v_claim_slots := v_claim_slots || v_parked_slots;
     END IF;
     --------------------------------------------------------------------
     -- claim_ready_runtime() function. The claim CTE branches on the
@@ -5729,7 +5741,7 @@ $standard$ END || $create_runtime$
     -- is invalidated only when that child is truncated.
     --------------------------------------------------------------------
 
-    FOR v_slot IN 0..(p_queue_slot_count - 1) LOOP
+    FOREACH v_slot IN ARRAY v_claim_slots LOOP
         EXECUTE format(
             $create_slot$
             CREATE OR REPLACE FUNCTION %1$I.claim_ready_slot_%4$s(
