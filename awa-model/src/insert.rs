@@ -1,31 +1,54 @@
 use crate::error::{map_sqlx_error, AwaError};
+use crate::isolation::BeginReadCommitted;
 use crate::job::{InsertOpts, InsertParams, JobRow, JobState};
 use crate::queue_storage::ordering_key_hash64;
 use crate::unique::compute_unique_key;
 use crate::JobArgs;
 use sqlx::postgres::PgConnection;
 use sqlx::{PgExecutor, PgPool};
+use std::collections::HashSet;
 
 // ── Lane lock order ─────────────────────────────────────────────────────
 //
 // On queue storage every available-state insert holds a transaction-scoped
 // advisory lock on its `(queue, priority, enqueue_shard)` lane until the
 // enclosing transaction ends, so two transactions that enqueue into the same
-// lanes in opposite orders can deadlock. `insert_many_copy` and
-// `insert_many_skip_unique_conflicts` use `awa.insert_jobs_compat_batch`
-// (migration v055), which does the
-// lane-independent work first and then reserves its lanes in one canonical
-// order: `(queue, priority, shard)` ascending, queues compared bytewise
-// (`COLLATE "C"`, the order of Rust's `str`). `QueueStorage` batch enqueues
-// group rows in a `BTreeMap` keyed the same way. Holding the lanes only across
-// the reservation and the ready-row writes keeps a lane's lock window
-// independent of the batch's unique-claim and payload work.
+// lanes in opposite orders can deadlock. Every multi-row enqueue therefore
+// takes its lane locks in one canonical order: `(queue, priority, shard)`
+// ascending, queues compared bytewise (`COLLATE "C"`, the order of Rust's
+// `str`). `QueueStorage` batch enqueues group rows in a `BTreeMap` keyed that
+// way.
+//
+// `insert_many_copy` and `insert_many_skip_unique_conflicts` use
+// `awa.insert_jobs_compat_batch` (migration v055), which does the lane-independent work first (job ids, unique claims,
+// payloads) and then registers and reserves its lanes one at a time in
+// canonical order. Each lane's lock is taken when the batch reaches that
+// lane rather than at the batch's first ready row, and like every enqueue
+// lock it is held until the transaction ends. From migration v057, while it
+// holds claims or lanes it waits at most 500 ms (or half of its session's
+// `deadlock_timeout`, if lower) for another; a longer wait releases them all
+// and retries, so a per-row producer that holds a lane and waits for one of
+// the batch's keys usually proceeds instead of deadlocking with it. After 2 s
+// of retries it makes one last attempt with ordinary lock waits.
 //
 // Generic `insert_many` always uses the per-row path, as does
-// `insert_many_copy` before the migration: rows are sorted by the same key before
-// they reach `awa.insert_job_compat`, and returned in input order. Both paths
-// take the same lane lock, so producers on either, and older binaries, share a
-// lane without reordering it.
+// `insert_many_copy` on a schema before v055: rows are sorted by the
+// same key, stably, before they reach `awa.insert_job_compat`, and returned in
+// input order. Both paths take the same lane lock, so producers on either, and
+// older binaries, share a lane without reordering it.
+//
+// `awa.insert_job_compat` claims a row's unique key and then reserves its
+// lane. A multi-row per-row insert takes every key its rows claim before the
+// first row, in key order, like the batch function and the `QueueStorage`
+// enqueue paths: it inserts a placeholder claim for each key and deletes it in
+// the same statement, which keeps the key locked against other claimants
+// until the transaction ends. A key another job holds fails that insert with
+// the `idx_awa_jobs_unique` conflict its row would raise, before any lane is
+// reserved, so the statement never waits for a key while it holds a lane: a
+// holder that released the key later could otherwise let a fresh enqueue take
+// it and wait for the batch's lane. The `insert_many_copy` fallback, which
+// skips conflicting rows, skips the rows whose key was held at that point
+// instead of trying them.
 //
 // The shard is derived as `insert_job_compat` derives it: rows with an
 // ordering key use `ordering_key_hash64 % enqueue_shards`, other rows
@@ -219,36 +242,39 @@ impl PreparedJobInsert {
 /// job, because sqlx has no array encoding for the enum, the bit string, or a
 /// ragged array of arrays. `ordering_hash` carries each row's
 /// [`ordering_key_hash64`] as decimal text (the value exceeds `bigint`) so the
-/// function can place keyed rows on the shard `insert_job_compat` would pick.
+/// statement can place keyed rows on the shard `insert_job_compat` will pick.
 ///
-/// `$13` skips rows whose unique key is already claimed instead of failing the
-/// batch. Rows come back in input order; skipped rows are absent.
-const INSERT_MANY_BATCH_SQL: &str = r#"
-    SELECT *
-    FROM awa.insert_jobs_compat_batch(
-        $1::text[],
-        $2::text[],
-        $3::jsonb[],
-        $4::text[],
-        $5::smallint[],
-        $6::smallint[],
-        $7::timestamptz[],
-        $8::jsonb[],
-        $9::jsonb[],
-        $10::bytea[],
-        $11::text[],
-        $12::text[],
-        $13
-    )
-"#;
-
-/// The per-row form of [`INSERT_MANY_BATCH_SQL`], for schemas without
-/// `awa.insert_jobs_compat_batch`: one `awa.insert_job_compat` call per row,
-/// rows inserted in canonical lane order (see "Lane lock order" above) and
-/// returned in input order. It works before and after the batch migration,
-/// including when one process writes to databases at different schema versions.
+/// One `awa.insert_job_compat` call per row, rows inserted in canonical lane
+/// order (see "Lane lock order" above) and returned in input order. With more
+/// than one row, the unique keys the rows claim are taken first, in key order,
+/// by `held` and `released`; a key another job holds fails the statement
+/// there, before any lane. It works with and without
+/// `awa.insert_jobs_compat_batch`, including when one process writes to
+/// databases that differ in whether they have it.
 const INSERT_MANY_ROW_FUNCTION_SQL: &str = r#"
-    WITH input AS MATERIALIZED (
+    WITH claim_keys AS (
+        SELECT DISTINCT claim.unique_key
+        FROM unnest($4::text[], $10::bytea[], $11::text[]) AS claim(state, unique_key, unique_states)
+        WHERE cardinality($1::text[]) > 1
+          AND claim.unique_key IS NOT NULL
+          AND claim.unique_states IS NOT NULL
+          AND awa.job_state_in_bitmask(claim.unique_states::bit(8), claim.state::awa.job_state)
+    ),
+    held AS MATERIALIZED (
+        INSERT INTO awa.job_unique_claims (unique_key, job_id)
+        SELECT claim_keys.unique_key, 0
+        FROM claim_keys
+        ORDER BY claim_keys.unique_key
+        RETURNING unique_key, job_id
+    ),
+    released AS MATERIALIZED (
+        SELECT awa.release_queue_storage_unique_claim(held.job_id, held.unique_key, '11111111', 'available')
+        FROM held
+    ),
+    claims_taken AS (
+        SELECT count(*) AS released FROM released
+    ),
+    input AS MATERIALIZED (
         SELECT
             raw.*,
             MOD(
@@ -279,6 +305,7 @@ const INSERT_MANY_ROW_FUNCTION_SQL: &str = r#"
             kind, queue, args, state, priority, max_attempts, run_at,
             metadata, tags, unique_key, unique_states, ordering_key, ordering_hash, ord
         )
+        CROSS JOIN claims_taken
         ORDER BY raw.queue COLLATE "C", raw.priority, lane_shard, raw.ord
     )
     SELECT inserted.*
@@ -515,10 +542,10 @@ fn ordering_hash_text(row: &PreparedRow) -> Option<String> {
 ///
 /// Calls `awa.insert_job_compat` per row, in canonical lane order, on every
 /// supported schema. A generic executor is consumed by one statement and
-/// cannot be probed separately, so this path never assumes another database
-/// has the same schema. [`insert_many_copy`] probes its concrete connection
-/// and uses the batch function when available;
-/// [`insert_many_skip_unique_conflicts`] requires that function.
+/// cannot be probed first, so this path never assumes the database has
+/// `awa.insert_jobs_compat_batch` (migration v055). [`insert_many_copy`]
+/// probes its connection and uses the batch function when it is installed;
+/// [`insert_many_skip_unique_conflicts`] requires it.
 #[tracing::instrument(
     skip(executor, jobs),
     fields(
@@ -537,119 +564,9 @@ where
     if jobs.is_empty() {
         return Ok(Vec::new());
     }
+
     let rows = precompute_rows(jobs)?;
-    Ok(bind_row_function_columns(
-        sqlx::query_as::<_, JobRow>(INSERT_MANY_ROW_FUNCTION_SQL),
-        &rows,
-    )
-    .fetch_all(executor)
-    .await?)
-}
-
-/// Insert multiple jobs in a single statement, skipping those whose unique key
-/// is already claimed.
-///
-/// Returns the rows that were inserted, in input order; a skipped job has no
-/// entry in the result. Jobs without `unique` opts are always inserted. A key
-/// repeated inside the batch inserts its first job. Unlike [`insert_many`],
-/// which fails the batch with a unique violation, this is what a caller that
-/// replays work wants, and it takes each lane lock once for the batch rather
-/// than once per job as a row-by-row retry does.
-///
-/// Requires migration v055 (`awa migrate`); on an older schema it returns
-/// [`AwaError::Validation`]. [`insert_many_copy`] skips unique conflicts on
-/// every schema, through a connection, and is the Python
-/// `insert_many_copy`.
-#[tracing::instrument(
-    skip(executor, jobs),
-    fields(
-        job.count = jobs.len(),
-        otel.name = "send",
-        otel.kind = "producer",
-        messaging.system = "awa",
-        messaging.operation.r#type = "send",
-        messaging.batch.message_count = jobs.len(),
-    )
-)]
-pub async fn insert_many_skip_unique_conflicts<'e, E>(
-    executor: E,
-    jobs: &[InsertParams],
-) -> Result<Vec<JobRow>, AwaError>
-where
-    E: PgExecutor<'e>,
-{
-    if jobs.is_empty() {
-        return Ok(Vec::new());
-    }
-    let rows = precompute_rows(jobs)?;
-    match bind_batch_columns(sqlx::query_as::<_, JobRow>(INSERT_MANY_BATCH_SQL), &rows)
-        .bind(true)
-        .fetch_all(executor)
-        .await
-    {
-        Ok(results) => Ok(results),
-        Err(err) if is_missing_batch_function(&err) => Err(AwaError::Validation(
-            "insert_many_skip_unique_conflicts needs migration v055; run `awa migrate`".to_string(),
-        )),
-        Err(err) => Err(err.into()),
-    }
-}
-
-/// `undefined_function` naming the batch function: the schema predates
-/// migration v055 or the function was dropped.
-fn is_missing_batch_function(err: &sqlx::Error) -> bool {
-    matches!(
-        err,
-        sqlx::Error::Database(db_err)
-            if db_err.code().as_deref() == Some("42883")
-                && db_err.message().contains("insert_jobs_compat_batch")
-    )
-}
-
-fn bind_batch_columns<'q, O>(
-    query: sqlx::query::QueryAs<'q, sqlx::Postgres, O, sqlx::postgres::PgArguments>,
-    rows: &'q [PreparedRow],
-) -> sqlx::query::QueryAs<'q, sqlx::Postgres, O, sqlx::postgres::PgArguments> {
-    query
-        .bind(rows.iter().map(|row| row.kind.as_str()).collect::<Vec<_>>())
-        .bind(
-            rows.iter()
-                .map(|row| row.queue.as_str())
-                .collect::<Vec<_>>(),
-        )
-        .bind(rows.iter().map(|row| &row.args).collect::<Vec<_>>())
-        .bind(
-            rows.iter()
-                .map(|row| row.state_db_str())
-                .collect::<Vec<_>>(),
-        )
-        .bind(rows.iter().map(|row| row.priority).collect::<Vec<_>>())
-        .bind(rows.iter().map(|row| row.max_attempts).collect::<Vec<_>>())
-        .bind(rows.iter().map(|row| row.run_at).collect::<Vec<_>>())
-        .bind(rows.iter().map(|row| &row.metadata).collect::<Vec<_>>())
-        .bind(
-            rows.iter()
-                .map(|row| serde_json::json!(row.tags))
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            rows.iter()
-                .map(|row| row.unique_key.as_deref())
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            rows.iter()
-                .map(|row| row.unique_states.as_deref())
-                .collect::<Vec<_>>(),
-        )
-        .bind(rows.iter().map(ordering_hash_text).collect::<Vec<_>>())
-}
-
-fn bind_row_function_columns<'q>(
-    query: sqlx::query::QueryAs<'q, sqlx::Postgres, JobRow, sqlx::postgres::PgArguments>,
-    rows: &'q [PreparedRow],
-) -> sqlx::query::QueryAs<'q, sqlx::Postgres, JobRow, sqlx::postgres::PgArguments> {
-    query
+    let results = sqlx::query_as::<_, JobRow>(INSERT_MANY_ROW_FUNCTION_SQL)
         .bind(rows.iter().map(|row| row.kind.as_str()).collect::<Vec<_>>())
         .bind(
             rows.iter()
@@ -687,14 +604,179 @@ fn bind_row_function_columns<'q>(
                 .collect::<Vec<_>>(),
         )
         .bind(rows.iter().map(ordering_hash_text).collect::<Vec<_>>())
+        .fetch_all(executor)
+        .await?;
+
+    Ok(results)
+}
+
+/// `awa.insert_jobs_compat_batch` over parallel column arrays, one element per
+/// job. `$12` is each row's [`ordering_key_hash64`] as decimal text, as in
+/// [`INSERT_MANY_ROW_FUNCTION_SQL`]; `$13` skips rows whose unique key is
+/// already claimed instead of failing the batch. Rows come back in input
+/// order; skipped rows are absent.
+const INSERT_MANY_BATCH_SQL: &str = r#"
+    SELECT *
+    FROM awa.insert_jobs_compat_batch(
+        $1::text[],
+        $2::text[],
+        $3::jsonb[],
+        $4::text[],
+        $5::smallint[],
+        $6::smallint[],
+        $7::timestamptz[],
+        $8::jsonb[],
+        $9::jsonb[],
+        $10::bytea[],
+        $11::text[],
+        $12::text[],
+        $13
+    )
+"#;
+
+/// TRUE when the connected role may call `awa.insert_jobs_compat_batch`.
+const BATCH_FUNCTION_USABLE_SQL: &str = "SELECT COALESCE(has_function_privilege(to_regprocedure(\
+    'awa.insert_jobs_compat_batch(text[],text[],jsonb[],text[],smallint[],smallint[],\
+    timestamptz[],jsonb[],jsonb[],bytea[],text[],text[],boolean)'), 'EXECUTE'), FALSE)";
+
+/// Insert multiple jobs in a single statement, skipping those whose unique key
+/// is already claimed.
+///
+/// Returns the rows that were inserted, in input order; a skipped job has no
+/// entry in the result. Jobs without `unique` opts are always inserted. A key
+/// repeated inside the batch inserts its first job. Unlike [`insert_many`],
+/// which fails the batch with a unique violation, this is what a caller that
+/// replays work wants, and it takes each lane lock once for the batch rather
+/// than once per job as a row-by-row retry does.
+///
+/// Requires `awa.insert_jobs_compat_batch` (migration v055, `awa migrate`); on
+/// a schema without it, returns [`AwaError::Validation`]. [`insert_many_copy`]
+/// skips unique conflicts with or without it, through a connection, and is
+/// what Python's `insert_many_copy` calls.
+#[tracing::instrument(
+    skip(executor, jobs),
+    fields(
+        job.count = jobs.len(),
+        otel.name = "send",
+        otel.kind = "producer",
+        messaging.system = "awa",
+        messaging.operation.r#type = "send",
+        messaging.batch.message_count = jobs.len(),
+    )
+)]
+pub async fn insert_many_skip_unique_conflicts<'e, E>(
+    executor: E,
+    jobs: &[InsertParams],
+) -> Result<Vec<JobRow>, AwaError>
+where
+    E: PgExecutor<'e>,
+{
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = precompute_rows(jobs)?;
+    match bind_batch_columns(sqlx::query_as::<_, JobRow>(INSERT_MANY_BATCH_SQL), &rows)
+        .bind(true)
+        .fetch_all(executor)
+        .await
+    {
+        Ok(results) => Ok(results),
+        Err(err) if is_missing_batch_function(&err) => Err(AwaError::Validation(
+            "insert_many_skip_unique_conflicts needs awa.insert_jobs_compat_batch (migration v055); \
+             run `awa migrate`"
+                .to_string(),
+        )),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// `undefined_function` naming the batch function: the schema predates v055,
+/// or the function was dropped.
+fn is_missing_batch_function(err: &sqlx::Error) -> bool {
+    matches!(
+        err,
+        sqlx::Error::Database(db_err)
+            if db_err.code().as_deref() == Some("42883")
+                && db_err.message().contains("insert_jobs_compat_batch")
+    )
+}
+
+fn bind_batch_columns<'q>(
+    query: sqlx::query::QueryAs<'q, sqlx::Postgres, JobRow, sqlx::postgres::PgArguments>,
+    rows: &'q [PreparedRow],
+) -> sqlx::query::QueryAs<'q, sqlx::Postgres, JobRow, sqlx::postgres::PgArguments> {
+    query
+        .bind(rows.iter().map(|row| row.kind.as_str()).collect::<Vec<_>>())
+        .bind(
+            rows.iter()
+                .map(|row| row.queue.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .bind(rows.iter().map(|row| &row.args).collect::<Vec<_>>())
+        .bind(
+            rows.iter()
+                .map(|row| row.state_db_str())
+                .collect::<Vec<_>>(),
+        )
+        .bind(rows.iter().map(|row| row.priority).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.max_attempts).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.run_at).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| &row.metadata).collect::<Vec<_>>())
+        .bind(
+            rows.iter()
+                .map(|row| serde_json::json!(row.tags))
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            rows.iter()
+                .map(|row| row.unique_key.as_deref())
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            rows.iter()
+                .map(|row| row.unique_states.as_deref())
+                .collect::<Vec<_>>(),
+        )
+        .bind(rows.iter().map(ordering_hash_text).collect::<Vec<_>>())
+}
+
+/// CTEs that number the staged rows in staging order and re-sort them into
+/// canonical lane order (see "Lane lock order" above); `staged_in_lane_order`
+/// carries the staging-order position as `ord`.
+macro_rules! staged_in_lane_order_ctes {
+    () => {
+        r#"
+        staged AS (
+            SELECT *, row_number() OVER () AS ord
+            FROM pg_temp.awa_copy_staging
+        ),
+        staged_in_lane_order AS MATERIALIZED (
+            SELECT
+                staged.*,
+                MOD(
+                    CASE WHEN staged.ordering_hash IS NULL
+                         THEN pg_backend_pid()::numeric
+                         ELSE staged.ordering_hash::numeric
+                    END,
+                    COALESCE(
+                        (SELECT meta.enqueue_shards FROM awa.queue_meta AS meta WHERE meta.queue = staged.queue),
+                        1
+                    )::numeric
+                ) AS lane_shard
+            FROM staged
+            ORDER BY staged.queue COLLATE "C", staged.priority, lane_shard, staged.ord
+        )
+        "#
+    };
 }
 
 /// Insert many jobs through the compatibility COPY surface.
 ///
 /// Uses a temp staging table with no constraints for fast COPY ingestion,
-/// then inserts them through `awa.insert_jobs_compat_batch`, or, on a schema
-/// without migration v055, through `awa.insert_job_compat` row by row. Jobs
-/// whose unique key is already claimed are skipped. Accepts
+/// then inserts the staged rows through `awa.insert_jobs_compat_batch`, or, on
+/// a schema before migration v055, through `awa.insert_job_compat` row by
+/// row. Jobs whose unique key is already
+/// claimed are skipped and absent from the result. Accepts
 /// `&mut PgConnection` so callers can use pool connections or transactions
 /// (Transaction derefs to PgConnection). For high-volume queue-storage
 /// producers, prefer [`QueueStorage::enqueue_params_copy`](crate::QueueStorage::enqueue_params_copy)
@@ -770,7 +852,7 @@ pub async fn insert_many_copy(
     // skipped in the one statement; without it, each unique row goes through
     // the per-row function in its own savepoint.
     let has_unique = rows.iter().any(|r| r.unique_key.is_some());
-    let results = if batch_function_available(conn).await? {
+    let results = if batch_function_usable(conn).await? {
         insert_staged_rows_with_batch_function(conn, has_unique).await?
     } else {
         insert_staged_rows_per_row(conn, has_unique).await?
@@ -785,52 +867,20 @@ pub async fn insert_many_copy(
     Ok(results)
 }
 
-/// Convenience wrapper that acquires a connection from the pool.
-///
-/// Wraps the operation in a transaction so the staging rows are cleaned up at
-/// commit time even if the caller does not reuse the connection afterward.
-#[tracing::instrument(
-    skip(pool, jobs),
-    fields(
-        job.count = jobs.len(),
-        otel.name = "send",
-        otel.kind = "producer",
-        messaging.system = "awa",
-        messaging.operation.r#type = "send",
-        messaging.batch.message_count = jobs.len(),
-    )
-)]
-pub async fn insert_many_copy_from_pool(
-    pool: &PgPool,
-    jobs: &[InsertParams],
-) -> Result<Vec<JobRow>, AwaError> {
-    if jobs.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut tx = pool.begin().await?;
-    let results = insert_many_copy(&mut tx, jobs).await?;
-    tx.commit().await?;
-
-    Ok(results)
-}
-
-/// Probe this connection on every COPY call. A process can write to databases
-/// at different migration levels, and the generic executor path cannot safely
-/// seed a shared answer for them.
-async fn batch_function_available(conn: &mut PgConnection) -> Result<bool, AwaError> {
-    Ok(sqlx::query_scalar(
-        "SELECT to_regprocedure('awa.insert_jobs_compat_batch(text[],text[],jsonb[],text[],smallint[],smallint[],timestamptz[],jsonb[],jsonb[],bytea[],text[],text[],boolean)') IS NOT NULL",
-    )
-    .fetch_one(&mut *conn)
-    .await?)
+/// Probed on every COPY call, on the caller's own connection: a process can
+/// write to databases that differ in whether they have the function, and a role
+/// without EXECUTE on the function keeps the per-row path.
+async fn batch_function_usable(conn: &mut PgConnection) -> Result<bool, AwaError> {
+    Ok(sqlx::query_scalar(BATCH_FUNCTION_USABLE_SQL)
+        .fetch_one(&mut *conn)
+        .await?)
 }
 
 async fn insert_staged_rows_with_batch_function(
     conn: &mut PgConnection,
     skip_unique_conflicts: bool,
 ) -> Result<Vec<JobRow>, AwaError> {
-    let result = sqlx::query_as::<_, JobRow>(
+    Ok(sqlx::query_as::<_, JobRow>(
         r#"
         WITH staged AS (
             SELECT *, row_number() OVER () AS ord
@@ -873,38 +923,7 @@ async fn insert_staged_rows_with_batch_function(
     )
     .bind(skip_unique_conflicts)
     .fetch_all(&mut *conn)
-    .await?;
-    Ok(result)
-}
-
-/// CTEs that number the staged rows in staging order and re-sort them into
-/// canonical lane order (see "Lane lock order" above); `staged_in_lane_order`
-/// carries the staging-order position as `ord`.
-macro_rules! staged_in_lane_order_ctes {
-    () => {
-        r#"
-        staged AS (
-            SELECT *, row_number() OVER () AS ord
-            FROM pg_temp.awa_copy_staging
-        ),
-        staged_in_lane_order AS MATERIALIZED (
-            SELECT
-                staged.*,
-                MOD(
-                    CASE WHEN staged.ordering_hash IS NULL
-                         THEN pg_backend_pid()::numeric
-                         ELSE staged.ordering_hash::numeric
-                    END,
-                    COALESCE(
-                        (SELECT meta.enqueue_shards FROM awa.queue_meta AS meta WHERE meta.queue = staged.queue),
-                        1
-                    )::numeric
-                ) AS lane_shard
-            FROM staged
-            ORDER BY staged.queue COLLATE "C", staged.priority, lane_shard, staged.ord
-        )
-        "#
-    };
+    .await?)
 }
 
 async fn insert_staged_rows_per_row(
@@ -932,6 +951,7 @@ async fn insert_staged_rows_per_row(
                 Option<Vec<u8>>,
                 Option<String>,
                 Option<Vec<u8>>,
+                bool,
             ),
         >(concat!(
             "WITH",
@@ -950,13 +970,58 @@ async fn insert_staged_rows_per_row(
                 tags,
                 unique_key,
                 unique_states::text,
-                ordering_key
+                ordering_key,
+                COALESCE(
+                    unique_key IS NOT NULL
+                        AND unique_states IS NOT NULL
+                        AND awa.job_state_in_bitmask(unique_states, state),
+                    FALSE
+                )
             FROM staged_in_lane_order
             ORDER BY queue COLLATE "C", priority, lane_shard, ord
             "#
         ))
         .fetch_all(&mut *conn)
         .await?;
+
+        // Take every free key the rows claim, in key order, before the first
+        // row reserves a lane. A key another job holds stays with it: its
+        // rows are skipped below without being tried, since trying one later
+        // could wait for the key while holding a lane.
+        let held_elsewhere: HashSet<Vec<u8>> = sqlx::query_scalar(
+            r#"
+            WITH claim_keys AS (
+                SELECT DISTINCT staged.unique_key
+                FROM pg_temp.awa_copy_staging AS staged
+                WHERE staged.unique_key IS NOT NULL
+                  AND staged.unique_states IS NOT NULL
+                  AND awa.job_state_in_bitmask(staged.unique_states, staged.state)
+            ),
+            held AS MATERIALIZED (
+                INSERT INTO awa.job_unique_claims (unique_key, job_id)
+                SELECT claim_keys.unique_key, 0
+                FROM claim_keys
+                ORDER BY claim_keys.unique_key
+                ON CONFLICT (unique_key) DO NOTHING
+                RETURNING unique_key, job_id
+            ),
+            released AS MATERIALIZED (
+                SELECT
+                    held.unique_key,
+                    awa.release_queue_storage_unique_claim(held.job_id, held.unique_key, '11111111', 'available')
+                FROM held
+            )
+            SELECT claim_keys.unique_key
+            FROM claim_keys
+            WHERE NOT EXISTS (
+                SELECT 1 FROM released WHERE released.unique_key = claim_keys.unique_key
+            )
+            "#,
+        )
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
 
         let mut inserted = Vec::with_capacity(staged_rows.len());
         for (
@@ -973,8 +1038,16 @@ async fn insert_staged_rows_per_row(
             unique_key,
             unique_states,
             ordering_key,
+            claims,
         ) in staged_rows
         {
+            if claims
+                && unique_key
+                    .as_ref()
+                    .is_some_and(|key| held_elsewhere.contains(key))
+            {
+                continue;
+            }
             sqlx::query("SAVEPOINT awa_copy_unique_row")
                 .execute(&mut *conn)
                 .await?;
@@ -1052,6 +1125,36 @@ async fn insert_staged_rows_per_row(
         .fetch_all(&mut *conn)
         .await?
     };
+    Ok(results)
+}
+
+/// Convenience wrapper that acquires a connection from the pool.
+///
+/// Wraps the operation in a transaction so the staging rows are cleaned up at
+/// commit time even if the caller does not reuse the connection afterward.
+#[tracing::instrument(
+    skip(pool, jobs),
+    fields(
+        job.count = jobs.len(),
+        otel.name = "send",
+        otel.kind = "producer",
+        messaging.system = "awa",
+        messaging.operation.r#type = "send",
+        messaging.batch.message_count = jobs.len(),
+    )
+)]
+pub async fn insert_many_copy_from_pool(
+    pool: &PgPool,
+    jobs: &[InsertParams],
+) -> Result<Vec<JobRow>, AwaError> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut tx = pool.begin_read_committed().await?;
+    let results = insert_many_copy(&mut tx, jobs).await?;
+    tx.commit().await?;
+
     Ok(results)
 }
 

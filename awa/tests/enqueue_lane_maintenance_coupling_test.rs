@@ -1,16 +1,17 @@
 //! How a saturated enqueue lane affects the maintenance leader.
 //!
 //! Promotion of scheduled and retryable jobs re-enqueues them into their lane,
-//! so it queues on the same per-lane advisory lock as producers. A promotion
-//! batch is one transaction across every queue it touches, and the leader runs
-//! its branches (promotion, rescue, rotation, ...) one after another on a
-//! single task, so a batch parked behind a hot lane holds up the due jobs of
-//! other queues in that batch and every other maintenance branch.
+//! so it queues on the same per-lane advisory lock as producers. The leader
+//! runs its branches (promotion, rescue, rotation, ...) one after another on a
+//! single task, so a promotion parked behind a hot lane would hold up the due
+//! jobs of other queues and every other maintenance branch. The leader's
+//! promoter gives each lane its own short transaction and hands a lane whose
+//! lock stays busy to a dedicated waiter, so neither should wait on it.
 //!
 //! `test_maintenance_under_hot_lane` measures, with and without concurrent
 //! producers on one hot lane:
-//!   * promotion batch latency and how long a backlog on the hot queue takes
-//!     to drain,
+//!   * how long each promotion tick holds the leader task, and how long a
+//!     backlog on the hot queue takes to drain,
 //!   * promotion lag on an unrelated queue (time from a job becoming due to
 //!     it being visible as ready), with the promotion loop shaped like the
 //!     leader's (a tick, then batches until one comes back short),
@@ -29,6 +30,8 @@
 //!       -- --ignored --nocapture --test-threads=1
 
 use awa::model::{insert_many, QueueStorage};
+use awa::worker::maintenance::QueueStoragePromoter;
+use awa::worker::AwaMetrics;
 use awa::{InsertOpts, InsertParams, JobState, QueueStorageConfig};
 use awa_testing::setup;
 use sqlx::PgPool;
@@ -37,7 +40,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-const PROMOTE_BATCH: i64 = 4_096;
 const PROMOTE_TICK: Duration = Duration::from_millis(250);
 const PROBE_PERIOD: Duration = Duration::from_millis(100);
 const RESCUE_TICK: Duration = Duration::from_secs(1);
@@ -143,8 +145,8 @@ impl Producers {
 
 #[derive(Default)]
 struct LeaderReport {
-    /// Promotion batches that moved a full share of the backlog.
-    batch_ms: Vec<f64>,
+    /// How long each promotion tick held the leader task.
+    tick_ms: Vec<f64>,
     drain_s: f64,
     probe_lag_ms: Vec<f64>,
     /// How long after its tick each heartbeat-rescue run started, and how long
@@ -154,14 +156,14 @@ struct LeaderReport {
 }
 
 /// A leader loop shaped like the maintenance leader's: one task selecting over
-/// a promotion timer (250ms; on each tick batches of up to 4096 until one is
-/// short) and a heartbeat-rescue timer, running each branch to completion
-/// before taking the next tick. Runs until the hot queue's backlog is gone and
+/// a promotion timer (250ms; each tick runs the leader's promoter) and a
+/// heartbeat-rescue timer, running each branch to completion before taking
+/// the next tick. Runs until the hot queue's backlog is gone and
 /// `min_window` has passed, while a probe feeds one due job per 100ms into an
 /// unrelated queue and times how long each takes to become ready.
 async fn run_leader(
     pool: &PgPool,
-    store: &QueueStorage,
+    store: &Arc<QueueStorage>,
     hot: &str,
     other: &str,
     min_window: Duration,
@@ -169,6 +171,9 @@ async fn run_leader(
     let mut report = LeaderReport::default();
     let started = Instant::now();
     let stop = Arc::new(AtomicBool::new(false));
+    let promoter =
+        QueueStoragePromoter::new(pool.clone(), Arc::clone(store), AwaMetrics::from_global());
+    let cancel = tokio_util::sync::CancellationToken::new();
 
     let probe = {
         let pool = pool.clone();
@@ -224,19 +229,12 @@ async fn run_leader(
         tokio::select! {
             tick = promote_timer.tick() => {
                 let _ = tick;
-                loop {
-                    let batch_started = Instant::now();
-                    let promoted = store
-                        .promote_due(pool, JobState::Scheduled, PROMOTE_BATCH)
-                        .await
-                        .expect("promote_due");
-                    if promoted >= 1_000 {
-                        report.batch_ms.push(batch_started.elapsed().as_secs_f64() * 1e3);
-                    }
-                    if (promoted as i64) < PROMOTE_BATCH {
-                        break;
-                    }
-                }
+                let tick_started = Instant::now();
+                promoter
+                    .promote_due(JobState::Scheduled, &cancel)
+                    .await
+                    .expect("promote_due");
+                report.tick_ms.push(tick_started.elapsed().as_secs_f64() * 1e3);
                 if backlog_gone_at.is_none() && deferred_due(pool, hot).await == 0 {
                     backlog_gone_at = Some(Instant::now());
                 }
@@ -273,12 +271,12 @@ fn max_of(values: &[f64]) -> f64 {
 
 fn print_leader(label: &str, report: &LeaderReport) {
     println!(
-        "[lane-maint] {label} promote batch ms p50={:.0} max={:.0} ({} batches) | hot backlog \
+        "[lane-maint] {label} promote tick on leader ms p50={:.0} p99={:.0} max={:.0} | hot backlog \
          drained in {:.2}s | unrelated-queue promotion lag ms p50={:.0} p99={:.0} max={:.0} ({} probes) \
          | rescue ran {} times, run ms p50={:.0} max={:.0}, started late by ms p50={:.0} max={:.0}",
-        percentile(&report.batch_ms, 0.5),
-        max_of(&report.batch_ms),
-        report.batch_ms.len(),
+        percentile(&report.tick_ms, 0.5),
+        percentile(&report.tick_ms, 0.99),
+        max_of(&report.tick_ms),
         report.drain_s,
         percentile(&report.probe_lag_ms, 0.5),
         percentile(&report.probe_lag_ms, 0.99),
@@ -328,7 +326,7 @@ async fn test_maintenance_under_hot_lane() {
 
     let pool = setup::setup(producers as u32 + 12).await;
     setup::activate_queue_storage(&pool).await;
-    let store = QueueStorage::new(QueueStorageConfig::default()).expect("queue storage");
+    let store = Arc::new(QueueStorage::new(QueueStorageConfig::default()).expect("queue storage"));
 
     for (label, producer_count) in [("idle lane   ", 0usize), ("hot lane    ", producers)] {
         let suffix = Uuid::new_v4().simple().to_string();
@@ -374,7 +372,7 @@ async fn test_leader_behind_a_held_lane_lock() {
     let hold = Duration::from_millis(env_usize("AWA_LANE_MAINT_HOLD_MS", 3_000) as u64);
     let pool = setup::setup(16).await;
     setup::activate_queue_storage(&pool).await;
-    let store = QueueStorage::new(QueueStorageConfig::default()).expect("queue storage");
+    let store = Arc::new(QueueStorage::new(QueueStorageConfig::default()).expect("queue storage"));
 
     let suffix = Uuid::new_v4().simple().to_string();
     let hot = format!("lane_maint_hot_{}", &suffix[..10]);

@@ -10,11 +10,12 @@ members = [
     "awa-cli",
     "awa-seaorm",
     "awa-ui",
+    "pg-session-lock",
 ]
 exclude = ["awa-python", "spike"]
 
 [workspace.package]
-version = "0.7.0-alpha.1"
+version = "0.7.0-alpha.2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Postgres-native background job queue — transactional enqueue, heartbeat crash recovery, SKIP LOCKED dispatch"
@@ -24,16 +25,18 @@ keywords = ["postgres", "job-queue", "background-jobs", "async"]
 categories = ["database", "asynchronous", "web-programming"]
 
 [workspace.dependencies]
+# Versioned on its own; see pg-session-lock/Cargo.toml.
+pg-session-lock = { path = "pg-session-lock", version = "0.1.1" }
 # Internal crates
-awa-model = { path = "awa-model", version = "0.7.0-alpha.1" }
-awa-macros = { path = "awa-macros", version = "0.7.0-alpha.1" }
-awa-metrics = { path = "awa-metrics", version = "0.7.0-alpha.1" }
-awa-worker = { path = "awa-worker", version = "0.7.0-alpha.1" }
-awa = { path = "awa", version = "0.7.0-alpha.1" }
+awa-model = { path = "awa-model", version = "0.7.0-alpha.2" }
+awa-macros = { path = "awa-macros", version = "0.7.0-alpha.2" }
+awa-metrics = { path = "awa-metrics", version = "0.7.0-alpha.2" }
+awa-worker = { path = "awa-worker", version = "0.7.0-alpha.2" }
+awa = { path = "awa", version = "0.7.0-alpha.2" }
 
 # Database
 sea-orm = { version = "2.0.2", default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls", "with-chrono", "with-json"] }
-sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-ring", "postgres", "chrono", "json", "migrate", "uuid"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls-ring", "postgres", "chrono", "json", "migrate", "uuid"] }
 
 # UUID
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -67,9 +70,9 @@ croner = "2"
 # Logging / Observability
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-opentelemetry = { version = ">=0.30, <0.33", features = ["metrics"] }
-opentelemetry_sdk = { version = ">=0.30, <0.33", features = ["metrics", "rt-tokio"] }
-tracing-opentelemetry = ">=0.31, <0.34"
+opentelemetry = { version = ">=0.30, <0.34", features = ["metrics"] }
+opentelemetry_sdk = { version = ">=0.30, <0.34", features = ["metrics", "rt-tokio"] }
+tracing-opentelemetry = ">=0.31, <0.35"
 
 # CEL expressions (optional)
 cel = { version = "0.13", features = ["json"] }

@@ -1,4 +1,5 @@
-import { useQuery } from "@tanstack/react-query";
+import { useManagedQuery } from "@/hooks/use-managed-query";
+import { Time } from "@/components/Time";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import {
   effectiveEngine,
@@ -16,7 +17,8 @@ import {
   shouldShowStorageTransitionCard,
   StorageTransitionCard,
 } from "@/components/StorageTransition";
-import { Heading } from "@/components/ui/heading";
+import { Page, PageHeader } from "@/components/Page";
+import { InstanceLink } from "@/components/links";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardAction, CardContent, CardHeader } from "@/components/ui/card";
 import {
@@ -27,15 +29,11 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { timeAgo } from "@/lib/time";
-import { usePollInterval } from "@/hooks/use-poll-interval";
 import {
-  formatDateTime,
   formatSnapshotInterval,
   instanceLabel,
   LoopStatus,
   PostgresBadge,
-  dlqPolicyIntent,
   dlqPolicyLabel,
   queueCapacityLabel,
   queueConfigDetails,
@@ -77,7 +75,6 @@ function EngineCaption({
 }
 
 export function RuntimePage() {
-  const poll = usePollInterval();
   const navigate = useNavigate();
   const search = useSearch({ strict: false }) as { lifecycle?: string };
   const lifecycle: LifecycleFilter =
@@ -92,32 +89,28 @@ export function RuntimePage() {
       replace: true,
     });
   };
-  const runtimeQuery = useQuery<RuntimeOverview>({
+  const runtimeQuery = useManagedQuery<RuntimeOverview>({
     queryKey: ["runtime"],
     queryFn: fetchRuntime,
-    refetchInterval: poll.interval, staleTime: poll.staleTime,
   });
 
-  const queueRuntimeQuery = useQuery<QueueRuntimeSummary[]>({
+  const queueRuntimeQuery = useManagedQuery<QueueRuntimeSummary[]>({
     queryKey: ["queue-runtime"],
     queryFn: fetchQueueRuntime,
-    refetchInterval: poll.interval, staleTime: poll.staleTime,
   });
 
   // Optional: backends before 0.5.5-alpha return 404 for /storage, in which
   // case fetchStorage resolves to null and the card simply doesn't render.
   // Once we've seen a null response the endpoint is known-absent for this
   // session — stop polling so we don't hammer it with 404s every interval.
-  const storageQuery = useQuery<StorageStatusReport | null>({
+  const storageQuery = useManagedQuery<StorageStatusReport | null>({
     queryKey: ["storage", "with-history"],
     // The card accumulates per-epoch backlog history client-side (Option
     // A from issue #297). The `?history=true` query param is still set
     // so the server-side contract is engaged — it makes future server
     // ring-buffer rollouts a no-op for clients that already opted in.
     queryFn: () => fetchStorage({ history: true }),
-    refetchInterval: (query) =>
-      query.state.data === null ? false : poll.interval,
-    staleTime: poll.staleTime,
+
     retry: false,
   });
 
@@ -161,8 +154,8 @@ export function RuntimePage() {
   };
 
   return (
-    <div className="space-y-6">
-      <Heading level={2}>Runtime</Heading>
+    <Page>
+      <PageHeader title="Fleet" />
 
       {hasAttention && (
         <Card>
@@ -231,25 +224,27 @@ export function RuntimePage() {
       {/* fetchStorage returns null on a 404 (backend predates /api/storage),
           so those deployments stay quiet. Any other failure surfaces as a
           small error card so operators don't lose rollout-readiness
-          visibility when the endpoint is broken rather than absent. */}
-      {storageQuery.isError ? (
+          visibility when the endpoint is broken rather than absent. A failed
+          refresh keeps the last report below the error card, marked out of
+          date; the report card keeps its position so its backlog samples
+          survive the failure. */}
+      {storageQuery.error && (
         <Card>
           <CardHeader
             title="Storage transition"
             description="Readiness gates for rolling forward a prepared storage engine"
           />
           <CardContent>
-            <div className="rounded-lg border border-danger/40 bg-danger-subtle px-4 py-3 text-sm text-danger-subtle-fg">
-              Couldn't load storage transition state from /api/storage.
-              Rollout-readiness gates can't be evaluated until the endpoint
-              responds successfully.
+            <div className="rounded-lg border border-danger/40 bg-danger-subtle px-4 py-3 text-sm text-danger-subtle-fg" role="alert">
+              {storageQuery.data
+                ? "Couldn't refresh storage transition state from /api/storage. The last report below is out of date; rollout-readiness gates can't be evaluated until the endpoint responds successfully."
+                : "Couldn't load storage transition state from /api/storage. Rollout-readiness gates can't be evaluated until the endpoint responds successfully."}
             </div>
           </CardContent>
         </Card>
-      ) : (
-        shouldShowStorageTransitionCard(storageQuery.data) && storageQuery.data && (
-          <StorageTransitionCard report={storageQuery.data} />
-        )
+      )}
+      {shouldShowStorageTransitionCard(storageQuery.data) && storageQuery.data && (
+        <StorageTransitionCard report={storageQuery.data} />
       )}
 
       <Card>
@@ -341,7 +336,7 @@ export function RuntimePage() {
         <CardContent>
           {visibleInstances.length === 0 ? (
             <div
-              className={`rounded-lg border p-6 text-center text-sm sm:hidden ${runtimeQuery.isError ? "text-danger-fg" : "text-muted-fg"}`}
+              className={`rounded-lg border p-6 text-center text-sm sm:hidden ${runtimeQuery.isError ? "text-danger-subtle-fg" : "text-muted-fg"}`}
             >
               {runtimeQuery.isLoading
                 ? "Loading instances…"
@@ -354,11 +349,11 @@ export function RuntimePage() {
           ) : (
             <div className="space-y-3 sm:hidden">
               {visibleInstances.map((instance) => (
-                <button
+                <Link
                   key={instance.instance_id}
-                  type="button"
-                  onClick={() => navigateToInstance(instance.instance_id)}
-                  className="block w-full rounded-lg border p-4 text-left transition hover:bg-secondary/40"
+                  to="/runtime/$instanceId"
+                  params={{ instanceId: instance.instance_id }}
+                  className="block w-full rounded-lg border p-4 text-left text-fg no-underline transition hover:bg-secondary/40"
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div>
@@ -382,11 +377,11 @@ export function RuntimePage() {
                   </div>
                   <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 text-sm">
                     <span className="text-muted-fg">Snapshot</span>
-                    <span>{timeAgo(instance.last_seen_at)}</span>
+                    <Time value={instance.last_seen_at} />
                     <span className="text-muted-fg">Interval</span>
                     <span>{formatSnapshotInterval(instance.snapshot_interval_ms)}</span>
                     <span className="text-muted-fg">Started</span>
-                    <span>{timeAgo(instance.started_at)}</span>
+                    <Time value={instance.started_at} />
                     <span className="text-muted-fg">DB</span>
                     <span>{instance.postgres_connected ? "Connected" : "Disconnected"}</span>
                     <span className="text-muted-fg">Global max</span>
@@ -394,11 +389,11 @@ export function RuntimePage() {
                     <span className="text-muted-fg">Queues</span>
                     <span>{queueListLabel(instance)}</span>
                   </div>
-                </button>
+                </Link>
               ))}
             </div>
           )}
-          <Table bleed aria-label="Runtime instances" className="hidden sm:table">
+          <Table bleed aria-label="Runtime instances" className="hidden sm:block">
             <TableHeader>
               <TableColumn isRowHeader>Instance</TableColumn>
               <TableColumn>Health</TableColumn>
@@ -419,7 +414,7 @@ export function RuntimePage() {
                 }
                 if (runtimeQuery.isError) {
                   return (
-                    <div className="p-6 text-center text-sm text-danger-fg">
+                    <div className="p-6 text-center text-sm text-danger-subtle-fg">
                       Failed to load runtime snapshots.
                     </div>
                   );
@@ -445,7 +440,7 @@ export function RuntimePage() {
                       className="cursor-pointer"
                     >
                       <TableCell className="font-medium">
-                        <div>{instanceLabel(instance)}</div>
+                        <InstanceLink instanceId={instance.instance_id}>{instanceLabel(instance)}</InstanceLink>
                         <div className="text-xs text-muted-fg">
                           {instance.version} · pid {instance.pid}
                         </div>
@@ -477,15 +472,15 @@ export function RuntimePage() {
                       </div>
                     </TableCell>
                     <TableCell>
-                      <div>{timeAgo(instance.last_seen_at)}</div>
+                      <div><Time value={instance.last_seen_at} /></div>
                       <div className="text-xs text-muted-fg">
                         every {formatSnapshotInterval(instance.snapshot_interval_ms)}
                       </div>
                     </TableCell>
                     <TableCell>
-                      <div>{timeAgo(instance.started_at)}</div>
+                      <div><Time value={instance.started_at} /></div>
                       <div className="text-xs text-muted-fg">
-                        {formatDateTime(instance.started_at)}
+                        <Time value={instance.started_at} format="absolute" />
                       </div>
                     </TableCell>
                     <TableCell>
@@ -542,7 +537,7 @@ export function RuntimePage() {
         <CardContent>
           {queues.length === 0 ? (
             <div
-              className={`rounded-lg border p-6 text-center text-sm sm:hidden ${queueRuntimeQuery.isError ? "text-danger-fg" : "text-muted-fg"}`}
+              className={`rounded-lg border p-6 text-center text-sm sm:hidden ${queueRuntimeQuery.isError ? "text-danger-subtle-fg" : "text-muted-fg"}`}
             >
               {queueRuntimeQuery.isLoading
                 ? "Loading queue runtime…"
@@ -556,18 +551,16 @@ export function RuntimePage() {
                 <div key={queue.queue} className="rounded-lg border p-4">
                   <div className="flex items-center justify-between gap-3">
                     <Link
-                      to="/jobs"
-                      search={{ q: `queue:${queue.queue}` }}
+                      to="/queues/$name"
+                      params={{ name: queue.queue }}
                       className="font-medium text-primary no-underline hover:underline"
                     >
                       {queue.queue}
                     </Link>
                     {queue.config ? (
-                      <Badge intent={queue.config.mode === "weighted" ? "secondary" : "outline"}>
-                        {queue.config.mode === "weighted" ? "Weighted" : "Reserved"}
-                      </Badge>
+                      <span className="text-sm">{queue.config.mode === "weighted" ? "Weighted" : "Reserved"}</span>
                     ) : (
-                      <Badge intent="outline">Unknown</Badge>
+                      <span className="text-sm text-muted-fg">Unknown mode</span>
                     )}
                   </div>
                   <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 text-sm">
@@ -580,9 +573,7 @@ export function RuntimePage() {
                     <span className="text-muted-fg">DLQ</span>
                     <span>
                       {queue.config ? (
-                        <Badge intent={dlqPolicyIntent(queue.config)}>
-                          {dlqPolicyLabel(queue.config)}
-                        </Badge>
+                        <span>{dlqPolicyLabel(queue.config)}</span>
                       ) : (
                         "—"
                       )}
@@ -614,7 +605,7 @@ export function RuntimePage() {
               ))}
             </div>
           )}
-          <Table bleed aria-label="Queue runtime summary" className="hidden sm:table">
+          <Table bleed aria-label="Queue runtime summary" className="hidden sm:block">
             <TableHeader>
               <TableColumn isRowHeader>Queue</TableColumn>
               <TableColumn>Mode</TableColumn>
@@ -640,8 +631,8 @@ export function RuntimePage() {
                   <TableRow key={queue.queue} id={queue.queue}>
                     <TableCell className="font-medium">
                       <Link
-                        to="/jobs"
-                        search={{ q: `queue:${queue.queue}` }}
+                        to="/queues/$name"
+                        params={{ name: queue.queue }}
                         className="text-primary no-underline hover:underline"
                       >
                         {queue.queue}
@@ -649,9 +640,7 @@ export function RuntimePage() {
                     </TableCell>
                     <TableCell>
                       {queue.config ? (
-                        <Badge intent={queue.config.mode === "weighted" ? "secondary" : "outline"}>
-                          {queue.config.mode === "weighted" ? "Weighted" : "Reserved"}
-                        </Badge>
+                        <span className="text-sm">{queue.config.mode === "weighted" ? "Weighted" : "Reserved"}</span>
                       ) : (
                         "—"
                       )}
@@ -668,9 +657,7 @@ export function RuntimePage() {
                     </TableCell>
                     <TableCell>
                       {queue.config ? (
-                        <Badge intent={dlqPolicyIntent(queue.config)}>
-                          {dlqPolicyLabel(queue.config)}
-                        </Badge>
+                        <span>{dlqPolicyLabel(queue.config)}</span>
                       ) : (
                         "—"
                       )}
@@ -703,6 +690,6 @@ export function RuntimePage() {
           </Table>
         </CardContent>
       </Card>
-    </div>
+    </Page>
   );
 }

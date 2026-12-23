@@ -1,11 +1,11 @@
 use crate::error::AwaError;
 use semver::Version;
 use sqlx::postgres::PgConnection;
-use sqlx::{Connection, PgPool};
+use sqlx::PgPool;
 use tracing::{info, warn};
 
 /// Current schema version.
-pub const CURRENT_VERSION: i32 = 56;
+pub const CURRENT_VERSION: i32 = 66;
 
 /// Migrations that require an exclusive (no-live-runtime) upgrade window.
 ///
@@ -299,18 +299,68 @@ const MIGRATIONS: &[(i32, &str, &[&str])] = &[
     ),
     (
         54,
-        "Planner statistics refresh for queue-storage tables autovacuum never analyses",
+        "Index compact claim batches by job id",
         &[V23_UP, V54_UP],
     ),
     (
         55,
         "Batch producer insert with a short enqueue lane lock window",
-        &[V55_UP],
+        &[V23_UP, V55_UP],
     ),
     (
         56,
-        "Fewer round trips and sequence writes per queue-storage enqueue",
+        "Recognise only a full job_ids index as the claim batch index",
         &[V23_UP, V56_UP],
+    ),
+    (
+        57,
+        "Batch producer insert that gives way instead of deadlocking",
+        &[V23_UP, V57_UP],
+    ),
+    (
+        58,
+        "Provision a lane's row before its lock",
+        &[V23_UP, V58_UP],
+    ),
+    (
+        59,
+        "Spread retry backoff over half to one and a half times the base delay",
+        &[V59_UP],
+    ),
+    (
+        60,
+        "Keep claim tombstone checks correlated",
+        &[V23_UP, V60_UP],
+    ),
+    (
+        61,
+        "Let a claim cross rolled-back reservations ahead of spent rows",
+        &[V23_UP, V61_UP],
+    ),
+    (
+        62,
+        "Keep a lane's ring generations in order under REPEATABLE READ producers",
+        &[V23_UP, V62_UP],
+    ),
+    (
+        63,
+        "Let batch operations retry, cancel, discard and dead-letter jobs",
+        &[V63_UP],
+    ),
+    (
+        64,
+        "Bound a claim's read of its target slot",
+        &[V23_UP, V64_UP],
+    ),
+    (
+        65,
+        "Runtimes report the long-running attempts they hold",
+        &[V65_UP],
+    ),
+    (
+        66,
+        "Optional compact routing for receipt claims",
+        &[V23_UP, V66_UP],
     ),
 ];
 
@@ -335,6 +385,7 @@ const V19_UP: &str = include_str!("../migrations/v019_queue_storage_jobs_compat_
 const V20_UP: &str = include_str!("../migrations/v020_active_queue_storage_schema_fallback.sql");
 const V21_UP: &str = include_str!("../migrations/v021_shard_aware_lane_indexes.sql");
 const V22_UP: &str = include_str!("../migrations/v022_delete_compat_terminal_counter.sql");
+const SEARCH_PATH_EPILOGUE: &str = include_str!("../migrations/search_path_epilogue.sql");
 const SCHEMA_DISCOVERY_UP: &str = include_str!("../migrations/queue_storage_schema_discovery.sql");
 const V23_UP: &str = concat!(
     include_str!("../migrations/queue_storage_schema_discovery.sql"),
@@ -373,9 +424,19 @@ const V50_UP: &str = include_str!("../migrations/v050_drop_ready_lane_shard_inde
 const V51_UP: &str = include_str!("../migrations/v051_claim_slot_functions.sql");
 const V52_UP: &str = include_str!("../migrations/v052_retained_job_output.sql");
 const V53_UP: &str = include_str!("../migrations/v053_definer_lane_provisioning.sql");
-const V54_UP: &str = include_str!("../migrations/v054_analyze_queue_storage_statistics.sql");
-const V55_UP: &str = include_str!("../migrations/v055_insert_jobs_batch_compat.sql");
-const V56_UP: &str = include_str!("../migrations/v056_enqueue_round_trips.sql");
+const V54_UP: &str = include_str!("../migrations/v054_claim_batch_job_index.sql");
+const V55_UP: &str = include_str!("../migrations/v055_insert_jobs_compat_batch.sql");
+const V56_UP: &str = include_str!("../migrations/v056_claim_batch_job_index_shape.sql");
+const V57_UP: &str = include_str!("../migrations/v057_insert_jobs_compat_batch_bounded_wait.sql");
+const V58_UP: &str = include_str!("../migrations/v058_provision_lane_row_first.sql");
+const V59_UP: &str = include_str!("../migrations/v059_backoff_wider_jitter.sql");
+const V60_UP: &str = include_str!("../migrations/v060_correlated_claim_tombstones.sql");
+const V61_UP: &str = include_str!("../migrations/v061_claim_spent_prefix_gaps.sql");
+const V62_UP: &str = include_str!("../migrations/v062_queue_ring_generation_floor.sql");
+const V63_UP: &str = include_str!("../migrations/v063_batch_operation_bulk_actions.sql");
+const V64_UP: &str = include_str!("../migrations/v064_claim_target_bound.sql");
+const V65_UP: &str = include_str!("../migrations/v065_runtime_attempts.sql");
+const V66_UP: &str = include_str!("../migrations/v066_claim_routes.sql");
 
 /// Old version numbers from pre-0.4 releases that used V3/V4/V5 numbering.
 /// Also tolerates the unreleased inline-V6 branch numbering used during review.
@@ -467,8 +528,28 @@ pub async fn run_with_options(pool: &PgPool, options: MigrateOptions) -> Result<
     // migration transaction: it must not extend the lock hold, and a slow or
     // timed-out refresh must not roll back the committed schema.
     warm_admin_metadata_cache(pool).await;
+    index_empty_tag_partitions(pool).await;
 
     Ok(())
+}
+
+/// Best-effort: give every empty, owned queue-storage partition its tag
+/// index (ADR-049), which is instant on an empty table. Populated ones are
+/// left to `awa storage build-tag-index`. Closes its connection the same way
+/// as [`warm_admin_metadata_cache`].
+async fn index_empty_tag_partitions(pool: &PgPool) {
+    let Ok(mut conn) = pool.acquire().await else {
+        return;
+    };
+    match crate::tag_index::index_empty_partitions(&mut conn).await {
+        Ok(0) => {}
+        Ok(built) => info!(
+            built,
+            "Created tag indexes on empty queue-storage partitions"
+        ),
+        Err(error) => warn!(%error, "Skipped creating tag indexes after migration"),
+    }
+    let _ = conn.close().await;
 }
 
 /// Returns the schema version the transaction started from.
@@ -477,14 +558,22 @@ async fn run_migration_transaction(
     options: &MigrateOptions,
     lock_key: i64,
 ) -> Result<i32, AwaError> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(lock_key)
-        .execute(&mut *tx)
-        .await?;
-    let version_before = apply_migrations(&mut tx, options).await?;
-    tx.commit().await?;
-    Ok(version_before)
+    // Runs on a pool connection that is closed afterwards instead of
+    // returned; the pool permit is held until the close completes.
+    let mut conn = pool.acquire().await?;
+    let result: Result<i32, AwaError> = async {
+        let mut tx = crate::isolation::begin_read_committed_on(&mut conn).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(lock_key)
+            .execute(&mut *tx)
+            .await?;
+        let version_before = apply_migrations(&mut tx, options).await?;
+        tx.commit().await?;
+        Ok(version_before)
+    }
+    .await;
+    let _ = conn.close().await;
+    result
 }
 
 /// The migration that makes lane sequences belong to the schema owner.
@@ -499,11 +588,10 @@ const LANE_PROVISIONING_VERSION: i32 = 53;
 /// with a bounded lock wait instead. Best-effort: the schema is committed, and
 /// whatever is left is reported with the command that finishes it.
 ///
-/// Uses a detached connection for the reason given on
-/// [`warm_admin_metadata_cache`].
+/// Closes its connection the same way as [`warm_admin_metadata_cache`].
 async fn repair_lane_sequences_after_migration(pool: &PgPool) {
     let mut conn = match pool.acquire().await {
-        Ok(conn) => conn.detach(),
+        Ok(conn) => conn,
         Err(error) => {
             warn!(%error, "Could not connect to repair lane sequences; run `awa storage lane-sequences --repair`");
             return;
@@ -617,8 +705,8 @@ async fn apply_migrations(
             }
             info!(version, description, "Applying migration v{version}");
             let started = std::time::Instant::now();
-            for step in steps {
-                sqlx::raw_sql(*step).execute(&mut *conn).await?;
+            for step in migration_steps(steps) {
+                sqlx::raw_sql(step).execute(&mut *conn).await?;
             }
             let elapsed_ms = started.elapsed().as_millis();
             info!(
@@ -641,11 +729,10 @@ async fn apply_migrations(
 /// `migrate()`. Best-effort: any failure is swallowed, since the schema is
 /// already committed and the leader will refresh the cache anyway.
 ///
-/// Runs on a *detached* connection, outside the migration transaction, so it
-/// neither holds the migration advisory lock nor risks rolling back committed
-/// schema on a slow refresh.
+/// Runs outside the migration transaction, so it neither holds the migration
+/// advisory lock nor risks rolling back committed schema on a slow refresh.
 ///
-/// ## Why a detached connection, not `pool.begin()`
+/// ## Why the connection is closed, not returned to the pool
 ///
 /// `migrations::run` may be driven on a short-lived runtime that is dropped the
 /// instant it returns — the Python bridge builds a throwaway `current_thread`
@@ -658,24 +745,21 @@ async fn apply_migrations(
 /// regression: the warmup's `pool.begin()` was the last pool op before the
 /// throwaway runtime dropped.)
 ///
-/// `acquire().detach()` hands us a `PgConnection` the pool no longer tracks:
-/// there is no return-to-pool step to race and no permit to strand. We close it
-/// explicitly with `close().await`, which completes inline before the runtime
-/// goes away. The pool is one connection smaller afterwards; it re-opens a
-/// replacement lazily on the next `acquire`. This runs once per `migrate()`, so
-/// the extra connect is negligible.
+/// `PoolConnection::close().await` closes the backend inline and releases the
+/// pool permit when the close completes, with no return-to-pool step to race.
+/// Unlike `detach()`, it keeps the permit while the connection is in use, so
+/// the pool stays within `max_connections`. The pool re-opens a replacement
+/// lazily on the next `acquire`. This runs once per `migrate()`, so the extra
+/// connect is negligible.
 async fn warm_admin_metadata_cache(pool: &PgPool) {
-    // Detach immediately so nothing borrowed from the pool outlives this
-    // function on a runtime that may be about to be dropped.
-    let Ok(conn) = pool.acquire().await else {
+    let Ok(mut conn) = pool.acquire().await else {
         return;
     };
-    let mut conn = conn.detach();
 
     let has_refresh: Result<bool, _> = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pg_proc WHERE proname = 'refresh_admin_metadata' AND pronamespace = (SELECT oid FROM pg_namespace WHERE nspname = 'awa'))",
     )
-    .fetch_one(&mut conn)
+    .fetch_one(&mut *conn)
     .await;
 
     if matches!(has_refresh, Ok(true)) {
@@ -685,7 +769,7 @@ async fn warm_admin_metadata_cache(pool: &PgPool) {
         // that timeout fires the batch aborts and a raw trailing COMMIT would
         // never run, leaving the connection "idle in transaction (aborted)". A
         // managed transaction's guard rolls back on drop, keeping it clean.
-        if let Ok(mut tx) = conn.begin().await {
+        if let Ok(mut tx) = crate::isolation::begin_read_committed_on(&mut conn).await {
             let refreshed = sqlx::raw_sql(
                 "SET LOCAL statement_timeout = '5s'; SELECT awa.refresh_admin_metadata();",
             )
@@ -702,8 +786,7 @@ async fn warm_admin_metadata_cache(pool: &PgPool) {
         }
     }
 
-    // Detached: nothing returns this to the pool, so close it explicitly (inline,
-    // before any short-lived runtime is dropped) rather than leaking the socket.
+    // Closed inline, before any short-lived runtime is dropped.
     let _ = conn.close().await;
 }
 
@@ -1151,7 +1234,7 @@ async fn current_version_conn(conn: &mut PgConnection) -> Result<i32, AwaError> 
 pub fn migration_sql() -> Vec<(i32, &'static str, String)> {
     MIGRATIONS
         .iter()
-        .map(|&(v, d, steps)| (v, d, steps.join("\n")))
+        .map(|&(v, d, steps)| (v, d, migration_steps(steps).collect::<Vec<_>>().join("\n")))
         .collect()
 }
 
@@ -1161,8 +1244,16 @@ pub fn migration_sql_range(from: i32, to: i32) -> Vec<(i32, &'static str, String
     MIGRATIONS
         .iter()
         .filter(|&&(v, _, _)| v > from && v <= to)
-        .map(|&(v, d, steps)| (v, d, steps.join("\n")))
+        .map(|&(v, d, steps)| (v, d, migration_steps(steps).collect::<Vec<_>>().join("\n")))
         .collect()
+}
+
+/// A migration's SQL as it runs: its listed steps, then, for a migration that
+/// refreshes the queue-storage helpers (it includes `V23_UP`), the epilogue
+/// that pins the search_path of every function it created or replaced.
+fn migration_steps(steps: &'static [&'static str]) -> impl Iterator<Item = &'static str> {
+    let epilogue = steps.contains(&V23_UP).then_some(SEARCH_PATH_EPILOGUE);
+    steps.iter().copied().chain(epilogue)
 }
 
 #[cfg(test)]
@@ -1532,7 +1623,7 @@ mod tests {
     #[test]
     fn every_migration_step_is_transaction_safe() {
         for &(version, _, steps) in MIGRATIONS {
-            for step in steps {
+            for step in migration_steps(steps) {
                 if let Some(violation) = transaction_safety_violation(step) {
                     panic!("migration v{version}: {violation}");
                 }
@@ -1690,7 +1781,7 @@ mod tests {
     #[test]
     fn every_migration_guards_its_ddl() {
         for &(version, _, steps) in MIGRATIONS {
-            for step in steps {
+            for step in migration_steps(steps) {
                 let top = strip_to_top_level(step);
 
                 for (keywords, label) in [

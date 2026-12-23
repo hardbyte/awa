@@ -1,4 +1,6 @@
+import { ApiError, checkedJson, currentReadSignal, ReadProtocolError } from "./observation/read-control.ts";
 /** Typed fetch wrapper for the AWA API. */
+import { apiPath } from "./base-path.ts";
 
 export interface JobRow {
   id: number;
@@ -9,6 +11,8 @@ export interface JobRow {
   priority: number;
   attempt: number;
   max_attempts: number;
+  /** The attempt's lease number; absent from servers that don't send it. */
+  run_lease?: number;
   run_at: string;
   heartbeat_at: string | null;
   deadline_at: string | null;
@@ -82,6 +86,12 @@ export interface QueueOverview extends DescriptorFields {
   completed_last_hour: number;
   lag_seconds: number | null;
   paused: boolean;
+  /** When a paused queue was paused; null while it isn't paused. Absent
+   * from servers before 0.7. */
+  paused_at?: string | null;
+  /** Who paused it, as the pause gave it; null while it isn't paused or
+   * when the pause named no one. Absent from servers before 0.7. */
+  paused_by?: string | null;
 }
 
 export type QueueStats = QueueOverview;
@@ -95,6 +105,16 @@ export interface JobKindOverview extends DescriptorFields {
   job_count: number;
   queue_count: number;
   completed_last_hour: number;
+  /* The fields below are absent from servers before 0.7. */
+  /** The queues `queue_count` counts, sorted. */
+  queues?: string[];
+  available?: number;
+  retryable?: number;
+  /** Running jobs, not counting those waiting for a callback. */
+  running?: number;
+  /** Failed jobs, not counting dead letters. */
+  failed?: number;
+  dead_lettered?: number;
 }
 
 export interface RateLimitSnapshot {
@@ -113,6 +133,8 @@ export interface QueueRuntimeConfigSnapshot {
   priority_aging_interval_secs: number;
   dlq_enabled?: boolean | null;
   rate_limit: RateLimitSnapshot | null;
+  /** The runtime's heartbeat interval; absent or null from a runtime that doesn't report it. */
+  heartbeat_interval_ms?: number | null;
 }
 
 export interface QueueRuntimeSnapshot {
@@ -198,10 +220,76 @@ export interface CronJobRow {
 
 export type StateCounts = Record<string, number>;
 
+/** @deprecated The shape of the deprecated `GET /api/stats/timeseries`. */
 export interface TimeseriesBucket {
   bucket: string;
   state: string;
   count: number;
+}
+
+/** Jobs that reached each terminal outcome within one bucket; null where
+ * the bucket starts before that series' coverage (unknown, not zero). */
+export interface OutcomeBucket {
+  /** The bucket's start. */
+  bucket: string;
+  completed: number | null;
+  failed: number | null;
+  cancelled: number | null;
+  /** Dead letters from this bucket still in the DLQ: retry and purge
+   * delete rows, so a past bucket's count goes down. */
+  dead_lettered: number | null;
+}
+
+/** `GET /api/stats/outcomes`. */
+export interface JobOutcomes {
+  /** The earliest time the completed, failed and cancelled counts are
+   * complete from; null when they are complete for no time, as both engines
+   * report until prune or a rollup records when terminal rows leave. */
+  covered_since: string | null;
+  /** The earliest time the dead-lettered counts are complete from. */
+  dead_lettered_covered_since: string;
+  /** Oldest first, from the earlier coverage time; the last holds the current time. */
+  buckets: OutcomeBucket[];
+}
+
+export interface OutcomeParams {
+  minutes: number;
+  /** Bucket width in seconds: 60, 300, 900 or 3600. */
+  bucketSeconds: number;
+  queue?: string;
+  kind?: string;
+}
+
+/** How many jobs match one condition, with up to five of their ids, the
+ * one longest in the condition first. */
+export interface AttentionCount {
+  count: number;
+  examples: number[];
+}
+
+/** `GET /api/stats/attention`: running jobs that need an operator and
+ * callbacks about to time out, counted over every job on the server. */
+export interface AttentionCounts {
+  observed_at: string;
+  /** Past their deadline, with a stale heartbeat, or both; each job once. */
+  stuck: AttentionCount;
+  past_deadline: AttentionCount;
+  /** Last heartbeat (or claim, before the first) older than `stale_after_ms`. */
+  stale_heartbeat: AttentionCount;
+  heartbeat_interval_ms: number;
+  /** "runtime" when a live runtime reported the interval, else "default". */
+  heartbeat_interval_source: "runtime" | "default";
+  stale_after_ms: number;
+  /** Waiting jobs whose callback times out within `callback_minutes` or has, earliest first. */
+  callback_timeouts: AttentionCount;
+  /** Of `callback_timeouts`, those already past their timeout. */
+  callbacks_overdue: number;
+  callback_minutes: number;
+}
+
+export interface AttentionParams {
+  /** How far ahead a callback timeout counts, in minutes: 1 to 1440. */
+  callbackMinutes: number;
 }
 
 /** A named link to a peer Awa UI serving a different database. */
@@ -222,7 +310,15 @@ export interface Capabilities {
   peers: PeerLink[];
 }
 
-export type BatchOperationKind = "set_priority" | "move_queue";
+export type BatchOperationKind =
+  | "set_priority"
+  | "move_queue"
+  | "retry"
+  | "cancel"
+  | "discard"
+  | "move_to_dlq"
+  | "retry_from_dlq"
+  | "purge_dlq";
 export type BatchOperationState =
   | "pending"
   | "scanning"
@@ -232,14 +328,26 @@ export type BatchOperationState =
   | "cancelled"
   | "failed";
 
+/**
+ * The JSON form of the shared job filter (ADR-049). Several tags or states go
+ * under `tag` or `state` as a list: a server from before ADR-049 refuses a
+ * list there, where it would ignore a new key and act on more jobs.
+ */
 export interface BatchOperationFilter {
   kind?: string;
   queue?: string;
   ids?: number[];
-  tag?: string;
-  state?: string;
+  /** All of these tags. */
+  tag?: string | string[];
+  /** Any of these states. */
+  state?: string | string[];
+  dead_lettered?: boolean;
   created_at_gte?: string;
   created_at_lt?: string;
+  /** The cron schedule that enqueued the job. */
+  cron_name?: string;
+  /** The exact DLQ reason; only dead-lettered jobs have one. */
+  dlq_reason?: string;
 }
 
 export interface BatchOperationPayload {
@@ -272,7 +380,8 @@ export interface BatchOperation {
 }
 
 export interface BatchOperationPreview {
-  total_matched: number;
+  /** A plain number is exact. */
+  total_matched: number | JobCount;
   sample: JobRow[];
 }
 
@@ -335,46 +444,99 @@ export function effectiveEngine(
   return routed ? "queue_storage" : "canonical";
 }
 
-export interface ListJobsParams {
-  state?: string;
+/** A job filter (ADR-049), as the jobs and DLQ endpoints take it. */
+export interface JobFilterParams {
   kind?: string;
   queue?: string;
+  /** Any of these states. */
+  states?: string[];
+  /** All of these tags. */
+  tags?: string[];
+  ids?: number[];
+  dead_lettered?: boolean;
+  created_at_gte?: string;
+  created_at_lt?: string;
+  /** The cron schedule that enqueued the job; `cron=` on the wire. */
+  cron_name?: string;
+  /** The exact DLQ reason; `reason=` on the wire. */
+  dlq_reason?: string;
+}
+
+/** Query parameters whose name differs from the filter field. */
+const QUERY_NAMES: Record<string, string> = { tags: "tag", states: "state", cron_name: "cron", dlq_reason: "reason" };
+
+export interface ListJobsParams extends JobFilterParams {
+  /** One state; kept for callers that predate `states`. */
+  state?: string;
+  /** One tag; kept for callers that predate `tags`. */
   tag?: string;
   before_id?: number;
   limit?: number;
 }
 
+/** `kind` is `at_least` when more jobs match than the server counts. */
+export interface JobCount {
+  kind: "exact" | "at_least";
+  value: number;
+}
+
+/** Query string for a filter: `tag` and `state` repeat, `ids` is a list. */
+function jobFilterQuery(params: ListJobsParams): URLSearchParams {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || v === null || v === "") continue;
+    if (k === "tags" || k === "states") {
+      for (const item of v as string[]) qs.append(QUERY_NAMES[k]!, item);
+    } else if (k === "ids") {
+      if ((v as number[]).length > 0) qs.set("ids", (v as number[]).join(","));
+    } else {
+      qs.append(QUERY_NAMES[k] ?? k, String(v));
+    }
+  }
+  return qs;
+}
+
+export { ApiError } from "./observation/read-control.ts";
+
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`/api${path}`, {
+  const res = await fetch(apiPath(path), {
     headers: { "Content-Type": "application/json" },
+    credentials: "same-origin", cache: "no-store", redirect: "error",
     ...init,
   });
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({ error: res.statusText }));
-    throw new Error((body as { error?: string }).error ?? res.statusText);
-  }
-  return res.json() as Promise<T>;
+  return checkedJson<T>(res);
+}
+
+/** Explicit observation-read intent, including future JSON POST read adapters.
+ * Mutations use apiFetch directly and never inherit the scheduler's signal. */
+export function apiRead<T>(path: string, init?: RequestInit): Promise<T> {
+  return apiFetch(path, { ...init, signal: currentReadSignal() ?? init?.signal });
 }
 
 // Jobs
 export function fetchJobs(params: ListJobsParams = {}): Promise<JobRow[]> {
-  const qs = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) {
-    if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
-  }
-  const query = qs.toString();
-  return apiFetch(`/jobs${query ? `?${query}` : ""}`);
+  const query = jobFilterQuery(params).toString();
+  return apiRead(`/jobs${query ? `?${query}` : ""}`);
+}
+
+/** How many jobs a filter selects; exact up to the server's cap. */
+export function fetchJobCount(params: ListJobsParams = {}): Promise<JobCount> {
+  const { before_id: _before, limit: _limit, ...filter } = params;
+  const query = jobFilterQuery(filter).toString();
+  return apiRead(`/jobs/count${query ? `?${query}` : ""}`);
 }
 
 export function fetchJob(id: number): Promise<JobRow> {
-  return apiFetch(`/jobs/${id}`);
+  return apiRead(`/jobs/${id}`);
 }
 
-export function retryJob(id: number): Promise<JobRow> {
+/** Resolves to null when the job was no longer eligible and nothing changed. */
+export function retryJob(id: number): Promise<JobRow | null> {
   return apiFetch(`/jobs/${id}/retry`, { method: "POST" });
 }
 
-export function cancelJob(id: number): Promise<JobRow> {
+/** Resolves to null when the job was no longer eligible and nothing changed. */
+export function cancelJob(id: number): Promise<JobRow | null> {
   return apiFetch(`/jobs/${id}/cancel`, { method: "POST" });
 }
 
@@ -396,19 +558,26 @@ export function bulkCancel(ids: number[]): Promise<JobRow[]> {
 export function fetchBatchOperations(params: {
   state?: string;
   limit?: number;
+  /** With `before_id`, a keyset cursor: the last row's `submitted_at`. */
+  before_submitted_at?: string;
+  before_id?: string;
 } = {}): Promise<BatchOperation[]> {
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
     if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
   }
   const query = qs.toString();
-  return apiFetch(`/batch-ops${query ? `?${query}` : ""}`);
+  return apiRead(`/batch-ops${query ? `?${query}` : ""}`);
+}
+
+export function fetchBatchOperation(id: string): Promise<BatchOperation> {
+  return apiRead(`/batch-ops/${encodeURIComponent(id)}`);
 }
 
 export function previewBatchOperation(
   payload: BatchOperationPayload
 ): Promise<BatchOperationPreview> {
-  return apiFetch("/batch-ops/preview", {
+  return apiRead("/batch-ops/preview", {
     method: "POST",
     body: JSON.stringify(payload),
   });
@@ -431,9 +600,7 @@ export function cancelBatchOperation(id: string): Promise<BatchOperation> {
 }
 
 // Dead Letter Queue
-export interface ListDlqParams {
-  kind?: string;
-  queue?: string;
+export interface ListDlqParams extends JobFilterParams {
   tag?: string;
   before_id?: number;
   /** Pair with `before_id` for a race-free `(dlq_at, id)` cursor matching
@@ -452,20 +619,49 @@ export interface DlqBulkResult {
 }
 
 export function fetchDlq(params: ListDlqParams = {}): Promise<DlqRow[]> {
-  const qs = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) {
-    if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
-  }
-  const query = qs.toString();
-  return apiFetch(`/dlq${query ? `?${query}` : ""}`);
+  const query = jobFilterQuery(params).toString();
+  return apiRead(`/dlq${query ? `?${query}` : ""}`);
 }
 
 export function fetchDlqDepth(): Promise<DlqDepthResponse> {
-  return apiFetch("/dlq/depth");
+  return apiRead("/dlq/depth");
+}
+
+/** Dead letters sharing a reason, queue and kind. */
+export interface DlqReasonGroup {
+  reason: string;
+  queue: string;
+  kind: string;
+  count: number;
+  /** When the group's earliest row was dead-lettered. */
+  oldest: string;
+  /** When its latest row was. */
+  newest: string;
+}
+
+/**
+ * The DLQ grouped by reason, queue and kind, largest first, or null when
+ * the server has no such endpoint. A server without it answers 404, or 400
+ * where its `/api/dlq/{id}` route reads `reasons` as an id.
+ */
+export async function fetchDlqReasons(
+  params: { queue?: string; kind?: string; limit?: number } = {}
+): Promise<DlqReasonGroup[] | null> {
+  const qs = new URLSearchParams();
+  if (params.queue) qs.set("queue", params.queue);
+  if (params.kind) qs.set("kind", params.kind);
+  if (params.limit !== undefined) qs.set("limit", String(params.limit));
+  const query = qs.toString();
+  try {
+    return await apiRead<DlqReasonGroup[]>(`/dlq/reasons${query ? `?${query}` : ""}`);
+  } catch (error) {
+    if (error instanceof ApiError && (error.status === 404 || error.status === 400)) return null;
+    throw error;
+  }
 }
 
 export function fetchDlqJob(id: number): Promise<DlqRow | null> {
-  return apiFetch(`/dlq/${id}`);
+  return apiRead(`/dlq/${id}`);
 }
 
 export function retryDlqJob(
@@ -482,25 +678,34 @@ export function purgeDlqJob(id: number): Promise<DlqBulkResult> {
   return apiFetch(`/dlq/${id}`, { method: "DELETE" });
 }
 
-export function bulkRetryDlq(filter: {
-  kind?: string;
-  queue?: string;
-  tag?: string;
-}): Promise<DlqBulkResult> {
-  return apiFetch("/dlq/bulk-retry", {
+/** A filter in its JSON form: one value bare, several as a list. */
+export function toWireFilter(filter: JobFilterParams): BatchOperationFilter {
+  const { tags = [], states = [], ids, ...rest } = filter;
+  const wire: BatchOperationFilter = {};
+  for (const [k, v] of Object.entries(rest)) {
+    if (v !== undefined && v !== null && v !== "") (wire as Record<string, unknown>)[k] = v;
+  }
+  if (ids && ids.length > 0) wire.ids = ids;
+  if (tags.length > 0) wire.tag = tags.length === 1 ? tags[0] : tags;
+  if (states.length > 0) wire.state = states.length === 1 ? states[0] : states;
+  return wire;
+}
+
+// The full filter goes to the `*-matching` endpoints, which a server from
+// before ADR-049 doesn't have, so it refuses rather than reading the body as
+// its flat fields. Each submits a `retry_from_dlq` or `purge_dlq` batch
+// operation and resolves to it; the rows change as the operation runs.
+export function bulkRetryDlq(filter: JobFilterParams): Promise<BatchOperation> {
+  return apiFetch("/dlq/retry-matching", {
     method: "POST",
-    body: JSON.stringify(filter),
+    body: JSON.stringify({ filter: toWireFilter(filter) }),
   });
 }
 
-export function bulkPurgeDlq(filter: {
-  kind?: string;
-  queue?: string;
-  tag?: string;
-}): Promise<DlqBulkResult> {
-  return apiFetch("/dlq/bulk-purge", {
+export function bulkPurgeDlq(filter: JobFilterParams): Promise<BatchOperation> {
+  return apiFetch("/dlq/purge-matching", {
     method: "POST",
-    body: JSON.stringify(filter),
+    body: JSON.stringify({ filter: toWireFilter(filter) }),
   });
 }
 
@@ -517,19 +722,19 @@ export function bulkMoveFailedToDlq(body: {
 
 // Queues
 export function fetchQueues(): Promise<QueueOverview[]> {
-  return apiFetch("/queues");
+  return apiRead("/queues");
 }
 
 export function fetchQueue(queue: string): Promise<QueueOverview> {
-  return apiFetch(`/queues/${encodeURIComponent(queue)}`);
+  return apiRead(`/queues/${encodeURIComponent(queue)}`);
 }
 
 export function fetchKinds(): Promise<JobKindOverview[]> {
-  return apiFetch("/kinds");
+  return apiRead("/kinds");
 }
 
 export function fetchQueueRuntime(): Promise<QueueRuntimeSummary[]> {
-  return apiFetch("/queues/runtime");
+  return apiRead("/queues/runtime");
 }
 
 export function pauseQueue(
@@ -556,7 +761,7 @@ export function drainQueue(queue: string): Promise<{ drained: number }> {
 
 // Cron
 export function fetchCronJobs(): Promise<CronJobRow[]> {
-  return apiFetch("/cron");
+  return apiRead("/cron");
 }
 
 export function triggerCronJob(name: string): Promise<JobRow> {
@@ -583,46 +788,77 @@ export function resumeCronJob(name: string): Promise<{ ok: boolean }> {
 
 // Stats
 export function fetchStats(): Promise<StateCounts> {
-  return apiFetch("/stats");
+  return apiRead("/stats");
 }
 
 export function fetchRuntime(): Promise<RuntimeOverview> {
-  return apiFetch("/runtime");
+  return apiRead("/runtime");
 }
 
 // Returns null if the backend is older than 0.5.5-alpha and lacks /storage.
-export async function fetchStorage(
-  options: { history?: boolean } = {}
-): Promise<StorageStatusReport | null> {
-  const qs = options.history ? "?history=true" : "";
-  const res = await fetch(`/api/storage${qs}`, {
-    headers: { "Content-Type": "application/json" },
+export async function fetchStorage(options: { history?: boolean } = {}): Promise<StorageStatusReport | null> {
+  const res = await fetch(apiPath(`/storage${options.history ? "?history=true" : ""}`), {
+    headers: { "Content-Type": "application/json" }, credentials: "same-origin", cache: "no-store",
+    redirect: "error", signal: currentReadSignal(),
   });
   if (res.status === 404) return null;
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({ error: res.statusText }));
-    throw new Error((body as { error?: string }).error ?? res.statusText);
-  }
-  return res.json() as Promise<StorageStatusReport>;
+  return checkedJson<StorageStatusReport>(res);
 }
 
+let capabilitiesAttempt: Promise<Capabilities> | null = null;
+let capabilitiesSignal: AbortSignal | undefined;
 export function fetchCapabilities(): Promise<Capabilities> {
-  return apiFetch("/capabilities");
+  if (capabilitiesAttempt && !capabilitiesSignal?.aborted) return capabilitiesAttempt;
+  capabilitiesSignal = currentReadSignal();
+  const pending = apiRead<Capabilities>("/capabilities").then(value => {
+    if (!value || typeof value.read_only !== "boolean" || (value.poll_interval_ms !== undefined
+      && (!Number.isSafeInteger(value.poll_interval_ms) || value.poll_interval_ms < 1))) {
+      throw new ReadProtocolError("Invalid capabilities response");
+    }
+    return value;
+  }).finally(() => { if (capabilitiesAttempt === pending) capabilitiesAttempt = null; });
+  capabilitiesAttempt = pending;
+  return pending;
 }
 
+/** Terminal outcomes over time; null from a server without the endpoint. */
+export async function fetchOutcomes(params: OutcomeParams): Promise<JobOutcomes | null> {
+  const search = new URLSearchParams({ minutes: String(params.minutes), bucket: `${params.bucketSeconds}s` });
+  if (params.queue) search.set("queue", params.queue);
+  if (params.kind) search.set("kind", params.kind);
+  const res = await fetch(apiPath(`/stats/outcomes?${search}`), {
+    headers: { "Content-Type": "application/json" }, credentials: "same-origin", cache: "no-store",
+    redirect: "error", signal: currentReadSignal(),
+  });
+  if (res.status === 404) return null;
+  return checkedJson<JobOutcomes>(res);
+}
+
+/** Stuck jobs and callbacks nearing their timeout; null from a server without the endpoint. */
+export async function fetchAttention(params: AttentionParams): Promise<AttentionCounts | null> {
+  const search = new URLSearchParams({ callback_minutes: String(params.callbackMinutes) });
+  const res = await fetch(apiPath(`/stats/attention?${search}`), {
+    headers: { "Content-Type": "application/json" }, credentials: "same-origin", cache: "no-store",
+    redirect: "error", signal: currentReadSignal(),
+  });
+  if (res.status === 404) return null;
+  return checkedJson<AttentionCounts>(res);
+}
+
+/** @deprecated `GET /api/stats/timeseries` is deprecated; use {@link fetchOutcomes}. */
 export function fetchTimeseries(
   minutes?: number
 ): Promise<TimeseriesBucket[]> {
   const qs = minutes ? `?minutes=${minutes}` : "";
-  return apiFetch(`/stats/timeseries${qs}`);
+  return apiRead(`/stats/timeseries${qs}`);
 }
 
 export function fetchDistinctKinds(): Promise<string[]> {
-  return apiFetch("/stats/kinds");
+  return apiRead("/stats/kinds");
 }
 
 export function fetchDistinctQueues(): Promise<string[]> {
-  return apiFetch("/stats/queues");
+  return apiRead("/stats/queues");
 }
 
 
@@ -650,7 +886,7 @@ export interface CronActionPlan {
   applied: boolean;
 }
 export function fetchCronReconciliation(): Promise<CronReconciliationPlan[]> {
-  return apiFetch("/cron/reconciliation");
+  return apiRead("/cron/reconciliation");
 }
 export function cronOwnerAction(action: CronOwnerAction, apply = false): Promise<CronActionPlan> {
   return apiFetch("/cron/owner-action", {

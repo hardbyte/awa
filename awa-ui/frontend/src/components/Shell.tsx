@@ -1,11 +1,15 @@
+import { refreshAll } from "@/lib/observation/coordinator";
+import { useManagedQuery } from "@/hooks/use-managed-query";
 import { useEffect, useState } from "react";
-import { Outlet, useRouterState, useNavigate } from "@tanstack/react-router";
+import { Outlet, useRouter, useRouterState, useNavigate } from "@tanstack/react-router";
+import { isExternalHref } from "@/lib/base-path";
 import {
   Link as AriaLink,
   RouterProvider as AriaRouterProvider,
 } from "react-aria-components";
-import { useIsFetching, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIsFetching, useQuery } from "@tanstack/react-query";
 import { useTheme, type Theme } from "@/hooks/use-theme";
+import { useTimeZone } from "@/hooks/use-time-zone";
 import {
   fetchCapabilities,
   fetchRuntime,
@@ -15,9 +19,14 @@ import {
 } from "@/lib/api";
 import {
   applyInstanceIdentity,
+  documentTitle,
   normalizeInstanceColor,
 } from "@/lib/instance";
 import { Button } from "@/components/ui/button";
+import { CommandPalette } from "@/components/CommandPalette";
+import { DimWhenUnreachable, FreshnessPill } from "@/components/FreshnessPill";
+import { SECTION_LABELS, type ListRoute } from "@/lib/sections";
+import { ACTIVE_BATCH_STATES, batchOpsQuery, dlqDepthQuery } from "@/lib/shared-queries";
 import {
   Sidebar,
   SidebarContent,
@@ -31,7 +40,6 @@ import {
   SidebarTrigger,
   useSidebar,
 } from "@/components/ui/sidebar";
-import { usePollInterval } from "@/hooks/use-poll-interval";
 
 /**
  * Koru-river logo — a Maori koru (unfurling fern spiral) with
@@ -145,10 +153,25 @@ function ThemeToggle() {
   );
 }
 
+/** Switches every timestamp between the browser's zone and UTC. */
+function TimeZoneToggle() {
+  const [tz, setTz] = useTimeZone();
+  return (
+    <Button
+      intent="plain"
+      size="sm"
+      aria-label={tz === "UTC" ? "Times in UTC; show local time" : "Times in local time; show UTC"}
+      onPress={() => setTz(tz === "UTC" ? "local" : "UTC")}
+      className="px-2 text-xs font-medium tabular-nums"
+    >
+      {tz === "UTC" ? "UTC" : "Local"}
+    </Button>
+  );
+}
+
 /** Refresh button with live indicator — click to force refresh all queries */
 function RefreshControl() {
   const isFetching = useIsFetching();
-  const queryClient = useQueryClient();
   const fetching = isFetching > 0;
 
   return (
@@ -156,7 +179,7 @@ function RefreshControl() {
       intent="plain"
       size="sq-sm"
       aria-label="Refresh data"
-      onPress={() => void queryClient.invalidateQueries()}
+      onPress={refreshAll}
       className="relative"
     >
       <svg
@@ -173,10 +196,7 @@ function RefreshControl() {
       </svg>
       {/* Live indicator dot */}
       {fetching && (
-        <span className="absolute -right-0.5 -top-0.5 flex size-2">
-          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary opacity-50" />
-          <span className="relative inline-flex size-2 rounded-full bg-primary" />
-        </span>
+        <span className="absolute -right-0.5 -top-0.5 inline-flex size-2 rounded-full bg-primary" />
       )}
     </Button>
   );
@@ -226,7 +246,9 @@ function useSidebarOpenState(): [boolean, (value: boolean) => void] {
   return [open, setOpen];
 }
 
-// Closes the mobile sidebar sheet on route change. No-op on desktop.
+// Closes the mobile sidebar sheet on route change. No-op on desktop. Must be
+// rendered outside <Sidebar>: on mobile the sidebar's children mount only
+// when the sheet opens, so the effect would close it on that first mount.
 function CloseMobileOnNavigate({ path }: { path: string }) {
   const { isMobile, isOpenOnMobile, setIsOpenOnMobile } = useSidebar();
   useEffect(() => {
@@ -278,10 +300,7 @@ function ClusterStatusChip({
   const workerLabel = `${summary.liveCount} live ${summary.liveCount === 1 ? "worker" : "workers"}`;
   return (
     <div className="flex items-center gap-2 rounded-md bg-muted/40 px-2.5 py-1.5 text-xs">
-      <span className="relative flex size-2">
-        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary opacity-60" />
-        <span className="relative inline-flex size-2 rounded-full bg-primary" />
-      </span>
+      <span className="inline-flex size-2 shrink-0 rounded-full bg-primary" aria-hidden="true" />
       <span className="flex flex-col">
         <span className="font-medium text-fg">{workerLabel}</span>
         {summary.engineLabel && (
@@ -304,6 +323,12 @@ const IconDashboard = () => (
 const IconJobs = () => (
   <svg data-slot="icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
     <path d="M4 5h12M4 10h12M4 15h8" />
+  </svg>
+);
+const IconDeadLetters = () => (
+  <svg data-slot="icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M3 11.5 5 4.5h10l2 7" />
+    <path d="M3 11.5V15.5h14v-4h-4.5a2.5 2.5 0 0 1-5 0H3z" />
   </svg>
 );
 const IconKinds = () => (
@@ -340,21 +365,48 @@ const IconBatchOps = () => (
   </svg>
 );
 
-const NAV_ITEMS = [
-  { to: "/", label: "Dashboard", Icon: IconDashboard },
-  { to: "/jobs", label: "Jobs", Icon: IconJobs },
-  { to: "/kinds", label: "Kinds", Icon: IconKinds },
-  { to: "/queues", label: "Queues", Icon: IconQueues },
-  { to: "/runtime", label: "Runtime", Icon: IconRuntime },
-  { to: "/cron", label: "Cron", Icon: IconCron },
-  { to: "/batch-ops", label: "Batch Ops", Icon: IconBatchOps },
-] as const;
+interface NavItem {
+  to: "/" | ListRoute;
+  label: string;
+  Icon: () => React.JSX.Element;
+}
+
+const NAV_GROUPS: { label?: string; items: NavItem[] }[] = [
+  { items: [{ to: "/", label: "Overview", Icon: IconDashboard }] },
+  {
+    label: "Investigate",
+    items: [
+      { to: "/jobs", label: SECTION_LABELS["/jobs"], Icon: IconJobs },
+      { to: "/dlq", label: SECTION_LABELS["/dlq"], Icon: IconDeadLetters },
+    ],
+  },
+  {
+    label: "Configure",
+    items: [
+      { to: "/queues", label: SECTION_LABELS["/queues"], Icon: IconQueues },
+      { to: "/kinds", label: SECTION_LABELS["/kinds"], Icon: IconKinds },
+      { to: "/cron", label: SECTION_LABELS["/cron"], Icon: IconCron },
+    ],
+  },
+  {
+    label: "Operate",
+    items: [
+      { to: "/runtime", label: SECTION_LABELS["/runtime"], Icon: IconRuntime },
+      { to: "/batch-ops", label: SECTION_LABELS["/batch-ops"], Icon: IconBatchOps },
+    ],
+  },
+];
+
+/** A count for a nav badge, or undefined to show none (zero or unknown). */
+function badgeCount(value: number | undefined): string | undefined {
+  return value !== undefined && value > 0 ? value.toLocaleString() : undefined;
+}
 
 export function Shell() {
+  const router = useRouter();
   const routerState = useRouterState();
   const currentPath = routerState.location.pathname;
   const navigate = useNavigate();
-  const poll = usePollInterval();
 
   // Routes react-aria-components Link clicks through TanStack Router so sidebar
   // nav is client-side. Modifier-key handling (cmd/ctrl/shift-click → new tab)
@@ -367,6 +419,7 @@ export function Shell() {
   const capabilitiesQuery = useQuery({
     queryKey: ["capabilities"],
     queryFn: fetchCapabilities,
+    enabled: false, refetchOnWindowFocus: false, refetchOnReconnect: false, retry: false,
     staleTime: 60_000,
   });
   const showReadOnlyBanner = capabilitiesQuery.isSuccess && capabilitiesQuery.data.read_only;
@@ -383,27 +436,40 @@ export function Shell() {
     if (!capabilitiesQuery.isSuccess) return;
     applyInstanceIdentity(instanceName, instanceColor);
   }, [capabilitiesQuery.isSuccess, instanceName, instanceColor]);
+  useEffect(() => {
+    document.title = documentTitle(currentPath, instanceName);
+  }, [currentPath, instanceName]);
 
   // Cluster status for the sidebar footer; poll-aligned with other pages.
-  const runtimeQuery = useQuery({
+  const runtimeQuery = useManagedQuery({
     queryKey: ["runtime"],
     queryFn: fetchRuntime,
-    refetchInterval: poll.interval,
-    staleTime: poll.staleTime,
   });
   // Authoritative engine/transition state for the chip label. Shares the
   // runtime page's query key and fetch shape so visiting /runtime dedupes
   // into one /api/storage poll instead of two (the history param costs
   // nothing server-side). Backends predating /api/storage resolve to null;
   // stop polling once known-absent.
-  const storageQuery = useQuery({
+  const storageQuery = useManagedQuery({
     queryKey: ["storage", "with-history"],
     queryFn: () => fetchStorage({ history: true }),
-    refetchInterval: (query) =>
-      query.state.data === null ? false : poll.interval,
-    staleTime: poll.staleTime,
+
     retry: false,
   });
+
+  // Nav badges. Each shares its key with the page that lists the same data,
+  // and shows nothing on error or zero rather than a misleading count.
+  const dlqDepth = useManagedQuery(dlqDepthQuery);
+  const batchOps = useManagedQuery(batchOpsQuery);
+  const navBadges: Partial<Record<NavItem["to"], string>> = {
+    "/dlq": dlqDepth.isError ? undefined : badgeCount(dlqDepth.data?.total),
+    "/runtime": runtimeQuery.isError
+      ? undefined
+      : badgeCount(runtimeQuery.data && runtimeQuery.data.live_instances - runtimeQuery.data.healthy_instances),
+    "/batch-ops": batchOps.isError
+      ? undefined
+      : badgeCount(batchOps.data?.filter((op) => ACTIVE_BATCH_STATES.has(op.state)).length),
+  };
 
   function isActive(to: string): boolean {
     if (to === "/") return currentPath === "/";
@@ -413,12 +479,26 @@ export function Shell() {
   const [sidebarOpen, setSidebarOpen] = useSidebarOpenState();
 
   return (
-    <AriaRouterProvider navigate={ariaNavigate}>
+    <AriaRouterProvider
+      navigate={ariaNavigate}
+      useHref={(to) => isExternalHref(to) ? to : router.buildLocation({ to }).href}
+    >
     <SidebarProvider
       isOpen={sidebarOpen}
       onOpenChange={setSidebarOpen}
       style={{ "--sidebar-width": "13.5rem" } as React.CSSProperties}
     >
+      <a
+        href="#content"
+        className="sr-only z-50 rounded-md bg-bg px-3 py-2 text-sm font-medium text-fg shadow focus:not-sr-only focus:fixed focus:left-2 focus:top-2"
+        onClick={(event) => {
+          event.preventDefault();
+          document.getElementById("content")?.focus();
+        }}
+      >
+        Skip to content
+      </a>
+      <CloseMobileOnNavigate path={currentPath} />
       <Sidebar collapsible="dock">
         <SidebarHeader>
           <AriaLink
@@ -432,19 +512,25 @@ export function Shell() {
           </AriaLink>
         </SidebarHeader>
         <SidebarContent>
-          <SidebarSection title="Navigation">
-            {NAV_ITEMS.map((item) => (
-              <SidebarItem
-                key={item.to}
-                href={item.to}
-                isCurrent={isActive(item.to)}
-                tooltip={item.label}
-              >
-                <item.Icon />
-                <SidebarLabel>{item.label}</SidebarLabel>
-              </SidebarItem>
+          <nav aria-label="Primary">
+            {NAV_GROUPS.map((group, index) => (
+              <SidebarSection key={group.label ?? index} {...(group.label ? { label: group.label } : {})}>
+                {group.items.map((item) => (
+                  <SidebarItem
+                    key={item.to}
+                    href={item.to}
+                    isCurrent={isActive(item.to)}
+                    tooltip={item.label}
+                    badge={navBadges[item.to]}
+                    data-testid={`nav-${item.to === "/" ? "overview" : item.to.slice(1)}`}
+                  >
+                    <item.Icon />
+                    <SidebarLabel>{item.label}</SidebarLabel>
+                  </SidebarItem>
+                ))}
+              </SidebarSection>
             ))}
-          </SidebarSection>
+          </nav>
         </SidebarContent>
         <SidebarFooter>
           <div className="group-data-[collapsible=dock]:hidden">
@@ -456,7 +542,6 @@ export function Shell() {
             />
           </div>
         </SidebarFooter>
-        <CloseMobileOnNavigate path={currentPath} />
       </Sidebar>
 
       <SidebarInset>
@@ -499,18 +584,23 @@ export function Shell() {
           )}
           <div className="flex-1" />
           <div className="flex items-center gap-1">
+            <FreshnessPill />
+            <CommandPalette />
             <RefreshControl />
+            <TimeZoneToggle />
             <ThemeToggle />
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
+        <main id="content" tabIndex={-1} className="w-full px-4 py-6 outline-none sm:px-6 lg:px-8">
           {showReadOnlyBanner && (
-            <div className="mb-6 rounded-lg border border-warning/40 bg-warning/10 px-4 py-3 text-sm text-warning-fg">
+            <div className="mb-6 rounded-lg border border-warning/40 bg-warning/10 px-4 py-3 text-sm text-warning-subtle-fg">
               Connected to a read-only database. Dashboard queries work, but admin actions are disabled.
             </div>
           )}
-          <Outlet />
+          <DimWhenUnreachable>
+            <Outlet />
+          </DimWhenUnreachable>
         </main>
       </SidebarInset>
     </SidebarProvider>

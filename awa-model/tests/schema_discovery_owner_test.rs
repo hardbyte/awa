@@ -556,15 +556,13 @@ async fn assert_configured_substrates_fail_closed(
     )
     .fetch_one(migrator_pool)
     .await?;
-    // The newest migration that runs the discovery preflight. Later ones
-    // that touch no custom substrate carry no preflight to refuse.
-    let (preflight_version, _, pending_sql) = migrations::migration_sql()
+    let (discovery_version, _, pending_sql) = migrations::migration_sql()
         .into_iter()
         .rev()
-        .find(|(_, _, sql)| sql.contains("unsafe configured queue-storage schema"))
-        .expect("a migration that runs the discovery preflight");
+        .find(|(_, _, sql)| sql.contains("FROM awa.queue_storage_schemas() AS discovered"))
+        .expect("some migration discovers queue-storage schemas");
     sqlx::query("DELETE FROM awa.schema_version WHERE version >= $1")
-        .bind(preflight_version)
+        .bind(discovery_version)
         .execute(migrator_pool)
         .await?;
     let previous_version: i32 = sqlx::query_scalar("SELECT max(version) FROM awa.schema_version")

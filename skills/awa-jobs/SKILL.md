@@ -73,6 +73,10 @@ client.start().await?;
 `QueueConfig` defaults worth knowing: `max_workers` 50, `poll_interval` 200ms,
 `deadline_duration` 300s, `claimers` 1, `claim_batch_size` 512. The trait form
 (`impl Worker` + `.register_worker(w)`) is equivalent to the typed closure.
+`max_workers` and `rate_limit` apply per worker process, not across the fleet.
+To choose between separate queues, priority, claimers, enqueue shards and
+`PartitionedQueue`, see
+[queues, lanes and splitting work](../../docs/concepts/queues-lanes-and-splitting-work.md).
 
 **Python** passes a queue list to `start`:
 
@@ -87,7 +91,7 @@ own fixed `max_workers`. **Weighted** shares one pool: call `.global_max_workers
 (Rust) or pass `global_max_workers=N` with dict-form queues (Python), then use
 `min_workers` as a floor and `weight` to split overflow. Per-queue rate limiting
 is a token bucket (`RateLimit { max_rate, burst }` / `rate_limit=(rate, burst)`).
-A runtime shares one LISTEN connection across queues. Empty notification-backed queues poll with backoff up to 2s; poll-only runtimes retain `poll_interval`. `ClientBuilder::max_concurrent_claims` bounds concurrent queue-storage claim round trips across queues (default pool size / 4, clamped to 4..=64). This controls database pressure separately from worker capacity; increase it only with measured pool headroom. Extra `claimers` share each queue's worker permits.
+A runtime shares one LISTEN connection across queues. Empty notification-backed queues poll with backoff up to 2s; poll-only runtimes retain `poll_interval`. `ClientBuilder::max_concurrent_claims` bounds concurrent claim round trips across queues, on queue and canonical storage (default pool size / 4, clamped to 4..=64). `ClientBuilder::max_concurrent_finalizes` bounds concurrent direct finalize transactions on queue storage (retries, snoozes, cancels, failures, DLQ moves, completions with follow-ups; same default), so a retry storm cannot take the pool. This controls database pressure separately from worker capacity; increase it only with measured pool headroom. Extra `claimers` share each queue's worker permits.
 
 Enabling a rate limit live is not supported — you can only retune a queue that
 was built with one.
@@ -104,6 +108,14 @@ awa::insert_with(&mut *tx, &SendEmail { to, subject },
     InsertOpts { queue: "email".into(), priority: 1, ..Default::default() }).await?;
 ```
 
+Enqueues and retries that commit their own transaction (`QueueStorage::enqueue_batch`,
+`enqueue_params_copy`, `retry_job`, DLQ retries) send their queue wake-ups in the
+background after commit. A short-lived Rust producer calls
+`awa::flush_wakeups(&pool, Duration::from_secs(1)).await` before it exits or closes its
+pool; otherwise claimers find the jobs only at their next poll (up to 2 s).
+`Client::shutdown`, Python `close()` and the CLI already flush, so a Python script
+should close its client (or use `with awa.Client(...)`).
+
 **Python** — `await client.insert(args, queue=..., priority=..., run_at=..., ...)`.
 For transactional enqueue:
 
@@ -117,14 +129,30 @@ asyncpg / psycopg3 / SQLAlchemy / Django transaction.
 
 `InsertOpts` / keyword options: `queue`, `priority`, `max_attempts`, `run_at`
 (a future time starts the job `Scheduled` rather than `Available`),
-`deadline_duration`, `metadata`, `tags`, `unique`, `ordering_key`. Dispatch
-order is strict `priority ASC, run_at ASC, id ASC`. Priority aging then improves
-a waiting job's effective priority one level per aging interval (default 60s) so
-low-priority work cannot starve indefinitely.
+`deadline_duration`, `metadata`, `tags`, `unique`, `ordering_key`. On queue
+storage, order holds only within a lane, one per `(queue, priority,
+enqueue_shard)`: jobs in a lane come out in commit order, and a claim prefers
+the lane whose head has the best effective priority. Priority aging improves a
+waiting job's effective priority one level per aging interval (default 60s) so
+low-priority work cannot starve indefinitely. Scheduled, retried and snoozed
+jobs join their lane when promoted, not at their `run_at` position.
+
+To find the jobs about something later, tag them at insert (`order:123`,
+`tenant:acme`) and filter by tag: `admin::find_jobs` with `JobFilter`, Python
+`client.find_jobs(tag="order:123")`, `awa job list --tag order:123`, or
+`GET /api/jobs?tag=order:123`. Tags are indexed on queue storage, every tag
+must match, and at most 20 are allowed per job. Keep secrets and personal data
+out of tags: they are shown in the admin UI and logs.
 
 **Unique jobs** deduplicate on a BLAKE3 key over kind + optionally queue + args +
 a time-period bucket. Defaults: dedup by args, not by queue. Conflict handling
-depends on the API: a single-row `insert` / `insert_with` raises `AwaError::UniqueConflict` (Python raises the corresponding error), and `insert_many` fails the whole batch with SQLSTATE `23505`. `insert_many_copy` skips duplicates on every supported schema; Rust's `insert_many_skip_unique_conflicts` also skips them but requires migration v055. Both return only inserted rows, in input order. Generic `insert_many` always uses one per-row SQL statement; COPY probes its own connection and uses the batch function when installed.
+depends on the API: a single-row `insert` / `insert_with` and the row-by-row
+`insert_many` **raise `AwaError::UniqueConflict`** (Python raises the
+corresponding error) on a duplicate — you must handle it, do not assume a silent
+no-op. Two batch paths skip duplicates instead: `insert_many_copy` (needs a
+connection) and Rust `insert_many_skip_unique_conflicts`, which takes any
+`PgExecutor` and needs migration v055. Both return only the inserted rows, in
+input order; a job whose key is already claimed is left out of the result.
 Cancel without storing the id via `cancel_by_unique_key(kind, queue=, args=,
 period_bucket=)` — the components must match those used at insert. It cancels
 the oldest live job holding the key. On queue storage, a `by_queue` key is
@@ -138,6 +166,14 @@ cross-language golden tests; the default state set includes `completed`, so a
 still-retained completed job suppresses a re-insert with the same args. Scope
 uniqueness with `by_period`, or drop `completed` from the state set, if that is
 not what you want.
+A state set that leaves out `running`, or the state a job waits in, lets a
+newer job take the key. When the older job then snoozes, retries, falls due or
+is rescued into a state the set includes, it would need the key back, so it is
+cancelled as a duplicate instead (error `... as duplicate: unique claim held
+by ...`) and the newer job keeps the key. A move into a state the set leaves
+out, such as rescue into `failed`, takes no key and is not cancelled. Retrying
+the cancelled job fails with a unique conflict until the newer one leaves a
+claiming state.
 
 ## Retry, Snooze, Cancel
 
@@ -153,7 +189,9 @@ A handler's return value decides the outcome:
 
 An uncaught error is retryable by default. Make it terminal with
 `JobError::terminal(msg)` (Rust) or by raising a subclass of `awa.TerminalError`
-(Python). Automatic backoff is `min(2^attempt seconds + up to 25% jitter, 24h)`.
+(Python). Automatic backoff is `min(2^attempt seconds × a random factor in
+[0.5, 1.5), 24h)` from schema v059 (0.7); earlier schemas use
+`min(2^attempt seconds + up to 25% jitter, 24h)`.
 
 **The key gotcha:** use `Snooze` — not `RetryAfter` — for "not ready yet" polling
 or rate-limit waits, so `max_attempts` bounds genuine failures only.
@@ -190,7 +228,9 @@ admin operations (the web UI and admin API, and the Python client), not part of
 the code-defined builder; a paused schedule leaves `last_enqueued_at` untouched,
 so `missed_fire_policy` governs catch-up on resume. Cron pause and queue pause
 are independent. To purge in-flight cron work, pause the schedule, then
-bulk-cancel jobs filtered by `metadata.cron_name`.
+bulk-cancel its jobs by schedule name: the `cron_name` filter field
+(`awa batch-ops submit --op-kind cancel --filter '{"cron_name":"nightly-report"}'`,
+or `cron:nightly-report` in the admin UI's search).
 
 ### Complete owned schedule sets (v045+)
 
@@ -223,11 +263,18 @@ handler when it arrives.
 - For a long wait, return `JobResult::WaitForCallback(guard)` /
   `awa.WaitForCallback(token)` — this releases the worker permit while parked.
 - `ctx.wait_for_callback(guard).await` suspends the handler in place but **holds
-  the worker permit** while polling; use it only for short waits.
+  the worker permit** while polling (from 200 ms, doubling to 5 s between
+  checks, so a resolution can take up to 5 s to be seen); use it only for
+  short waits.
 - Resolve from a process holding the worker client so hooks fire:
   `resolve_callback(id, payload, default_action)`, or `complete_external` /
   `fail_external` / `retry_external` / `resume_external`. Resolving through the
   bare admin/CLI path transitions the job correctly but fires no hooks.
+- If the job holds an external resource (sandbox, VM, volume) while parked,
+  follow `docs/external-resources.md`: record the holder's `run_lease` in an
+  application ledger, compare-and-set every write on it, release from the
+  handler, a `Rescued` hook and a periodic reaper, and never reap a
+  `waiting_external` job for idleness.
 
 **Webhook callbacks** (Rust `http-worker` feature) dispatch a job to a serverless
 function over HTTP and park it for an async callback. The receiver exposes
@@ -256,7 +303,10 @@ Rust exposes two hook families on the client builder:
 - **Observation hooks** (`.on_event` / `.on_event_kind`) fire best-effort in
   process for `Started`, `Completed`, `Retried`, `Exhausted`, `Cancelled`,
   `Rescued`, `WaitingForCallback`. They are **not** a durable workflow — they can
-  be lost on crash and `shutdown()` does not wait for them.
+  be lost on crash and `shutdown()` does not wait for them. Each attempt's hooks
+  hold one of the worker's finalizer slots until they return, so hooks slower
+  than job throughput slow claiming. Keep them fast and move slow work into a
+  job or a durable follow-up.
 - **Durable follow-up hooks** (`on_completed_enqueue`, `on_exhausted_enqueue`,
   and the other `on_*_enqueue`) INSERT a follow-up job for side effects that must
   survive a crash. Atomicity depends on what triggered them:

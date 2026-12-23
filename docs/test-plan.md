@@ -13,6 +13,7 @@ Tests run against real Postgres 15+ (not managed services) using a dedicated tes
 | T1 | No duplicate processing (100k jobs) | ✓ |  |
 | T4 | `kill -9` crash recovery | ✓ |  |
 | T5 | Deadline rescue (hung job) | ✓ |  |
+| T5b | Rescue drains a backlog of abandoned claims in bounded passes without rescuing live claims, and the queue and claim rings then rotate past the pinned slots | ✓ |  |
 | T6 | Transactional atomicity | ✓ |  |
 | T7 | Transactional atomicity (Python) |  | ✓ |
 | T8 | Uniqueness under contention | ✓ | ✓ |
@@ -31,6 +32,7 @@ Tests run against real Postgres 15+ (not managed services) using a dedicated tes
 | B5 | Deadline rescue signals ctx.is_cancelled() | ✓ |  |
 | B6 | UniqueConflict.constraint field | ✓ |  |
 | B7 | Admin cancel signals in-flight handler cancellation | ✓ | ✓ |
+| B8 | Shutdown finalizes attempts whose handler returned during the drain, so a process exit cannot leave them for rescue | ✓ |  |
 | T75 | Priority aging maintenance task promotes long-waiting low-priority jobs | ✓ |  |
 
 ### Uniqueness (Python)
@@ -165,6 +167,7 @@ _HTTPWorker is a Rust-only feature (ADR-018: serverless function dispatch). Not 
 | --- | --- | --- | --- |
 | T47-T57a | COPY: empty, single, 1000, special chars, tags, unique, atomic | ✓ | ✓ |
 | QSC1-QSC2 | Queue storage COPY producer: ready/deferred direct COPY, unique-conflict rollback | ✓ | ✓ |
+| QSC3 | Batch inserts give way to per-row producers that share their unique keys or lanes, and every producer pair creates a new lane without deadlock | ✓ |  |
 
 ### Rate Limiting & Weighted Concurrency
 
@@ -202,7 +205,7 @@ _HTTPWorker is a Rust-only feature (ADR-018: serverless function dispatch). Not 
 | --- | ------------------------------------------------------------ | ---- |
 | AM1 | Heartbeat/progress-only UPDATEs do not dirty queues or kinds | ✓    |
 | AM2 | flush_dirty_admin_metadata() drains backlog > 100 keys       | ✓    |
-| AM3 | Enqueues inside application transactions never deadlock through dirty marks; ADR-045 lock contract over every trigger on `jobs_hot`/`scheduled_jobs`: allowlisted write targets only, no `ON CONFLICT`/`LOCK`/row locks, mark tables unconstrained, maintenance never `TRUNCATE`s | ✓    |
+| AM3 | Enqueues inside application transactions never deadlock through dirty marks; ADR-053 rule 1 lock contract over every trigger on `jobs_hot`/`scheduled_jobs`: allowlisted write targets only, no `ON CONFLICT`/`LOCK`/row locks, mark tables unconstrained, maintenance never `TRUNCATE`s | ✓    |
 | AM4 | Drain leaves marks of uncommitted transitions for the next pass (exact counts); concurrent re-schedules with drain + refresh never fail | ✓    |
 
 ### Benchmarks
@@ -243,7 +246,7 @@ Concurrent lifecycle benchmark (1 queue × 128 workers, 20K jobs):
 | TLA9 | AwaShardedPrune | Cross-shard ready/terminal prune matching by `enqueue_shard` |
 | TLA10 | AwaSegmentedStorageRaces | Claim-vs-rotate/prune race exposure and checked-commit safety |
 | TLA11 | AwaSegmentedStorageTrace | Runtime trace acceptance for snooze, receipt rescue, cancel, callback wait, DLQ retry, and DLQ purge paths |
-| TLA12 | AwaStorageLockOrder | Postgres lock ordering across claim, complete, cancel, rescue, rotate, and prune |
+| TLA12 | AwaStorageLockOrder | Postgres lock ordering across enqueue, new-lane provisioning, claim, complete, cancel, rescue, rotate, and prune |
 | TLA13 | AwaStorageTransition | Storage-transition prepare, mixed-entry, finalize, and abort gates |
 | TLA14 | AwaDeadTupleContract | Hot-table reclaim-kind and partition-truncate contract |
 | TLA15 | AwaCanonicalDirtyMarks | Canonical dirty-key triggers never block a job transition and cannot close a waits-for cycle; `OnConflict` and `Incident` configs keep the v006 deadlock (including the 2026-09-12 production re-schedule pair) as expected counterexamples |
@@ -254,6 +257,8 @@ The formal suite includes passing configs and expected-counterexample configs. T
 
 Planned test matrix for the 0.7 cycle, mapped to the [0.7 roadmap](0.7-roadmap.md) and the release gates on the [#383 tracker](https://github.com/hardbyte/awa/issues/383). Rows move into the matrix above as they are implemented.
 
+Rows V10 and V20–V25 are not 0.7 gates: their issues (#118, #14, #340, #341 and #342) moved to 0.8 in the [scope revision](0.7-roadmap.md#scope-revision-2026-11-03).
+
 V25 adds a focused `AwaKeyedExecution` model for grant safety, partial-legacy coverage scope, and the drain/epoch/verify/resume/activate-or-cancel lowering protocol; it also extends `AwaStorageLockOrder` for the short policy transition windows. V26 adds `AwaCallerOwnedCompletion` for completion-versus-rescue atomicity. These names are planned deliverables, not claims that model files already exist.
 
 ### Harness & compatibility
@@ -262,13 +267,13 @@ V25 adds a focused `AwaKeyedExecution` model for grant safety, partial-legacy co
 | --- | --- | --- | --- | --- |
 | V1 | Broad integration suite green under `AWA_TEST_ENGINE=queue_storage` | ✓ | ✓ | #360 |
 | V2 | Engine guard rejects canonical-only raw-SQL helpers under queue_storage | ✓ |  | #360 |
-| V3 | Pinned 0.6.2 binary: enqueue→claim→complete→cancel against the 0.7 schema in columns authority, then fail after flip | | ✓ | #367/#427 — nightly `scripts/compat-matrix.sh`; the 0.6.0 wheel remains an additional data-plane regression leg |
-| V3a | Released 0.6.3 plus current under live traffic: migrate v040→v043, mixed completions, old-only final rotation, guarded flip/reconciliation, returning-old fence, exact drain, and hard-killed old-leader deadline rescue | ✓ | ✓ | #427 — nightly `rolling_upgrade_rehearsal_test` |
+| V3 | Pinned 0.6.2 and 0.6.19 binaries: enqueue→claim→complete→cancel against the 0.7 schema in columns authority; 0.6.2 then fails after the flip | | ✓ | #367/#427 — nightly `scripts/compat-matrix.sh` |
+| V3a | Released 0.6.19 plus current under live traffic: migrate v040→v043, mixed completions, old-only final rotation, guarded flip/reconciliation, returning-old fence, exact drain, and hard-killed old-leader deadline rescue | ✓ | ✓ | #427 — nightly `rolling_upgrade_rehearsal_test` |
 | V3b | Live v043 migration deadlock rolls back and retries the complete atomic transaction | ✓ | | #427 — `migration_test::test_live_migration_retries_hot_table_deadlock` |
 | V3c | Binary-first order: current runtime refuses the v040 schema loudly (naming `awa migrate`), released fleet keeps draining through the refusal, the roll completes unaided after migration, and a hard-killed released worker's in-flight work is rescued | ✓ | ✓ | #427 — nightly `rolling_upgrade_rehearsal_test` binary-first cell |
 | V3d | Overlapped order: a crash-looping current deployment races the live v041→v043 migration, comes up unaided at commit, and both versions complete concurrently before the flip | ✓ | ✓ | #427 — nightly `rolling_upgrade_rehearsal_test` overlap cell |
 | V3e | Designed-outcome workload across migrate-first: v040-banked backlog of retries, terminal/exhausted failures with exact DLQ depth, snoozes, handler and admin cancellations, callback waits, scheduled/deadline/multi-second jobs, and cron fires on both sides of the flip, each reconciled to its exact terminal state and attempt | ✓ | ✓ | #427 — nightly `rolling_upgrade_rehearsal_test` workload cell |
-| V4 | Newest binary against a pre-migrate old schema fails loudly (message + exit code asserted) | ✓ |  | #367 — asserted against a 0.5.7 schema with canonical work; the 0.6-schema variant activates with the first 0.7 migration |
+| V4 | Newest binary against a pre-migrate old schema fails loudly (message + exit code asserted) | ✓ |  | #367 — asserted against a 0.5.7 schema and an unfinalized 0.6.19 schema, each with canonical work |
 | V5 | `awa migrate` refuses non-`active` storage state, names finalize steps | ✓ |  | #370 — `migration_test` gate tests + the nightly backward-guard leg |
 
 ### Deployment & operations
@@ -326,8 +331,120 @@ V25 adds a focused `AwaKeyedExecution` model for grant safety, partial-legacy co
 | V27 | 0.6 pinned-MVCC long-horizon shape still passes on 0.7 main (798/s through 60-min pin, bounded depth, full reclaim) | #383 Gate 2 |
 | V28 | #246 shape: ≤5% rescue-ON overhead at 1×256, or named mechanism + mitigation | #246 / E2 |
 | V29 | Ring-state dead tuples reduced to noise on the long-horizon idle phase | #371 |
-| V30 | Partitioned-queue preset ≥9k jobs/s e2e on the reference 24-CPU harness | #383 Gate 2 |
+| V30 | Partitioned-queue preset ≥9k jobs/s e2e on the reference 24-CPU harness | Not a 0.7 gate (moved to 0.8) |
 | V31 | Gate A evidence: allocator bake-off (E1) + WAL/job decomposition (E3) run ids recorded on #295 | #295 |
+
+## Persona soak
+
+Durable loss detection covers every lifecycle-observed job and a deterministic `job_id % 64 = 0` sample of `NO_EVENTS` workloads. The other 63/64 returned `NO_EVENTS` jobs remain in enqueue/execution accounting, but their terminal commits are not proven. A bulk observer polls sampled terminal rows and eventful attempts whose handlers returned without terminal proof once per second (2 s query timeout, 100,000-row cap) and keeps the run lease in the client ledger, so captured proof survives pruning. A handler return is never terminal proof. Missing sampled proof after pruning or a failed invariant query makes the report `INCONCLUSIVE` and fails the test; it does not assert job loss or establish a pass. Reports include sampled, confirmed and excluded counts.
+
+On CI, assertion waits and heartbeat staleness use `ci_timing.rs` scaling; load durations, kill schedules and measurement windows retain their configured values.
+
+`awa/tests/persona_soak_test.rs` (harness in `awa/tests/persona_soak/`, Python side in `awa/tests/persona_soak/python/`) runs several application-shaped workloads concurrently against one database, the way different applications share an `awa` schema, and fails the run on any invariant violation.
+
+| Persona | Workload | Stresses |
+| --- | --- | --- |
+| Mia, ML pipeline | jobs of 0.1-60 s with per-job deadlines, progress updates, retries into the DLQ, handler cancels, latency spikes | deadline and stale-heartbeat rescues racing heartbeats and completions, DLQ |
+| Tom, multi-tenant | 100 queues at a low rate each, unique jobs, scheduled jobs, cron every 10 s on two runtimes, mixed priorities with aging | lane and queue cardinality, per-queue maintenance, cron fencing |
+| Priya, firehose | one hot queue, 100k-row `insert_many` bursts, COPY batches, steady small batches, tiny jobs, three runtimes | bind-parameter limit, ring rotation and prune, claim contention |
+| Sam, ordered streams | a queue with 4 enqueue shards and 64 ordering keys, a 4-stripe queue (`queue_stripe_count`), scheduled jobs, a rate-limited queue | routing, promotion, fairness |
+| Alex, operator | pause/resume, drain, cancel and bulk cancel, move and reprioritise batch operations, DLQ retry and purge, the admin read queries, rolling restarts of other personas' runtimes | admin paths under live load |
+| Chaos | kills a runtime or the Python process without a shutdown handshake, terminates the maintenance leader's connection and random runtime connections, exhausts a runtime's pool, holds an idle-in-transaction session | recovery paths |
+| Watchers | six dashboard tabs polling overview, queues, counts, timeseries, runtime and storage at the UI's refresh interval, some also the kinds, queue-runtime and cron pages | admin read queries under load, through the real `awa serve` HTTP server |
+| Support engineer | searches jobs by kind, queue, state and tag, pages through large result sets with `before_id`, opens job detail and follows a job at the detail page's poll rate, pages the DLQ, opens runtime, cron and kind pages | search and paging cost against retained history and backlog |
+| UI operator | the UI's mutations over HTTP: pause and resume queues and cron schedules, cancel and bulk-cancel, DLQ retry and purge (single and by filter), batch operation preview and submit | mutation endpoints racing live work |
+| Impatient user | requests abandoned after a few milliseconds, bursts of refreshes, while sampling the server's database sessions | an abandoned request must not keep a pool connection past the statement timeout |
+| Fanout, replay fan-out | parent jobs whose handlers batch-insert 100-185 unique child jobs (`insert_many`, unique by queue and args) into their own queue from many concurrent handlers; some parents replay a batch with an already-claimed key, hit the unique violation and fall back to row-by-row inserts | concurrent batch enqueue into one lane, unique claims, inserting from inside a handler |
+| Shard operator | an operator changes `enqueue_shards` on two hot queues while producers, promotion and claimers run: 1 → 4 → 8, down to 2 and back to 1, sometimes after `prepare_queue` and sometimes not, restarting some runtimes and producer `QueueStorage` handles before others so cached shard counts disagree. Producers use `insert_many`, `insert_many_copy` and `QueueStorage::enqueue_params_batch`, with scheduled jobs, retries (promotion into shards) and `ordering_key` jobs. The actors run as non-superuser roles: a schema owner that migrates and runs `prepare_queue`, a migrator role with default privileges, and two application roles in a runtime group role with no default privileges, granted as in [Database roles](security/database-roles.md). For some raises the producers are held until the maintenance leader's runtime has created the new lanes, so a different role is the next to use them | live shard-count changes (ADR-025), lane provisioning by different roles, stale per-process shard counts, promotion into new shards |
+| Claim and abandon | a separate process (the harness binary started again with one test selected) that claims as much as it can: `max_workers` equal to the target on two queues, one with zero deadlines (compact claim batches) and one with a deadline, jobs held until the process dies, heartbeats running. It is killed with SIGKILL, repeatedly, and replaced after a few seconds by a process that claims the rescued jobs again; some jobs have `max_attempts` 2 so repeated kills dead-letter them. A surviving in-process runtime leads maintenance and serves a canary queue of short jobs, and the other personas keep working; after the last kill an in-process runtime finishes the rescued jobs | rescue of a large abandoned-claim backlog, claim-ring rotation while slots hold abandoned claims, false rescues of live owners, `max_attempts` and the DLQ under repeated rescue |
+| Python users | a separate process using `awa-python`: single inserts, a 6,500-row `insert_many` in one transaction and a COPY batch, enqueues in transactions that sometimes roll back; async workers that complete, raise, `RetryAfter`, `Snooze`, report progress, overrun a queue deadline and ignore their deadline; a queue shared with a Rust runtime; a periodic migrate-then-query probe | Python bindings against live load, mixed Rust and Python runtimes on one lane, the documented slot behaviour of an ignored deadline, connections stranded after `migrate()` |
+
+The oracle checks, while the load runs and again after it stops:
+
+- a job attempt with more than one terminal row (`done_entries`, `dlq_entries`, compact receipt completions), a job reported completed twice, and a job that is terminal and still available, deferred or leased
+- a cancelled job nobody asked to cancel, an operator cancel that overwrote a completion, and a handler that started after its operator cancel committed
+- a queue with claimable jobs and idle workers whose claim cursor stops advancing (stall), and scheduled jobs overdue beyond a threshold (promotion stall)
+- a lost job: enqueued, never terminal after the system quiesces, and not removed by an operator action; a cron fire that produced more than one job
+- resident memory of the soak process that keeps growing with executions after the warm-up (`memory_growth`; see `AWA_SOAK_MEMORY_SLOPE_MIB_PER_100K`)
+- shard operations: every job enqueued before, during and after a shard-count change runs and completes exactly once (a repeat is allowed only after a stale-heartbeat rescue and is reported as a finding), every shard drains including those above a lowered count, claim cursors keep advancing on every shard that has backlog while workers are idle (the per-shard lag query from ADR-025), `ordering_key` jobs start in order per key within a window in which every runtime had observed the shard count, and no role raises a permission-denied or missing-lane error (found in the server log, with the role, lane, sequence owner and statement; needs `AWA_SOAK_PG_CONTAINER` or `AWA_SOAK_PG_LOG`, and `log_line_prefix` containing `%u@%a`, as `scripts/persona-soak.sh` sets)
+- claim and abandon: after each SIGKILL the rescue backlog (open claims whose last heartbeat or claim time is older than the staleness window, or whose deadline passed, counted every few seconds from the claim tables and leases) clears within `AWA_SOAK_ABANDON_BOUND_SECONDS`, with the age and count of the oldest unrescued expired claim sampled into `abandon-backlog.csv` and the time to clear reported per kill; the claim ring does not stay still for longer than the bound once the slot it must enter next holds no claim whose owner is alive (a ring pinned by a live process is expected); no job is run again while the process that held it is alive (every start is recorded with the process that ran it, and a repeat is allowed only after that process was killed); no attempt exceeds `max_attempts`, no job is dead-lettered early, and a job abandoned on its last attempt ends in the DLQ
+- a transaction the Python application rolled back that left a job in the store, and database sessions left stranded by the Python `migrate()` path
+- an admin-server query that outlives its statement timeout, and sessions still running a query after every UI client has stopped
+- a server crash: `pg_postmaster_start_time()` changing, or `terminated by signal`, `TRAP:`, `server process (PID` and similar lines in the Postgres log
+
+Slow or failing admin endpoints, latency that grows with retained history or backlog, and admin queries cancelled by the statement timeout are reported as non-fatal findings in the report, next to the violations.
+
+Terminal rows are pruned by ring rotation within seconds, so the oracle keeps a client-side ledger (job ids per persona, executions per job, lifecycle events, operator actions) and reconciles it with the database. Time-based checks are widened while a chaos action is recovering.
+
+Environment:
+
+| Variable | Meaning |
+| --- | --- |
+| `AWA_SOAK_DATABASE_URL` | required; database name must match `awa_soak[A-Za-z0-9_]*` and is dropped and recreated |
+| `AWA_SOAK_PERSONAS` | comma list of `mia,tom,priya,sam,alex,chaos,watchers,support,uiops,impatient,python,fanout,shardops,abandon`, default all |
+| `AWA_SOAK_ABANDON_CLAIMS`, `AWA_SOAK_ABANDON_KILL_SECONDS`, `AWA_SOAK_ABANDON_KILLS` | the claim-and-abandon persona's scale, independent of `AWA_SOAK_SCALE`: claims each killed process holds (default 4000; 25,000 to 70,000 reproduces a large backlog), seconds between kills (default 180, long enough for the process to claim everything and heartbeat for a while) and how many processes are killed (default 4; the last kill is the end of the load phase if that comes first) |
+| `AWA_SOAK_ABANDON_BOUND_SECONDS`, `AWA_SOAK_ABANDON_RESTART_SECONDS` | the bound after a kill within which the rescue backlog must clear and the claim ring must be free to rotate (default 120), and the pause before the replacement process starts (default 3) |
+| `AWA_SOAK_HEARTBEAT_SECONDS`, `AWA_SOAK_STALENESS_SECONDS` | heartbeat interval (default 2) and heartbeat staleness after which a claim may be rescued (default 12) of every runtime, including the claim-and-abandon process; the library's own defaults are 30 and 90. The claim-and-abandon persona also records the duration of each heartbeat pass of its process against the number of handlers running, read from the timestamps the heartbeats write (`abandon-heartbeat-passes.csv`, and percentiles by handler count in the report) |
+| `AWA_SOAK_MEMORY_SLOPE_MIB_PER_100K`, `AWA_SOAK_MEMORY_WARMUP_SECONDS`, `AWA_SOAK_MEMORY_MIN_EXECUTIONS`, `AWA_SOAK_MEMORY_SAMPLE_SECONDS` | the memory growth gate. The resident memory of the soak process, which hosts every Rust runtime, is sampled every `AWA_SOAK_MEMORY_SAMPLE_SECONDS` (default 5, at least 1) into `memory.csv` with the executions so far. After `AWA_SOAK_MEMORY_WARMUP_SECONDS` of load (default 120), the least-squares slope of resident memory over executions must stay below `AWA_SOAK_MEMORY_SLOPE_MIB_PER_100K` (default 64 MiB per 100k executions), or the run fails with `memory_growth`; with fewer than `AWA_SOAK_MEMORY_MIN_EXECUTIONS` executions after the warm-up (default 20000), or more than 1.25 jobs enqueued per execution over that window, the gate is reported as not evaluated, since the harness's own ledger grows with every enqueued job and a host that cannot keep up would read that as a leak |
+| `AWA_SOAK_COMPLETION_STALL_SECONDS` | halfway through the load, holds the queue-storage completion tables (`lease_claim_closures`, `receipt_completion_batches`) in `SHARE` mode for this many seconds, so completions cannot commit while claims and handlers carry on; resident memory may rise by at most `AWA_SOAK_COMPLETION_STALL_MEMORY_MIB` (default 128) from the stall until as long again after it (`memory_growth_under_stall`), and that window is left out of the growth slope. The stall must be shorter than half of `AWA_SOAK_SECONDS`. It gives up if it cannot connect and take its locks within 30 s, and a stall that could not start, was cut short by the end of the load, or has no memory samples over its window fails `memory_growth_under_stall`. Stalls over about 45 s also trip the promotion-overdue check, since promotion waits on the same tables. Default 0, off |
+| `AWA_SOAK_RESCUE_INTERVAL_SECONDS` | heartbeat and deadline rescue interval of every runtime; unset keeps the harness's 3 s and 2 s, the library default for heartbeat rescue is 30 s |
+| `AWA_SOAK_QUEUE_ROTATE_MS`, `AWA_SOAK_CLAIM_ROTATE_MS`, `AWA_SOAK_PRUNE_LOCK_TIMEOUT_MS` | queue and claim ring rotation intervals and the prune lock timeout of every in-process runtime; an unset interval takes the base rotation interval of `AWA_PRESSURE_ROTATE_MULTIPLIER` (1000 ms by default), and an unset timeout keeps the library's 10 ms. The python and claim-and-abandon processes do not read these and keep the base interval, so leave those personas out when comparing cadences |
+| `AWA_SOAK_SHARDOPS_SCALE`, `AWA_SOAK_SHARDOPS_SCHEMA_CREATE` | the shard operator's rate multiplier, independent of `AWA_SOAK_SCALE` (default 1), and whether its application roles may create objects in the schema (default 1: lanes are created on the fly; 0 withholds schema `CREATE` and the operator provisions every lane before raising a count) |
+| `AWA_SOAK_SHARED_CREATOR_GRANTS` | default `0`; `1` shares application-created objects for comparisons with older binaries and requires schema `CREATE`. Keep it off when checking application-role privileges. |
+| `AWA_SOAK_UI_POOL_MAX`, `AWA_SOAK_ADMIN_READ_SECONDS` | the admin server's database pool size (default 10) and the seconds between the operator persona's admin read queries (default 2); lower the load on a slow server by shrinking the pool and stretching the interval |
+| `AWA_SOAK_AWA_BIN` | the `awa` binary for the UI personas (`cargo build --release -p awa-cli`); defaults to the one next to the test binary |
+| `AWA_SOAK_PYTHON` | interpreter of a virtualenv with `awa-python` installed (`uv venv awa-python/.venv`, `uv pip install maturin`, `maturin develop --release` in `awa-python/`); required by the `python` persona |
+| `AWA_SOAK_UI_STATEMENT_TIMEOUT_SECONDS`, `AWA_SOAK_UI_CLIENT_TIMEOUT_SECONDS` | the admin server's statement timeout (default 30) and the UI personas' request timeout (default 45); a request that hits either is reported as a finding |
+| `AWA_SOAK_SECONDS` | load phase length, default 900 |
+| `AWA_SOAK_SEED` | fixes the workload mix and chaos schedule; printed at start |
+| `AWA_SOAK_SCALE` | multiplies rates, burst sizes and queue counts, default 1 |
+| `AWA_SOAK_DRAIN_GRACE_SECONDS` | how long to wait for the system to quiesce after load stops, default 120 |
+| `AWA_SOAK_PG_LOG` / `AWA_SOAK_PG_CONTAINER` / `AWA_SOAK_PG_CONTAINER_LOG` | where to read the server log for the crash scan: a file on this host, or a Docker container (with an optional log path inside it, otherwise `docker logs`) |
+| `AWA_SOAK_REPORT_DIR` | where `report.md`, `report.json` and, for a failed run, `reproducer.md` are written; `maintenance-metrics.jsonl` holds the `awa.maintenance.*` metrics and `awa.ring.generation` of the in-process runtimes as cumulative data points, appended as each export arrives every 10 s (prune and rotate attempts by ring and outcome, branch durations and overruns, promotion lane contention, the age of each ready lane pinning the queue ring), and the report's Maintenance section summarises the prune and rotate attempts by ring and outcome, each ring's first and last generation, how many lanes pinned the queue ring and the oldest pinned age, how many lanes still pin it once the runtimes have stopped (read from storage, since a leader zeroes the gauge as it steps down), and prune's claim-cursor advances by outcome when a runtime records them |
+| `AWA_SOAK_STALL_SECONDS`, `AWA_SOAK_PROMOTION_OVERDUE_SECONDS`, `AWA_SOAK_CHAOS_SLACK_SECONDS` | oracle thresholds |
+| `AWA_SOAK_GATE_PROOF` | default `0`; `1` adds logged handler-return and committed-completion witnesses that survive terminal pruning, and fails the run when an attempt commits its completion twice (`duplicate_completed_inserts`) or a job commits completions under more than one run lease (`duplicate_completed_jobs`). The python persona writes its witnesses with `asyncpg`; `scripts/persona-soak.sh` installs it into `awa-python/.venv`, otherwise install it into `AWA_SOAK_PYTHON` |
+| `AWA_SOAK_METRICS_ENDPOINT`, `AWA_SOAK_METRICS_DIR` | optional OTLP gRPC endpoint and absolute output directory for per-process metric receipts |
+| `AWA_PRESSURE_ROTATE_MULTIPLIER` | pressure comparison setting: `1` (default) or `4`; sets the base queue, lease and claim rotation interval of every runtime, in process or not, to 1000 ms or 4000 ms; `AWA_SOAK_QUEUE_ROTATE_MS` and `AWA_SOAK_CLAIM_ROTATE_MS` override it for their ring in the in-process runtimes; keeps configured generation rates unchanged |
+
+The report records the engine, server version, `max_connections`, connections at start and the per-persona connection budget. A failed run leaves `reproducer.md` with the seed, personas and duration, the violating rows, the timeline around each violation and the relevant server log excerpt. `scripts/persona-soak.sh` runs the engine matrix (`postgres:17`, `postgres:18`, and an assert-enabled PostgreSQL 18 image) in private containers on separate ports and removes them afterwards.
+
+After-exit retained-session findings require a successful `CLOSED` acknowledgement and a valid final session observation. Forced or unproven exits remain incomplete evidence. Pool-budget and idle-transaction checks after readiness remain independent.
+
+### Investigating a memory growth failure
+
+The gate measures the resident set of the whole Rust process. That includes
+the producers, the oracle's job ledger, pooled connection buffers and pages
+that the allocator can reuse. A rising slope warrants investigation even
+when all jobs drain.
+
+Compare `memory.csv` with the burst times in the run log. Priya starts a
+large `insert_many` about 10 seconds in and repeats it every 180 seconds.
+With the default warm-up, the second burst falls inside the measurement
+window. Compare the levels between successive bursts of similar size.
+
+Priya runs its producer on the test thread using a Tokio local task. This
+lets successive bursts reuse the same allocator arena on glibc. The worker
+runtimes still process jobs concurrently. Record the seed, scale, build
+profile and allocator settings when replaying a run. A fixed seed reproduces
+the workload mix, but thread scheduling and allocator behavior can vary.
+
+If RSS rises in steps, compare it with live heap allocations after each
+batch drops. On glibc, a separate replay with `MALLOC_ARENA_MAX=2` can help
+isolate arena retention. Keep the original run and thresholds. Changing the
+allocator can change contention, and a passing replay alone cannot rule out
+a leak.
+
+### Optional completion proof and metric capture
+
+`AWA_SOAK_GATE_PROOF=1` installs audit triggers in the disposable soak database. The logged audit heaps retain handler returns and committed completion inserts independently of terminal pruning. The oracle checks duplicate completion and materialized lease identities. A handler return alone does not prove completion; a stale attempt may return without committing. Witness failures make the oracle incomplete. The probes add SQL, WAL, locks and up to 18 parent connections plus one connection per Rust or Python child. Python proof capture also needs `asyncpg` and a binding exposing the read-only `Job.run_lease` property.
+
+Metric capture uses a five-second cumulative OTLP export interval and emits process/runtime identity receipts. It does not wait for a final export when a runtime exits or is killed. Validate transport delivery and missing tails against the collector output before comparing metric totals. The collector wrapper in `awa/tests/persona_soak/metrics_capture/run_collector.py` requires Docker Compose, a locally available `otel/opentelemetry-collector-contrib:0.115.1` image, and these variables in addition to `AWA_SOAK_METRICS_DIR`:
+
+- `AWA_SOAK_METRICS_PROJECT`: a unique `awa-gate-*` project name.
+- `AWA_SOAK_METRICS_GRPC_PORT`: an available localhost OTLP port matching `AWA_SOAK_METRICS_ENDPOINT`.
+- `AWA_SOAK_METRICS_PROM_PORT`: an available localhost Prometheus port.
+
+Record the collector image digest separately. The wrapper writes raw metric JSON, a collector log and a coverage receipt. Its size caps stop capture; they do not rotate or discard evidence, and the receipt requires delivery validation.
 
 ## Running Tests
 

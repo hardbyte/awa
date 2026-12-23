@@ -8,7 +8,7 @@ use crate::transaction::{
     PyTransaction,
 };
 use crate::worker::PythonWorker;
-use awa_model::admin::{JobKindDescriptor, ListJobsFilter, QueueDescriptor};
+use awa_model::admin::{JobKindDescriptor, QueueDescriptor};
 use awa_model::batch_operations::{
     BatchOperationFilter, BatchOperationKind, BatchOperationSpec, BatchOperationState,
     ListBatchOperationsFilter, SubmitBatchOperation,
@@ -26,6 +26,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use uuid::Uuid;
+
+/// How long `close()` waits for pending queue wake-ups to be sent before
+/// closing the pool.
+const CLOSE_WAKEUP_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Run schema migrations off the asyncio event loop.
 ///
@@ -72,6 +76,29 @@ fn validate_timeout_seconds(timeout_seconds: f64) -> PyResult<Duration> {
     }
 
     Ok(Duration::from_secs_f64(timeout_seconds))
+}
+
+/// Default pool connection lifetime, equal to sqlx's own default.
+const DEFAULT_POOL_MAX_LIFETIME_SECONDS: f64 = 1800.0;
+
+fn validate_max_lifetime_seconds(max_lifetime_seconds: f64) -> PyResult<Duration> {
+    if !max_lifetime_seconds.is_finite() || max_lifetime_seconds <= 0.0 {
+        return Err(map_awa_error(awa_model::AwaError::Validation(
+            "max_lifetime_seconds must be a finite, positive number or None".into(),
+        )));
+    }
+
+    let lifetime = Duration::try_from_secs_f64(max_lifetime_seconds).map_err(|_| {
+        map_awa_error(awa_model::AwaError::Validation(
+            "max_lifetime_seconds is too large".into(),
+        ))
+    })?;
+    if lifetime.is_zero() {
+        return Err(map_awa_error(awa_model::AwaError::Validation(
+            "max_lifetime_seconds must be at least one nanosecond".into(),
+        )));
+    }
+    Ok(lifetime)
 }
 
 fn parse_transition_worker_role(value: Option<&str>) -> PyResult<awa_worker::TransitionWorkerRole> {
@@ -488,8 +515,16 @@ pub struct PyClient {
 #[pymethods]
 impl PyClient {
     #[new]
-    #[pyo3(signature = (database_url, max_connections=10))]
-    fn new(py: Python<'_>, database_url: String, max_connections: u32) -> PyResult<Self> {
+    #[pyo3(signature = (database_url, max_connections=10, *, max_lifetime_seconds=Some(DEFAULT_POOL_MAX_LIFETIME_SECONDS)))]
+    fn new(
+        py: Python<'_>,
+        database_url: String,
+        max_connections: u32,
+        max_lifetime_seconds: Option<f64>,
+    ) -> PyResult<Self> {
+        let max_lifetime = max_lifetime_seconds
+            .map(validate_max_lifetime_seconds)
+            .transpose()?;
         // Release the GIL during pool connect so other Python threads can
         // make progress. The block_on is unavoidable here (__init__ must be
         // sync) but is bounded by the 30s timeout.
@@ -501,6 +536,7 @@ impl PyClient {
                         PgPoolOptions::new()
                             .max_connections(max_connections)
                             .acquire_timeout(Duration::from_secs(30))
+                            .max_lifetime(max_lifetime)
                             .connect(&database_url),
                     )
                     .await
@@ -609,6 +645,7 @@ impl PyClient {
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let pool = self.pool.clone();
         crate::async_bridge::future_into_py(py, async move {
+            awa_model::flush_wakeups(&pool, CLOSE_WAKEUP_FLUSH_TIMEOUT).await;
             pool.close().await;
             Ok(())
         })
@@ -715,6 +752,8 @@ impl PyClient {
     fn transaction<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let pool = self.pool.clone();
         crate::async_bridge::future_into_py(py, async move {
+            // isolation: the application owns this transaction, so it keeps the
+            // session's default isolation level.
             let tx = pool.begin().await.map_err(map_sqlx_error)?;
             Ok(PyTransaction::new(tx))
         })
@@ -1351,26 +1390,32 @@ impl PyClient {
         })
     }
 
-    #[pyo3(signature = (*, state=None, kind=None, queue=None, limit=100))]
+    #[pyo3(signature = (*, state=None, kind=None, queue=None, tag=None, before_id=None, limit=100))]
+    #[allow(clippy::too_many_arguments)]
     fn list_jobs<'py>(
         &self,
         py: Python<'py>,
         state: Option<String>,
         kind: Option<String>,
         queue: Option<String>,
+        tag: Option<String>,
+        before_id: Option<i64>,
         limit: i64,
     ) -> PyResult<Bound<'py, PyAny>> {
         let pool = self.pool.clone();
         let parsed_state = state.as_deref().map(parse_job_state).transpose()?;
         crate::async_bridge::future_into_py(py, async move {
-            let filter = ListJobsFilter {
-                state: parsed_state,
+            let mut filter = awa_model::JobFilter {
                 kind,
                 queue,
-                limit: Some(limit),
                 ..Default::default()
-            };
-            let jobs = awa_model::admin::list_jobs(&pool, &filter)
+            }
+            .tags(tag);
+            if let Some(state) = parsed_state {
+                filter = filter.state(state);
+            }
+            let page = awa_model::JobPage { before_id, limit };
+            let jobs = awa_model::admin::find_jobs(&pool, &filter, page)
                 .await
                 .map_err(map_awa_error)?;
             Python::attach(|py| {
@@ -1380,6 +1425,49 @@ impl PyClient {
                 }
                 Ok(list.unbind())
             })
+        })
+    }
+
+    /// Jobs matching a filter dict (ADR-049), newest first.
+    #[pyo3(signature = (filter=None, *, before_id=None, limit=100))]
+    fn find_jobs<'py>(
+        &self,
+        py: Python<'py>,
+        filter: Option<Py<PyAny>>,
+        before_id: Option<i64>,
+        limit: i64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let filter = crate::filter::parse_job_filter(py, filter.as_ref())?;
+        let pool = self.pool.clone();
+        crate::async_bridge::future_into_py(py, async move {
+            let page = awa_model::JobPage { before_id, limit };
+            let jobs = awa_model::admin::find_jobs(&pool, &filter, page)
+                .await
+                .map_err(map_awa_error)?;
+            Python::attach(|py| {
+                let list = pyo3::types::PyList::empty(py);
+                for job in jobs {
+                    list.append(Py::new(py, PyJob::from(job))?)?;
+                }
+                Ok(list.unbind())
+            })
+        })
+    }
+
+    /// How many jobs a filter dict selects, capped (ADR-049).
+    #[pyo3(signature = (filter=None))]
+    fn count_jobs<'py>(
+        &self,
+        py: Python<'py>,
+        filter: Option<Py<PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let filter = crate::filter::parse_job_filter(py, filter.as_ref())?;
+        let pool = self.pool.clone();
+        crate::async_bridge::future_into_py(py, async move {
+            let count = awa_model::admin::count_jobs(&pool, &filter)
+                .await
+                .map_err(map_awa_error)?;
+            Python::attach(|py| crate::filter::count_to_py(py, count))
         })
     }
 
@@ -1394,10 +1482,10 @@ impl PyClient {
         })
     }
 
-    /// List DLQ entries, optionally filtered by kind/queue/tag. `before_id`
-    /// enables cursor pagination (pass the smallest id from the previous
-    /// page). Rows are ordered by `dlq_at DESC, id DESC`.
-    #[pyo3(signature = (*, kind=None, queue=None, tag=None, before_id=None, before_dlq_at=None, limit=100))]
+    /// List DLQ entries, filtered by a filter dict and/or kind/queue/tag,
+    /// newest first by `(dlq_at, id)`. Pass the last row's `dlq_at` and id as
+    /// `before_dlq_at` and `before_id` for the next page.
+    #[pyo3(signature = (*, kind=None, queue=None, tag=None, filter=None, before_id=None, before_dlq_at=None, limit=100))]
     #[allow(clippy::too_many_arguments)]
     fn list_dlq<'py>(
         &self,
@@ -1405,15 +1493,25 @@ impl PyClient {
         kind: Option<String>,
         queue: Option<String>,
         tag: Option<String>,
+        filter: Option<Py<PyAny>>,
         before_id: Option<i64>,
         before_dlq_at: Option<DateTime<Utc>>,
         limit: i64,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let filter = crate::filter::with_legacy_fields(
+            crate::filter::parse_job_filter(py, filter.as_ref())?,
+            kind,
+            queue,
+            tag,
+        )?;
         let pool = self.pool.clone();
         crate::async_bridge::future_into_py(py, async move {
-            let filter =
-                crate::dlq::build_filter(kind, queue, tag, before_id, before_dlq_at, Some(limit));
-            let rows = awa_model::dlq::list_dlq(&pool, &filter)
+            let page = awa_model::DlqPage {
+                before_dlq_at,
+                before_id,
+                limit,
+            };
+            let rows = awa_model::dlq::find_dlq(&pool, &filter, page)
                 .await
                 .map_err(map_awa_error)?;
             Python::attach(|py| {
@@ -1462,7 +1560,7 @@ impl PyClient {
         let filter = parse_batch_operation_filter(py, filter.as_ref())?;
         let pool = self.pool.clone();
         crate::async_bridge::future_into_py(py, async move {
-            let operation = awa_model::batch_operations::submit_batch_operation(
+            submit_operation(
                 &pool,
                 SubmitBatchOperation {
                     spec,
@@ -1472,8 +1570,6 @@ impl PyClient {
                 },
             )
             .await
-            .map_err(map_awa_error)?;
-            Python::attach(|py| batch_operation_to_py(py, &operation))
         })
     }
 
@@ -1496,6 +1592,7 @@ impl PyClient {
                 &ListBatchOperationsFilter {
                     state,
                     limit: Some(limit),
+                    ..Default::default()
                 },
             )
             .await
@@ -1629,32 +1726,33 @@ impl PyClient {
         })
     }
 
-    /// Bulk retry DLQ rows matching the filter. Returns the count of revived jobs.
-    ///
-    /// Requires at least one of `kind`, `queue`, or `tag` unless
-    /// `allow_all=True`.
-    #[pyo3(signature = (*, kind=None, queue=None, tag=None, allow_all=false))]
+    /// Submit a `retry_from_dlq` batch operation for the DLQ rows matching a
+    /// filter dict and/or kind/queue/tag, and return it. Requires a filter
+    /// unless `allow_all=True`.
+    #[pyo3(signature = (*, kind=None, queue=None, tag=None, filter=None, allow_all=false))]
     fn bulk_retry_from_dlq<'py>(
         &self,
         py: Python<'py>,
         kind: Option<String>,
         queue: Option<String>,
         tag: Option<String>,
+        filter: Option<Py<PyAny>>,
         allow_all: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let request = dlq_batch_operation(
+            py,
+            BatchOperationSpec::RetryFromDlq,
+            kind,
+            queue,
+            tag,
+            filter,
+            allow_all,
+        )?;
         let pool = self.pool.clone();
-        let metrics = self.metrics.clone();
-        crate::async_bridge::future_into_py(py, async move {
-            let queue_attr = queue.clone();
-            let filter = crate::dlq::build_filter(kind, queue, tag, None, None, None);
-            let count = awa_model::dlq::bulk_retry_from_dlq(&pool, &filter, allow_all)
-                .await
-                .map_err(map_awa_error)?;
-            if count > 0 {
-                metrics.record_dlq_retried(queue_attr.as_deref(), count);
-            }
-            Ok(count)
-        })
+        crate::async_bridge::future_into_py(
+            py,
+            async move { submit_operation(&pool, request).await },
+        )
     }
 
     /// Move an already-failed job (in `jobs_hot`) into the DLQ. Returns the
@@ -1743,32 +1841,73 @@ impl PyClient {
         })
     }
 
-    /// Bulk-purge DLQ rows matching the filter.
-    ///
-    /// Requires at least one of `kind`, `queue`, or `tag` unless
-    /// `allow_all=True`.
-    #[pyo3(signature = (*, kind=None, queue=None, tag=None, before_id=None, before_dlq_at=None, allow_all=false))]
-    #[allow(clippy::too_many_arguments)]
+    /// Submit a `purge_dlq` batch operation for the DLQ rows matching a
+    /// filter dict and/or kind/queue/tag, and return it. Requires a filter
+    /// unless `allow_all=True`.
+    #[pyo3(signature = (*, kind=None, queue=None, tag=None, filter=None, allow_all=false))]
     fn purge_dlq<'py>(
         &self,
         py: Python<'py>,
         kind: Option<String>,
         queue: Option<String>,
         tag: Option<String>,
+        filter: Option<Py<PyAny>>,
+        allow_all: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let request = dlq_batch_operation(
+            py,
+            BatchOperationSpec::PurgeDlq,
+            kind,
+            queue,
+            tag,
+            filter,
+            allow_all,
+        )?;
+        let pool = self.pool.clone();
+        crate::async_bridge::future_into_py(
+            py,
+            async move { submit_operation(&pool, request).await },
+        )
+    }
+
+    /// Purge, in one transaction, the DLQ rows matching a filter dict and/or
+    /// kind/queue/tag that sort before the `(before_dlq_at, before_id)`
+    /// cursor, and return how many were deleted. Requires at least one of
+    /// `before_id` / `before_dlq_at`, and a filter unless `allow_all=True`.
+    #[pyo3(signature = (*, kind=None, queue=None, tag=None, filter=None, before_id=None, before_dlq_at=None, allow_all=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn purge_dlq_before<'py>(
+        &self,
+        py: Python<'py>,
+        kind: Option<String>,
+        queue: Option<String>,
+        tag: Option<String>,
+        filter: Option<Py<PyAny>>,
         before_id: Option<i64>,
         before_dlq_at: Option<DateTime<Utc>>,
         allow_all: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
+        require_dlq_cursor(before_id, before_dlq_at)?;
+        let filter = crate::filter::with_legacy_fields(
+            crate::filter::parse_job_filter(py, filter.as_ref())?,
+            kind,
+            queue,
+            tag,
+        )?;
         let pool = self.pool.clone();
         let metrics = self.metrics.clone();
         crate::async_bridge::future_into_py(py, async move {
-            let queue_attr = queue.clone();
-            let filter = crate::dlq::build_filter(kind, queue, tag, before_id, before_dlq_at, None);
-            let count = awa_model::dlq::purge_dlq(&pool, &filter, allow_all)
-                .await
-                .map_err(map_awa_error)?;
+            let count = awa_model::dlq::purge_dlq_matching_before(
+                &pool,
+                &filter,
+                before_dlq_at,
+                before_id,
+                allow_all,
+            )
+            .await
+            .map_err(map_awa_error)?;
             if count > 0 {
-                metrics.record_dlq_purged(queue_attr.as_deref(), count);
+                metrics.record_dlq_purged(filter.queue.as_deref(), count);
             }
             Ok(count)
         })
@@ -1796,7 +1935,7 @@ impl PyClient {
         })
     }
 
-    #[pyo3(signature = (queues=None, *, poll_interval_ms=200, global_max_workers=None, completed_retention_hours=None, failed_retention_hours=None, descriptor_retention_days=None, cleanup_batch_size=None, leader_election_interval_ms=None, heartbeat_interval_ms=None, promote_interval_ms=None, heartbeat_rescue_interval_ms=None, heartbeat_staleness_ms=None, deadline_rescue_interval_ms=None, callback_rescue_interval_ms=None, terminal_count_rollup_interval_ms=None, statistics_refresh_interval_ms=None, queue_storage_schema=None, queue_storage_queue_slot_count=16, queue_storage_lease_slot_count=8, queue_storage_claim_slot_count=8, queue_storage_queue_stripe_count=1, queue_storage_queue_rotate_interval_ms=1000, queue_storage_lease_rotate_interval_ms=1000, queue_storage_claim_rotate_interval_ms=None, queue_storage_rotate_min_slot_age_ms=None, queue_storage_rotate_target_slot_bytes=None, queue_storage_rotate_min_slot_rows=None, queue_storage_rotate_max_slot_age_ms=None, storage_transition_role=None))]
+    #[pyo3(signature = (queues=None, *, poll_interval_ms=200, global_max_workers=None, completed_retention_hours=None, failed_retention_hours=None, descriptor_retention_days=None, cleanup_batch_size=None, leader_election_interval_ms=None, heartbeat_interval_ms=None, promote_interval_ms=None, heartbeat_rescue_interval_ms=None, heartbeat_staleness_ms=None, deadline_rescue_interval_ms=None, callback_rescue_interval_ms=None, rescue_pass_budget_ms=None, rescue_pass_max_rows=None, terminal_count_rollup_interval_ms=None, queue_storage_schema=None, queue_storage_queue_slot_count=16, queue_storage_lease_slot_count=8, queue_storage_claim_slot_count=8, queue_storage_queue_stripe_count=1, queue_storage_queue_rotate_interval_ms=1000, queue_storage_lease_rotate_interval_ms=1000, queue_storage_claim_rotate_interval_ms=None, queue_storage_prune_lock_timeout_ms=None, queue_storage_rotate_min_slot_age_ms=None, queue_storage_rotate_target_slot_bytes=None, queue_storage_rotate_min_slot_rows=None, queue_storage_rotate_max_slot_age_ms=None, storage_transition_role=None))]
     #[allow(clippy::too_many_arguments)]
     fn start<'py>(
         &self,
@@ -1815,8 +1954,9 @@ impl PyClient {
         heartbeat_staleness_ms: Option<u64>,
         deadline_rescue_interval_ms: Option<u64>,
         callback_rescue_interval_ms: Option<u64>,
+        rescue_pass_budget_ms: Option<u64>,
+        rescue_pass_max_rows: Option<usize>,
         terminal_count_rollup_interval_ms: Option<u64>,
-        statistics_refresh_interval_ms: Option<u64>,
         queue_storage_schema: Option<String>,
         queue_storage_queue_slot_count: u32,
         queue_storage_lease_slot_count: u32,
@@ -1825,6 +1965,7 @@ impl PyClient {
         queue_storage_queue_rotate_interval_ms: u64,
         queue_storage_lease_rotate_interval_ms: u64,
         queue_storage_claim_rotate_interval_ms: Option<u64>,
+        queue_storage_prune_lock_timeout_ms: Option<u64>,
         queue_storage_rotate_min_slot_age_ms: Option<u64>,
         queue_storage_rotate_target_slot_bytes: Option<u64>,
         queue_storage_rotate_min_slot_rows: Option<u64>,
@@ -1943,6 +2084,12 @@ impl PyClient {
         if let Some(ms) = callback_rescue_interval_ms {
             builder = builder.callback_rescue_interval(Duration::from_millis(ms));
         }
+        if let Some(ms) = rescue_pass_budget_ms {
+            builder = builder.rescue_pass_budget(Duration::from_millis(ms));
+        }
+        if let Some(max_rows) = rescue_pass_max_rows {
+            builder = builder.rescue_pass_max_rows(max_rows);
+        }
         if let Some(ms) = terminal_count_rollup_interval_ms {
             if ms == 0 {
                 return Err(pyo3::exceptions::PyValueError::new_err(
@@ -1950,9 +2097,6 @@ impl PyClient {
                 ));
             }
             builder = builder.terminal_count_rollup_interval(Duration::from_millis(ms));
-        }
-        if let Some(ms) = statistics_refresh_interval_ms {
-            builder = builder.statistics_refresh_interval(Duration::from_millis(ms));
         }
         if queue_storage_queue_slot_count == 0 {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -1992,6 +2136,12 @@ impl PyClient {
             }
         }
 
+        if queue_storage_prune_lock_timeout_ms == Some(0) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "queue_storage_prune_lock_timeout_ms must be > 0",
+            ));
+        }
+
         builder = builder.queue_storage(
             QueueStorageConfig {
                 schema: queue_storage_schema
@@ -2012,6 +2162,9 @@ impl PyClient {
         // ignores it.
         if let Some(ms) = queue_storage_claim_rotate_interval_ms {
             builder = builder.claim_rotate_interval(Duration::from_millis(ms));
+        }
+        if let Some(ms) = queue_storage_prune_lock_timeout_ms {
+            builder = builder.prune_lock_timeout(Duration::from_millis(ms));
         }
         if queue_storage_rotate_min_slot_age_ms.is_some()
             || queue_storage_rotate_target_slot_bytes.is_some()
@@ -2708,6 +2861,7 @@ impl PyClient {
         let pool = self.pool.clone();
         py.detach(|| {
             pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+                awa_model::flush_wakeups(&pool, CLOSE_WAKEUP_FLUSH_TIMEOUT).await;
                 pool.close().await;
                 Ok(())
             })
@@ -2783,6 +2937,8 @@ impl PyClient {
         let pool = self.pool.clone();
         py.detach(|| {
             pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+                // isolation: the application owns this transaction, so it keeps the
+                // session's default isolation level.
                 let tx = pool.begin().await.map_err(map_sqlx_error)?;
                 Ok(PySyncTransaction::new(tx))
             })
@@ -2960,32 +3116,73 @@ impl PyClient {
         })
     }
 
-    #[pyo3(signature = (*, state=None, kind=None, queue=None, limit=100))]
+    #[pyo3(signature = (*, state=None, kind=None, queue=None, tag=None, before_id=None, limit=100))]
+    #[allow(clippy::too_many_arguments)]
     fn list_jobs_sync(
         &self,
         py: Python<'_>,
         state: Option<String>,
         kind: Option<String>,
         queue: Option<String>,
+        tag: Option<String>,
+        before_id: Option<i64>,
         limit: i64,
     ) -> PyResult<Vec<PyJob>> {
         let pool = self.pool.clone();
         let parsed_state = state.as_deref().map(parse_job_state).transpose()?;
         py.detach(|| {
             pyo3_async_runtimes::tokio::get_runtime().block_on(async {
-                let filter = ListJobsFilter {
-                    state: parsed_state,
+                let mut filter = awa_model::JobFilter {
                     kind,
                     queue,
-                    limit: Some(limit),
                     ..Default::default()
-                };
-                let jobs = awa_model::admin::list_jobs(&pool, &filter)
+                }
+                .tags(tag);
+                if let Some(state) = parsed_state {
+                    filter = filter.state(state);
+                }
+                let page = awa_model::JobPage { before_id, limit };
+                let jobs = awa_model::admin::find_jobs(&pool, &filter, page)
                     .await
                     .map_err(map_awa_error)?;
                 Ok(jobs.into_iter().map(PyJob::from).collect())
             })
         })
+    }
+
+    #[pyo3(signature = (filter=None, *, before_id=None, limit=100))]
+    fn find_jobs_sync(
+        &self,
+        py: Python<'_>,
+        filter: Option<Py<PyAny>>,
+        before_id: Option<i64>,
+        limit: i64,
+    ) -> PyResult<Vec<PyJob>> {
+        let filter = crate::filter::parse_job_filter(py, filter.as_ref())?;
+        let pool = self.pool.clone();
+        py.detach(|| {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+                let page = awa_model::JobPage { before_id, limit };
+                let jobs = awa_model::admin::find_jobs(&pool, &filter, page)
+                    .await
+                    .map_err(map_awa_error)?;
+                Ok(jobs.into_iter().map(PyJob::from).collect())
+            })
+        })
+    }
+
+    #[pyo3(signature = (filter=None))]
+    fn count_jobs_sync(&self, py: Python<'_>, filter: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
+        let filter = crate::filter::parse_job_filter(py, filter.as_ref())?;
+        let pool = self.pool.clone();
+        let count = py.detach(|| {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+                awa_model::admin::count_jobs(&pool, &filter)
+                    .await
+                    .map_err(map_awa_error)
+            })
+        })?;
+        crate::filter::count_to_py(py, count)
     }
 
     #[pyo3(signature = (op_kind, spec, *, filter=None))]
@@ -3024,20 +3221,15 @@ impl PyClient {
         let filter = parse_batch_operation_filter(py, filter.as_ref())?;
         let pool = self.pool.clone();
         py.detach(|| {
-            pyo3_async_runtimes::tokio::get_runtime().block_on(async {
-                let operation = awa_model::batch_operations::submit_batch_operation(
-                    &pool,
-                    SubmitBatchOperation {
-                        spec,
-                        filter,
-                        submitted_by,
-                        allow_all,
-                    },
-                )
-                .await
-                .map_err(map_awa_error)?;
-                Python::attach(|py| batch_operation_to_py(py, &operation))
-            })
+            pyo3_async_runtimes::tokio::get_runtime().block_on(submit_operation(
+                &pool,
+                SubmitBatchOperation {
+                    spec,
+                    filter,
+                    submitted_by,
+                    allow_all,
+                },
+            ))
         })
     }
 
@@ -3060,6 +3252,7 @@ impl PyClient {
                     &ListBatchOperationsFilter {
                         state,
                         limit: Some(limit),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -3132,7 +3325,7 @@ impl PyClient {
 
     // --- DLQ sync versions -------------------------------------------------
 
-    #[pyo3(signature = (*, kind=None, queue=None, tag=None, before_id=None, before_dlq_at=None, limit=100))]
+    #[pyo3(signature = (*, kind=None, queue=None, tag=None, filter=None, before_id=None, before_dlq_at=None, limit=100))]
     #[allow(clippy::too_many_arguments)]
     fn list_dlq_sync(
         &self,
@@ -3140,16 +3333,26 @@ impl PyClient {
         kind: Option<String>,
         queue: Option<String>,
         tag: Option<String>,
+        filter: Option<Py<PyAny>>,
         before_id: Option<i64>,
         before_dlq_at: Option<DateTime<Utc>>,
         limit: i64,
     ) -> PyResult<Vec<crate::dlq::PyDlqEntry>> {
+        let filter = crate::filter::with_legacy_fields(
+            crate::filter::parse_job_filter(py, filter.as_ref())?,
+            kind,
+            queue,
+            tag,
+        )?;
         let pool = self.pool.clone();
-        let filter =
-            crate::dlq::build_filter(kind, queue, tag, before_id, before_dlq_at, Some(limit));
         py.detach(|| {
             pyo3_async_runtimes::tokio::get_runtime().block_on(async {
-                let rows = awa_model::dlq::list_dlq(&pool, &filter)
+                let page = awa_model::DlqPage {
+                    before_dlq_at,
+                    before_id,
+                    limit,
+                };
+                let rows = awa_model::dlq::find_dlq(&pool, &filter, page)
                     .await
                     .map_err(map_awa_error)?;
                 Python::attach(|py| {
@@ -3225,29 +3428,28 @@ impl PyClient {
         })
     }
 
-    #[pyo3(signature = (*, kind=None, queue=None, tag=None, allow_all=false))]
+    #[pyo3(signature = (*, kind=None, queue=None, tag=None, filter=None, allow_all=false))]
     fn bulk_retry_from_dlq_sync(
         &self,
         py: Python<'_>,
         kind: Option<String>,
         queue: Option<String>,
         tag: Option<String>,
+        filter: Option<Py<PyAny>>,
         allow_all: bool,
-    ) -> PyResult<u64> {
+    ) -> PyResult<Py<PyAny>> {
+        let request = dlq_batch_operation(
+            py,
+            BatchOperationSpec::RetryFromDlq,
+            kind,
+            queue,
+            tag,
+            filter,
+            allow_all,
+        )?;
         let pool = self.pool.clone();
-        let metrics = self.metrics.clone();
-        let queue_attr = queue.clone();
-        let filter = crate::dlq::build_filter(kind, queue, tag, None, None, None);
         py.detach(|| {
-            pyo3_async_runtimes::tokio::get_runtime().block_on(async {
-                let count = awa_model::dlq::bulk_retry_from_dlq(&pool, &filter, allow_all)
-                    .await
-                    .map_err(map_awa_error)?;
-                if count > 0 {
-                    metrics.record_dlq_retried(queue_attr.as_deref(), count);
-                }
-                Ok(count)
-            })
+            pyo3_async_runtimes::tokio::get_runtime().block_on(submit_operation(&pool, request))
         })
     }
 
@@ -3329,29 +3531,66 @@ impl PyClient {
         })
     }
 
-    #[pyo3(signature = (*, kind=None, queue=None, tag=None, before_id=None, before_dlq_at=None, allow_all=false))]
-    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (*, kind=None, queue=None, tag=None, filter=None, allow_all=false))]
     fn purge_dlq_sync(
         &self,
         py: Python<'_>,
         kind: Option<String>,
         queue: Option<String>,
         tag: Option<String>,
+        filter: Option<Py<PyAny>>,
+        allow_all: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let request = dlq_batch_operation(
+            py,
+            BatchOperationSpec::PurgeDlq,
+            kind,
+            queue,
+            tag,
+            filter,
+            allow_all,
+        )?;
+        let pool = self.pool.clone();
+        py.detach(|| {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(submit_operation(&pool, request))
+        })
+    }
+
+    #[pyo3(signature = (*, kind=None, queue=None, tag=None, filter=None, before_id=None, before_dlq_at=None, allow_all=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn purge_dlq_before_sync(
+        &self,
+        py: Python<'_>,
+        kind: Option<String>,
+        queue: Option<String>,
+        tag: Option<String>,
+        filter: Option<Py<PyAny>>,
         before_id: Option<i64>,
         before_dlq_at: Option<DateTime<Utc>>,
         allow_all: bool,
     ) -> PyResult<u64> {
+        require_dlq_cursor(before_id, before_dlq_at)?;
+        let filter = crate::filter::with_legacy_fields(
+            crate::filter::parse_job_filter(py, filter.as_ref())?,
+            kind,
+            queue,
+            tag,
+        )?;
         let pool = self.pool.clone();
         let metrics = self.metrics.clone();
-        let queue_attr = queue.clone();
-        let filter = crate::dlq::build_filter(kind, queue, tag, before_id, before_dlq_at, None);
         py.detach(|| {
             pyo3_async_runtimes::tokio::get_runtime().block_on(async {
-                let count = awa_model::dlq::purge_dlq(&pool, &filter, allow_all)
-                    .await
-                    .map_err(map_awa_error)?;
+                let count = awa_model::dlq::purge_dlq_matching_before(
+                    &pool,
+                    &filter,
+                    before_dlq_at,
+                    before_id,
+                    allow_all,
+                )
+                .await
+                .map_err(map_awa_error)?;
                 if count > 0 {
-                    metrics.record_dlq_purged(queue_attr.as_deref(), count);
+                    metrics.record_dlq_purged(filter.queue.as_deref(), count);
                 }
                 Ok(count)
             })
@@ -3877,6 +4116,17 @@ fn parse_batch_operation_spec(
                 .transpose()?;
             Ok(BatchOperationSpec::MoveQueue { queue, priority })
         }
+        BatchOperationKind::Retry => Ok(BatchOperationSpec::Retry),
+        BatchOperationKind::Cancel => Ok(BatchOperationSpec::Cancel),
+        BatchOperationKind::Discard => Ok(BatchOperationSpec::Discard),
+        BatchOperationKind::MoveToDlq => {
+            let reason = optional_dict_item(dict, "reason")?
+                .map(|value| value.extract::<String>())
+                .transpose()?;
+            Ok(BatchOperationSpec::MoveToDlq { reason })
+        }
+        BatchOperationKind::RetryFromDlq => Ok(BatchOperationSpec::RetryFromDlq),
+        BatchOperationKind::PurgeDlq => Ok(BatchOperationSpec::PurgeDlq),
     }
 }
 
@@ -3884,50 +4134,7 @@ fn parse_batch_operation_filter(
     py: Python<'_>,
     filter: Option<&Py<PyAny>>,
 ) -> PyResult<BatchOperationFilter> {
-    let Some(filter) = filter else {
-        return Ok(BatchOperationFilter::default());
-    };
-
-    let filter = filter.bind(py);
-    if filter.is_none() {
-        return Ok(BatchOperationFilter::default());
-    }
-
-    let dict: &Bound<'_, PyDict> = filter.cast().map_err(|_| {
-        pyo3::exceptions::PyTypeError::new_err("batch operation filter must be a dict or None")
-    })?;
-
-    let kind = optional_dict_item(dict, "kind")?
-        .map(|value| value.extract::<String>())
-        .transpose()?;
-    let queue = optional_dict_item(dict, "queue")?
-        .map(|value| value.extract::<String>())
-        .transpose()?;
-    let ids = optional_dict_item(dict, "ids")?
-        .map(|value| value.extract::<Vec<i64>>())
-        .transpose()?;
-    let tag = optional_dict_item(dict, "tag")?
-        .map(|value| value.extract::<String>())
-        .transpose()?;
-    let state = optional_dict_item(dict, "state")?
-        .map(|value| value.extract::<String>().and_then(|s| parse_job_state(&s)))
-        .transpose()?;
-    let created_at_gte = optional_dict_item(dict, "created_at_gte")?
-        .map(extract_datetime)
-        .transpose()?;
-    let created_at_lt = optional_dict_item(dict, "created_at_lt")?
-        .map(extract_datetime)
-        .transpose()?;
-
-    Ok(BatchOperationFilter {
-        kind,
-        queue,
-        ids,
-        tag,
-        state,
-        created_at_gte,
-        created_at_lt,
-    })
+    crate::filter::parse_job_filter(py, filter)
 }
 
 fn optional_dict_item<'py>(
@@ -3943,17 +4150,49 @@ fn required_dict_item<'py>(dict: &Bound<'py, PyDict>, key: &str) -> PyResult<Bou
     })
 }
 
-fn extract_datetime(value: Bound<'_, PyAny>) -> PyResult<DateTime<Utc>> {
-    if let Ok(datetime) = value.extract::<DateTime<Utc>>() {
-        return Ok(datetime);
-    }
+async fn submit_operation(pool: &PgPool, request: SubmitBatchOperation) -> PyResult<Py<PyAny>> {
+    let operation = awa_model::batch_operations::submit_batch_operation(pool, request)
+        .await
+        .map_err(map_awa_error)?;
+    Python::attach(|py| batch_operation_to_py(py, &operation))
+}
 
-    let text: String = value.extract()?;
-    DateTime::parse_from_rfc3339(&text)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|err| {
-            pyo3::exceptions::PyValueError::new_err(format!("invalid RFC3339 timestamp: {err}"))
-        })
+fn require_dlq_cursor(
+    before_id: Option<i64>,
+    before_dlq_at: Option<DateTime<Utc>>,
+) -> PyResult<()> {
+    if before_id.is_none() && before_dlq_at.is_none() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "purge_dlq_before needs before_id or before_dlq_at; use purge_dlq to purge every matching row",
+        ));
+    }
+    Ok(())
+}
+
+/// `submitted_by` of the batch operations the DLQ bulk helpers submit.
+const DLQ_SUBMITTED_BY: &str = "python";
+
+fn dlq_batch_operation(
+    py: Python<'_>,
+    spec: BatchOperationSpec,
+    kind: Option<String>,
+    queue: Option<String>,
+    tag: Option<String>,
+    filter: Option<Py<PyAny>>,
+    allow_all: bool,
+) -> PyResult<SubmitBatchOperation> {
+    let filter = crate::filter::with_legacy_fields(
+        crate::filter::parse_job_filter(py, filter.as_ref())?,
+        kind,
+        queue,
+        tag,
+    )?;
+    Ok(SubmitBatchOperation {
+        spec,
+        filter,
+        submitted_by: Some(DLQ_SUBMITTED_BY.to_string()),
+        allow_all,
+    })
 }
 
 fn batch_operation_to_py<T: serde::Serialize>(py: Python<'_>, value: &T) -> PyResult<Py<PyAny>> {

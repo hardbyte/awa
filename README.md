@@ -4,7 +4,7 @@
 
 Awa (Māori: river) fills the gap between Postgres event queues that are too narrow for real job-queue behavior and language-specific job frameworks (River, Oban, Sidekiq) that couple you to one ecosystem. If you run Rust or Python (or both) on Postgres and want priorities, cron, DLQ, and transactional enqueue without Redis or RabbitMQ, Awa is built for you.
 
-![AWA Web UI — Jobs (dark mode)](https://raw.githubusercontent.com/hardbyte/awa/main/docs/images/awa-ui-dark.png)
+![AWA Web UI — Overview with health strip and attention list (dark mode)](https://raw.githubusercontent.com/hardbyte/awa/main/docs/images/awa-ui-dark.png)
 
 ## Core Concepts
 
@@ -43,13 +43,13 @@ Awa (Māori: river) fills the gap between Postgres event queues that are too nar
 
 ### Operations
 
-- **Web UI** — dashboard, job inspector, queue management, cron controls, DLQ retry/purge.
+- **Web UI** — overview of what needs attention, job inspector with errors and timeline, queue hubs, schedules, previewed bulk actions, DLQ retry/purge.
 - **Structured progress** — handlers report percent, message, and checkpoint metadata; persisted across retries.
 - **OpenTelemetry metrics** — 20+ built-in counters, histograms, and gauges for Prometheus/Grafana. Python workers enable export with `awa.init_telemetry(endpoint, service)`; Rust workers install their own provider.
 - **Operator descriptors** — code-declared queue and job-kind names/descriptions with stale/drift visibility in the UI.
 - **Postgres-only** — one dependency you already have; no Redis, no RabbitMQ, no separate scheduler.
 
-![AWA Web UI — Queue detail (dark mode)](https://raw.githubusercontent.com/hardbyte/awa/main/docs/images/awa-ui-queue-detail-dark.png)
+![AWA Web UI — A failed job with its summary line and errors (dark mode)](https://raw.githubusercontent.com/hardbyte/awa/main/docs/images/awa-ui-job-detail-dark.png)
 
 ## Correctness
 
@@ -69,7 +69,7 @@ The north-star benchmark is not enqueue-only speed. Awa is judged by end-to-end 
 
 Queue-storage soak reference, 5k-job runtime run: **9.5k jobs/s**, **22 ms p95 pickup**, **417 exact final dead tuples**. Enqueue reference: ~30k/s single-producer, ~100k/s multi-producer.
 
-For high-volume queue-storage producers, use the direct queue-storage COPY path: Python `enqueue_many_copy()` or Rust `QueueStorage::enqueue_params_copy()`. Configure direct-copy producers with the same queue-storage routing knobs as the worker fleet, especially `queue_stripe_count` / `queue_storage_queue_stripe_count`. The older `insert_many_copy()` API is the compatibility insert surface; it remains useful for canonical-storage compatibility and adapters, but it is not the queue-storage producer fast path.
+For high-volume queue-storage producers, use the direct queue-storage COPY path: Python `enqueue_many_copy()` or Rust `QueueStorage::enqueue_params_copy()`. Configure direct-copy producers with the same queue-storage routing settings as the worker fleet. The older `insert_many_copy()` API is the compatibility insert surface; it remains useful for canonical-storage compatibility and adapters, but it is not the queue-storage producer fast path.
 
 A phase-driven portable benchmark harness comparing Awa against pgque, procrastinate, pg-boss, river, oban, and pgmq on a shared Postgres instance lives in its own repository: [hardbyte/postgresql-job-queue-benchmarking](https://github.com/hardbyte/postgresql-job-queue-benchmarking). It records producer, subscriber, and end-to-end delivery latency alongside throughput, queue depth, dead tuples, WAL pressure, and transaction pressure over time.
 
@@ -93,9 +93,9 @@ See [docs/positioning.md](docs/positioning.md) for the category map and messagin
 
 ```bash
 # 1. Add Awa to a Python project
-uv add 'awa-pg[ui]==0.6.6'     # Python SDK + dashboard binary
-# uv add awa-pg==0.6.6         # SDK only (no dashboard, smaller wheel)
-# or: cargo add awa@0.6.6      # Rust
+uv add 'awa-pg[ui]'     # Python SDK + dashboard binary
+# uv add awa-pg         # SDK only (no dashboard, smaller wheel)
+# or: cargo add awa      # Rust
 
 # 2. Start Postgres and run migrations
 awa --database-url $DATABASE_URL migrate
@@ -295,7 +295,7 @@ tx.commit().await?;
 awa::admin::cancel_by_unique_key(&pool, "send_email", None, Some(&serde_json::json!({"to": "alice@example.com", "subject": "Welcome"})), None).await?;
 ```
 
-Lifecycle hooks receive `Started` after a claim commits as the worker handler is about to run, plus outcome events (`Completed`, `Retried`, `Exhausted`, `Cancelled`) after the corresponding state transition commits. Hooks run in detached tasks, so they do not block job execution.
+Lifecycle hooks receive `Started` after a claim commits as the worker handler is about to run, plus outcome events (`Completed`, `Retried`, `Exhausted`, `Cancelled`) after the corresponding state transition commits. Hooks run alongside job execution and never delay a job's state transition, but each attempt's hooks hold a finalizer slot until they return, so hooks slower than job throughput slow claiming.
 
 Cancellation is cooperative for running handlers:
 
@@ -310,19 +310,18 @@ Cancellation is cooperative for running handlers:
 ### Python
 
 ```bash
-uv add awa-pg==0.6.6            # SDK: insert, worker, admin, progress
-uv add 'awa-pg[ui]==0.6.6'      # SDK + bundled `awa` binary for the dashboard
+uv add awa-pg            # SDK: insert, worker, admin, progress
+uv add 'awa-pg[ui]'      # SDK + bundled `awa` binary for the dashboard
 # or, just the CLI:
-uv tool install awa-cli==0.6.6  # CLI on its own: migrations, queue admin, web UI
+uv tool install awa-cli  # CLI on its own: migrations, queue admin, web UI
 ```
 
-`uv add awa-pg==0.6.6` stays small for workers and producers. The `[ui]` extra pulls in [`awa-cli`](https://pypi.org/project/awa-cli/), which ships the `awa` binary plus the embedded React dashboard; afterwards `uv run python -m awa serve` (or `awa serve` directly) launches it.
+`uv add awa-pg` stays small for workers and producers. The `[ui]` extra pulls in [`awa-cli`](https://pypi.org/project/awa-cli/), which ships the `awa` binary plus the embedded React dashboard; afterwards `uv run python -m awa serve` (or `awa serve` directly) launches it.
 
 ### Rust
 
-```toml
-[dependencies]
-awa = "0.6"
+```bash
+cargo add awa
 ```
 
 ### CLI
@@ -330,7 +329,7 @@ awa = "0.6"
 Available as a uv tool (no Rust toolchain needed) or through cargo:
 
 ```bash
-uv tool install awa-cli==0.6.6
+uv tool install awa-cli
 # or: cargo install awa-cli
 
 awa --database-url $DATABASE_URL migrate
@@ -376,7 +375,7 @@ All coordination through Postgres. The Rust runtime owns dispatch, leases, heart
 | `awa-worker`  | Runtime: dispatch, heartbeat, maintenance          |
 | `awa-ui`      | Web UI (axum API + embedded React frontend)        |
 | `awa-cli`     | CLI binary (migrations, admin, serve)              |
-| `awa-python`  | PyO3 extension module (`uv add awa-pg==0.6.6`)    |
+| `awa-python`  | PyO3 extension module (`uv add awa-pg`)           |
 | `awa-testing` | Test helpers (`TestClient`)                        |
 
 ## Documentation
