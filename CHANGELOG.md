@@ -4,7 +4,23 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ## [Unreleased]
 
+## [0.7.0-alpha.2] — 2026-12-23
+
+The first published 0.7 build. The 0.7.0-alpha.1 section below was dated but
+never tagged, so read both when upgrading from 0.6.
+
+### Known issues
+
+- **`awa migrate` can deadlock with a busy 0.6 fleet**
+  ([#877](https://github.com/hardbyte/awa/issues/877)). PostgreSQL cancels one
+  side. If it is the migration, run it again, or stop the workers first.
+
 ### Upgrading
+
+This release adds migrations v053 to v067. Finalize the storage transition on
+0.6 first, then run `awa migrate` as the migrator role; the
+[0.6→0.7 upgrade guide](docs/upgrade-0.6-to-0.7.md) has the details for each
+step.
 
 - **A unique key is released when its job is pruned
   ([#577](https://github.com/hardbyte/awa/issues/577), ADR-057).** Queue prune
@@ -18,30 +34,6 @@ Notable changes between releases. Detailed migration notes for storage transitio
   once every worker runs this release. The maintenance leader deletes claims
   that earlier releases left behind; `awa storage release-unique-claims` does
   it at once, and `--dry-run` counts them. No migration.
-
-## [0.7.0-alpha.2] — 2026-12-23
-
-The first published 0.7 build. The 0.7.0-alpha.1 section below was dated but
-never tagged, so read both when upgrading from 0.6.
-
-### Known issues
-
-- **A unique key can outlive its job** ([#577](https://github.com/hardbyte/awa/issues/577)).
-  The default unique states include `completed`. Once a finished job is pruned
-  its key stays claimed, so later jobs with that key are refused. To release
-  the key when the job finishes, leave `completed` out of the states; in
-  Python, `unique_opts={"states": 0b10111}`.
-- **`awa migrate` can deadlock with a busy 0.6 fleet**
-  ([#877](https://github.com/hardbyte/awa/issues/877)). PostgreSQL cancels one
-  side. If it is the migration, run it again, or stop the workers first.
-
-### Upgrading
-
-This release adds migrations v053 to v067. Finalize the storage transition on
-0.6 first, then run `awa migrate` as the migrator role; the
-[0.6→0.7 upgrade guide](docs/upgrade-0.6-to-0.7.md) has the details for each
-step.
-
 - **Schema v067 needs runtime access to `awa.runtime_controls`** (#784). A runtime
   that cannot read the table does not prune. Installations with one database
   role, or with the default privileges from the security guide, need nothing;
