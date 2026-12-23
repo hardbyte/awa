@@ -39,6 +39,7 @@ These links are curated for agents. Each target is the Markdown representation o
 - [Finding jobs](finding-jobs/index.md): One filter describes "which jobs" everywhere Awa answers the question: the admin UI's Jobs and Dead letters pages, awa job list and awa dlq list, Python's findjobs, and batch operations' preview and execution (ADR-049). The same filter.
 - [HTTP callbacks](http-callbacks/index.md): Awa has two callback-related surfaces.
 - [Callback receivers](callback-receivers/index.md): Awa supports three ways to host the HTTP callback ingress surface.
+- [External resources](external-resources/index.md): A job sometimes owns something outside Postgres for minutes or hours: a sandbox, a VM, a checkout volume. It provisions the resource, parks on an external callback while a person or another system replies, and must release the resource.
 - [Dead-letter queue](dead-letter-queue/index.md): The Dead Letter Queue (DLQ) holds jobs that have exhausted all of their retry attempts. It is the recovery surface for terminal failures: an operator can inspect what failed, decide whether the underlying problem has been fixed, and either.
 
 ## Operations

@@ -440,7 +440,7 @@ Claims hold `AccessShareLock` on the ring partitions they read, which can includ
 
 A deployment with 14 runtimes serving about 13 queues on 0.6.16 kept its queue ring on one slot for about two days this way, with that slot's ready partition at about 55M rows (64 GB). Sampling `pg_locks` on the next slot's partitions every 25 ms never found them free: each sample showed four to six `AccessShareLock` holders, all short transactions running the claim function, including claims for a queue with no backlog.
 
-0.7 does not fix it yet. Queue prune already runs its skip checks before it requests `ACCESS EXCLUSIVE` (and checks them again once it holds it), but it makes one request per attempt: it does not have 0.6.17's retry of the `ACCESS EXCLUSIVE` request with doubling waits up to 320 ms.
+Queue prune checks for live work before locking, then freezes writes to the sealed slot while readers continue. It checks receipt closures and computes terminal counts during that freeze. By default, queue prune waits up to 310 ms per exclusive request and claim prune up to 320 ms. Readers can restart together after a timeout. Queue prune leaves gaps of 310 and 450 ms before the last two requests. Varying the gaps helps when readers keep renewing at the same point in the retry cycle. Writers on that sealed slot can wait through the entire sequence. A busy child after `ready_segments` fails immediately with `NOWAIT`. During the upgrade, prune releases the exclusive locks and retries from the segment within the same budget. A periodic reader such as heartbeat or rescue can overlap every rotation tick. Compare the timing of lock samples with the maintenance intervals. A single failed lock request in the PostgreSQL log can be followed by a successful prune in the same tick.
 
 ### Confirm It
 
@@ -519,10 +519,10 @@ Run such readers against a replica or with a short `statement_timeout`, poll the
 
 ### Mitigations
 
-None of these has been measured against this fault. Change one at a time and watch `pruned`, `awa.ring.generation` and `awa.dispatch.claim_duration`.
+Change one at a time and watch `pruned`, `awa.ring.generation` and `awa.dispatch.claim_duration`.
 
 - **Reduce overlapping claims.** Serve each queue from fewer runtimes, especially queues that are usually idle, since every runtime that serves a queue claims on it. A dispatcher whose fallback poll finds no ready jobs does not claim, so idle queues add fewer claims than busy ones.
-- **Raise `prune_lock_timeout` modestly**, for example to `50ms` or `100ms`. Only the `ready_segments` partition waits for this timeout; the other queue partitions are locked `NOWAIT`. While prune's `ACCESS EXCLUSIVE` request waits, every new claim on that partition queues behind it, so a longer wait trades claim latency for reclamation. Keep it well below `deadlock_timeout` and `statement_timeout`; startup warns when it reaches either.
+- **Check the [lock wait budget](../configuration/index.md#what-the-knobs-mean) before tuning it.** Raising the base from 10 ms to 50 ms makes early waits longer and leaves the longest waits at 310 ms for queue prune and 320 ms for claim prune. New claims can queue behind a waiting exclusive request. Check p99 before and after any change.
 - **Stop long readers of the ring tables.** If either lock query shows a monitoring, dashboard or reporting query rather than claims, bound or move that query instead; see above.
 - **Do not lengthen the rotation interval for this fault.** It does not help prune get its lock, and it makes each slot larger.
 - **Split workloads across databases.** Claims lock only their own database's ring partitions, so moving some queues and their runtimes to a [separate database](../deployment/index.md#storage-isolation) leaves fewer overlapping claims on each ring, at the cost of a second installation to migrate and operate.
