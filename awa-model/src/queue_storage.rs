@@ -7417,33 +7417,51 @@ impl QueueStorage {
         Ok(rows.len())
     }
 
-    /// Enqueue ready rows that take no uniqueness claims, in one autocommit
-    /// statement where it can: the lane reservations, the ring cursor, the job
-    /// ids, the ready rows and their segments.
+    /// Enqueue ready rows that take no uniqueness claims, in one statement
+    /// where it can: the lane reservations, the ring cursor, the job ids, the
+    /// ready rows and their segments.
     ///
-    /// A transaction enqueues the batch when the statement can't: the schema
-    /// has no `enqueue_ring_cursor()` this role may execute, a lane is not
-    /// provisioned yet, or the session's default isolation level is not READ
-    /// COMMITTED (see [`crate::isolation`]). The rows are routed to their
-    /// shards once, so the rotor advances the same either way.
+    /// The statement can't serve a batch when the schema has no
+    /// `enqueue_ring_cursor()` this role may execute, or a lane is not
+    /// provisioned yet. The rows are routed to their shards once, so the rotor
+    /// advances the same either way.
+    ///
+    /// The statement runs in a transaction rather than autocommit so that a
+    /// caller that drops the enqueue, such as on a timeout, rolls it back:
+    /// the server finishes a statement whose client stopped waiting, and an
+    /// autocommit one would commit a batch the caller may then retry.
     async fn enqueue_ready_rows_without_claims(
         &self,
         pool: &PgPool,
         rows: Vec<RuntimeReadyRow>,
     ) -> Result<usize, AwaError> {
-        let mut conn = pool.acquire().await.map_err(map_sqlx_error)?;
-        let grouped = self.group_ready_rows_by_shard(&mut conn, rows).await?;
-        if self.enqueue_ring_cursor_callable(&mut *conn).await?
-            && self
-                .enqueue_grouped_ready_rows_in_one_statement(&mut conn, &grouped)
-                .await?
-        {
-            return Ok(grouped.values().map(Vec::len).sum());
+        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let grouped = self.group_ready_rows_by_shard(tx.as_mut(), rows).await?;
+        if self.enqueue_ring_cursor_callable(tx.as_mut()).await? {
+            match self
+                .enqueue_grouped_ready_rows_in_one_statement(tx.as_mut(), &grouped)
+                .await
+            {
+                Ok(true) => {
+                    tx.commit().await.map_err(map_sqlx_error)?;
+                    return Ok(grouped.values().map(Vec::len).sum());
+                }
+                Ok(false) => {}
+                Err(sqlx::Error::Database(err))
+                    if matches!(err.code().as_deref(), Some("42883" | "42501")) =>
+                {
+                    // A function the statement needs is gone or no longer
+                    // executable: probe again, in a transaction that has not
+                    // failed.
+                    self.enqueue_ring_cursor_present
+                        .store(false, Ordering::Relaxed);
+                    tx.rollback().await.map_err(map_sqlx_error)?;
+                    tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+                }
+                Err(err) => return Err(map_sqlx_error(err)),
+            }
         }
 
-        let mut tx = crate::isolation::begin_read_committed_on(&mut conn)
-            .await
-            .map_err(map_sqlx_error)?;
         let total = self
             .insert_grouped_ready_rows_tx(&mut tx, grouped, true)
             .await?;
@@ -7457,7 +7475,7 @@ impl QueueStorage {
         &self,
         conn: &mut sqlx::PgConnection,
         grouped: &BTreeMap<(String, i16, i16), Vec<RuntimeReadyRow>>,
-    ) -> Result<bool, AwaError> {
+    ) -> Result<bool, sqlx::Error> {
         // `grouped` iterates in lane-lock order. Lane positions here are
         // offsets from the start each lane's reservation returns.
         let mut lane_numbers = Vec::new();
@@ -7490,8 +7508,10 @@ impl QueueStorage {
         // `ring` reads the cursor after `reserved` has taken every lane lock,
         // because it counts the reservations first. Both functions are
         // volatile, so at READ COMMITTED each reads with a snapshot of its
-        // own, taken after the lock waits before it.
-        let enqueued: Result<bool, sqlx::Error> = sqlx::query_scalar(audited_sql(format!(
+        // own, taken after the lock waits before it. `inserted_segments` reads
+        // the count of inserted rows so that it runs second: prune locks a
+        // slot's entries before its segments.
+        sqlx::query_scalar(audited_sql(format!(
             r#"
             WITH lanes AS MATERIALIZED (
                 SELECT lane.*
@@ -7500,8 +7520,7 @@ impl QueueStorage {
                     AS lane(queue, priority, enqueue_shard, row_count, lane_number)
             ),
             servable AS MATERIALIZED (
-                SELECT current_setting('transaction_isolation') = 'read committed'
-                   AND NOT EXISTS (
+                SELECT NOT EXISTS (
                         SELECT 1
                         FROM lanes
                         WHERE NOT EXISTS (
@@ -7517,7 +7536,7 @@ impl QueueStorage {
                                 WHERE provisioned.queue = lanes.queue
                                   AND provisioned.priority = lanes.priority
                             )
-                   ) AS ok
+                ) AS ok
             ),
             reserved AS MATERIALIZED (
                 SELECT
@@ -7582,6 +7601,7 @@ impl QueueStorage {
                     lane_number, lane_offset, kind, args, attempt, run_lease, max_attempts,
                     run_at, attempted_at, created_at, unique_key, unique_states, payload
                 )
+                RETURNING 1
             ),
             inserted_segments AS (
                 INSERT INTO {schema}.ready_segments (ready_slot, ready_generation, queue, priority, enqueue_shard, first_lane_seq, next_lane_seq, first_run_at)
@@ -7594,7 +7614,8 @@ impl QueueStorage {
                     ring.start_seqs[segments.lane_number] + segments.first_offset,
                     ring.start_seqs[segments.lane_number] + segments.next_offset,
                     segments.first_run_at
-                FROM ring
+                FROM (SELECT count(*) FROM inserted_rows) AS first
+                CROSS JOIN ring
                 CROSS JOIN unnest($18::integer[], $19::bigint[], $20::bigint[], $21::timestamptz[])
                     AS segments(lane_number, first_offset, next_offset, first_run_at)
                 ON CONFLICT (ready_slot, ready_generation, queue, priority, enqueue_shard, first_lane_seq) DO NOTHING
@@ -7624,22 +7645,7 @@ impl QueueStorage {
         .bind(&segment_next_offsets)
         .bind(&segment_run_ats)
         .fetch_one(conn)
-        .await;
-
-        match enqueued {
-            Ok(enqueued) => Ok(enqueued),
-            Err(sqlx::Error::Database(err))
-                if matches!(err.code().as_deref(), Some("42883" | "42501")) =>
-            {
-                // A function the statement needs is gone or no longer
-                // executable. The statement wrote nothing, and the
-                // transaction path probes again.
-                self.enqueue_ring_cursor_present
-                    .store(false, Ordering::Relaxed);
-                Ok(false)
-            }
-            Err(err) => Err(map_sqlx_error(err)),
-        }
+        .await
     }
 
     /// Whether every job in a batch is ready and none takes a uniqueness

@@ -31969,11 +31969,11 @@ async fn ready_lane(
 
 /// #522: a ready batch without uniqueness claims is one statement on
 /// provisioned lanes, and keeps every lane's order and segments. A batch the
-/// statement can't serve is enqueued in a transaction instead: a new lane, a
-/// session that defaults to REPEATABLE READ, a role without
-/// `enqueue_ring_cursor()`, and a batch with uniqueness claims.
+/// statement can't serve still enqueues: a new lane, a schema without
+/// `enqueue_ring_cursor()`, and a batch with uniqueness claims. A session that
+/// defaults to REPEATABLE READ changes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_ready_batch_enqueues_in_one_statement_with_transaction_fallback() {
+async fn test_ready_batch_enqueues_in_one_statement_with_fallback() {
     let (_guard, pool) = setup_pool(6).await;
     let store = create_store(&pool, "awa_qs_one_statement").await;
     let schema = store.schema();
@@ -31984,7 +31984,7 @@ async fn test_ready_batch_enqueues_in_one_statement_with_transaction_fallback() 
         jobs
     };
 
-    // A new lane is provisioned by the transaction path.
+    // A new lane is provisioned first.
     let queue = "one_statement_new_lane";
     assert_eq!(
         store
@@ -32052,7 +32052,7 @@ async fn test_ready_batch_enqueues_in_one_statement_with_transaction_fallback() 
         .unwrap();
     assert_eq!(
         ready_lane(&pool, schema, queue, 1).await,
-        (vec![1, 2, 3], false)
+        (vec![1, 2, 3], true)
     );
 
     let queue = "one_statement_unique";
@@ -32156,4 +32156,57 @@ async fn test_one_statement_enqueues_keep_lane_order_across_rotations() {
             );
         }
     }
+}
+
+/// #522: an enqueue whose caller stops waiting leaves nothing behind, so a
+/// caller that times out and retries does not enqueue the batch twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_dropped_ready_batch_enqueue_rolls_back() {
+    let (_guard, pool) = setup_pool(6).await;
+    let store = create_store(&pool, "awa_qs_dropped_enqueue").await;
+    let schema = store.schema();
+    let queue = "dropped_enqueue";
+    store.prepare_queue(&pool, queue, 1).await.unwrap();
+    let jobs = one_statement_params(queue, 1, 3);
+
+    let mut lane_holder = pool.begin().await.expect("begin");
+    sqlx::query(audited_sql(format!(
+        "SELECT {schema}.reserve_enqueue_seq($1, 1::smallint, 0::smallint, 1)"
+    )))
+    .bind(queue)
+    .execute(&mut *lane_holder)
+    .await
+    .expect("hold the lane");
+    let waiting = async {
+        loop {
+            let waits: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks JOIN pg_stat_activity USING (pid) \
+                 WHERE locktype = 'advisory' AND NOT granted AND datname = current_database())",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("read lock waits");
+            if waits {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        enqueued = store.enqueue_params_batch(&pool, &jobs) => {
+            panic!("the enqueue finished while its lane was held: {enqueued:?}")
+        }
+        waited = tokio::time::timeout(scaled_timeout(Duration::from_secs(10)), waiting) => {
+            waited.expect("the enqueue waits for its lane");
+        }
+    }
+    lane_holder.rollback().await.expect("release the lane");
+
+    // The lane is free again only once the dropped enqueue's transaction ends.
+    store
+        .enqueue_params_batch(&pool, &jobs)
+        .await
+        .expect("retry");
+    let (lane_seqs, _) = ready_lane(&pool, schema, queue, 1).await;
+    assert_eq!(lane_seqs.len(), 3, "only the retry is enqueued");
 }

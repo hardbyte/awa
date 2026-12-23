@@ -222,7 +222,7 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Changed
 
-- **A batch of ready jobs is enqueued in one round trip ([#522](https://github.com/hardbyte/awa/issues/522)).** `QueueStorage::enqueue_params_batch`, and `enqueue_params_copy` below its 2,048-row `COPY` threshold, now send a batch of ready jobs without uniqueness claims as one autocommit statement. It reserves the lanes, reads the ring cursor, allocates the job ids, and appends the rows and their segments, where the transaction took eight round trips. Lane order, segments, locks and wakeups are unchanged. Batches with deferred or unique jobs, lanes not provisioned yet, sessions that default to REPEATABLE READ or SERIALIZABLE, and schemas before v062 keep the transaction. No configuration or schema change.
+- **A batch of ready jobs is enqueued in three round trips instead of eight ([#522](https://github.com/hardbyte/awa/issues/522)).** `QueueStorage::enqueue_params_batch`, and `enqueue_params_copy` below its 2,048-row `COPY` threshold, now write a batch of ready jobs without uniqueness claims in one statement between `BEGIN` and `COMMIT`. It reserves the lanes, reads the ring cursor, allocates the job ids, and appends the rows and their segments. Lane order, segments and wakeups are unchanged. Batches with deferred or unique jobs, lanes not provisioned yet, and schemas before v062 take the separate statements as before. No configuration or schema change.
 
 - **HTTP: `GET /api/batch-ops/{id}` answers an unknown id, or one that isn't a UUID, with 404** where it answered 400. The Rust `batch_operations::find_batch_operation` returns `None` for a missing operation; `get_batch_operation` still reports it as a validation error.
 
