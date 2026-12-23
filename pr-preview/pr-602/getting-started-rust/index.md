@@ -4,9 +4,9 @@
 
 This guide takes you from `cargo add` to a job reaching `completed`.
 
-!!! note "Version used in this guide"
+!!! note "Versions"
 
-    The install commands pin **v0.6.6**, the latest stable release. The canonical example is tested against both that release and the code on `main`; development-only 0.7 surfaces elsewhere on this site are identified by the site banner and stability labels.
+    The install commands add the latest published release; see [GitHub releases](https://github.com/hardbyte/awa/releases) for versions and changelogs. The canonical example is tested against the code on `main`; development-only 0.7 surfaces elsewhere on this site are identified by the site banner and stability labels.
 
 ## Mental Model
 
@@ -37,7 +37,7 @@ export DATABASE_URL=postgres://postgres:test@localhost:15432/awa_test
 cargo new awa-rust-quickstart
 cd awa-rust-quickstart
 
-cargo add awa@0.6.6
+cargo add awa
 cargo add sqlx --features runtime-tokio-rustls,postgres
 cargo add tokio --features macros,rt-multi-thread,time
 cargo add serde --features derive
@@ -175,7 +175,7 @@ job 1 state = Completed
 Install the CLI if you want migration/admin/UI commands:
 
 ```bash
-uv tool install awa-cli==0.6.6
+uv tool install awa-cli
 ```
 
 If uv reports that its tool directory is not on `PATH`, update your shell and
@@ -205,6 +205,7 @@ The UI starts on `http://127.0.0.1:3000` by default.
 - `Client::start()` spawns background tasks and returns immediately. Your service should usually stay alive until it receives a shutdown signal.
 - `Client::shutdown(Duration)` is the graceful drain path. Set your container or process shutdown timeout slightly above that duration.
 - If you only need to enqueue jobs from Rust, depend on `awa-model` instead of `awa`.
+- A short-lived producer that enqueues or retries through `QueueStorage` (for example `enqueue_params_copy`) and then exits or closes its pool calls `awa_model::flush_wakeups(&pool, Duration::from_secs(1)).await` first, so workers are woken now rather than at their next poll. `Client::shutdown` does this itself.
 - If your service runs a `tracing-opentelemetry` layer, distributed tracing is automatic: enqueues capture the current span's context and the worker's `job.execute` span continues that trace (retries link back instead — see [Distributed tracing](../configuration/index.md#distributed-tracing) and [ADR-039](../adr/039-trace-propagation/index.md)). To propagate onward from a handler (outgoing HTTP headers), use the ambient context — `awa_model::trace::current_traceparent()` — so the downstream span is a child of the execution span; `ctx.traceparent()` returns the stored *enqueue-site* context for inspection.
 
 When enqueueing from a request or service method that already writes app data, use your existing `sqlx` transaction and pass it to Awa:

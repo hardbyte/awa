@@ -144,7 +144,7 @@ WHERE datname = current_database()
   AND backend_type = 'client backend';
 ```
 
-Alert when `max_xact_age_seconds` exceeds a few multiples of your normal longest job; `300` is a reasonable starting threshold for short-job workloads. The drill-down query for finding the offending session is in [Inspect long transactions](../troubleshooting/index.md#inspect-long-transactions).
+Alert when `max_xact_age_seconds` exceeds a few multiples of your normal longest job; `300` is a reasonable starting threshold for short-job workloads. The drill-down query for finding the offending session is in [Inspect long transactions](../troubleshooting/index.md#inspect-long-transactions). The Postgres alert rule set ships this check as [`awa_pg_long_transaction`](../grafana/alerts/index.md).
 
 ### 4. Give autovacuum enough capacity
 
@@ -189,7 +189,7 @@ index; the rest use `REPLICA IDENTITY FULL`:
 
 | Table | Why FULL | Cost |
 | --- | --- | --- |
-| `awa.admin_dirty_queue_marks`, `awa.admin_dirty_kind_marks` | ADR-045 forbids any index or constraint on them | A ~40-byte old-row image per mark the drain deletes |
+| `awa.admin_dirty_queue_marks`, `awa.admin_dirty_kind_marks` | ADR-053 forbids any index or constraint on them | A ~40-byte old-row image per mark the drain deletes |
 | `{schema}.queue_terminal_count_deltas` and its partitions | Append-only; reclaimed by `TRUNCATE`, never updated or deleted | None — identity only affects UPDATE/DELETE WAL |
 | `{schema}.queue_terminal_rollup_deltas` | Append-only; folded by a periodic `DELETE ... RETURNING` of a handful of rows | Negligible |
 

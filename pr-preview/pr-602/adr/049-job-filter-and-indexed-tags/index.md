@@ -4,7 +4,7 @@
 
 ## Status
 
-Accepted. Amends [ADR-030](../030-batch-operations/index.md): its batch-operation filter becomes the filter for job listing, counting, batch preview, batch execution and the DLQ. No migration. `awa migrate` and schema preparation index the partitions that are empty, so new schemas come out fully indexed; populated partitions are indexed by `awa storage build-tag-index`, which the migrator runs after upgrading.
+Accepted. Amends [ADR-030](../030-batch-operations/index.md): its batch-operation filter becomes the filter for job listing, counting, batch preview, batch execution and the DLQ. No migration. `awa migrate` and schema preparation index the partitions that are empty, so new schemas come out fully indexed; populated partitions are indexed by `awa storage build-tag-index`, which the migrator runs after upgrading. Amended for 0.7: the filter gains `cron_name` and `dlq_reason` (see [Amendment: cron schedule and DLQ reason](#amendment-cron-schedule-and-dlq-reason)).
 
 ## Context
 
@@ -86,7 +86,7 @@ pub struct JobFilter {
 - **No `#[non_exhaustive]`.** That would also forbid `..Default::default()`, which is how every existing caller builds a filter. Instead, the documented way to construct one is `JobFilter { kind: ..., ..Default::default() }` or the builder methods. A field added later then breaks no caller that follows it.
 - **The JSON shape stays ADR-030's, and fails closed on older readers.** `tag` and `state` take one value or a list: `"tag": "a"`, `"tag": ["a", "b"]`. There are no `tags` or `states` keys. A 0.6 server or runner ignores a key it doesn't know, so a new key would be dropped and the filter widened, but it refuses a list where it expects one value. A filter with several tags or states therefore fails on an older reader instead of acting on more jobs. `dead_lettered` is the one new key an older reader drops; batch operations refuse `dead_lettered: true` and `false` changes nothing for them, so dropping it widens nothing.
 - **Deserialization is strict.** An unknown field is an error, not an ignored key, so a typo can't widen a stored batch operation.
-- **The DLQ bulk endpoints nest the filter.** Their 0.6 bodies are flat `kind`, `queue` and `tag`. The full filter goes under `filter`, which a 0.6 server ignores, then refuses the request as having no filter. The flat fields still work, and a body may use one form or the other, not both.
+- **The full DLQ filter has its own endpoints.** The 0.6 bodies of `bulk-retry` and `bulk-purge` are flat `kind`, `queue` and `tag`, and a 0.6 server ignores fields it doesn't know. A filter nested in those bodies would be ignored there, and beside `all: true` would act on the whole DLQ. So the full filter goes to `retry-matching` and `purge-matching`, which a 0.6 server answers with 405, and the old paths keep only their 0.6 body. `all` is accepted only with an empty filter. (Amended after review; the first version nested the filter on the old paths.)
 - **New fields wait for the fleet.** Submitting a batch operation whose filter has several tags or states, or `dead_lettered`, is refused while any live runtime reports a version older than 0.7.0-alpha.2, the first release with this ADR. An older runner would fail to load the filter; the check turns that failure into a clear error at submission.
 
 `BatchOperationFilter` becomes an alias of `JobFilter`, so batch operations accept the new fields once the fleet is upgraded.
@@ -105,6 +105,10 @@ Each consumer applies the filter, then its own eligibility:
 | `find_jobs`: the admin UI jobs page, `awa job list`, Python `find_jobs` | all | id descending, `before_id` keyset, `limit` clamped to 1–1000 |
 | `count_jobs`: the UI's match count | all | exact up to 10,000; above that, "10,000+" |
 | Batch preview and scan (`set_priority`, `move_queue`) | `available`, `scheduled` (ADR-030) | id ascending, up to the scan's upper bound |
+| Batch preview and scan (`retry`) | `failed`, `cancelled`, not dead-lettered (ADR-030) | id ascending, up to the scan's upper bound |
+| Batch preview and scan (`cancel`) | `available`, `scheduled`, `retryable`, `running`, `waiting_external` (ADR-030) | id ascending, up to the scan's upper bound |
+| Batch preview and scan (`discard`, `move_to_dlq`) | `failed`, not dead-lettered (ADR-030) | id ascending, up to the scan's upper bound |
+| Batch preview and scan (`retry_from_dlq`, `purge_dlq`) | dead-lettered (ADR-030) | id ascending, up to the scan's upper bound |
 | `list_dlq`, `purge_dlq`, `bulk_retry_from_dlq` | dead-lettered | `(dlq_at, id)` descending |
 
 A DLQ purge or bulk retry needs a field that narrows the DLQ (kind, queue, tag, ids or a created bound) unless the caller passes `allow_all`. `state: failed` and `dead_lettered: true` don't count: every DLQ row already matches them.
@@ -125,6 +129,7 @@ Each engine has one function that turns `(filter, eligible states, window)` into
 
   The compiler includes only the branches where the filter's states, intersected with the consumer's eligible states, can occur.
 - **SQL narrows; the loader decides.** The branches aren't provably disjoint while a claim is in flight. The available branch compares lane sequences against a cursor that sits outside MVCC (ADR-044). So a claimed job can appear in neither branch, or in two, until its claim and cursor both settle. The compiler therefore returns candidate ids, de-duplicated and ordered, with a bounded over-fetch.
+- **Each branch is read as its own phase.** A listing or batch scan runs one candidate statement per branch, each with its own order and limit, in one `REPEATABLE READ, READ ONLY` transaction, and merges their ids. Rolling back to a savepoint after each phase releases the locks it took on its partitions while keeping the snapshot, so prune's exclusive locks wait behind one branch's read rather than behind every retained partition for the whole read. The count stays one statement.
 - **Rows load in a batch.** The batched loader reads the page's candidates with `job_id = ANY($1)`, seven queries per page. It picks each job's current row by the rule `get_job` uses, which is `get_job` with one id, and re-checks the filter against that row. The compiler fetches further only while the page is short.
 - **Within a page, each job appears once, in its current state.** A job in the middle of a claim may be missed or shown in its previous state. That's the same advisory sense in which ADR-030 calls the preview advisory. Keyset paging on ids never repeats a job across pages, but a job can change state between pages.
 - **The count is capped and timed out.** `count_jobs` reads at most 10,001 candidates from each branch and counts the distinct ids across all of them. It reports "10,000+" when that distinct count passes 10,000, or when any branch reached its limit, since that branch alone has more. It runs under a server-side `statement_timeout`. List reads get the same timeout. The UI fetches the count when the filter changes, debounced, and doesn't poll it.
@@ -186,7 +191,7 @@ There's no migration. A plain `CREATE INDEX` blocks writes for the whole build, 
     - **It holds back vacuum.** A partial expression index isn't exempt from the vacuum horizon, so the build holds `backend_xmin` while it runs. That delays vacuum on the HOT-updated lane tables and terminal-delta folding.
     - **It blocks pruning.** `prune_oldest`'s `NOWAIT` lock on that partition fails, so prune reports `Blocked` until the build finishes.
     - **It can lose a deadlock.** A build that loses one leaves an invalid index, which the next run repairs.
-- **It's resumable.** Each index has a pinned name (`{partition}_tags_idx`). An existing invalid index is rebuilt with `REINDEX INDEX CONCURRENTLY`, never skipped by `IF NOT EXISTS`. Lock attempts use `lock_timeout` and retry. `awa storage status` reports how many partitions are indexed.
+- **It's resumable.** Each index has a pinned name (`{partition}_tags_idx`). An existing invalid index is rebuilt with `REINDEX INDEX CONCURRENTLY`, never skipped by `IF NOT EXISTS`. A busy empty partition is retried on a later pass. Concurrent builds run on their own connection with no lock or statement timeout: one waits for every older transaction, and a timeout would abort it part-way and leave an invalid index that writes still maintain. `awa storage status` reports how many partitions are indexed.
 - **Callers can trigger it.** It runs from the CLI or from Rust as `tag_index::build_tag_indexes`. External migration runners run the CLI; a static SQL file can't enumerate each database's partitions or repair invalid indexes.
 - **Lookups stay correct during the build.** Until the build finishes, the planner uses the indexes that exist and scans the partitions that have none.
 
@@ -263,7 +268,7 @@ It's deferred because the index serves explicit tags today, and derivation can b
 ## Rollout
 
 - **No schema migration.** Binaries before and after this ADR read and write the same tables, and the indexes are invisible to them.
-- **A binary from this ADR on uses the new compiler** whether or not the indexes exist. Without them, a tag predicate scans in SQL, which is still one statement and one batched load per page instead of a loop of per-row loads.
+- **A binary from this ADR on uses the new compiler** whether or not the indexes exist. Without them, a tag predicate scans in SQL, which is still one candidate read and one batched load per page instead of a loop of per-row loads.
 - **Older readers fail closed.** A filter with several tags or states reaches a 0.6 server or runner as a list where it expects one value, which it refuses. A DLQ bulk body reaches a 0.6 server as an empty filter, which it refuses. So a client newer than the server it calls, such as a browser holding the new admin UI during a rolling deploy, gets an error rather than a wider operation.
 - **Filters with new fields wait for the fleet.** Batch operations whose filter has several tags or states, or `dead_lettered`, are refused until no live runtime is older than this ADR.
 
@@ -296,3 +301,17 @@ It's deferred because the index serves explicit tags today, and derivation can b
 - **ADR-026 / ADR-048.** The compact completion path is unchanged. Tagged jobs already leave it.
 - **ADR-044.** The lane cursor sits outside MVCC, which is why listing re-checks each job's current row instead of trusting the branches.
 - **ADR-045.** No trigger is added.
+
+## Amendment: cron schedule and DLQ reason
+
+**0.7.0-alpha.2.** `JobFilter` gains two fields, `cron_name: Option<String>` and `dlq_reason: Option<String>`. Operators ask "what did this schedule enqueue?" from a schedule's page, and "what failed this way?" from the DLQ. Neither question had a filter, so neither answer could be carried into a count or a batch operation.
+
+- **`cron_name` is the schedule that enqueued the job.** It matches the `cron_name` key a cron schedule writes into each job's metadata, scheduled or triggered by hand. On queue storage it compiles to `payload -> 'metadata' ->> 'cron_name'` in every branch. A done row whose payload is NULL, or narrow and without metadata, takes it from the ready row in the same ring slot, as the loader does. The compact completion branch is skipped, since a job with metadata never takes that path.
+- **`dlq_reason` is the reason the job was dead-lettered,** matched exactly against the DLQ's reason column. It selects only dead-lettered jobs, as `dead_lettered: true` does. With `dead_lettered: false`, or with states that leave out `failed`, it matches nothing; listing and counting return nothing, as they do for `dead_lettered: true` with those states. A job row carries no reason, so after loading a page the reasons of its dead-lettered jobs are read and re-checked.
+- **Batch kinds outside the DLQ refuse `dlq_reason`.** Every kind but `retry_from_dlq` and `purge_dlq` acts on no dead-lettered job, so a reason in its filter could match nothing; preview and submit return an error naming the field, as `dead_lettered: true` does.
+- **Both narrow.** Each counts as a field that picks out particular jobs, so a DLQ purge or bulk retry, or a batch operation, filtered by either alone needs no `allow_all`.
+- **The JSON keys are `cron_name` and `dlq_reason`,** single values like `kind`. Deserialization stays strict, so a reader from this version on refuses a misspelt key.
+- **New fields wait for the fleet.** An older runner ignores both keys and would act on more jobs, so a batch operation using either is refused while a live runtime is older than 0.7.0-alpha.2, the same floor as `dead_lettered`. No release before 0.7.0-alpha.2 has `JobFilter`, so the floor covers every older reader; a pre-release build of 0.7.0-alpha.2 from before this amendment refuses the unknown key rather than widening.
+- **Surfaces.** `GET /api/jobs`, `/api/jobs/count` and `/api/dlq` take `cron=` and `reason=`; `awa job list` and the DLQ commands take `--cron` and `--reason`; Python takes `cron_name` and `dlq_reason` keys. `GET /api/dlq/reasons` groups the DLQ by reason, queue and kind with counts and the oldest and newest `dlq_at`, narrowed by `queue=` and `kind=`. The admin UI's search bar takes `cron:` and `reason:` terms, a schedule's page links to its jobs, and the Dead letters page heads its list with the commonest reasons.
+
+**No index.** This departs from the non-goal on [searching args or metadata](#non-goals) for one key, because the admin UI pairs it with a kind or queue: a schedule's page links to its jobs by kind and schedule, and the DLQ's reasons link within a queue and kind. `dlq_reason` reads only the DLQ, which retention bounds. An unpaired `cron_name` filter walks recent jobs newest first until the page fills, within the listing's 30-second budget; with 30,000 retained completions and 50,000 DLQ rows a page took under 200 ms. `/api/dlq/reasons` scans the DLQ, through the `(queue, dlq_at)` index when narrowed by queue; 50,000 rows grouped in under 20 ms. An expression index on the metadata key would tax every job for a lookup only cron jobs need, so it waits for measurements that call for it.

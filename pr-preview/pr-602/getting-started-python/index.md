@@ -4,9 +4,9 @@
 
 This guide takes you from `uv init` to a job reaching `completed`.
 
-!!! note "Version used in this guide"
+!!! note "Versions"
 
-    The install commands pin **v0.6.6**, the latest stable release. The canonical example is tested against both that release and the code on `main`; development-only 0.7 surfaces elsewhere on this site are identified by the site banner and stability labels.
+    The install commands add the latest published release; see [GitHub releases](https://github.com/hardbyte/awa/releases) for versions and changelogs. The canonical example is tested against the code on `main`; development-only 0.7 surfaces elsewhere on this site are identified by the site banner and stability labels.
 
 ## Prerequisites
 
@@ -25,7 +25,7 @@ export DATABASE_URL=postgres://postgres:test@localhost:15432/awa_test
 ```bash
 uv init awa-python-quickstart --bare
 cd awa-python-quickstart
-uv add awa-pg==0.6.6
+uv add awa-pg
 ```
 
 `uv init` creates a minimal Python project. `uv add` creates and manages the project's virtual environment, records `awa-pg` in `pyproject.toml`, and writes a lockfile—there is no environment activation step.
@@ -43,7 +43,7 @@ Create `quickstart.py`:
 ```python
 """Awa Python quickstart — a complete runnable example.
 
-Requires: uv add awa-pg==0.6.6
+Requires: uv add awa-pg
 Requires: a running Postgres instance with DATABASE_URL set.
 
 Usage from the repository's awa-python directory:
@@ -172,7 +172,7 @@ uv run python -m awa --database-url "$DATABASE_URL" queue stats
 The dashboard ships in a separate wheel so the default `awa-pg` install stays small for workers and producers. Install the `[ui]` extra to bring in the `awa-cli` binary that hosts it:
 
 ```bash
-uv add 'awa-pg[ui]==0.6.6'
+uv add 'awa-pg[ui]'
 uv run python -m awa --database-url "$DATABASE_URL" serve
 # → http://127.0.0.1:3000
 ```
@@ -182,9 +182,93 @@ uv run python -m awa --database-url "$DATABASE_URL" serve
 ## Useful Variants
 
 - `await client.migrate()` runs migrations from Python instead of the CLI.
+- The Python client and schedule bridge preserve integers from `-2**63` through
+  `2**64 - 1` in arguments and metadata. Use strings for larger identifiers
+  to avoid `awa.ValidationError`.
 - `awa.Client` provides a synchronous API for worker/admin/direct-producer code — all methods are plain (e.g., `client.insert(...)`, `client.migrate()`).
+- A script that enqueues and exits should close its client (`client.close()`, or `with awa.Client(...) as client:`): closing sends the queue wake-ups still pending, so workers pick the jobs up at once rather than at their next poll.
 - `client.start()` accepts tuple queue configs for hard-reserved mode and dict configs for weighted mode. See [Configuration reference](../configuration/index.md).
 - `awa.PartitionedQueue` helps one hot logical queue use several physical queues while keeping routing deterministic. See [Partitioned queues](../configuration/index.md#partitioned-queues).
+
+## Schedules created at runtime
+
+`client.periodic(...)` declares a schedule in code before `start()`. To create
+or change a cron schedule while the application is running, upsert it directly:
+
+```python
+@dataclass
+class NightlyReport:
+    region: str
+
+await client.upsert_cron_job(
+    "nightly-report-nz",
+    "0 2 * * *",
+    NightlyReport(region="nz"),
+    timezone="Pacific/Auckland",
+    queue="reports",
+)
+
+await client.pause_cron_job("nightly-report-nz")
+await client.resume_cron_job("nightly-report-nz")
+job = await client.trigger_cron_job("nightly-report-nz")  # enqueue one job now
+
+# Preview when a schedule will fire, using the same evaluation as the scheduler.
+fire_times = awa.cron_next_fire_times(
+    "0 2 * * *", "Pacific/Auckland", count=3
+)  # timezone-aware UTC datetimes
+```
+
+The row is written to `awa.cron_jobs` immediately and the elected maintenance
+leader evaluates it on its next pass; no restart is needed. `upsert_cron_job` is
+idempotent by name, validates the cron expression and timezone, and is also
+available on transactions (`tx.upsert_cron_job(...)`), so the schedule commits
+or rolls back with the rest of the transaction. `Client` has the same methods
+without `await`.
+
+- The job kind comes from the class of `args` (or the `kind=` argument). A
+  worker in the fleet must register that args type with `client.task(...)` for
+  the fired jobs to run.
+- Runtime schedules have no owner. [Owner-scoped
+  reconciliation](../configuration/index.md#owner-scoped-periodic-reconciliation) only
+  retires schedules its owner declared, so it never retires a runtime schedule.
+  A runtime schedule is also not claimed by an owner: if an authoritative
+  client later declares the same name, startup fails until the schedule is
+  explicitly adopted, and `upsert_cron_job` on a name an owner holds, or on a
+  retired schedule, raises
+  `awa.ValidationError`.
+- Do not also declare the name with `client.periodic(...)`. The leader writes its
+  declared schedules again on every sync, so the declaration replaces the
+  runtime definition even though `upsert_cron_job` succeeded.
+- Changing a schedule's expression or timezone makes it take effect from the
+  change: the evaluation cursor moves to the update time, so neither `catch_up`
+  nor `coalesce` fires times from before the change. Changing only arguments,
+  queue or other fields keeps the cursor, as do pause and resume.
+- When clocks go back, the leader and `cron_next_fire_times` use the first
+  occurrence of each repeated local time. A daily 01:30 schedule fires once
+  on a day with two 01:30s.
+- A schedule is removed with `delete_cron_job(name)`.
+
+To change a schedule in the same transaction as your own tables, use
+`awa.bridge` on that connection or session (see [ORM Transaction
+Bridging](#orm-transaction-bridging)):
+
+```python
+from awa.bridge import delete_cron_job, upsert_cron_job
+
+async with session.begin():  # SQLAlchemy AsyncSession; asyncpg and psycopg work too
+    session.add(report)
+    await session.flush()
+    schedule = f"report:{report.id}"  # the commit expires report.id
+    await upsert_cron_job(session, schedule, report.cron, BuildReport(report.id))
+
+async with session.begin():
+    await session.delete(report)
+    await delete_cron_job(session, schedule)
+```
+
+They take the same arguments, validate the same way and run the same statement
+as the client methods. Sync forms are `upsert_cron_job_sync` and
+`delete_cron_job_sync`.
 
 ## ORM Transaction Bridging
 
