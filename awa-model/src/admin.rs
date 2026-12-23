@@ -7089,6 +7089,73 @@ mod tests {
         Ok(())
     }
 
+    /// The read of one claim slot collects the slot's closed receipts once,
+    /// and the read over the ring looks each receipt up. Both must report the
+    /// same claims open.
+    #[sqlx::test(migrations = false)]
+    async fn a_claim_slot_read_agrees_with_the_ring_read(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        migrations::run(&pool).await?;
+        let schema = "open_claim_reads";
+        let store = QueueStorage::new(QueueStorageConfig {
+            schema: schema.into(),
+            claim_slot_count: 2,
+            ..Default::default()
+        })?;
+        store.install(&pool).await?;
+        // Batches of ten: 1-10 is open, 11-20 closed by two batches, 21-30
+        // half closed. Of the row claims 31 to 33, a closure batch closes 33.
+        sqlx::raw_sql(&format!(
+            "INSERT INTO {schema}.lease_claim_batches
+                 (claim_slot, ready_slot, ready_generation, queue, priority, claimed_count,
+                  job_ids, run_leases, receipt_ids, receipt_ranges, lane_seqs, attempts, max_attempts)
+             SELECT 0, 0, 0, 'reads', 2, 10, array_agg(id), array_agg(1::bigint), array_agg(id),
+                    range_agg(int8range(id, id, '[]')), array_agg(id),
+                    array_agg(1::smallint), array_agg(5::smallint)
+             FROM generate_series(1, 30) AS id GROUP BY (id - 1) / 10;
+             INSERT INTO {schema}.lease_claims
+                 (claim_slot, job_id, run_lease, ready_slot, ready_generation, queue, priority,
+                  attempt, max_attempts, lane_seq, receipt_id)
+             SELECT 0, id, 1, 0, 0, 'reads', 2, 1, 5, id, id
+             FROM generate_series(31, 33) AS id;
+             INSERT INTO {schema}.lease_claim_closure_batches
+                 (claim_slot, outcome, closed_count, receipt_ids, receipt_ranges)
+             SELECT 0, 'completed', count(*), array_agg(id), range_agg(int8range(id, id, '[]'))
+             FROM (SELECT id FROM generate_series(11, 20) AS id
+                   UNION ALL SELECT id FROM generate_series(21, 30, 2) AS id
+                   UNION ALL SELECT 33) AS closed
+             GROUP BY id % 3;"
+        ))
+        .execute(&pool)
+        .await?;
+
+        let ids = |sql: String| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(&format!("SELECT job_id FROM ({sql}) AS o ORDER BY 1"))
+                    .fetch_all(&pool)
+                    .await
+            }
+        };
+        let slot_read =
+            ids(crate::queue_storage::open_receipt_running_claims_sql_in_slot(schema, 0)).await?;
+        let ring_read = ids(crate::queue_storage::open_receipt_running_claims_sql(
+            schema,
+        ))
+        .await?;
+        let open: Vec<i64> = (1..=10).chain([22, 24, 26, 28, 30, 31, 32]).collect();
+        assert_eq!(slot_read, open);
+        assert_eq!(ring_read, open);
+        let other_slot =
+            ids(crate::queue_storage::open_receipt_running_claims_sql_in_slot(schema, 1)).await?;
+        assert!(
+            other_slot.is_empty(),
+            "slot 1 has no claims: {other_slot:?}"
+        );
+        Ok(())
+    }
+
     /// Only claim slots whose claims the closure ledgers do not all close are
     /// projected for open claims. A sealed slot whose claims have all
     /// completed costs a reader one count, not the anti-joins over every
