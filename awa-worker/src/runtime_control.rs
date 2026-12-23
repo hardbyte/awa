@@ -994,7 +994,7 @@ mod tests {
             .next()
             .unwrap();
         // Every select arm except the two cancellation arms in each of the
-        // recovery and hygiene loops must register and gate its work.
+        // recovery, hygiene and ring loops must register and gate its work.
         // Matched by shape, not indentation, so the count survives a
         // change in nesting.
         let selected = leader
@@ -1004,7 +1004,7 @@ mod tests {
             .count();
         assert_eq!(
             selected,
-            leader.matches("branch_tracker.try_begin").count() + 4
+            leader.matches("branch_tracker.try_begin").count() + 6
         );
         // #303: promotion and rescue run in the recovery loop, and nothing
         // else does, so no hygiene branch can delay them.
@@ -1015,7 +1015,12 @@ mod tests {
             .split("let hygiene = async {")
             .next()
             .unwrap();
-        let hygiene = leader.split("let hygiene = async {").nth(1).unwrap();
+        let (hygiene, rings) = leader
+            .split("let hygiene = async {")
+            .nth(1)
+            .unwrap()
+            .split_once("let rings = async {")
+            .unwrap();
         let admitted = |section: &str| -> Vec<String> {
             section
                 .split("self.control.admit(MaintenanceBranch::")
@@ -1032,16 +1037,25 @@ mod tests {
                 "Promote"
             ]
         );
+        // Ring rotation and prune run apart from the rest of hygiene, so a
+        // slow scan or cleanup cannot stop the rings.
+        assert_eq!(
+            admitted(rings),
+            ["RotateQueue", "RotateLease", "RotateClaim"]
+        );
         for branch in admitted(hygiene) {
             assert!(
                 ![
+                    "RotateQueue",
+                    "RotateLease",
+                    "RotateClaim",
                     "RescueHeartbeat",
                     "RescueDeadline",
                     "RescueCallback",
                     "Promote"
                 ]
                 .contains(&branch.as_str()),
-                "{branch} belongs in the recovery loop"
+                "{branch} belongs in the recovery or ring loop"
             );
         }
         assert!(!leader.contains("try_begin(\""));

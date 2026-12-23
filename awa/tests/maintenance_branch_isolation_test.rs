@@ -221,6 +221,50 @@ async fn a_blocked_cron_sync_does_not_delay_promotion_or_rescue(pool: PgPool) {
     );
 }
 
+/// Rotation and prune run in a loop of their own, so a stuck hygiene branch
+/// does not stop the rings: a ring that stops turning puts every new row in
+/// one ever larger partition.
+#[sqlx::test(migrations = false)]
+async fn a_blocked_cron_sync_does_not_stop_the_rings(pool: PgPool) {
+    let (leader, holder) = leader_with_blocked_cron_sync(&pool).await;
+    let generations = "SELECT ARRAY[(SELECT generation FROM awa.queue_ring_state),
+                                    (SELECT generation FROM awa.claim_ring_state)]";
+    let before: Vec<i64> = sqlx::query_scalar(generations)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    // An idle ring does not rotate, so keep jobs flowing while watching. The
+    // schedule that fires every second is not enough to rely on.
+    let deadline = tokio::time::Instant::now() + scaled_timeout(Duration::from_secs(20));
+    let mut after = before.clone();
+    while tokio::time::Instant::now() < deadline {
+        awa::insert_with(
+            &pool,
+            &IsolationProbe { overrun: false },
+            InsertOpts {
+                queue: QUEUE.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        after = sqlx::query_scalar(generations)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if after.iter().zip(&before).all(|(now, then)| now > then) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    leader.shutdown(Duration::from_secs(5)).await;
+    drop(holder);
+    assert!(
+        after.iter().zip(&before).all(|(now, then)| now > then),
+        "the queue and claim rings did not both rotate while the cron sync was blocked: {before:?} to {after:?}"
+    );
+}
+
 /// The cron evaluator runs on its own task and starts before the startup
 /// sync, so schedules already stored keep firing while the sync waits.
 #[sqlx::test(migrations = false)]

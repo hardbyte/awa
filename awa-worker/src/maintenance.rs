@@ -730,7 +730,7 @@ fn branch_failed(err: &impl BranchError) {
 }
 
 /// Owns the per-branch overrun state for the maintenance leader's loops.
-/// The recovery and hygiene loops share it on one task, so access never
+/// The recovery, hygiene and ring loops share it on one task, so access never
 /// overlaps, but the task is `tokio::spawn`-ed and must be `Send`, so this
 /// is a `std::sync::Mutex` rather than a `RefCell`. State is keyed by
 /// branch and the guard is never held across an `.await`; cost is one
@@ -937,8 +937,8 @@ impl MaintenanceBranchTracker {
 /// `ACCESS EXCLUSIVE NOWAIT` lock followed by a bounded liveness check.
 /// Under a pinned snapshot the child can't be reclaimed, so prune
 /// returns `SkippedActive` or `Blocked` repeatedly. This tracker skips
-/// the next 2^level ticks (capped at 32) after a `SkippedActive` or
-/// `Blocked` outcome, doubling on each repeat. A successful `Pruned`
+/// the next 2^level ticks (capped at 32, and at `MAX_PRUNE_BACKOFF`) after a
+/// `SkippedActive` or `Blocked` outcome, doubling on each repeat. A successful `Pruned`
 /// resets to no backoff. `Noop` (ring empty / nothing to consider)
 /// leaves state unchanged — backoff is for "I tried and couldn't",
 /// not "there's nothing to do."
@@ -953,6 +953,8 @@ struct PruneBackoffState {
     /// Decremented on every `should_skip` poll; the tick where it
     /// reaches 0 actually runs prune again.
     skip_remaining: u32,
+    /// When prune runs again even with ticks left to skip.
+    retry_by: Option<Instant>,
     /// Last backoff exponent applied. Used to set `skip_remaining` to
     /// `1 << level` on the next failure. Reset to 0 on `Pruned`.
     backoff_level: u8,
@@ -965,6 +967,10 @@ struct PruneBackoffState {
 /// snapshot is released.
 const MAX_PRUNE_BACKOFF_LEVEL: u8 = 5;
 
+/// The longest one backoff lasts. Ticks stretch to several seconds on a busy
+/// database, where 32 of them would keep a ring from turning for minutes.
+const MAX_PRUNE_BACKOFF: Duration = Duration::from_secs(32);
+
 impl PruneBackoffTracker {
     fn new() -> Self {
         Self::default()
@@ -975,6 +981,13 @@ impl PruneBackoffTracker {
     fn should_skip(&self, branch: &'static str) -> bool {
         let mut branches = self.branches.lock().expect("prune backoff tracker mutex");
         let state = branches.entry(branch).or_default();
+        if state
+            .retry_by
+            .is_some_and(|retry_by| Instant::now() >= retry_by)
+        {
+            state.skip_remaining = 0;
+            state.retry_by = None;
+        }
         if state.skip_remaining > 0 {
             state.skip_remaining -= 1;
             true
@@ -1007,6 +1020,7 @@ impl PruneBackoffTracker {
                     .saturating_add(1)
                     .min(MAX_PRUNE_BACKOFF_LEVEL);
                 state.skip_remaining = 1u32 << state.backoff_level;
+                state.retry_by = Some(Instant::now() + MAX_PRUNE_BACKOFF);
             }
             PruneOutcome::Noop => {}
         }
@@ -2005,8 +2019,8 @@ impl MaintenanceService {
                     .storage
                     .queue_storage()
                     .map(|runtime| runtime.claim_rotate_interval);
-                // Per-branch overrun tracker (#242). Shared by the recovery
-                // and hygiene loops below (#303, ADR-051).
+                // Per-branch overrun tracker (#242). Shared by the recovery,
+                // hygiene and ring loops below (#303, ADR-051).
                 *self
                     .rescue_owner_evidence
                     .lock()
@@ -2070,7 +2084,7 @@ impl MaintenanceService {
 
                 // #303: promotion and rescue run in their own loop, so a
                 // hygiene branch waiting on a lock or scanning a large table
-                // cannot hold back the work users wait on. Both loops run on
+                // cannot hold back the work users wait on. All loops run on
                 // this task, under the same leadership: each returns when
                 // leadership is lost or the service shuts down. On shutdown,
                 // `run_leader_term` gives the branches in flight one shared
@@ -2292,6 +2306,25 @@ impl MaintenanceService {
                                     }).await;
                                 }
                             }
+                        }
+                    }
+                };
+                // Rotation and prune run in their own loop: a batch operation
+                // scan, a cleanup or a cron sync can take a minute on a busy
+                // database, and rings that stop turning for that long make
+                // every statement over them slower. One loop for all three
+                // rings, so they still take their locks one at a time.
+                let rings = async {
+                    loop {
+                        if leadership_lost.is_cancelled() {
+                            return;
+                        }
+                        tokio::select! {
+                            _ = leadership_lost.cancelled() => return,
+                            _ = self.cancel.cancelled() => {
+                                self.leader.store(false, Ordering::SeqCst);
+                                return;
+                            }
                             _ = async {
                                 if let Some(timer) = &mut vacuum_queue_timer {
                                     timer.tick().await;
@@ -2355,10 +2388,10 @@ impl MaintenanceService {
                         }
                     }
                 };
-                // Beside hygiene, so that waiting for admin reads to end does
-                // not hold up the lease and claim rings.
+                // Beside the ring loop, so that waiting for admin reads to end
+                // does not hold up the lease and claim rings.
                 let gated_prune = self.run_gated_queue_prune(&leadership_lost, &prune_tracker);
-                tokio::join!(recovery, hygiene, gated_prune);
+                tokio::join!(recovery, hygiene, rings, gated_prune);
             };
             // The leader and due gauges drop to 0 as soon as the term
             // relinquishes leadership, not after the branch in flight
@@ -4621,7 +4654,17 @@ impl MaintenanceService {
             let gate = match gate {
                 Ok(Some(gate)) => gate,
                 Ok(None) => {
-                    debug!("Admin reads outlasted the wait for a gated queue prune");
+                    warn!(
+                        waited_secs = GATED_PRUNE_READ_WAIT.as_secs(),
+                        "Admin reads outlasted the wait for a gated queue prune"
+                    );
+                    // The reads held back meanwhile get as long to run before
+                    // the next wait holds new ones back.
+                    tokio::select! {
+                        _ = leadership_lost.cancelled() => return,
+                        _ = self.cancel.cancelled() => return,
+                        _ = tokio::time::sleep(GATED_PRUNE_READ_WAIT) => {}
+                    }
                     continue;
                 }
                 Err(err) => {
@@ -8455,6 +8498,23 @@ mod tests {
         for reader in readers {
             reader.await.expect("reader");
         }
+    }
+
+    #[test]
+    fn prune_backoff_ends_by_the_clock_when_ticks_are_slow() {
+        let tracker = PruneBackoffTracker::new();
+        for _ in 0..=MAX_PRUNE_BACKOFF_LEVEL {
+            tracker.record_outcome(PRUNE_BRANCH_QUEUE, &PruneOutcome::Blocked { slot: 0 });
+        }
+        assert!(tracker.should_skip(PRUNE_BRANCH_QUEUE));
+        tracker
+            .branches
+            .lock()
+            .unwrap()
+            .get_mut(PRUNE_BRANCH_QUEUE)
+            .unwrap()
+            .retry_by = Some(Instant::now());
+        assert!(!tracker.should_skip(PRUNE_BRANCH_QUEUE));
     }
 
     #[test]

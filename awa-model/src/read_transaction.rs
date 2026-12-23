@@ -157,6 +157,21 @@ async fn enter_prune_gate(connection: &mut PgConnection, schema: &str) -> Result
     Ok(())
 }
 
+/// Begins a `READ COMMITTED`, read-only transaction that holds queue prune's
+/// gate, for a read whose statements may each take a new snapshot. Waiting for
+/// the gate inside the transaction is safe here, because no snapshot outlives
+/// the statement that waits.
+pub(crate) async fn begin_gated_read(
+    pool: &PgPool,
+    schema: &str,
+) -> Result<sqlx::Transaction<'static, Postgres>, sqlx::Error> {
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED, READ ONLY")
+        .await?;
+    wait_at_prune_gate(tx.as_mut(), schema).await?;
+    Ok(tx)
+}
+
 /// How one run of a snapshot read keeps ring truncations out of its result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TruncationGuard {
