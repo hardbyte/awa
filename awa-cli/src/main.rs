@@ -1246,7 +1246,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 (from.unwrap_or(0), to.unwrap_or(current_version))
             };
 
-            if range_from >= range_to {
+            // An up-to-date database still goes through the runner when applying:
+            // it repairs a deleted control row.
+            if range_from >= range_to && !(pending && applying) {
                 if pending {
                     println!("Schema is up to date (version {range_from}).");
                 } else {
@@ -1257,7 +1259,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
             let selected = awa_model::migrations::migration_sql_range(range_from, range_to);
 
-            if selected.is_empty() {
+            if selected.is_empty() && !applying {
                 println!("No migrations matched the selected range.");
                 return Ok(());
             }
@@ -1339,7 +1341,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     allow_live_runtimes,
                 };
                 awa_model::migrations::run_with_options(&pool, options).await?;
-                println!("Migrations applied successfully.");
+                if pending && selected.is_empty() {
+                    println!("Schema is up to date (version {range_from}).");
+                } else {
+                    println!("Migrations applied successfully.");
+                }
                 print_lane_sequence_leftovers(&pool).await?;
             }
         }

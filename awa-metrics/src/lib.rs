@@ -1367,10 +1367,16 @@ impl AwaMetrics {
         }
     }
 
-    /// Record whether this runtime contends for maintenance leadership.
-    pub fn record_maintenance_leader_eligible(&self, eligible: bool) {
-        self.maintenance_leader_eligible
-            .record(i64::from(eligible), &[]);
+    /// Record whether the runtime `instance_id` contends for maintenance
+    /// leadership.
+    pub fn record_maintenance_leader_eligible(&self, instance_id: &str, eligible: bool) {
+        self.maintenance_leader_eligible.record(
+            i64::from(eligible),
+            &[opentelemetry::KeyValue::new(
+                "awa.runtime.instance_id",
+                instance_id.to_string(),
+            )],
+        );
     }
 
     /// Record how many live runtimes may take maintenance leadership.

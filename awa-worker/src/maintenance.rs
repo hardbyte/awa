@@ -5793,15 +5793,18 @@ impl MaintenanceService {
     /// Record `due` for every queue in `queues`, every queue with due work
     /// and every queue recorded last pass, with zeroes where none is due, so
     /// a gauge falls back to 0 once its backlog is promoted or its queue is
-    /// gone. See [`DueWork::points`].
+    /// gone. See [`DueWork::points`]. Records nothing once this runtime has
+    /// relinquished leadership, so a health pass that drains afterwards cannot
+    /// undo [`Self::clear_due_work`]; both hold the lock while they record.
     fn record_due_work(&self, queues: impl Iterator<Item = String>, due: DueWork) {
-        let points = {
-            let mut recorded = self
-                .due_recorded
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            due.points(queues, &mut recorded)
-        };
+        let mut recorded = self
+            .due_recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.leader.load(Ordering::SeqCst) {
+            return;
+        }
+        let points = due.points(queues, &mut recorded);
         for (queue, state, depth, lag) in points {
             self.metrics.record_queue_due(&queue, &state, depth, lag);
         }
@@ -5810,13 +5813,11 @@ impl MaintenanceService {
     /// Record 0 for every due gauge this runtime recorded, when it stops
     /// leading and so stops updating them.
     fn clear_due_work(&self) {
-        let recorded = std::mem::take(
-            &mut *self
-                .due_recorded
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        for (queue, state) in recorded {
+        let mut recorded = self
+            .due_recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (queue, state) in std::mem::take(&mut *recorded) {
             self.metrics.record_queue_due(&queue, &state, 0, 0.0);
         }
     }
@@ -8306,6 +8307,11 @@ mod tests {
 
         let service = ring_pin_leader(&pool, config, None);
         service
+            .control
+            .observe_pool(&pool)
+            .await
+            .expect("read prune control");
+        service
             .rotate_queue_storage_queue(&PruneBackoffTracker::new())
             .await;
 
@@ -8387,6 +8393,11 @@ mod tests {
         let started = Instant::now();
         let mut ticks = 0;
         while ticks < 8 {
+            service
+                .control
+                .observe_pool(&pool)
+                .await
+                .expect("read prune control");
             service.rotate_queue_storage_queue(&prune_tracker).await;
             ticks += 1;
             if store

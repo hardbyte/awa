@@ -183,7 +183,7 @@ export function RuntimePage() {
                 </div>
                 <div className="mt-1 text-warning-subtle-fg/80">
                   Expected exactly one maintenance leader, found {runtime?.leader_instances ?? 0}.
-                  {runtime?.leader_eligible_instances === 0 &&
+                  {liveInstances.every((instance) => instance.maintenance_leader === false) &&
                     " Every live runtime opted out of maintenance leadership, so none will take it until a runtime that may lead starts."}
                 </div>
               </div>
