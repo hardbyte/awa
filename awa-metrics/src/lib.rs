@@ -94,6 +94,8 @@ pub mod names {
     pub const MAINTENANCE_PRUNE_DURATION: &str = "awa.maintenance.prune.duration";
     pub const MAINTENANCE_PRUNE_CLAIM_CURSOR_ADVANCES: &str =
         "awa.maintenance.prune.claim_cursor_advances";
+    pub const MAINTENANCE_PRUNE_PARKED_ROWS: &str = "awa.maintenance.prune.parked_rows";
+    pub const MAINTENANCE_PRUNE_PARKED_ATTEMPTS: &str = "awa.maintenance.prune.parked_attempts";
     pub const STORAGE_TRANSITION_READY: &str = "awa.storage.transition_ready";
     pub const STORAGE_CANONICAL_LIVE_BACKLOG: &str = "awa.storage.canonical_live_backlog";
     pub const STORAGE_LIVE_RUNTIME_CAPABILITY: &str = "awa.storage.live_runtime_capability";
@@ -345,6 +347,13 @@ pub struct AwaMetrics {
     /// (`advanced` or `failed`). One per lane per attempt, however many rows
     /// it passed.
     pub maintenance_prune_claim_cursor_advances: Counter<u64>,
+    /// Unclaimed ready rows the maintenance leader moved out of the oldest
+    /// sealed queue ring slot into a parked slot, by `awa.job.queue`,
+    /// `awa.job.priority` and `awa.queue.enqueue_shard`.
+    pub maintenance_prune_parked_rows: Counter<u64>,
+    /// Long-running attempts the maintenance leader moved out of the queue,
+    /// claim and lease rings.
+    pub maintenance_prune_parked_attempts: Counter<u64>,
     /// Per-branch wall-clock duration for the maintenance leader's main
     /// `tokio::select!` loop, attributed by `awa.maintenance.branch`. Records
     /// the time from the moment a select arm fires to the moment its body
@@ -773,6 +782,20 @@ impl AwaMetrics {
                     "Claim-cursor advances over the spent head rows of a lane pinning the oldest sealed queue ring slot",
                 )
                 .with_unit("{advance}")
+                .build(),
+            maintenance_prune_parked_rows: meter
+                .u64_counter(names::MAINTENANCE_PRUNE_PARKED_ROWS)
+                .with_description(
+                    "Unclaimed ready rows moved out of the oldest sealed queue ring slot into a parked slot",
+                )
+                .with_unit("{row}")
+                .build(),
+            maintenance_prune_parked_attempts: meter
+                .u64_counter(names::MAINTENANCE_PRUNE_PARKED_ATTEMPTS)
+                .with_description(
+                    "Long-running attempts moved out of the storage rings so that their slots can be reclaimed",
+                )
+                .with_unit("{attempt}")
                 .build(),
             maintenance_branch_duration_seconds: meter
                 .f64_histogram(names::MAINTENANCE_BRANCH_DURATION)
@@ -1643,6 +1666,29 @@ impl AwaMetrics {
             opentelemetry::KeyValue::new("awa.queue.enqueue_shard", i64::from(enqueue_shard)),
         ];
         self.maintenance_prune_claim_cursor_advances.add(1, &attrs);
+    }
+
+    /// Record attempts that the maintenance leader moved out of the rings.
+    pub fn record_parked_attempts(&self, attempts: u64) {
+        self.maintenance_prune_parked_attempts.add(attempts, &[]);
+    }
+
+    /// Record the unclaimed rows of a lane that the maintenance leader moved
+    /// out of the oldest sealed queue ring slot.
+    pub fn record_queue_ring_parked_rows(
+        &self,
+        queue: &str,
+        priority: i16,
+        enqueue_shard: i16,
+        rows: u64,
+    ) {
+        let attrs = [
+            opentelemetry::KeyValue::new("awa.ring", "queue"),
+            opentelemetry::KeyValue::new("awa.job.queue", queue.to_string()),
+            opentelemetry::KeyValue::new("awa.job.priority", i64::from(priority)),
+            opentelemetry::KeyValue::new("awa.queue.enqueue_shard", i64::from(enqueue_shard)),
+        ];
+        self.maintenance_prune_parked_rows.add(rows, &attrs);
     }
 
     /// Record a ring prune outcome.

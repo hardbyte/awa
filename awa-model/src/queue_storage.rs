@@ -17,6 +17,14 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+mod attempt_parking;
+mod parking;
+pub use attempt_parking::{AttemptParkOutcome, PARKED_LEASE_SLOT};
+pub(crate) use parking::queue_slots_sql;
+pub use parking::{
+    LaneParkOutcome, ParkedSlots, ParkedSlotsOutcome, ParkedSlotsUsage, PARKED_QUEUE_SLOTS,
+};
+
 /// Transaction-local setting that marks a transaction holding a receipt
 /// attempt lock, so a later cancel in it does not wait for another.
 const ATTEMPT_LOCKS_HELD_SETTING: &str = "awa.attempt_locks_held";
@@ -938,6 +946,13 @@ pub struct PendingReadyLane {
     /// or before then: ready rows are due when written, and a promoted row
     /// keeps the older `run_at` it had while deferred.
     pub last_write_age: Duration,
+}
+
+fn lane_keys(lanes: &[PendingReadyLane]) -> Vec<(String, i16, i16)> {
+    lanes
+        .iter()
+        .map(|lane| (lane.queue.clone(), lane.priority, lane.enqueue_shard))
+        .collect()
 }
 
 /// What bounds one spent-claim-head advance call.
@@ -11087,9 +11102,13 @@ impl QueueStorage {
                     .collect();
 
                 // CTE-as-DML: delete the leases and the matching attempt_state
-                // rows in one round-trip. Match on the attempt's identity: an
-                // aged claim's lease holds the priority it was claimed at,
-                // not its lane's.
+                // rows in one round-trip. Receipt claims may materialize a
+                // lease after the original claim, and maintenance can park the
+                // attempt, so the lease and its ready row can be in other
+                // slots than the claim carried. An aged claim's lease also
+                // holds another priority than its lane's. Match on the
+                // attempt's identity, which never changes, and write the
+                // terminal row where the lease says the ready row is.
                 let deleted: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
                     r#"
                     WITH completed(job_id, run_lease) AS (
@@ -13751,9 +13770,9 @@ impl QueueStorage {
         lanes: &[PendingReadyLane],
         max_windows: usize,
     ) -> Result<SpentClaimHeadAdvances, AwaError> {
-        self.advance_spent_claim_heads_limited(
+        self.advance_spent_lane_heads(
             pool,
-            lanes,
+            &lane_keys(lanes),
             SpentClaimAdvanceLimit::WindowsPerLane(max_windows),
         )
         .await
@@ -13777,14 +13796,20 @@ impl QueueStorage {
         lanes: &[PendingReadyLane],
         budget: Duration,
     ) -> Result<SpentClaimHeadAdvances, AwaError> {
-        self.advance_spent_claim_heads_limited(pool, lanes, SpentClaimAdvanceLimit::Budget(budget))
-            .await
+        self.advance_spent_lane_heads(
+            pool,
+            &lane_keys(lanes),
+            SpentClaimAdvanceLimit::Budget(budget),
+        )
+        .await
     }
 
-    async fn advance_spent_claim_heads_limited(
+    /// [`Self::advance_spent_claim_heads`] for lanes given as queue, priority
+    /// and enqueue shard.
+    async fn advance_spent_lane_heads(
         &self,
         pool: &PgPool,
-        lanes: &[PendingReadyLane],
+        lanes: &[(String, i16, i16)],
         limit: SpentClaimAdvanceLimit,
     ) -> Result<SpentClaimHeadAdvances, AwaError> {
         let started = std::time::Instant::now();
@@ -13876,14 +13901,19 @@ impl QueueStorage {
             .bind(
                 lanes
                     .iter()
-                    .map(|lane| lane.queue.as_str())
+                    .map(|(queue, _, _)| queue.as_str())
                     .collect::<Vec<_>>(),
             )
-            .bind(lanes.iter().map(|lane| lane.priority).collect::<Vec<_>>())
             .bind(
                 lanes
                     .iter()
-                    .map(|lane| lane.enqueue_shard)
+                    .map(|(_, priority, _)| *priority)
+                    .collect::<Vec<_>>(),
+            )
+            .bind(
+                lanes
+                    .iter()
+                    .map(|(_, _, enqueue_shard)| *enqueue_shard)
                     .collect::<Vec<_>>(),
             )
             .fetch_all(probe.as_mut())
@@ -15457,7 +15487,17 @@ impl QueueStorage {
         .fetch_one(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
-        Ok(updated as usize)
+        let mut updated = updated as usize;
+        if updated < jobs.len() {
+            let progress: HashMap<(i64, i64), serde_json::Value> = jobs
+                .iter()
+                .map(|(job_id, run_lease, progress)| ((*job_id, *run_lease), progress.clone()))
+                .collect();
+            updated += self
+                .heartbeat_parked_attempts_tx(tx, &receipt_jobs, Some(&progress))
+                .await?;
+        }
+        Ok(updated)
     }
 
     /// Skip children with only bounded empty-index metadata. Callers already
@@ -20207,8 +20247,15 @@ impl QueueStorage {
         .fetch_one(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
+        let mut updated = updated as usize;
+        if updated < claims.len() {
+            let pairs: Vec<(i64, i64)> = locked.into_iter().collect();
+            updated += self
+                .heartbeat_parked_attempts_tx(&mut tx, &pairs, None)
+                .await?;
+        }
         tx.commit().await.map_err(map_sqlx_error)?;
-        Ok(updated as usize)
+        Ok(updated)
     }
 
     /// Lock legacy lease rows without waiting behind a finalizer. Keep this
@@ -20267,6 +20314,11 @@ impl QueueStorage {
             updated += self
                 .upsert_attempt_state_from_receipts_tx(&mut tx, &locked)
                 .await?;
+            if updated < locked.len() {
+                updated += self
+                    .heartbeat_parked_attempts_tx(&mut tx, &locked, None)
+                    .await?;
+            }
         } else {
             // Legacy non-receipts mode (custom schemas with
             // `lease_claim_receipts=FALSE`): the `leases.heartbeat_at`
@@ -24561,8 +24613,6 @@ impl QueueStorage {
             .ring_cursor_tx(&mut tx, RingFamily::Queue, authority)
             .await?;
         let (slot_count, has_routes) = self.queue_ring_layout_tx(&mut tx).await?;
-        let state = (current_slot,);
-
         let Some((slot, generation)) =
             oldest_initialized_ring_slot(current_slot, current_generation, slot_count)
         else {
@@ -24608,6 +24658,31 @@ impl QueueStorage {
             return Ok(PruneOutcome::Noop);
         };
 
+        self.prune_queue_slot(
+            tx,
+            slot,
+            generation,
+            (current_slot, current_generation),
+            failed_retention,
+        )
+        .await
+    }
+
+    /// Truncate a queue-storage slot's partitions once nothing needs them,
+    /// folding its terminal counts and re-homing its retained failed rows into
+    /// `current`, the ring's current slot and generation. `tx` holds the queue
+    /// ring's serializer, so neither the ring cursor nor the parked slots
+    /// change meanwhile.
+    async fn prune_queue_slot(
+        &self,
+        mut tx: sqlx::Transaction<'_, Postgres>,
+        slot: i32,
+        generation: i64,
+        current: (i32, i64),
+        failed_retention: Duration,
+    ) -> Result<PruneOutcome, AwaError> {
+        let schema = self.schema();
+        let (current_slot, current_generation) = current;
         let ready_child = ready_child_name(schema, slot as usize);
         let claim_attempt_child = ready_claim_attempt_batch_child_name(schema, slot as usize);
         let done_child = done_child_name(schema, slot as usize);
@@ -24782,7 +24857,7 @@ impl QueueStorage {
                     "#
                 )))
                 .bind(failed_retention_secs)
-                .bind(state.0)
+                .bind(current_slot)
                 .bind(current_generation)
                 .fetch_all(tx.as_mut())
                 .await
@@ -24794,7 +24869,7 @@ impl QueueStorage {
                 let deltas = groups
                     .into_iter()
                     .map(|(queue, priority, shard, bucket, count)| {
-                        ((state.0, current_generation, queue, priority, shard, bucket), count)
+                        ((current_slot, current_generation, queue, priority, shard, bucket), count)
                     })
                     .collect();
                 self.append_terminal_count_deltas_tx(&mut tx, deltas).await?;
@@ -24965,7 +25040,7 @@ impl QueueStorage {
                 // their rollup reads.
                 self.append_terminal_rollup_deltas_tx(
                     &mut tx,
-                    pruned_terminal_counts.into_iter(),
+                    pruned_terminal_counts,
                 )
                 .await?;
             }
@@ -24991,6 +25066,9 @@ impl QueueStorage {
                 held_claims,
                 "Settled the unique claims of pruned jobs"
             );
+            if parking::is_parked_slot(slot) {
+                self.advance_parked_generation_tx(&mut tx, slot).await?;
+            }
             Ok(PruneOutcome::Pruned {
                 slot,
                 generation,
@@ -25041,7 +25119,6 @@ impl QueueStorage {
     /// probes, so it costs about as much as that gate.
     #[tracing::instrument(skip(self, pool), name = "queue_storage.queue_ring_pin")]
     pub async fn queue_ring_pin(&self, pool: &PgPool) -> Result<Option<QueueRingPin>, AwaError> {
-        let schema = self.schema();
         let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         // One snapshot for the oldest sealed slot and the rows in it: the
         // row probe counts every generation in the slot, so a rotation that
@@ -25065,6 +25142,26 @@ impl QueueStorage {
             return Ok(None);
         };
 
+        let lanes = self.pending_ready_lanes_tx(&mut tx, slot).await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        if lanes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(QueueRingPin {
+            slot,
+            generation,
+            lanes,
+        }))
+    }
+
+    /// The lanes with ready rows at or past their claim cursor in `slot`,
+    /// oldest head first.
+    async fn pending_ready_lanes_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        slot: i32,
+    ) -> Result<Vec<PendingReadyLane>, AwaError> {
+        let schema = self.schema();
         let ready_child = ready_child_name(schema, slot as usize);
         let segment_child = ready_segment_child_name(schema, slot as usize);
         let rows: Vec<PendingReadyLaneRow> = sqlx::query_as(audited_sql(format!(
@@ -25113,12 +25210,7 @@ impl QueueStorage {
         .fetch_all(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
-        tx.commit().await.map_err(map_sqlx_error)?;
-
-        if rows.is_empty() {
-            return Ok(None);
-        }
-        let lanes = rows
+        Ok(rows
             .into_iter()
             .map(
                 |(
@@ -25142,12 +25234,7 @@ impl QueueStorage {
                     }
                 },
             )
-            .collect();
-        Ok(Some(QueueRingPin {
-            slot,
-            generation,
-            lanes,
-        }))
+            .collect())
     }
 
     /// Whether each of `lane_queues`, the queues of ready lanes such as those

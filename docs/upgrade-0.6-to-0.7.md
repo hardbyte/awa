@@ -3,6 +3,52 @@
 The 0.6 → 0.7 upgrade is short: **the storage step is "be finalized."** Everything else in
 0.7 is additive.
 
+## Optional parked slots (v071)
+
+No change is required during rollout. v071 installs functions and leaves
+partitions, claim functions and plans as they are.
+
+With parking enabled, a backlog nobody claims and an attempt that runs or
+waits on a callback for a long time no longer stop storage reclamation for the
+other queues. Once a ring is full, the maintenance leader moves what holds it
+to slots outside it. Stalled jobs keep their order and are claimed as usual
+when the queue is served again. Attempts go on running and end as usual. See
+[ADR-058](adr/058-parked-slots.md) for when and how.
+
+Run as the schema owner once every runtime is on 0.7.0 or later, with your
+storage schema in place of `awa`:
+
+```sql
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT awa.configure_ring_parking('awa', true);
+COMMIT;
+```
+
+It refuses while a runtime seen in the last 90 seconds is older than 0.7.0, a
+prerelease, or of unknown version, and while compact claim routing is on. It
+adds two partitions to each queue-ring table and one to `leases` while claims and enqueues go on,
+and copies the grants of the existing ones. A role you grant access to later
+needs it on the `_1000` and `_1001` partitions (`leases` has only `_1000`),
+`parked_slots` and
+`ring_parking_state` too.
+
+An older runtime that joins later can still claim and complete jobs. While it
+is live, long attempts stay in the rings.
+
+To stop further moves:
+
+```sql
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT awa.configure_ring_parking('awa', false);
+COMMIT;
+```
+
+Rows already parked are still claimed, attempts already parked end as usual, and
+their slots are still emptied.
+
+`awa.maintenance.prune.parked_rows` counts the jobs moved, by lane, and
+`awa.maintenance.prune.parked_attempts` the attempts.
+
 ## Optional compact claim routing (v066)
 
 No change is required during rollout. Both the built-in and exported v066

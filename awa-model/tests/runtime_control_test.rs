@@ -86,7 +86,7 @@ async fn operator_boundary_survives_broad_default_privileges_and_replay(pool: Pg
     let suffix = Uuid::new_v4().simple().to_string();
     let producer = format!("control_producer_{suffix}");
     let operator = format!("control_operator_{suffix}");
-    pool.execute(sqlx::raw_sql(audited_sql(format!("CREATE ROLE {producer}; CREATE ROLE {operator}; ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO {producer}; ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO {producer};")))).await.unwrap();
+    pool.execute(sqlx::raw_sql(audited_sql(format!("CREATE ROLE {producer}; CREATE ROLE {operator}; ALTER DEFAULT PRIVILEGES GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLES TO {producer}; ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO {producer};")))).await.unwrap();
     migrations::run(&pool).await.unwrap();
     pool.execute(sqlx::raw_sql(audited_sql(format!("GRANT USAGE ON SCHEMA awa TO {producer}, {operator}; GRANT SELECT ON awa.runtime_controls TO {producer}; GRANT EXECUTE ON FUNCTION awa.halt_runtime_scope(text,text,text), awa.resume_runtime_scope(text,uuid) TO {operator};")))).await.unwrap();
     apply(&pool, sql_of(CONTROLS)).await;

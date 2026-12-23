@@ -444,6 +444,7 @@ fn queue_storage_branches(schema: &str, filter: &JobFilter) -> Vec<Branch> {
     // they were written to. Untagged, that is one primary-key range per lane
     // and slot. Tagged, the tag index finds the rows and the cursor only
     // checks them, so the cost follows the matches rather than the backlog.
+    let slots = crate::queue_storage::queue_slots_sql(schema);
     let available_from = if tagged {
         format!(
             "{schema}.ready_entries AS r \
@@ -454,7 +455,7 @@ fn queue_storage_branches(schema: &str, filter: &JobFilter) -> Vec<Branch> {
         )
     } else {
         format!(
-            "claim_cursors AS cc CROSS JOIN {schema}.queue_ring_slots AS rs \
+            "claim_cursors AS cc CROSS JOIN {slots} AS rs \
              CROSS JOIN LATERAL ( \
                SELECT * FROM {schema}.ready_entries AS lane \
                WHERE lane.ready_slot = rs.slot AND lane.queue = cc.queue \
@@ -1391,7 +1392,7 @@ mod tests {
             .filter(|phase| phase.sql.starts_with("WITH claim_cursors"))
             .collect();
         assert_eq!(with_cursors.len(), 1);
-        assert!(with_cursors[0].sql.contains("queue_ring_slots"));
+        assert!(with_cursors[0].sql.contains("pg_inherits"));
     }
 
     #[test]
@@ -1446,9 +1447,9 @@ mod tests {
             tagged.contains("ready_entries AS r JOIN claim_cursors"),
             "{tagged}"
         );
-        assert!(!tagged.contains("queue_ring_slots"), "{tagged}");
+        assert!(!tagged.contains("pg_inherits"), "{tagged}");
         let untagged = sql(&JobFilter::new().state(JobState::Available), &ALL_STATES).unwrap();
-        assert!(untagged.contains("queue_ring_slots"), "{untagged}");
+        assert!(untagged.contains("pg_inherits"), "{untagged}");
     }
 
     #[test]

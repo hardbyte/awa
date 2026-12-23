@@ -2645,3 +2645,137 @@ async fn test_released_producer_across_claim_route_activation() {
     report.fact("unique_completed", seen.len());
     report.finish();
 }
+
+/// A released worker beside parked slots (v071, ADR-058). It works off rows
+/// that were parked before it joined. Its attempts stay put while its runtime
+/// is reported. If one moves because the report has lapsed, the released
+/// completion cannot end it, and the job is rescued and runs again.
+#[tokio::test]
+#[ignore = "requires a released awa-pg environment"]
+async fn test_released_worker_beside_parked_slots() {
+    use awa::model::{AttemptParkOutcome, LaneParkOutcome};
+
+    let _guard = REHEARSAL_LOCK.lock().await;
+    let mut report = RehearsalReport::new("released_worker_parked_slots");
+    let pool = pool().await;
+    reset_database(&pool).await;
+    migrations::run(&pool).await.unwrap();
+    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
+    let queue = format!("parked_{}", Uuid::new_v4().simple());
+    // The first runtime makes queue storage active on a fresh database.
+    let first = current_client(pool.clone(), &queue, Arc::default());
+    first.start().await.unwrap();
+    first.shutdown(Duration::from_secs(5)).await;
+    // Enabling refuses a prerelease, which this build can be.
+    sqlx::query("DELETE FROM awa.runtime_instances")
+        .execute(&pool)
+        .await
+        .unwrap();
+    store.configure_ring_parking(&pool, true).await.unwrap();
+    let insert = async |seq: i64| {
+        let opts = InsertOpts {
+            queue: queue.clone(),
+            ..Default::default()
+        };
+        insert_with(&pool, &SimpleChaosJob { seq }, opts)
+            .await
+            .unwrap()
+            .id
+    };
+    let wait_for = async |id: i64, state: JobState, attempt: i16| {
+        let start = Instant::now();
+        loop {
+            let job = admin::get_job(&pool, id).await.unwrap();
+            if (job.state, job.attempt) == (state, attempt) {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "job {id} is {:?} on attempt {}, not {state:?} on attempt {attempt}",
+                job.state,
+                job.attempt
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+
+    let mut ids = vec![insert(0).await, insert(1).await];
+    let slot: i32 = sqlx::query_scalar("SELECT ready_slot FROM awa.ready_entries LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    store.rotate(&pool).await.unwrap();
+    let outcome = store.park_lane(&pool, &queue, 2, 0, slot).await.unwrap();
+    assert!(
+        matches!(outcome, LaneParkOutcome::Moved { rows: 2, .. }),
+        "{outcome:?}"
+    );
+    report.phase("backlog_parked");
+
+    let mut released = spawn_released_worker_with_env(
+        &queue,
+        2_000,
+        None,
+        true,
+        None,
+        &[("MIXED_MAINTENANCE_LEADER", "0")],
+    )
+    .await;
+    for id in &ids {
+        wait_for(*id, JobState::Completed, 1).await;
+    }
+    report.phase("backlog_completed_by_released_worker");
+
+    ids.push(insert(2).await);
+    wait_for_released_start(&released, 2, Duration::from_secs(20)).await;
+    while !released.completed().contains(&2) {
+        let outcome = store.park_attempts(&pool, Duration::ZERO).await.unwrap();
+        assert!(
+            !matches!(outcome, AttemptParkOutcome::Parked { .. }),
+            "moved an attempt of a reported older runtime"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    wait_for(ids[2], JobState::Completed, 1).await;
+    report.phase("reported_runtime_keeps_its_attempt");
+
+    ids.push(insert(3).await);
+    wait_for_released_start(&released, 3, Duration::from_secs(20)).await;
+    loop {
+        sqlx::query("DELETE FROM awa.runtime_instances")
+            .execute(&pool)
+            .await
+            .unwrap();
+        if let AttemptParkOutcome::Parked { attempts, .. } =
+            store.park_attempts(&pool, Duration::ZERO).await.unwrap()
+        {
+            assert_eq!(attempts, 1);
+            break;
+        }
+        assert!(
+            !released.completed().contains(&3),
+            "the attempt ended before it was moved"
+        );
+    }
+    while !released.completed().contains(&3) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    wait_for(ids[3], JobState::Running, 1).await;
+    released.shutdown().await;
+    report.phase("unreported_attempt_moved_and_not_completed");
+
+    let completed = Arc::new(Mutex::new(HashSet::new()));
+    let current = current_client(pool.clone(), &queue, completed.clone());
+    current.start().await.unwrap();
+    wait_for(ids[3], JobState::Completed, 2).await;
+    current.shutdown(Duration::from_secs(5)).await;
+    assert_eq!(*completed.lock().unwrap(), HashSet::from([3]));
+    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM awa.leases")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(open, 0);
+    report.phase("rescued_and_reconciled");
+    report.finish();
+}

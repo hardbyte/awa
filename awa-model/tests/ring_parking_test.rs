@@ -1,0 +1,1243 @@
+//! #779: a lane nobody claims is moved to a parked slot, so that the queue
+//! ring keeps reclaiming storage, and its jobs still run once each, in order.
+
+use awa_model::insert::params_with;
+use awa_model::queue_storage::ClaimHeartbeatRef;
+use awa_model::unique_claims::release_stale_unique_claims;
+use awa_model::{
+    admin::{self, ListJobsFilter},
+    audited_sql, migrations, AttemptParkOutcome, ClaimedRuntimeJob, InsertOpts, JobArgs, JobState,
+    LaneParkOutcome, PruneOutcome, QueueStorage, QueueStorageConfig, RotateOutcome, UniqueOpts,
+};
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+const PRIORITY: i16 = 2;
+const SLOTS: i32 = 4;
+const LANE: &str = "stalled";
+const OTHER: &str = "busy";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Parked {
+    n: i64,
+}
+
+impl JobArgs for Parked {
+    fn kind() -> &'static str {
+        "parked"
+    }
+}
+
+async fn prepare(pool: &PgPool, schema: &str, receipts: bool) -> TestResult<QueueStorage> {
+    migrations::run(pool).await?;
+    let store = QueueStorage::new(QueueStorageConfig {
+        schema: schema.into(),
+        queue_slot_count: SLOTS as usize,
+        lease_slot_count: 2,
+        claim_slot_count: 2,
+        lease_claim_receipts: receipts,
+        ..Default::default()
+    })?;
+    store.install(pool).await?;
+    Ok(store)
+}
+
+async fn install(pool: &PgPool, schema: &str) -> TestResult<QueueStorage> {
+    let store = prepare(pool, schema, true).await?;
+    store.configure_ring_parking(pool, true).await?;
+    Ok(store)
+}
+
+/// Enqueue `count` jobs in one batch, and so in one segment.
+async fn enqueue(
+    pool: &PgPool,
+    store: &QueueStorage,
+    queue: &str,
+    range: std::ops::Range<i64>,
+) -> TestResult {
+    let params = range
+        .map(|n| {
+            params_with(
+                &Parked { n },
+                InsertOpts {
+                    queue: queue.into(),
+                    priority: PRIORITY,
+                    tags: vec![format!("n{n}")],
+                    ..Default::default()
+                },
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    store.enqueue_params_batch(pool, &params).await?;
+    Ok(())
+}
+
+async fn job_ids(pool: &PgPool, store: &QueueStorage, queue: &str) -> TestResult<Vec<i64>> {
+    Ok(sqlx::query_scalar(audited_sql(format!(
+        "SELECT job_id FROM {}.ready_entries WHERE queue = $1 ORDER BY lane_seq",
+        store.schema()
+    )))
+    .bind(queue)
+    .fetch_all(pool)
+    .await?)
+}
+
+async fn slots_holding(pool: &PgPool, store: &QueueStorage, queue: &str) -> TestResult<Vec<i32>> {
+    Ok(sqlx::query_scalar(audited_sql(format!(
+        "SELECT DISTINCT ready_slot FROM {}.ready_entries WHERE queue = $1 ORDER BY 1",
+        store.schema()
+    )))
+    .bind(queue)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Claim and complete until the queue is empty. Returns the `n` of each job
+/// in the order claimed.
+async fn work_off(pool: &PgPool, store: &QueueStorage, queue: &str) -> TestResult<Vec<i64>> {
+    let mut seen = Vec::new();
+    let mut idle = 0;
+    while idle < 3 {
+        let claimed = store
+            .claim_runtime_batch(pool, queue, 100, Duration::from_secs(60))
+            .await?;
+        if claimed.is_empty() {
+            idle += 1;
+            continue;
+        }
+        idle = 0;
+        for job in &claimed {
+            let n = job.job.args["n"].as_i64().ok_or("job without its args")?;
+            assert_eq!(job.job.tags, [format!("n{n}")]);
+            seen.push(n);
+        }
+        let completed = store.complete_runtime_batch(pool, &claimed).await?;
+        assert_eq!(completed.len(), claimed.len());
+    }
+    Ok(seen)
+}
+
+/// Rotate until the slot after the current one is the lane's.
+async fn wrap_ring(pool: &PgPool, store: &QueueStorage) -> TestResult {
+    for expected in 1..SLOTS {
+        let outcome = store.rotate(pool).await?;
+        assert!(
+            matches!(outcome, RotateOutcome::Rotated { slot, .. } if slot == expected),
+            "{outcome:?}"
+        );
+        enqueue(pool, store, OTHER, 0..1).await?;
+        work_off(pool, store, OTHER).await?;
+    }
+    let outcome = store.rotate(pool).await?;
+    assert!(
+        matches!(outcome, RotateOutcome::SkippedBusy { slot: 0, .. }),
+        "the lane must pin slot 0 before it is parked: {outcome:?}"
+    );
+    Ok(())
+}
+
+async fn park(
+    pool: &PgPool,
+    store: &QueueStorage,
+    queue: &str,
+    slot: i32,
+) -> TestResult<LaneParkOutcome> {
+    Ok(store.park_lane(pool, queue, PRIORITY, 0, slot).await?)
+}
+
+async fn park_all(pool: &PgPool, store: &QueueStorage, queue: &str, slot: i32) -> TestResult<u64> {
+    let mut total = 0;
+    loop {
+        match park(pool, store, queue, slot).await? {
+            LaneParkOutcome::Moved { rows, more } => {
+                total += rows;
+                if !more {
+                    return Ok(total);
+                }
+            }
+            other => panic!("the lane was not parked: {other:?}"),
+        }
+    }
+}
+
+async fn assert_pruned(pool: &PgPool, store: &QueueStorage, expected: i32) -> TestResult {
+    let outcome = store.prune_oldest(pool, Duration::ZERO).await?;
+    assert!(
+        matches!(outcome, PruneOutcome::Pruned { slot, .. } if slot == expected),
+        "slot {expected} was not reclaimed: {outcome:?}"
+    );
+    Ok(())
+}
+
+/// Every unclaimed row of the lane is inside exactly one segment of its own
+/// slot, and segments do not overlap: what the claim relies on.
+async fn assert_segments_cover_rows(pool: &PgPool, store: &QueueStorage) -> TestResult {
+    let schema = store.schema();
+    let bad: i64 = sqlx::query_scalar(audited_sql(format!(
+        "WITH cursors AS (
+             SELECT queue, priority, enqueue_shard,
+                    {schema}.sequence_next_value(seq_name) AS seq
+             FROM {schema}.queue_claim_heads)
+         SELECT (SELECT count(*) FROM {schema}.ready_entries r JOIN cursors c USING (queue, priority, enqueue_shard)
+                 WHERE r.lane_seq >= c.seq AND 1 <> (
+                     SELECT count(*) FROM {schema}.ready_segments s
+                     WHERE (s.queue, s.priority, s.enqueue_shard) = (r.queue, r.priority, r.enqueue_shard)
+                       AND s.first_lane_seq <= r.lane_seq AND s.next_lane_seq > r.lane_seq
+                       AND s.ready_slot = r.ready_slot AND s.ready_generation = r.ready_generation))
+              + (SELECT count(*) FROM {schema}.ready_segments a JOIN {schema}.ready_segments b
+                 USING (queue, priority, enqueue_shard)
+                 WHERE a.first_lane_seq < b.first_lane_seq AND a.next_lane_seq > b.first_lane_seq)"
+    )))
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        bad, 0,
+        "rows outside their segment, or overlapping segments"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_stalled_lane_is_parked_and_the_ring_wraps(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_basic").await?;
+    // More than one batch in a single segment, so the move splits it.
+    enqueue(&pool, &store, LANE, 0..2_500).await?;
+    let ids = job_ids(&pool, &store, LANE).await?;
+    // The cursor stands inside the segment, and two waiting jobs are cancelled.
+    let first = store
+        .claim_runtime_batch(&pool, LANE, 7, Duration::from_secs(60))
+        .await?;
+    assert_eq!(first.len(), 7);
+    store.complete_runtime_batch(&pool, &first).await?;
+    for index in [10, 2_100] {
+        assert!(store.cancel_job(&pool, ids[index]).await?.is_some());
+    }
+    wrap_ring(&pool, &store).await?;
+
+    assert!(matches!(
+        park(&pool, &store, LANE, 0).await?,
+        LaneParkOutcome::Moved {
+            rows: 1_999,
+            more: true
+        }
+    ));
+    assert_eq!(slots_holding(&pool, &store, LANE).await?, [0, 1000]);
+    assert_segments_cover_rows(&pool, &store).await?;
+    let moved = park_all(&pool, &store, LANE, 0).await?;
+    assert_eq!(moved, 492);
+    assert_segments_cover_rows(&pool, &store).await?;
+    assert_eq!(
+        park(&pool, &store, LANE, 0).await?,
+        LaneParkOutcome::Nothing
+    );
+
+    // The cancelled jobs keep their bodies without the rows they came from.
+    let cancelled = store
+        .load_job(&pool, ids[10])
+        .await?
+        .ok_or("cancelled job lost")?;
+    assert_eq!(cancelled.state, JobState::Cancelled);
+    assert_eq!(cancelled.args["n"], 10);
+    assert_eq!(cancelled.tags, ["n10"]);
+
+    assert_pruned(&pool, &store, 0).await?;
+    let outcome = store.rotate(&pool).await?;
+    assert!(
+        matches!(outcome, RotateOutcome::Rotated { slot: 0, .. }),
+        "{outcome:?}"
+    );
+
+    // New jobs for the lane go to the ring and run after the parked ones.
+    enqueue(&pool, &store, LANE, 2_500..2_510).await?;
+    let counts = store.queue_counts(&pool, LANE).await?;
+    assert_eq!((counts.available, counts.terminal), (2_501, 9));
+    let expected: Vec<i64> = (7..2_510).filter(|n| *n != 10 && *n != 2_100).collect();
+    assert_eq!(work_off(&pool, &store, LANE).await?, expected);
+    let counts = store.queue_counts(&pool, LANE).await?;
+    assert_eq!((counts.available, counts.terminal), (0, 2_510));
+
+    let outcome = store
+        .compact_parked_slots(&pool, Duration::ZERO, Duration::from_secs(5))
+        .await?;
+    assert!(
+        matches!(outcome.prune, Some(PruneOutcome::Pruned { slot: 1000, .. })),
+        "{outcome:?}"
+    );
+    let counts = store.queue_counts(&pool, LANE).await?;
+    assert_eq!(
+        counts.terminal, 2_510,
+        "emptying a parked slot keeps its counts"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_mostly_spent_parked_slot_is_emptied_into_the_other(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_compaction").await?;
+    enqueue(&pool, &store, LANE, 0..1_200).await?;
+    wrap_ring(&pool, &store).await?;
+    park_all(&pool, &store, LANE, 0).await?;
+
+    let compact = || store.compact_parked_slots(&pool, Duration::ZERO, Duration::from_secs(5));
+    assert_eq!(compact().await?, Default::default(), "all of it is pending");
+
+    let mut seen = Vec::new();
+    for _ in 0..7 {
+        let claimed = store
+            .claim_runtime_batch(&pool, LANE, 100, Duration::from_secs(60))
+            .await?;
+        seen.extend(
+            claimed
+                .iter()
+                .map(|job| job.job.args["n"].as_i64().unwrap_or(-1)),
+        );
+        store.complete_runtime_batch(&pool, &claimed).await?;
+    }
+    assert!(compact().await?.switched);
+    // An attempt still running from the slot keeps it, but not the lane.
+    let running = store
+        .claim_runtime_batch(&pool, LANE, 1, Duration::from_secs(60))
+        .await?;
+    let outcome = compact().await?;
+    assert_eq!(outcome.moved_rows, 499);
+    assert!(matches!(
+        outcome.prune,
+        Some(PruneOutcome::SkippedActive { slot: 1000, .. })
+    ));
+    assert_eq!(slots_holding(&pool, &store, LANE).await?, [1000, 1001]);
+    assert_segments_cover_rows(&pool, &store).await?;
+    seen.push(700);
+    store.complete_runtime_batch(&pool, &running).await?;
+    assert!(matches!(
+        compact().await?.prune,
+        Some(PruneOutcome::Pruned { slot: 1000, .. })
+    ));
+    assert_eq!(slots_holding(&pool, &store, LANE).await?, [1001]);
+    seen.extend(work_off(&pool, &store, LANE).await?);
+    assert_eq!(seen, (0..1_200).collect::<Vec<_>>());
+    Ok(())
+}
+
+/// A claim that has committed but whose cursor has not followed yet leaves
+/// evidence in the slot. Moving its row would let it be claimed again.
+#[sqlx::test(migrations = false)]
+async fn a_claim_ahead_of_its_cursor_is_not_moved(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_evidence").await?;
+    enqueue(&pool, &store, LANE, 0..5).await?;
+    wrap_ring(&pool, &store).await?;
+    let claimed: Vec<i64> = sqlx::query_scalar(audited_sql(format!(
+        "SELECT job_id FROM {}.claim_ready_runtime($1, 2, 0::float8, 0::float8)",
+        store.schema()
+    )))
+    .bind(LANE)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(claimed.len(), 2);
+    assert_eq!(
+        park(&pool, &store, LANE, 0).await?,
+        LaneParkOutcome::Blocked
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn parking_is_opt_in_and_excludes_compact_routing(pool: PgPool) -> TestResult {
+    let store = prepare(&pool, "parking_modes", true).await?;
+    assert_eq!(store.parked_slots(&pool).await?, None);
+    enqueue(&pool, &store, LANE, 0..3).await?;
+    wrap_ring(&pool, &store).await?;
+    assert_eq!(
+        park(&pool, &store, LANE, 0).await?,
+        LaneParkOutcome::Nothing
+    );
+
+    store.configure_ring_parking(&pool, true).await?;
+    store.configure_ring_parking(&pool, true).await?;
+    // Reinstalling keeps the parked slots claimable.
+    store.prepare_schema(&pool).await?;
+    assert_eq!(park_all(&pool, &store, LANE, 0).await?, 3);
+    store.configure_ring_parking(&pool, false).await?;
+    assert_eq!(work_off(&pool, &store, LANE).await?, [0, 1, 2]);
+    assert_eq!(
+        store
+            .parked_slots(&pool)
+            .await?
+            .map(|parked| parked.enabled),
+        Some(false)
+    );
+    let routing = sqlx::query("SELECT awa.configure_claim_routes('parking_modes', true)")
+        .execute(&pool)
+        .await;
+    assert!(routing
+        .expect_err("routing never names a parked slot")
+        .to_string()
+        .contains("parked slots"));
+
+    let routed = prepare(&pool, "parking_routed", true).await?;
+    sqlx::query("SELECT awa.configure_claim_routes('parking_routed', true)")
+        .execute(&pool)
+        .await?;
+    assert!(routed.configure_ring_parking(&pool, true).await.is_err());
+    let leases = prepare(&pool, "parking_leases", false).await?;
+    assert!(leases.configure_ring_parking(&pool, true).await.is_err());
+    Ok(())
+}
+
+/// A parked partition has the indexes, storage options and replica identity
+/// of a ring partition.
+#[sqlx::test(migrations = false)]
+async fn a_parked_partition_matches_a_ring_partition(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_shape").await?;
+    let shapes: Vec<(String, i32, String)> = sqlx::query_as(
+        "SELECT parent.relname::text, substring(child.relname FROM '[0-9]+$')::int,
+                concat_ws(' ', child.reloptions::text, child.relreplident::text,
+                    (SELECT string_agg(regexp_replace(pg_get_indexdef(i.indexrelid),
+                                '^.* USING ', i.indisprimary::text || ' '), '; '
+                             ORDER BY regexp_replace(pg_get_indexdef(i.indexrelid),
+                                '^.* USING ', i.indisprimary::text || ' '))
+                     FROM pg_index i WHERE i.indrelid = child.oid),
+                    (SELECT string_agg(a.attname || ' ' || a.atttypid::regtype || ' ' || a.attnotnull
+                                || ' ' || COALESCE(pg_get_expr(d.adbin, d.adrelid), ''), ', ' ORDER BY a.attname)
+                     FROM pg_attribute a LEFT JOIN pg_attrdef d ON (d.adrelid, d.adnum) = (a.attrelid, a.attnum)
+                     WHERE a.attrelid = child.oid AND a.attnum > 0 AND NOT a.attisdropped))
+         FROM pg_inherits JOIN pg_class child ON child.oid = inhrelid
+         JOIN pg_class parent ON parent.oid = inhparent
+         WHERE parent.relnamespace = $1::regnamespace AND parent.relkind = 'p'",
+    )
+    .bind(store.schema())
+    .fetch_all(&pool)
+    .await?;
+    let mut parked = 0;
+    for (table, slot, shape) in &shapes {
+        if *slot < 1000 {
+            continue;
+        }
+        parked += 1;
+        let ring = shapes
+            .iter()
+            .find(|(other, slot, _)| other == table && *slot == 0)
+            .ok_or("no ring partition")?;
+        assert_eq!(shape, &ring.2, "{table}_{slot}");
+    }
+    // Two slots of each queue-ring table, and one of `leases`.
+    assert_eq!(parked, 17);
+    Ok(())
+}
+
+/// Claims, cancels, enqueues, rotation, prune, parking and compaction all run
+/// at once. Every job either completes once or is cancelled, and nothing is
+/// left behind.
+#[sqlx::test(migrations = false)]
+async fn parking_under_load_runs_every_job_once(pool: PgPool) -> TestResult {
+    let store = Arc::new(install(&pool, "parking_stress").await?);
+    let stop = Arc::new(AtomicBool::new(false));
+    let lanes = ["s0", "s1", "s2"];
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut producers = tokio::task::JoinSet::new();
+    for (lane, queue) in lanes.into_iter().enumerate() {
+        let (store, pool) = (store.clone(), pool.clone());
+        producers.spawn(async move {
+            let started = Instant::now();
+            let mut next = 0;
+            while started.elapsed() < Duration::from_secs(12) {
+                let size = 1 + (next * 7 + lane as i64) % 60;
+                enqueue(&pool, &store, queue, next..next + size).await?;
+                next += size;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            TestResult::Ok((queue, next))
+        });
+    }
+    let completed = Arc::new(tokio::sync::Mutex::new(BTreeMap::<i64, usize>::new()));
+    let delivered = Arc::new(tokio::sync::Mutex::new(BTreeSet::<(i64, i64)>::new()));
+    for worker in 0..4_usize {
+        let (store, pool, stop, completed, delivered) = (
+            store.clone(),
+            pool.clone(),
+            stop.clone(),
+            completed.clone(),
+            delivered.clone(),
+        );
+        tasks.spawn(async move {
+            let mut round = worker;
+            let started = Instant::now();
+            let mut held: Vec<(Instant, Vec<ClaimedRuntimeJob>)> = Vec::new();
+            while !stop.load(Ordering::Relaxed) || !held.is_empty() {
+                round += 1;
+                let batch = 1 + (round * 13 % 40) as i64;
+                // Each lane in turn is left alone for a second.
+                if round % 3 == started.elapsed().as_secs() as usize % 4 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    continue;
+                }
+                let claimed = store
+                    .claim_runtime_batch(&pool, lanes[round % 3], batch, Duration::from_secs(600))
+                    .await?;
+                {
+                    let mut delivered = delivered.lock().await;
+                    for job in &claimed {
+                        let attempt = (job.job.id, job.job.run_lease);
+                        assert!(delivered.insert(attempt), "{attempt:?} was claimed twice");
+                    }
+                }
+                if claimed.is_empty() && held.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(3)).await;
+                    continue;
+                }
+                // One batch in eight outlives several turns of the rings.
+                if round % 8 == 0 && !claimed.is_empty() {
+                    held.push((Instant::now(), claimed));
+                    continue;
+                }
+                let mut claimed = claimed;
+                while held
+                    .first()
+                    .is_some_and(|(since, _)| since.elapsed() > Duration::from_secs(2))
+                {
+                    claimed.extend(held.remove(0).1);
+                }
+                let done = store.complete_runtime_batch(&pool, &claimed).await?;
+                let mut completed = completed.lock().await;
+                for (job_id, _) in done {
+                    *completed.entry(job_id).or_default() += 1;
+                }
+            }
+            TestResult::Ok(0)
+        });
+    }
+    let cancelled = Arc::new(tokio::sync::Mutex::new(BTreeSet::new()));
+    {
+        let (store, pool, stop, cancelled) =
+            (store.clone(), pool.clone(), stop.clone(), cancelled.clone());
+        tasks.spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                let candidate: Option<i64> = sqlx::query_scalar(
+                    "SELECT job_id FROM parking_stress.ready_entries
+                     ORDER BY job_id DESC OFFSET floor(random() * 200)::int LIMIT 1",
+                )
+                .fetch_optional(&pool)
+                .await?;
+                if let Some(job_id) = candidate {
+                    if store.cancel_job(&pool, job_id).await?.is_some() {
+                        cancelled.lock().await.insert(job_id);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            TestResult::Ok(0)
+        });
+    }
+    {
+        let (store, pool, stop) = (store.clone(), pool.clone(), stop.clone());
+        tasks.spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                store.rotate(&pool).await?;
+                store.rotate_claims(&pool).await?;
+                store.rotate_leases(&pool).await?;
+                store.prune_oldest(&pool, Duration::ZERO).await?;
+                store.prune_oldest_claims(&pool).await?;
+                store.prune_oldest_leases(&pool).await?;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            TestResult::Ok(0)
+        });
+    }
+    let attempts_parked = Arc::new(AtomicUsize::new(0));
+    {
+        let (store, pool, stop) = (store.clone(), pool.clone(), stop.clone());
+        let attempts_parked = attempts_parked.clone();
+        tasks.spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                if let AttemptParkOutcome::Parked { attempts, .. } = store
+                    .park_attempts(&pool, Duration::from_millis(200))
+                    .await?
+                {
+                    attempts_parked.fetch_add(attempts, Ordering::Relaxed);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            TestResult::Ok(0)
+        });
+    }
+    {
+        let (store, pool, stop) = (store.clone(), pool.clone(), stop.clone());
+        tasks.spawn(async move {
+            let mut moved = 0;
+            while !stop.load(Ordering::Relaxed) {
+                // The read gives up behind a prune's locks; the next one retries.
+                if let Ok(Some(pin)) = store.queue_ring_pin(&pool).await {
+                    for lane in &pin.lanes {
+                        if let LaneParkOutcome::Moved { rows, .. } = store
+                            .park_lane(
+                                &pool,
+                                &lane.queue,
+                                lane.priority,
+                                lane.enqueue_shard,
+                                pin.slot,
+                            )
+                            .await?
+                        {
+                            moved += rows;
+                        }
+                    }
+                }
+                moved += store
+                    .compact_parked_slots(&pool, Duration::ZERO, Duration::from_millis(100))
+                    .await?
+                    .moved_rows;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            TestResult::Ok(moved)
+        });
+    }
+
+    let mut enqueued = 0;
+    while let Some(produced) = producers.join_next().await {
+        enqueued += produced??.1;
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let finished = completed.lock().await.len() + cancelled.lock().await.len();
+        if finished as i64 >= enqueued || Instant::now() > deadline || tasks.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let mut moved = 0;
+    while let Some(result) = tasks.join_next().await {
+        moved += result??;
+    }
+    let completed = completed.lock().await;
+    let cancelled = cancelled.lock().await;
+    let attempts_parked = attempts_parked.load(Ordering::Relaxed);
+    assert!(
+        attempts_parked > 200,
+        "the stress run must park attempts, parked {attempts_parked}"
+    );
+    assert!(
+        moved > 1_000,
+        "the stress run must park rows, moved {moved}"
+    );
+    assert!(
+        completed.values().all(|times| *times == 1),
+        "a job ran twice"
+    );
+    assert!(completed.keys().all(|id| !cancelled.contains(id)));
+    assert_eq!(
+        completed.len() + cancelled.len(),
+        enqueued as usize,
+        "jobs lost (moved {moved})"
+    );
+    let mut terminal = 0;
+    for queue in lanes {
+        let counts = store.queue_counts(&pool, queue).await?;
+        assert_eq!((counts.available, counts.running), (0, 0), "{queue}");
+        terminal += counts.terminal;
+    }
+    assert_eq!(terminal, enqueued, "terminal counts drifted");
+    println!(
+        "enqueued {enqueued}, moved {moved}, parked {attempts_parked} attempts, cancelled {}",
+        cancelled.len()
+    );
+    Ok(())
+}
+
+/// Reads that probe one slot at a time find parked jobs too.
+#[sqlx::test(migrations = false)]
+async fn parked_jobs_are_listed_and_cancelled_by_key(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_reads").await?;
+    let params = params_with(
+        &Parked { n: 1 },
+        InsertOpts {
+            queue: LANE.into(),
+            priority: PRIORITY,
+            unique: Some(UniqueOpts {
+                by_queue: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )?;
+    store.enqueue_params_batch(&pool, &[params]).await?;
+    wrap_ring(&pool, &store).await?;
+    park_all(&pool, &store, LANE, 0).await?;
+
+    let filter = ListJobsFilter {
+        queue: Some(LANE.into()),
+        state: Some(JobState::Available),
+        ..Default::default()
+    };
+    let (filter, page) = filter.split();
+    let jobs = admin::find_jobs(&pool, &filter, page).await?;
+    assert_eq!(jobs.len(), 1);
+    let cancelled = admin::cancel_by_unique_key(
+        &pool,
+        Parked::kind(),
+        Some(LANE),
+        Some(&serde_json::json!({ "n": 1 })),
+        None,
+    )
+    .await?;
+    assert_eq!(cancelled.map(|job| job.id), Some(jobs[0].id));
+    Ok(())
+}
+
+/// Each way an attempt can end after it was parked: its rings turned while it
+/// ran, so the slots its claim names hold other rows by then.
+#[sqlx::test(migrations = false)]
+async fn a_parked_attempt_ends_like_any_other(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_attempts").await?;
+    enqueue(&pool, &store, LANE, 0..7).await?;
+    let claimed = store
+        .claim_runtime_batch(&pool, LANE, 7, Duration::from_secs(600))
+        .await?;
+    let [completes, retries, cancels, fails, waits, dies, spare] = &claimed[..] else {
+        panic!("claimed {}", claimed.len());
+    };
+    // One attempt already waits on a callback, and so has a lease.
+    let callback = store
+        .register_callback(
+            &pool,
+            waits.job.id,
+            waits.job.run_lease,
+            Duration::from_secs(600),
+        )
+        .await?;
+    assert!(
+        store
+            .enter_callback_wait(&pool, waits.job.id, waits.job.run_lease, callback)
+            .await?
+    );
+    assert_eq!(
+        store.park_attempts(&pool, Duration::from_secs(60)).await?,
+        AttemptParkOutcome::Nothing,
+        "a young attempt stays in the ring"
+    );
+    wrap_ring(&pool, &store).await?;
+    for _ in 0..2 {
+        store.rotate_claims(&pool).await?;
+        store.rotate_leases(&pool).await?;
+    }
+    assert!(matches!(
+        store.prune_oldest(&pool, Duration::ZERO).await?,
+        PruneOutcome::SkippedActive { .. }
+    ));
+    assert!(matches!(
+        store.prune_oldest_claims(&pool).await?,
+        PruneOutcome::SkippedActive { .. }
+    ));
+
+    assert_eq!(
+        store.park_attempts(&pool, Duration::ZERO).await?,
+        AttemptParkOutcome::Parked {
+            attempts: 7,
+            more: false
+        }
+    );
+    assert_eq!(
+        store.park_attempts(&pool, Duration::ZERO).await?,
+        AttemptParkOutcome::Nothing
+    );
+    assert_pruned(&pool, &store, 0).await?;
+    assert!(matches!(
+        store.prune_oldest_claims(&pool).await?,
+        PruneOutcome::Pruned { .. }
+    ));
+    assert!(matches!(
+        store.prune_oldest_leases(&pool).await?,
+        PruneOutcome::Pruned { .. } | PruneOutcome::Noop
+    ));
+    // The parked slot is not emptied under a running attempt.
+    let outcome = store
+        .compact_parked_slots(&pool, Duration::ZERO, Duration::from_secs(5))
+        .await?;
+    assert_eq!(outcome.prune, None);
+    let counts = store.queue_counts(&pool, LANE).await?;
+    assert_eq!((counts.available, counts.running), (0, 6));
+    let by_state: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT state::text, count(*) FROM awa.jobs WHERE queue = $1 GROUP BY 1 ORDER BY 1",
+    )
+    .bind(LANE)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        by_state,
+        [("running".into(), 6), ("waiting_external".into(), 1)]
+    );
+    let waiting = store.load_job(&pool, waits.job.id).await?.ok_or("no job")?;
+    assert_eq!(waiting.state, JobState::WaitingExternal);
+    let running = store
+        .load_job(&pool, retries.job.id)
+        .await?
+        .ok_or("no job")?;
+    assert_eq!(running.state, JobState::Running);
+    assert_eq!(running.args, retries.job.args);
+    store.rotate(&pool).await?;
+    enqueue(&pool, &store, OTHER, 10..12).await?;
+
+    // Every heartbeat path keeps the attempts it names alive.
+    sqlx::raw_sql(
+        "UPDATE parking_attempts.leases SET heartbeat_at = now() - interval '1 hour';
+         UPDATE parking_attempts.attempt_state SET heartbeat_at = now() - interval '1 hour'",
+    )
+    .execute(&pool)
+    .await?;
+    let refs: Vec<_> = [completes, retries]
+        .iter()
+        .map(|job| {
+            ClaimHeartbeatRef::from_claim(job.job.id, job.job.run_lease, &job.claim)
+                .expect("a compact claim")
+        })
+        .collect();
+    assert_eq!(store.heartbeat_claims_batch(&pool, &refs).await?, 2);
+    assert_eq!(
+        store
+            .heartbeat_batch(
+                &pool,
+                &[
+                    (cancels.job.id, cancels.job.run_lease),
+                    (spare.job.id, spare.job.run_lease)
+                ]
+            )
+            .await?,
+        2
+    );
+    let progress = serde_json::json!({ "percent": 40 });
+    assert_eq!(
+        store
+            .heartbeat_progress_batch(
+                &pool,
+                &[(fails.job.id, fails.job.run_lease, progress.clone())]
+            )
+            .await?,
+        1
+    );
+    let rescued = store
+        .rescue_stale_heartbeats(&pool, Duration::from_secs(60))
+        .await?;
+    assert_eq!(
+        rescued.iter().map(|job| job.id).collect::<Vec<_>>(),
+        [dies.job.id]
+    );
+    assert_eq!(rescued[0].args, dies.job.args);
+    assert_eq!(rescued[0].state, JobState::Retryable);
+
+    assert_eq!(
+        store
+            .complete_runtime_batch(&pool, std::slice::from_ref(completes))
+            .await?,
+        [(completes.job.id, completes.job.run_lease)]
+    );
+    let retried = store
+        .retry_after_with_claim(
+            &pool,
+            retries.job.id,
+            retries.job.run_lease,
+            Duration::from_secs(3600),
+            None,
+            Some(&retries.claim),
+        )
+        .await?
+        .ok_or("the parked attempt was not found")?;
+    assert_eq!(retried.state, JobState::Retryable);
+    assert_eq!(retried.args, retries.job.args);
+    let cancelled = store
+        .cancel_job(&pool, cancels.job.id)
+        .await?
+        .ok_or("the parked attempt was not found")?;
+    assert_eq!(cancelled.state, JobState::Cancelled);
+    let mut tx = pool.begin().await?;
+    let failed = store
+        .fail_terminal_in_tx_with_claim(
+            &mut tx,
+            fails.job.id,
+            fails.job.run_lease,
+            "gave up",
+            Some(progress.clone()),
+            Some(&fails.claim),
+        )
+        .await?
+        .ok_or("the parked attempt was not found")?;
+    tx.commit().await?;
+    assert_eq!(failed.state, JobState::Failed);
+    let resumed = store
+        .complete_external(&pool, callback, None, None, false)
+        .await?;
+    assert_eq!(resumed.state, JobState::Completed);
+    assert_eq!(resumed.args, waits.job.args);
+
+    // A second heartbeat for an attempt that has ended writes nothing.
+    assert_eq!(store.heartbeat_claims_batch(&pool, &refs).await?, 0);
+    let counts = store.queue_counts(&pool, LANE).await?;
+    assert_eq!((counts.available, counts.running), (0, 1));
+    for (job, state) in [
+        (completes, JobState::Completed),
+        (cancels, JobState::Cancelled),
+        (fails, JobState::Failed),
+        (waits, JobState::Completed),
+    ] {
+        let row = store.load_job(&pool, job.job.id).await?.ok_or("no job")?;
+        assert_eq!(row.state, state);
+        assert_eq!(row.args, job.job.args);
+    }
+
+    // The last attempt follows its slot when the parked slots swap.
+    sqlx::query("UPDATE parking_attempts.ring_parking_state SET active_slot = 1001")
+        .execute(&pool)
+        .await?;
+    let outcome = store
+        .compact_parked_slots(&pool, Duration::ZERO, Duration::from_secs(5))
+        .await?;
+    assert_eq!(outcome.moved_attempts, 1);
+    assert!(
+        matches!(outcome.prune, Some(PruneOutcome::Pruned { slot: 1000, .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        store
+            .complete_runtime_batch(&pool, std::slice::from_ref(spare))
+            .await?
+            .len(),
+        1
+    );
+    let outcome = store
+        .compact_parked_slots(&pool, Duration::ZERO, Duration::from_secs(5))
+        .await?;
+    assert!(
+        matches!(outcome.prune, Some(PruneOutcome::Pruned { slot: 1001, .. })),
+        "{outcome:?}"
+    );
+    let leftovers: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM parking_attempts.leases)
+              + (SELECT count(*) FROM parking_attempts.attempt_state)",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(leftovers, 0);
+    Ok(())
+}
+
+/// A claim commits before the lane's cursor follows it, and a worker that dies
+/// in between leaves the cursor behind. The evidence that the row was claimed
+/// stays in the slot the attempt leaves. Moved ahead of the cursor, the
+/// attempt would stop its lane, or run again once that slot is emptied.
+#[sqlx::test(migrations = false)]
+async fn an_attempt_waits_for_the_cursor_to_pass_it(pool: PgPool) -> TestResult {
+    for (schema, jobs) in [("parking_lag_rest", 5), ("parking_lag_empty", 2)] {
+        let store = install(&pool, schema).await?;
+        enqueue(&pool, &store, LANE, 0..jobs).await?;
+        let claim = || async {
+            TestResult::Ok(
+                sqlx::query_scalar::<_, i64>(audited_sql(format!(
+                    "SELECT job_id FROM {schema}.claim_ready_runtime($1, 2, 0::float8, 0::float8)"
+                )))
+                .bind(LANE)
+                .fetch_all(&pool)
+                .await?,
+            )
+        };
+        let first = claim().await?;
+        assert_eq!(first.len(), 2);
+        let refused = store.park_attempts(&pool, Duration::ZERO).await?;
+        // The refused call moved the cursor, so the next one parks them.
+        let parked = store.park_attempts(&pool, Duration::ZERO).await?;
+        for _ in 1..SLOTS {
+            store.rotate(&pool).await?;
+        }
+        store.prune_oldest(&pool, Duration::ZERO).await?;
+        let second = claim().await?;
+        assert!(
+            second.iter().all(|job| !first.contains(job)),
+            "{schema}: claimed {first:?}, then {second:?}"
+        );
+        assert_eq!(second.len() as i64, (jobs - 2).min(2), "{schema}");
+        assert_eq!(refused, AttemptParkOutcome::Blocked);
+        assert_eq!(
+            parked,
+            AttemptParkOutcome::Parked {
+                attempts: 2,
+                more: false
+            }
+        );
+    }
+    Ok(())
+}
+
+/// The body a priority change leaves behind can sit at the same position of
+/// its lane as the attempt's own, and an aged claim records another priority
+/// than its lane's. Neither keeps the attempt in the ring.
+#[sqlx::test(migrations = false)]
+async fn a_reprioritised_and_an_aged_attempt_are_parked(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_priority").await?;
+    enqueue(&pool, &store, LANE, 0..1).await?;
+    enqueue(&pool, &store, OTHER, 0..1).await?;
+    let job = job_ids(&pool, &store, LANE).await?[0];
+    assert!(store.set_priority(&pool, job, 1).await?);
+    let positions: Vec<(i16, i64)> = sqlx::query_as(
+        "SELECT priority, lane_seq FROM parking_priority.ready_entries
+         WHERE job_id = $1 ORDER BY priority",
+    )
+    .bind(job)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(positions, [(1, positions[0].1), (2, positions[0].1)]);
+    let moved = store
+        .claim_runtime_batch(&pool, LANE, 1, Duration::from_secs(600))
+        .await?;
+    sqlx::query(
+        "UPDATE parking_priority.ready_entries SET run_at = now() - interval '1 hour'
+         WHERE queue = $1",
+    )
+    .bind(OTHER)
+    .execute(&pool)
+    .await?;
+    let aged = store
+        .claim_runtime_batch_with_aging(
+            &pool,
+            OTHER,
+            1,
+            Duration::from_secs(600),
+            Duration::from_secs(1),
+        )
+        .await?;
+    assert_eq!((moved.len(), aged.len()), (1, 1));
+    assert_eq!((moved[0].job.priority, aged[0].job.priority), (1, 1));
+    assert_eq!(
+        store.park_attempts(&pool, Duration::ZERO).await?,
+        AttemptParkOutcome::Parked {
+            attempts: 2,
+            more: false
+        }
+    );
+    let bodies: Vec<(i16, bool)> = sqlx::query_as(
+        "SELECT priority, ready_slot >= 1000 FROM parking_priority.ready_entries
+         ORDER BY queue DESC, priority",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(bodies, [(1, true), (2, false), (2, true)]);
+    for claimed in [&moved, &aged] {
+        assert_eq!(store.complete_runtime_batch(&pool, claimed).await?.len(), 1);
+    }
+    Ok(())
+}
+
+/// An aged claim's lease holds the priority it was claimed at, not its lane's.
+/// It completes all the same, with parking on or off.
+#[sqlx::test(migrations = false)]
+async fn an_aged_attempt_with_a_lease_completes(pool: PgPool) -> TestResult {
+    for (schema, receipts) in [("aged_leases", false), ("aged_receipts", true)] {
+        let store = prepare(&pool, schema, receipts).await?;
+        enqueue(&pool, &store, LANE, 0..1).await?;
+        sqlx::query(audited_sql(format!(
+            "UPDATE {schema}.ready_entries SET run_at = now() - interval '1 hour'"
+        )))
+        .execute(&pool)
+        .await?;
+        let aged = store
+            .claim_runtime_batch_with_aging(
+                &pool,
+                LANE,
+                1,
+                Duration::from_secs(600),
+                Duration::from_secs(1),
+            )
+            .await?;
+        store
+            .register_callback(
+                &pool,
+                aged[0].job.id,
+                aged[0].job.run_lease,
+                Duration::from_secs(600),
+            )
+            .await?;
+        assert_eq!(
+            store.complete_runtime_batch(&pool, &aged).await?.len(),
+            1,
+            "{schema}"
+        );
+    }
+    Ok(())
+}
+
+/// A binary that cannot find a moved attempt may join after parking was
+/// enabled. While one is live, attempts stay where it can find them.
+#[sqlx::test(migrations = false)]
+async fn attempts_stay_put_while_an_older_runtime_is_live(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_fleet").await?;
+    enqueue(&pool, &store, LANE, 0..1).await?;
+    store
+        .claim_runtime_batch(&pool, LANE, 1, Duration::from_secs(600))
+        .await?;
+    let register = |version: &'static str| {
+        sqlx::query(
+            "INSERT INTO awa.runtime_instances (
+                 instance_id, pid, version, binary_version, started_at, last_seen_at,
+                 snapshot_interval_ms, healthy, postgres_connected, poll_loop_alive,
+                 heartbeat_alive, maintenance_alive, shutting_down, leader)
+             VALUES (gen_random_uuid(), 1, $1, $1, now(), now(), 10000,
+                     true, true, true, true, true, false, false)",
+        )
+        .bind(version)
+        .execute(&pool)
+    };
+    register(env!("CARGO_PKG_VERSION")).await?;
+    register("0.6.20").await?;
+    assert_eq!(
+        store.park_attempts(&pool, Duration::ZERO).await?,
+        AttemptParkOutcome::Blocked
+    );
+    sqlx::query("DELETE FROM awa.runtime_instances WHERE binary_version = '0.6.20'")
+        .execute(&pool)
+        .await?;
+    assert!(matches!(
+        store.park_attempts(&pool, Duration::ZERO).await?,
+        AttemptParkOutcome::Parked { attempts: 1, .. }
+    ));
+    Ok(())
+}
+
+/// A move that starts while parking is being turned off gives up, so that none
+/// commits after the change has.
+#[sqlx::test(migrations = false)]
+async fn no_move_overlaps_turning_parking_off(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_off").await?;
+    enqueue(&pool, &store, LANE, 0..2).await?;
+    store
+        .claim_runtime_batch(&pool, LANE, 1, Duration::from_secs(600))
+        .await?;
+    wrap_ring(&pool, &store).await?;
+    let mut off = pool.begin().await?;
+    sqlx::query("SELECT awa.configure_ring_parking('parking_off', false)")
+        .execute(&mut *off)
+        .await?;
+    assert_eq!(
+        store.park_attempts(&pool, Duration::ZERO).await?,
+        AttemptParkOutcome::Blocked
+    );
+    assert_eq!(
+        park(&pool, &store, LANE, 0).await?,
+        LaneParkOutcome::Blocked
+    );
+    off.commit().await?;
+    assert_eq!(
+        store.park_attempts(&pool, Duration::ZERO).await?,
+        AttemptParkOutcome::Nothing
+    );
+    assert_eq!(
+        park(&pool, &store, LANE, 0).await?,
+        LaneParkOutcome::Nothing
+    );
+    Ok(())
+}
+
+/// The partitions a schema gets later are readable by those who can read the
+/// ones it had, whatever the owner's default privileges say.
+#[sqlx::test(migrations = false)]
+async fn parked_partitions_do_not_widen_access(pool: PgPool) -> TestResult {
+    let store = prepare(&pool, "parking_grants", true).await?;
+    let role = format!("parking_reader_{}", std::process::id());
+    sqlx::raw_sql(audited_sql(format!(
+        "CREATE ROLE {role};
+         ALTER DEFAULT PRIVILEGES IN SCHEMA parking_grants GRANT SELECT ON TABLES TO {role}"
+    )))
+    .execute(&pool)
+    .await?;
+    let enabled = store.configure_ring_parking(&pool, true).await;
+    let readable: Result<Vec<String>, _> = sqlx::query_scalar(
+        "SELECT oid::regclass::text FROM pg_class
+         WHERE relnamespace = 'parking_grants'::regnamespace AND relkind IN ('r', 'p')
+           AND has_table_privilege($1, oid, 'SELECT')",
+    )
+    .bind(&role)
+    .fetch_all(&pool)
+    .await;
+    sqlx::raw_sql(audited_sql(format!(
+        "DROP OWNED BY {role}; DROP ROLE {role}"
+    )))
+    .execute(&pool)
+    .await?;
+    enabled?;
+    assert_eq!(readable?, Vec::<String>::new());
+    Ok(())
+}
+
+/// A moved job keeps its unique key, whichever slot prune removes, and gives
+/// it up when the slot it finished in is emptied.
+#[sqlx::test(migrations = false)]
+async fn a_unique_key_follows_its_job_through_the_parked_slots(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_unique").await?;
+    let unique = |n: i64| {
+        params_with(
+            &Parked { n },
+            InsertOpts {
+                queue: LANE.into(),
+                priority: PRIORITY,
+                tags: vec![format!("n{n}")],
+                unique: Some(UniqueOpts {
+                    by_queue: true,
+                    states: 0xFF,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+    };
+    let params = (0..4).map(unique).collect::<Result<Vec<_>, _>>()?;
+    store.enqueue_params_batch(&pool, &params).await?;
+    let claims = || async {
+        // The sweep must not take a moved job for a missing one.
+        let swept = release_stale_unique_claims(&pool, None, 100, false).await?;
+        assert_eq!(swept.orphaned, 0);
+        let held: i64 = sqlx::query_scalar("SELECT count(*) FROM awa.job_unique_claims")
+            .fetch_one(&pool)
+            .await?;
+        TestResult::Ok(held)
+    };
+
+    // One attempt runs, one job is cancelled where it was enqueued, and the
+    // other two wait.
+    let running = store
+        .claim_runtime_batch(&pool, LANE, 1, Duration::from_secs(600))
+        .await?;
+    let ids = job_ids(&pool, &store, LANE).await?;
+    store.cancel_job(&pool, ids[3]).await?.ok_or("no job")?;
+    wrap_ring(&pool, &store).await?;
+    park_all(&pool, &store, LANE, 0).await?;
+    assert!(matches!(
+        store.park_attempts(&pool, Duration::ZERO).await?,
+        AttemptParkOutcome::Parked { attempts: 1, .. }
+    ));
+    assert_eq!(claims().await?, 4);
+    assert_pruned(&pool, &store, 0).await?;
+    assert_eq!(claims().await?, 3, "only the cancelled job is gone");
+    for n in 0..3 {
+        assert!(
+            store
+                .enqueue_params_batch(&pool, &[unique(n)?])
+                .await
+                .is_err(),
+            "job {n} still holds its key"
+        );
+    }
+
+    store.complete_runtime_batch(&pool, &running).await?;
+    assert_eq!(work_off(&pool, &store, LANE).await?, [1, 2]);
+    assert_eq!(claims().await?, 3, "finished jobs hold their keys");
+    let outcome = store
+        .compact_parked_slots(&pool, Duration::ZERO, Duration::from_secs(5))
+        .await?;
+    assert!(
+        matches!(outcome.prune, Some(PruneOutcome::Pruned { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(claims().await?, 0);
+    Ok(())
+}

@@ -424,7 +424,7 @@ Replica identity controls old-row WAL images; it adds no lifecycle transition. `
 | `Head` | the head read of `ready_entries` in `claim_ready_runtime`, bounded by the first two segments past the cursor, and the `set_sequence_next` that moves the cursor to it |
 | `Read` | the `selected` CTE of `claim_ready_slot_N`, and the cursor moving past the rows it took |
 | `Bound(t, n)` (`Bounded`) | the `lane_seq <` subquery over the first `n + 1` segments past the cursor, evaluated in the statement that reads the rows: `n = 1` in the head step, `n = max_batch` in the slot function |
-| `Move` | not in a release; the batched or whole-range mover of #779 |
+| `Move` | `QueueStorage::park_lane`, which moves prefixes |
 | `Prune` | queue-ring prune, gated on the claim cursor |
 
 The hardened configuration passes with prefix moves. The three `Unbounded` configurations are expected counterexamples: an interleaved lane with no mover, a prefix move that makes a stale target skip rows, and a whole-range move followed by a new row in the source slot. The bound alone is sufficient in the model, because it is read in the statement that reads the rows; the re-resolve only keeps a claim from starting on a stale target. The model does not cover the cost of the extra probes, which the claim benchmarks measure.
@@ -435,7 +435,33 @@ Not modelled:
 - **A mover acting on a lagging cursor.** Movers read the model's cursor, which is always current.
 - **A prefix move that splits a multi-row segment.** Each position is its own segment in the model, so a split never cuts a segment, and evidence and tombstones keyed by `ready_slot` are not represented.
 
-ADR-054 states the obligations these leave on a mover.
+ADR-054 states the obligations these leave on a mover, and `AwaParkedSlots` checks the mover against the first two.
+
+## Parked slots (#779)
+
+`AwaParkedSlots` models one lane across two ring slots and the two parked slots of ADR-058. A claim is one step, because `AwaClaimTargetBound` covers its statements, but its evidence commits before the cursor passes it, and a cancel finds its row in one step and tombstones it in another.
+
+| Model | Code |
+| --- | --- |
+| `Claim`, `evidence`, `Fold` | `claim_ready_runtime` with the fold over `ready_claim_attempt_batches` of the target slot |
+| `Advance`, `SkipTombstone` | the post-commit cursor advance, and the leader's advance over spent head rows |
+| `FindCancel`, `WriteCancel` | the cancel paths, which lock the ready row and then insert into `ready_tombstones` |
+| `Move` | one `QueueStorage::park_lane` batch; `CheckEvidence` is its evidence probe, `LockSource` its `EXCLUSIVE` lock on the source ready partition |
+| `MoveAttempt` | the ready row of one attempt moved by `QueueStorage::park_attempts`; `CheckCursor` is its test that the lane cursor has passed the row |
+| `Switch`, `Prune` | `QueueStorage::compact_parked_slots`, and queue prune for the ring slot |
+
+`NoSkippedRow`, `NoLostRow`, `RunOnce` and `CancelHolds` hold with all three guards, and `MoverNotStuck` says that maintenance can always free a full ring slot without waiting for a claim. `NoEvidenceCheck` and `NoCursorCheck` run a job twice and `NoSourceLock` runs a cancelled one. Not modelled: segments (each position is its own), more than one lane, the completion of a claimed job, and the copy of a cancelled job's fields into its terminal row, which `ring_parking_test` covers.
+
+`AwaParkedAttempts` models one open attempt, the calls that end it, its heartbeat, and prune.
+
+| Model | Code |
+| --- | --- |
+| `Park` | `QueueStorage::park_attempts`, and `park_standby_attempts` when the parked slots swap; `TableLock` is its `EXCLUSIVE` lock on `leases` |
+| `Look`, `Act` | the snapshot and the row lock of a lease `DELETE`; `complete` is the batch completion, `take` is cancel, rescue and the callback calls. `ByIdentity` is the completion's match on `job_id` and `run_lease` |
+| `BeatLook`, `BeatWrite` | the heartbeat paths; `BeatParked` and `LockLease` are `heartbeat_parked_attempts_tx` |
+| `PruneQueue`, `PruneClaims` | queue prune and `compact_parked_slots`; claim prune |
+
+`EndsOnce`, `NeverMissed`, `KeepsBody`, `CanBeat` and `NoOrphanState` hold with all four guards; removing any one breaks the invariant its configuration names. Not modelled: the lease ring's own prune, `attempt_state` content, more than one attempt, and the retry's new ready row. `ring_parking_test` covers those.
 
 ## Experimental route publication (#721)
 

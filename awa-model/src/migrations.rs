@@ -5,7 +5,7 @@ use sqlx::PgPool;
 use tracing::{info, warn};
 
 /// Current schema version.
-pub const CURRENT_VERSION: i32 = 70;
+pub const CURRENT_VERSION: i32 = 71;
 
 /// Migrations that require an exclusive (no-live-runtime) upgrade window.
 ///
@@ -382,6 +382,11 @@ const MIGRATIONS: &[(i32, &str, &[&str])] = &[
         "Installing over a current schema locks no table a fleet writes",
         &[V23_UP, V70_UP],
     ),
+    (
+        71,
+        "Optional parked slots for lanes that pin the queue ring",
+        &[V23_UP, V71_UP],
+    ),
 ];
 
 const V1_UP: &str = include_str!("../migrations/v001_canonical_schema.sql");
@@ -461,6 +466,7 @@ const V67_UP: &str = include_str!("../migrations/v067_runtime_controls.sql");
 const V68_UP: &str = include_str!("../migrations/v068_jobs_compat_priority_aging.sql");
 const V69_UP: &str = include_str!("../migrations/v069_fleet_rate_limit_overrides.sql");
 const V70_UP: &str = include_str!("../migrations/v070_installer_locks_only_changes.sql");
+const V71_UP: &str = include_str!("../migrations/v071_ring_parking.sql");
 
 /// Old version numbers from pre-0.4 releases that used V3/V4/V5 numbering.
 /// Also tolerates the unreleased inline-V6 branch numbering used during review.
