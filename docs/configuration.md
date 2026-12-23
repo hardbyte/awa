@@ -567,6 +567,8 @@ Each queue has a `deadline_duration` (default `5m` on `QueueConfig`). At claim t
 
 A handler that ignores cancellation and is still running two `deadline_rescue_interval`s (one minute by default) past its deadline is dropped at its next `.await`, which returns its worker slot so the rescued retry can run. Code that never yields, such as a blocking call or a CPU loop on the async runtime, cannot be dropped and keeps its slot until it returns. A Python coroutine stops being awaited but keeps running on its event loop until it finishes.
 
+A retry can therefore overlap the attempt it replaces. Rescue cancels the old attempt but does not wait for it to stop, so a handler that is slow to clean up after cancellation, such as a Python `TaskGroup` waiting for its tasks, can still be running when the retry starts. The old attempt can no longer complete the job, but its external side effects still happen, so make them idempotent.
+
 | Knob | Default | What it does |
 | --- | --- | --- |
 | `QueueConfig.deadline_duration` (Rust) / `deadline_duration_ms` (Python dict form) | `5m` | Per-queue hard upper bound on one attempt. `Duration::ZERO` / `0` skips deadline rescue for that queue. |
