@@ -602,6 +602,9 @@ RotateReadyPlan(nextSlot) ==
 \*   LOCK TABLE ready/claim-attempt/done/tombstone/segment/compact/delta children ACCESS EXCLUSIVE with bounded lock_timeout
 \*   repeat the active/pending/unclosed proofs after the exclusive child
 \*     locks before TRUNCATE
+\*   delete or hold the pruned jobs' unique claims, locked in key order,
+\*     with the same bounded lock_timeout (the implementation does this
+\*     before the exclusive upgrade, while it holds fewer locks)
 PruneReadyPlan(slot) ==
     << Step(QueueRingStateResource, ModeExclusive),
        Step(QueueRingSlotResource(slot), ModeExclusive),
@@ -622,7 +625,9 @@ PruneReadyPlan(slot) ==
        Step(ClaimProofResource, ModeShared),
        Step(ClosureProofResource, ModeShared),
        Step(ClosureBatchProofResource, ModeShared),
-       Step(ReadyChildResource(slot), ModeShared) >>
+       Step(ReadyChildResource(slot), ModeShared),
+       Step(UniqueClaimResource(1), ModeExclusive),
+       Step(UniqueClaimResource(2), ModeExclusive) >>
 
 \* rotate_claims (ADR-023)
 \*   SELECT ... FROM claim_ring_state FOR UPDATE

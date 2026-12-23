@@ -7,6 +7,7 @@ various hashable arg types (unicode, nested dicts, empty args, large args).
 
 import os
 from dataclasses import dataclass
+from datetime import timedelta
 
 import pytest
 
@@ -174,6 +175,69 @@ async def test_unique_by_period_different_bucket_allowed(client):
         unique_opts={"by_args": True, "by_period": 1001},
     )
     assert job2.id > 0
+
+
+# ── period: a key held until the period ends ─────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_unique_period_records_when_it_ends(client):
+    """`period` puts the window in the key and its end in the metadata."""
+    import time
+
+    period = 365 * 86_400
+    opts = {"period": period}
+    job = await client.insert(
+        SimpleJob(value=3), queue="uniq_window", metadata={"a": 1}, unique_opts=opts
+    )
+    assert job.metadata["a"] == 1
+    assert job.metadata["awa:unique_until"] == (int(time.time()) // period + 1) * period
+
+    with pytest.raises(awa.UniqueConflict):
+        await client.insert(
+            SimpleJob(value=3),
+            queue="uniq_window",
+            unique_opts={"period": timedelta(seconds=period)},
+        )
+    # The window is the same key component as an explicit bucket.
+    cancelled = await client.cancel_by_unique_key(
+        "simple_job",
+        args={"value": 3},
+        period_bucket=int(time.time()) // period,
+    )
+    assert cancelled.id == job.id
+    async with await client.transaction() as tx:
+        again = await tx.insert(
+            SimpleJob(value=3), queue="uniq_window", unique_opts=opts
+        )
+    assert "awa:unique_until" in again.metadata
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "opts",
+    [
+        {"period": 0},
+        {"period": None},
+        {"period": 2**63},
+        {"period": -1},
+        {"period": "day"},
+        {"period": 1.5},
+        {"period": timedelta(milliseconds=1500)},
+        {"period": 60, "by_period": 1},
+    ],
+)
+async def test_unique_period_rejects_bad_values(client, opts):
+    with pytest.raises(awa.ValidationError):
+        await client.insert(SimpleJob(value=4), unique_opts=opts)
+
+
+@pytest.mark.asyncio
+async def test_unique_period_needs_dict_metadata(client):
+    with pytest.raises(awa.ValidationError, match="dict"):
+        await client.insert(
+            SimpleJob(value=5), metadata=[1], unique_opts={"period": 60}
+        )
 
 
 # ── Args with various hashable types ─────────────────────────────────

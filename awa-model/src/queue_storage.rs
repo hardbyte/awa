@@ -21582,6 +21582,21 @@ impl QueueStorage {
             .await
             .map_err(map_sqlx_error)?;
 
+            // Before the exclusive upgrade, so that waiting for a claim and
+            // deleting many of them never blocks this slot's readers.
+            let (released_claims, held_claims) =
+                crate::unique_claims::release_pruned_claims_tx(
+                    &mut tx,
+                    crate::unique_claims::PrunedSlot {
+                        ready: &ready_child,
+                        done: &done_child,
+                        receipt_batches: &receipt_batch_child,
+                        receipt_tombstones: &receipt_tomb_child,
+                    },
+                    failed_retention_secs,
+                )
+                .await?;
+
             acquire_prune_exclusive_lock_tx(&mut tx, &slot_children, true, self.prune_lock_timeout).await?;
 
             // A receipt claim inserts its attempt batch into this slot, so
@@ -21646,6 +21661,12 @@ impl QueueStorage {
             .execute(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
+            tracing::debug!(
+                slot,
+                released_claims,
+                held_claims,
+                "Settled the unique claims of pruned jobs"
+            );
             Ok(PruneOutcome::Pruned {
                 slot,
                 carried_failed_rows,

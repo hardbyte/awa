@@ -614,6 +614,19 @@ enum StorageCommands {
     /// on counter-fed reads for billing-grade accuracy. Wraps the rebuild in
     /// an advisory lock; best run on a quiesced fleet.
     RebuildTerminalCounters,
+    /// Delete unique-key claims whose job no longer exists, and claims held
+    /// for a period that has ended.
+    ///
+    /// Releases before the fix for #577 left a claim behind for each unique
+    /// job that queue pruning removed, which refuses the key to new jobs. The
+    /// maintenance leader removes these in the background; this does it now.
+    /// Safe on a live fleet. Exits non-zero, deleting nothing more, when it
+    /// can't read every queue-storage schema.
+    ReleaseUniqueClaims {
+        /// Count the stale claims without deleting any.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1624,6 +1637,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "rebuilt terminal counters in schema '{schema}': \
                              {inserted} folded counter row(s) populated from terminal_jobs; \
                              pending deltas cleared"
+                        );
+                    }
+                    StorageCommands::ReleaseUniqueClaims { dry_run } => {
+                        let (mut scanned, mut orphaned, mut expired) = (0, 0, 0);
+                        let mut after: Option<Vec<u8>> = None;
+                        let mut lock_timeouts = 0;
+                        loop {
+                            let batch = match awa_model::unique_claims::release_stale_unique_claims(
+                                &pool,
+                                after.as_deref(),
+                                5_000,
+                                dry_run,
+                            )
+                            .await
+                            {
+                                Ok(batch) => batch,
+                                // A queue prune holds the job tables; it is
+                                // brief, so try the batch again.
+                                Err(awa_model::AwaError::Database(err))
+                                    if lock_timeouts < 20
+                                        && err.as_database_error().is_some_and(|db| {
+                                            db.code().as_deref() == Some("55P03")
+                                        }) =>
+                                {
+                                    lock_timeouts += 1;
+                                    tokio::time::sleep(std::time::Duration::from_millis(500))
+                                        .await;
+                                    continue;
+                                }
+                                Err(err) => return Err(err.into()),
+                            };
+                            lock_timeouts = 0;
+                            scanned += batch.scanned;
+                            orphaned += batch.orphaned;
+                            expired += batch.expired;
+                            after = batch.next;
+                            if after.is_none() {
+                                break;
+                            }
+                        }
+                        println!(
+                            "{} {orphaned} claim(s) whose job no longer exists and {expired} \
+                             claim(s) whose period has ended, of {scanned} checked",
+                            if dry_run { "found" } else { "deleted" }
                         );
                     }
                 },

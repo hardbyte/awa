@@ -1,0 +1,375 @@
+//! How long `awa.job_unique_claims` keeps a unique key.
+//!
+//! A claim belongs to a job: it lasts while the job is retained in a state
+//! its `unique_states` names. Queue prune removes finished jobs, so it
+//! removes their claims in the same transaction.
+//!
+//! A job inserted with [`InsertOpts::unique_for_period`] keeps its key until
+//! the period ends, even when the job is pruned sooner. The end travels with
+//! the job as [`UNIQUE_UNTIL_METADATA_KEY`]. When prune removes the job
+//! first, the claim's `job_id` becomes minus that epoch second. Job ids are
+//! positive, so every enqueue path, in any version, sees such a claim as held
+//! by another job.
+//!
+//! [`release_stale_unique_claims`] deletes held claims whose period has ended
+//! and claims whose job no longer exists. Versions before this module left
+//! one of the latter behind for each pruned job whose mask named its final
+//! state.
+//!
+//! [`InsertOpts::unique_for_period`]: crate::InsertOpts::unique_for_period
+
+use crate::error::{map_sqlx_error, AwaError};
+use crate::isolation::BeginReadCommitted;
+use sqlx::{PgPool, Postgres, Transaction};
+
+/// Reserved metadata key: the epoch second until which the job's unique key
+/// stays claimed after the job is pruned.
+pub const UNIQUE_UNTIL_METADATA_KEY: &str = "awa:unique_until";
+
+/// The relations that prove a queue-storage job exists.
+///
+/// A running or completed receipt-mode job is proved by its ready row, which
+/// prune keeps for as long as the receipt.
+const JOB_RELATIONS: [&str; 5] = [
+    "ready_entries",
+    "done_entries",
+    "leases",
+    "deferred_jobs",
+    "dlq_entries",
+];
+
+/// `metadata["awa:unique_until"]` of `alias.payload` as a bigint, or NULL
+/// when it is absent or not a number.
+fn unique_until_sql(alias: &str) -> String {
+    let value = format!("{alias}.payload -> 'metadata' -> '{UNIQUE_UNTIL_METADATA_KEY}'");
+    format!(
+        "CASE WHEN jsonb_typeof({value}) = 'number' \
+         THEN GREATEST(LEAST(({value})::numeric, 253402300799), 0)::bigint END"
+    )
+}
+
+/// The children of the queue-ring slot being pruned.
+pub(crate) struct PrunedSlot<'a> {
+    pub ready: &'a str,
+    pub done: &'a str,
+    pub receipt_batches: &'a str,
+    pub receipt_tombstones: &'a str,
+}
+
+/// Release the claims of the finished jobs a queue prune is about to remove,
+/// or hold them until their period ends. Failed jobs finalized within
+/// `failed_retention_secs` are carried to the live slot and keep theirs; `0`
+/// carries none. Returns how many claims were `(released, held)`.
+///
+/// Runs under the prune's write freeze and `lock_timeout`: a claim another
+/// transaction has locked blocks the prune, which retries later, so prune
+/// never waits for long behind a transaction that waits for its table locks.
+pub(crate) async fn release_pruned_claims_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    slot: PrunedSlot<'_>,
+    failed_retention_secs: i64,
+) -> Result<(i64, i64), AwaError> {
+    let PrunedSlot {
+        ready,
+        done,
+        receipt_batches,
+        receipt_tombstones,
+    } = slot;
+    let ready_until = unique_until_sql("ready");
+    let done_until = unique_until_sql("done");
+    // Driven from the claims, so a slot full of jobs without unique keys
+    // costs an index probe per claim rather than a scan of its job bodies.
+    sqlx::query_as(&format!(
+        r#"
+        WITH completed AS (
+            SELECT item.job_id
+            FROM {receipt_batches} AS batch
+            CROSS JOIN LATERAL unnest(batch.job_ids, batch.run_leases)
+                AS item(job_id, run_lease)
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM {receipt_tombstones} AS tomb
+                WHERE tomb.ready_generation = batch.ready_generation
+                  AND tomb.job_id = item.job_id
+                  AND tomb.run_lease = item.run_lease
+            )
+        ),
+        finished AS (
+            SELECT done.job_id, done.unique_key, {done_until} AS held_until
+            FROM {done} AS done
+            WHERE done.state <> 'failed'
+               OR $1::bigint = 0
+               OR done.finalized_at < now() - make_interval(secs => $1::bigint)
+            UNION ALL
+            SELECT completed.job_id, NULL::bytea, NULL::bigint
+            FROM completed
+        ),
+        removed AS (
+            SELECT claims.unique_key, claims.job_id, {ready_until} AS held_until
+            FROM awa.job_unique_claims AS claims
+            JOIN {ready} AS ready
+              ON ready.job_id = claims.job_id
+             AND ready.unique_key = claims.unique_key
+            WHERE claims.job_id IN (SELECT finished.job_id FROM finished)
+            UNION ALL
+            SELECT claims.unique_key, claims.job_id, finished.held_until
+            FROM finished
+            JOIN awa.job_unique_claims AS claims
+              ON claims.unique_key = finished.unique_key
+             AND claims.job_id = finished.job_id
+        ),
+        ending AS (
+            SELECT unique_key, job_id, max(held_until) AS held_until
+            FROM removed
+            GROUP BY unique_key, job_id
+        ),
+        locked AS MATERIALIZED (
+            SELECT claims.unique_key,
+                   COALESCE(ending.held_until > extract(epoch FROM now()), FALSE) AS held,
+                   ending.held_until
+            FROM ending
+            JOIN awa.job_unique_claims AS claims
+              ON claims.unique_key = ending.unique_key
+             AND claims.job_id = ending.job_id
+            ORDER BY claims.unique_key
+            FOR UPDATE OF claims
+        ),
+        held AS (
+            UPDATE awa.job_unique_claims AS claims
+            SET job_id = -locked.held_until
+            FROM locked
+            WHERE claims.unique_key = locked.unique_key
+              AND locked.held
+            RETURNING 1
+        ),
+        released AS (
+            DELETE FROM awa.job_unique_claims AS claims
+            USING locked
+            WHERE claims.unique_key = locked.unique_key
+              AND NOT locked.held
+            RETURNING 1
+        )
+        SELECT (SELECT count(*) FROM released), (SELECT count(*) FROM held)
+        "#
+    ))
+    .bind(failed_retention_secs)
+    .fetch_one(tx.as_mut())
+    .await
+    .map_err(map_sqlx_error)
+}
+
+/// What one [`release_stale_unique_claims`] batch found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StaleUniqueClaims {
+    /// Claims read.
+    pub scanned: i64,
+    /// Claims whose job no longer exists.
+    pub orphaned: i64,
+    /// Claims held for a period that has ended.
+    pub expired: i64,
+    /// Where the next batch starts, or `None` when this one reached the end.
+    pub next: Option<Vec<u8>>,
+}
+
+/// Quote `name` as an SQL identifier.
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Every relation in the database that can prove a job exists, as
+/// `(qualified name, job id column)`.
+///
+/// Unique claims are shared by every queue-storage schema, so a schema left
+/// out would make its live jobs look gone. One this session should not read,
+/// because someone else owns its tables, is an error for that reason.
+async fn job_relations_tx(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<Vec<(String, &'static str)>, AwaError> {
+    let found: Vec<(String, String, bool)> = sqlx::query_as(
+        r#"
+        SELECT namespace.nspname::text, relation.relname::text,
+               relation.relkind IN ('r', 'p')
+               AND relation.relowner IN (
+                   SELECT nspowner FROM pg_namespace WHERE nspname = 'awa'
+                   UNION ALL
+                   SELECT relowner FROM pg_class
+                   WHERE oid = 'awa.job_unique_claims'::regclass
+                   UNION ALL
+                   SELECT oid FROM pg_roles WHERE rolname = current_user
+               )
+        FROM pg_class AS relation
+        JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+        WHERE relation.relname = ANY($1)
+          AND relation.relkind IN ('r', 'p', 'v', 'm', 'f')
+          AND EXISTS (
+              SELECT 1 FROM pg_class AS ring
+              WHERE ring.relnamespace = namespace.oid
+                AND ring.relname = 'queue_ring_state'
+          )
+        UNION ALL
+        SELECT 'awa', relation.relname::text, TRUE
+        FROM pg_class AS relation
+        WHERE relation.relnamespace = 'awa'::regnamespace
+          AND relation.relname IN ('jobs_hot', 'scheduled_jobs')
+          AND relation.relkind IN ('r', 'p')
+        ORDER BY 1, 2
+        "#,
+    )
+    .bind(JOB_RELATIONS.as_slice())
+    .fetch_all(tx.as_mut())
+    .await
+    .map_err(map_sqlx_error)?;
+    found
+        .into_iter()
+        .map(|(schema, relation, trusted)| {
+            let name = format!("{}.{}", quote_ident(&schema), quote_ident(&relation));
+            if !trusted {
+                return Err(AwaError::Validation(format!(
+                    "cannot tell which unique claims are stale: {name} is not a table owned by \
+                     the owner of the awa schema or the current role"
+                )));
+            }
+            let column = match relation.as_str() {
+                "jobs_hot" | "scheduled_jobs" => "id",
+                _ => "job_id",
+            };
+            Ok((name, column))
+        })
+        .collect()
+}
+
+/// Delete up to `limit` keys' worth of stale claims after `after`, in key
+/// order: held claims whose period has ended, and claims whose job no longer
+/// exists in any storage. With `dry_run` it counts them and deletes nothing.
+/// Pass each result's `next` as the following call's `after`.
+///
+/// Safe on a live fleet. A claim commits together with its job, and each
+/// later move of a job is one transaction, so a statement that sees the claim
+/// also sees the job. `TRUNCATE` breaks that rule, because a snapshot taken
+/// before a prune finds the pruned slot empty without finding the failed jobs
+/// it carried forward. The batch therefore share-locks the job tables before
+/// its snapshot, which holds prune off while it runs. A claim that has
+/// changed hands, or that another transaction holds locked, is left for a
+/// later pass.
+#[tracing::instrument(skip(pool, after), name = "unique_claims.release_stale")]
+pub async fn release_stale_unique_claims(
+    pool: &PgPool,
+    after: Option<&[u8]>,
+    limit: i64,
+    dry_run: bool,
+) -> Result<StaleUniqueClaims, AwaError> {
+    let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+    let rings: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_class
+         WHERE relname = 'queue_ring_state' AND relkind IN ('r', 'p')",
+    )
+    .fetch_one(tx.as_mut())
+    .await
+    .map_err(map_sqlx_error)?;
+    let relations = job_relations_tx(&mut tx).await?;
+    if relations.is_empty() {
+        return Err(AwaError::Validation(
+            "cannot tell which unique claims are stale: no job tables found".to_string(),
+        ));
+    }
+    // Queueing behind a prune's exclusive request would hold up nothing but
+    // this batch; queueing for long would delay the caller's other work.
+    sqlx::query("SELECT set_config('lock_timeout', '250ms', true)")
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+    let tables: Vec<&str> = relations.iter().map(|(name, _)| name.as_str()).collect();
+    sqlx::query(&format!(
+        "LOCK TABLE {} IN ACCESS SHARE MODE",
+        tables.join(", ")
+    ))
+    .persistent(false)
+    .execute(tx.as_mut())
+    .await
+    .map_err(map_sqlx_error)?;
+
+    let job_is_gone: String = relations
+        .iter()
+        .map(|(name, column)| {
+            format!(
+                " AND NOT EXISTS (SELECT 1 FROM {name} AS job WHERE job.{column} = batch.job_id)"
+            )
+        })
+        .collect();
+    // Job id 0 is a batch insert's placeholder and never commits.
+    //
+    // A schema installed since the tables were listed is not among them, and
+    // this statement could see claims of its jobs. The same snapshot then also
+    // counts its ring, and the batch deletes no orphans.
+    let stale = format!(
+        r#"
+        WITH batch AS MATERIALIZED (
+            SELECT unique_key, job_id
+            FROM awa.job_unique_claims
+            WHERE $1::bytea IS NULL OR unique_key > $1::bytea
+            ORDER BY unique_key
+            LIMIT $2
+        ),
+        stale AS MATERIALIZED (
+            SELECT unique_key, job_id
+            FROM batch
+            WHERE job_id < 0 AND -job_id <= extract(epoch FROM clock_timestamp())
+            UNION ALL
+            SELECT unique_key, job_id
+            FROM batch
+            WHERE job_id > 0
+              AND (
+                  SELECT count(*) FROM pg_class
+                  WHERE relname = 'queue_ring_state' AND relkind IN ('r', 'p')
+              ) = $3{job_is_gone}
+        ),
+        "#
+    );
+    let removed = if dry_run {
+        "removed AS (SELECT job_id FROM stale)"
+    } else {
+        r#"
+        locked AS MATERIALIZED (
+            SELECT claims.unique_key, claims.job_id
+            FROM stale
+            JOIN awa.job_unique_claims AS claims
+              ON claims.unique_key = stale.unique_key
+             AND claims.job_id = stale.job_id
+            ORDER BY claims.unique_key
+            FOR UPDATE OF claims SKIP LOCKED
+        ),
+        removed AS (
+            DELETE FROM awa.job_unique_claims AS claims
+            USING locked
+            WHERE claims.unique_key = locked.unique_key
+              AND claims.job_id = locked.job_id
+            RETURNING claims.job_id
+        )
+        "#
+    };
+    let (scanned, orphaned, expired, last): (i64, i64, i64, Option<Vec<u8>>) =
+        sqlx::query_as(&format!(
+            r#"{stale}{removed}
+            SELECT
+                (SELECT count(*) FROM batch),
+                (SELECT count(*) FROM removed WHERE job_id > 0),
+                (SELECT count(*) FROM removed WHERE job_id < 0),
+                (SELECT unique_key FROM batch ORDER BY unique_key DESC LIMIT 1)
+            "#
+        ))
+        .persistent(false)
+        .bind(after)
+        .bind(limit)
+        .bind(rings)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+    tx.commit().await.map_err(map_sqlx_error)?;
+    Ok(StaleUniqueClaims {
+        scanned,
+        orphaned,
+        expired,
+        next: last.filter(|_| scanned == limit),
+    })
+}
