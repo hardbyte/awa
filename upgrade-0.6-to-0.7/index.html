@@ -2045,6 +2045,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#v069-fleet-rate-limit-overrides" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v069: fleet rate limit overrides
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#tag-indexes-adr-049" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3223,6 +3234,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#v069-fleet-rate-limit-overrides" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v069: fleet rate limit overrides
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#tag-indexes-adr-049" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3847,6 +3869,9 @@ workers report not ready until the migration runs, as for any version bump.</p>
 <p>Rolling back binaries needs no schema change. Runtimes without <code>maintenance_leader(false)</code> contend for leadership again.</p>
 <h2 id="v068-aged-running-jobs-in-awajobs">v068: aged running jobs in <code>awa.jobs</code><a class="headerlink" href="#v068-aged-running-jobs-in-awajobs" title="Permanent link">&para;</a></h2>
 <p>v068 replaces the function behind the <code>awa.jobs</code> view, so a job claimed at an aged priority is listed as <code>running</code> instead of missing until it finishes. It changes no table and no claim or completion function, so 0.7 binaries from before it run against it unchanged.</p>
+<h2 id="v069-fleet-rate-limit-overrides">v069: fleet rate limit overrides<a class="headerlink" href="#v069-fleet-rate-limit-overrides" title="Permanent link">&para;</a></h2>
+<p>v069 adds <code>override_fleet_rate_limit</code>, <code>override_fleet_rate_burst</code>, <code>override_rate_burst</code>, <code>overrides_revision</code>, <code>overrides_updated_by</code> and <code>overrides_reason</code> to <code>awa.queue_meta</code> (<a href="../adr/056-fleet-rate-limits/">ADR-056</a>). It takes an <code>ACCESS EXCLUSIVE</code> lock on <code>awa.queue_meta</code>, a small control table, until the migration commits, waiting at most 2 s when no <code>lock_timeout</code> is set; <code>overrides_revision</code> has a constant default, so the table is not rewritten. Binaries before v069 read and write the ADR-038 override columns by name, so they can run before or after it; their writes leave the new columns alone and do not advance the revision. Binaries from this release read the ADR-038 columns when the new ones are missing, so they can run before the migration, but setting a fleet limit or a burst needs it.</p>
+<p>A runtime before this release ignores fleet limits and reports no applied revision. While it serves a queue, the other runtimes count its worker capacity in their shares, so the fleet stays nearer the limit, but its own starts are not limited. <code>awa queue overrides show</code> lists it as reporting no rate control. External migration runners apply <code>awa migrate --sql --from 68 --to 69</code>.</p>
 <h2 id="tag-indexes-adr-049">Tag indexes (ADR-049)<a class="headerlink" href="#tag-indexes-adr-049" title="Permanent link">&para;</a></h2>
 <p>Tags become the indexed way to find jobs on queue storage. There is no
 migration: new schemas, and the empty partitions of existing ones, get their

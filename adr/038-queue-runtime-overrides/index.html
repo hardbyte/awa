@@ -2506,7 +2506,9 @@
 <h2 id="status">Status<a class="headerlink" href="#status" title="Permanent link">&para;</a></h2>
 <p>Accepted — Tier 1 implemented for 0.7 (<a href="https://github.com/hardbyte/awa/issues/396">#396</a>,
 from <a href="https://github.com/hardbyte/awa/issues/385">#385</a>); Tier 2 tracked in
-<a href="https://github.com/hardbyte/awa/issues/397">#397</a>.</p>
+<a href="https://github.com/hardbyte/awa/issues/397">#397</a>. <a href="../056-fleet-rate-limits/">ADR-056</a> adds
+fleet rate limits, burst overrides, an override revision and audit fields, and removes the first
+guard rail: rate limits can be enabled, retuned and cleared live.</p>
 <h2 id="context">Context<a class="headerlink" href="#context" title="Permanent link">&para;</a></h2>
 <p>Worker runtime parameters are read from the builder at startup, so tuning a live fleet
 (poll cadence, batch size, rate limits, attempt deadlines) requires a rolling restart.
