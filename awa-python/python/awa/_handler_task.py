@@ -118,7 +118,10 @@ class HandlerTask:
 
     def _cancel_on_loop(self):
         if self._task is not None:
-            self._request_cancel(self._task)
+            # Cancel even when the task is already being cancelled. A TaskGroup or
+            # asyncio.timeout inside the handler cancels it too, then absorbs that
+            # cancellation; without its own request the handler would carry on.
+            self._task.cancel()
         else:
             self._cancel_unstarted(self._take_unstarted())
             if not self._deferred_completion:
@@ -136,17 +139,9 @@ class HandlerTask:
         if asyncio.isfuture(awaitable):
             self._deferred_completion = True
             awaitable.add_done_callback(self._complete_unstarted_future)
-            self._request_cancel(awaitable)
+            awaitable.cancel()
         else:
             HandlerTask._close(awaitable)
-
-    @staticmethod
-    def _request_cancel(future):
-        # Task.cancelling() was added in Python 3.11; our own request flag
-        # provides one-shot cancellation on Python 3.10 as well.
-        cancelling = getattr(future, "cancelling", None)
-        if cancelling is None or not cancelling():
-            future.cancel()
 
     def _complete_unstarted_future(self, future):
         try:

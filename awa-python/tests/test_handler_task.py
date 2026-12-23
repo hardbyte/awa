@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+import sys
 import threading
 
 import pytest
@@ -220,16 +221,69 @@ async def test_handler_registered_after_drain_never_starts_until_reopened():
     assert started == [True]
 
 
-def test_cancel_supports_future_without_python_311_cancelling_method():
-    class LegacyFuture:
-        cancelled = False
+async def expired_timeout(cleaning):
+    async with asyncio.timeout(0):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await asyncio.sleep(0.01)
 
-        def cancel(self):
-            self.cancelled = True
 
-    future = LegacyFuture()
-    HandlerTask._request_cancel(future)
-    assert future.cancelled
+async def aborting_task_group(cleaning):
+    async def fail():
+        raise ValueError("child failed")
+
+    async with asyncio.TaskGroup() as group:
+        group.create_task(fail())
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scope",
+    [
+        pytest.param(
+            expired_timeout,
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 11), reason="asyncio.timeout needs Python 3.11"
+            ),
+        ),
+        pytest.param(
+            aborting_task_group,
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 13),
+                reason="TaskGroup drops a concurrent outer cancellation before Python 3.13",
+            ),
+        ),
+    ],
+)
+async def test_cancel_during_a_cancellation_the_handler_absorbs_stops_it(scope):
+    cleaning = asyncio.Event()
+    carried_on = []
+
+    async def handler():
+        try:
+            await scope(cleaning)
+        except Exception:
+            pass
+        # TaskGroup raises its own error first and redelivers the outer
+        # cancellation here.
+        await asyncio.sleep(0)
+        carried_on.append(True)
+
+    owner = HandlerTask(handler(), asyncio.get_running_loop())
+    task = asyncio.ensure_future(owner)
+    await cleaning.wait()
+    assert task.cancelling() == 1
+    owner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not carried_on
 
 
 @pytest.mark.asyncio
