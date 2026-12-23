@@ -2,8 +2,14 @@
 //! nobody serves, handlers that run for minutes and callbacks that wait for
 //! minutes, on the default `awa` schema and its default rings.
 //!
-//! Run it once with `AWA_PARKING_SOAK_ENABLED=0` and once with `1` to compare.
-//! It prints one CSV row per sample and fails if a job is lost, runs twice, or,
+//! `AWA_PARKING_SOAK_ENABLED` turns parked slots on (default 1) and
+//! `AWA_PARKING_SOAK_ROUTES` compact claim routing (default 0). Run each
+//! combination to compare. `AWA_PARKING_SOAK_RUNTIMES` (default 1) serves the
+//! queues from several runtimes: claims that overlap are what holds up prune
+//! without routing (#721).
+//!
+//! It prints one CSV row per sample, then the longest time each ring stood
+//! still while the busy queue ran, and fails if a job is lost, runs twice, or,
 //! with parking on, if any ring stops turning. It needs a database of its own,
 //! which it drops and creates.
 //!
@@ -207,6 +213,8 @@ fn percentile(sorted: &[f64], q: f64) -> f64 {
 #[ignore = "soak: minutes long, needs its own database"]
 async fn parked_slots_soak() {
     let enabled = env("AWA_PARKING_SOAK_ENABLED", 1) == 1;
+    let routes = env("AWA_PARKING_SOAK_ROUTES", 0) == 1;
+    let runtimes = env("AWA_PARKING_SOAK_RUNTIMES", 1).max(1);
     let duration = Duration::from_secs(env("AWA_PARKING_SOAK_SECS", 1200));
     let rate = env("AWA_PARKING_SOAK_RATE", 1000) as usize;
     let long_ms = 1000 * env("AWA_PARKING_SOAK_LONG_SECS", 400);
@@ -220,19 +228,29 @@ async fn parked_slots_soak() {
             .await
             .expect("enable parked slots");
     }
+    if routes {
+        sqlx::query("SELECT awa.configure_claim_routes('awa', true)")
+            .execute(&pool)
+            .await
+            .expect("enable compact claim routing");
+    }
     let ledger = Arc::new(Ledger::default());
     let queue_config = |max_workers| QueueConfig {
         max_workers,
         deadline_duration: Duration::ZERO,
         ..Default::default()
     };
-    let client = Client::builder(pool.clone())
-        .queue(BUSY, queue_config(64))
-        .queue(LONG, queue_config(400))
-        .register_worker(ParkingSoakWorker(ledger.clone()))
-        .build()
-        .expect("client");
-    client.start().await.expect("start the client");
+    let mut clients = Vec::new();
+    for _ in 0..runtimes {
+        let client = Client::builder(pool.clone())
+            .queue(BUSY, queue_config(64))
+            .queue(LONG, queue_config(400))
+            .register_worker(ParkingSoakWorker(ledger.clone()))
+            .build()
+            .expect("client");
+        client.start().await.expect("start the client");
+        clients.push(client);
+    }
 
     let mut next_seq = 0..;
     let mut jobs = |count: usize, run_ms: u64, callback: bool| -> Vec<ParkingSoakJob> {
@@ -287,6 +305,8 @@ async fn parked_slots_soak() {
     let mut finished_before = 0;
     let mut halfway = None;
     let mut enqueued_busy = 0;
+    // Each ring's last generation, since when, and its longest stand.
+    let mut turns = [(-1, started, Duration::ZERO); 3];
     while started.elapsed() < duration {
         tick.tick().await;
         let owed = (started.elapsed().as_secs_f64() * rate as f64) as usize;
@@ -305,6 +325,12 @@ async fn parked_slots_soak() {
         enqueue(&pool, LONG, &long).await;
 
         let rings = generations(&pool).await;
+        for ((last, since, longest), now) in turns.iter_mut().zip(rings) {
+            *longest = (*longest).max(since.elapsed());
+            if now != *last {
+                (*last, *since) = (now, Instant::now());
+            }
+        }
         if halfway.is_none() && started.elapsed() >= duration / 2 {
             halfway = Some(rings);
         }
@@ -348,12 +374,19 @@ async fn parked_slots_soak() {
     stop.store(true, Ordering::Relaxed);
     callbacks.await.expect("callback task");
     drain.shutdown(Duration::from_secs(10)).await;
-    client.shutdown(Duration::from_secs(10)).await;
+    for client in &clients {
+        client.shutdown(Duration::from_secs(10)).await;
+    }
 
     let runs = ledger.runs.lock().expect("runs lock").clone();
     let missing = total - runs.iter().filter(|runs| **runs > 0).count();
     let repeated = runs.iter().filter(|runs| **runs > 1).count();
-    println!("ACCOUNTING enqueued={total} missing={missing} repeated={repeated} parking={enabled}");
+    let [queue, claim, lease] = turns.map(|(_, _, longest)| longest.as_secs());
+    println!("LONGEST_STAND_SECS queue={queue} claim={claim} lease={lease}");
+    println!(
+        "ACCOUNTING enqueued={total} missing={missing} repeated={repeated} \
+         parking={enabled} routes={routes} runtimes={runtimes}"
+    );
     assert_eq!((missing, repeated), (0, 0), "every job runs once");
     let not_completed: i64 = sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM awa.done_entries WHERE state <> 'completed')
