@@ -72,7 +72,7 @@ Every queue in a database shares one set of rotating partitions, and Awa frees d
 
 Jobs keep flowing and nothing is lost, but tables grow at the write rate of all your queues until the lane is claimed or the attempt ends, and claims slow down as they grow. The oldest partition is reused after about 80 seconds on a busy system with the defaults, so "long" means minutes, not hours.
 
-Until [#779](https://github.com/hardbyte/awa/issues/779) contains this: put paused, batch and long-running queues in [their own database](https://github.com/hardbyte/awa/blob/main/docs/deployment.md#storage-isolation), or split long work into shorter jobs (a follow-up job instead of a long callback wait). Alert on `awa.ring.generation` standing still. [Troubleshooting](https://github.com/hardbyte/awa/blob/main/docs/troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane) shows how to find what is holding the ring.
+From 0.7, [parked slots](https://github.com/hardbyte/awa/blob/main/docs/upgrade-0.6-to-0.7.md#optional-parked-slots-v068) contain both cases ([#779](https://github.com/hardbyte/awa/issues/779)): a stalled backlog or a long attempt is moved aside once the partitions run out. They are off until you enable them. On 0.6, or without them: put paused, batch and long-running queues in [their own database](https://github.com/hardbyte/awa/blob/main/docs/deployment.md#storage-isolation), or split long work into shorter jobs (a follow-up job instead of a long callback wait). Alert on `awa.ring.generation` standing still. [Troubleshooting](https://github.com/hardbyte/awa/blob/main/docs/troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane) shows how to find what is holding the ring.
 
 ## Benchmarks
 

@@ -14,9 +14,9 @@ use awa_model::queue_storage::{
     RESCUED_STALE_DUPLICATE_ERROR, RESCUED_TIMED_OUT_DUPLICATE_ERROR,
 };
 use awa_model::{
-    AwaError, JobRow, JobState, PeriodicJob, PromotionLane, PruneOutcome, QueueRingPin,
-    QueueStorage, RescueBatch, RescueBatchOptions, RescueScanProgress, RescueSlotOrder,
-    RotateOutcome, SkipReason, SpentClaimHeadAdvance, TerminalDeltaRollupOutcome,
+    AttemptParkOutcome, AwaError, JobRow, JobState, LaneParkOutcome, PeriodicJob, PromotionLane,
+    PruneOutcome, QueueRingPin, QueueStorage, RescueBatch, RescueBatchOptions, RescueScanProgress,
+    RescueSlotOrder, RotateOutcome, SkipReason, SpentClaimHeadAdvance, TerminalDeltaRollupOutcome,
 };
 use chrono::{DateTime, Utc};
 use croner::Cron;
@@ -1136,6 +1136,85 @@ fn queue_ring_pin_advance_budget(runtime: &QueueStorageRuntime) -> Duration {
     QUEUE_RING_PIN_ADVANCE_BUDGET.min(runtime.queue_rotate_interval / 2)
 }
 
+/// How long a full queue ring waits for a lane whose claim cursor stands
+/// still, or for the last few rows of the slot, before the lane is parked.
+const QUEUE_RING_PARK_AFTER: Duration = Duration::from_secs(60);
+
+/// A lane that is being claimed is parked only while at least this many times
+/// as many positions of the slot are spent as are pending. Copying a slot that
+/// is mostly backlog would write it twice to reclaim little.
+const QUEUE_RING_PARK_SPENT_RATIO: i64 = 3;
+
+/// How often parked slots are compacted and emptied.
+const PARKED_SLOTS_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How long a lane that no longer pins the ring keeps its place in
+/// [`LaneStalls`], so that a lane parked out of one slot is known to be
+/// stalled when the ring reaches its rows in the next.
+const LANE_STALL_MEMORY: Duration = Duration::from_secs(3600);
+
+fn queue_ring_park_after(_runtime: &QueueStorageRuntime) -> Duration {
+    #[cfg(test)]
+    if let Some(after) = _runtime.ring_park_after_override {
+        return after;
+    }
+    QUEUE_RING_PARK_AFTER
+}
+
+/// How long lanes and the ring's oldest sealed slot have stood still.
+#[derive(Default)]
+struct LaneStalls {
+    lanes: HashMap<ReadyLaneKey, LaneStall>,
+    /// The slot and generation that kept a full ring from rotating, and since
+    /// when.
+    blocked: Option<((i32, i64), Instant)>,
+}
+
+struct LaneStall {
+    cursor: i64,
+    since: Instant,
+    seen: Instant,
+}
+
+impl LaneStalls {
+    /// Records a lane's claim cursor and returns how long it has been there.
+    fn observe(&mut self, lane: ReadyLaneKey, cursor: i64, now: Instant) -> Duration {
+        let stall = self.lanes.entry(lane).or_insert(LaneStall {
+            cursor,
+            since: now,
+            seen: now,
+        });
+        if stall.cursor != cursor {
+            stall.cursor = cursor;
+            stall.since = now;
+        }
+        stall.seen = now;
+        now.duration_since(stall.since)
+    }
+
+    /// Records whether `slot` keeps a full ring from rotating, and returns how
+    /// long it has. `None` while the ring has room.
+    fn observe_blocked(
+        &mut self,
+        slot: (i32, i64),
+        ring_full: bool,
+        now: Instant,
+    ) -> Option<Duration> {
+        self.lanes
+            .retain(|_, stall| now.duration_since(stall.seen) < LANE_STALL_MEMORY);
+        if !ring_full {
+            self.blocked = None;
+            return None;
+        }
+        let since = match self.blocked {
+            Some((blocked, since)) if blocked == slot => since,
+            _ => now,
+        };
+        self.blocked = Some((slot, since));
+        Some(now.duration_since(since))
+    }
+}
+
 /// A `(queue, priority, enqueue_shard)` ready lane.
 type ReadyLaneKey = crate::ring_pin::LaneKey;
 
@@ -1292,6 +1371,9 @@ pub struct MaintenanceService {
     /// Where the leader's reads of the queue ring pin are shared with this
     /// runtime's dispatchers.
     ring_pin_watch: Arc<crate::ring_pin::RingPinWatch>,
+    lane_stalls: std::sync::Mutex<LaneStalls>,
+    /// When parked slots are next compacted.
+    parked_slots_due: std::sync::Mutex<Option<Instant>>,
     /// The connection the leader runs the ring idle checks on while it leads,
     /// detached from the pool so it does not take a pool slot.
     idle_check_conn: std::sync::Mutex<Option<sqlx::PgConnection>>,
@@ -1765,6 +1847,8 @@ impl MaintenanceService {
             rescue_sweeps: std::sync::Mutex::new(HashMap::new()),
             queue_ring_pin: std::sync::Mutex::new(QueueRingPinReport::default()),
             ring_pin_watch: Arc::new(crate::ring_pin::RingPinWatch::default()),
+            lane_stalls: std::sync::Mutex::new(LaneStalls::default()),
+            parked_slots_due: std::sync::Mutex::new(None),
             idle_check_conn: std::sync::Mutex::new(None),
             rescue_batches_started: std::sync::Mutex::new(HashMap::new()),
             queue_ring_advance_warned_at: std::sync::Mutex::new(None),
@@ -2348,7 +2432,11 @@ impl MaintenanceService {
                                 continue;
                             }
                             if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::RotateQueue.classification().0, interval, &self.metrics) {
-                                let idle = self.admitted(MaintenanceBranch::RotateQueue, timer, self.rotate_queue_storage_queue(&prune_tracker)).await;
+                                let idle = self.admitted(MaintenanceBranch::RotateQueue, timer, async {
+                                    let idle = self.rotate_queue_storage_queue(&prune_tracker).await;
+                                    self.maintain_parked_slots().await;
+                                    idle
+                                }).await;
                                 queue_idle_backoff.record(idle);
                             }
                         }
@@ -4735,9 +4823,11 @@ impl MaintenanceService {
             return false;
         };
 
+        let ring_full;
         let idle_cursor = match self.gated_rotate(runtime, GatedRing::Queue).await {
             Ok(outcome) => {
                 self.metrics.record_rotate_outcome("queue", &outcome);
+                ring_full = matches!(outcome, RotateOutcome::SkippedBusy { .. });
                 let idle_cursor = match &outcome {
                     RotateOutcome::SkippedIdle { slot, generation } => Some((*slot, *generation)),
                     _ => None,
@@ -4808,7 +4898,8 @@ impl MaintenanceService {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .refresh_due(Instant::now());
             if refresh_due {
-                self.observe_queue_ring_pin(runtime, prune_tracker).await;
+                self.observe_queue_ring_pin(runtime, prune_tracker, ring_full)
+                    .await;
             }
             return idle;
         }
@@ -4824,13 +4915,29 @@ impl MaintenanceService {
             Ok(outcome) => {
                 self.metrics.record_prune_outcome("queue", &outcome);
                 prune_tracker.record_outcome(PRUNE_BRANCH_QUEUE, &outcome);
+                if ring_full
+                    && matches!(
+                        outcome,
+                        PruneOutcome::SkippedActive {
+                            reason: SkipReason::QueueActiveLeases
+                                | SkipReason::QueueUnclosedClaimRefs,
+                            ..
+                        }
+                    )
+                    && self.park_long_attempts(runtime).await
+                {
+                    prune_tracker.reset(PRUNE_BRANCH_QUEUE);
+                }
                 match outcome {
                     // Active leases are checked before pending ready rows, so
                     // that outcome needs the same read.
                     PruneOutcome::SkippedActive {
                         reason: SkipReason::QueuePendingReady | SkipReason::QueueActiveLeases,
                         ..
-                    } => self.observe_queue_ring_pin(runtime, prune_tracker).await,
+                    } => {
+                        self.observe_queue_ring_pin(runtime, prune_tracker, ring_full)
+                            .await
+                    }
                     PruneOutcome::Blocked { .. } => {}
                     _ => self.clear_queue_ring_pin(Instant::now()),
                 }
@@ -4890,6 +4997,7 @@ impl MaintenanceService {
         &self,
         runtime: &QueueStorageRuntime,
         prune_tracker: &PruneBackoffTracker,
+        ring_full: bool,
     ) {
         let read_at = Instant::now();
         let pin = match runtime.store.queue_ring_pin(&self.pool).await {
@@ -4911,6 +5019,9 @@ impl MaintenanceService {
             self.clear_queue_ring_pin(read_at);
             return;
         };
+        if self.park_pinning_lanes(runtime, &pin, ring_full).await {
+            prune_tracker.reset(PRUNE_BRANCH_QUEUE);
+        }
         let causes = self.ring_pin_watch.publish(
             crate::ring_pin::read_pin(&runtime.store, &self.pool, &pin).await,
             read_at,
@@ -4950,6 +5061,224 @@ impl MaintenanceService {
                 pinning_lanes = pin.lanes.len(),
                 "Queue ring prune is pinned by unclaimed ready rows; queue-storage partitions are not reclaimed until this lane is claimed",
             );
+        }
+    }
+
+    /// While the queue ring is full, moves the pinning lanes nobody is claiming
+    /// into the parked slot, and the others too once little of the slot is left
+    /// to claim. Runs for one pin read's budget. Returns whether to prune again
+    /// on the next tick: rows moved, or a lane could not be locked.
+    async fn park_pinning_lanes(
+        &self,
+        runtime: &QueueStorageRuntime,
+        pin: &QueueRingPin,
+        ring_full: bool,
+    ) -> bool {
+        if !self.control.allowed() {
+            return false;
+        }
+        let store = &runtime.store;
+        match store.parked_slots(&self.pool).await {
+            Ok(Some(parked)) if parked.enabled => {}
+            Ok(_) => return false,
+            Err(err) => {
+                debug!(error = %err, "Failed to read the queue ring's parked slots");
+                return false;
+            }
+        }
+        let cursors = match store.lane_claim_cursors(&self.pool, &pin.lanes).await {
+            Ok(cursors) => cursors,
+            Err(err) => {
+                debug!(error = %err, "Failed to read the claim cursors of lanes pinning the queue ring");
+                return false;
+            }
+        };
+        let park_after = queue_ring_park_after(runtime);
+        let now = Instant::now();
+        let (stalled, slot_due) = {
+            let mut stalls = self
+                .lane_stalls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let stalled: Vec<bool> = pin
+                .lanes
+                .iter()
+                .zip(cursors)
+                .map(|(lane, cursor)| {
+                    let key = (lane.queue.clone(), lane.priority, lane.enqueue_shard);
+                    cursor.is_some_and(|cursor| stalls.observe(key, cursor, now) >= park_after)
+                })
+                .collect();
+            let blocked = stalls.observe_blocked((pin.slot, pin.generation), ring_full, now);
+            let Some(blocked) = blocked else {
+                return false;
+            };
+            (stalled, blocked >= park_after)
+        };
+        let mostly_spent = slot_due
+            && match store.queue_slot_usage(&self.pool, pin.slot).await {
+                Ok(usage) => {
+                    usage.positions - usage.pending >= usage.pending * QUEUE_RING_PARK_SPENT_RATIO
+                }
+                Err(err) => {
+                    debug!(error = %err, "Failed to read how much of the pinned queue ring slot is spent");
+                    false
+                }
+            };
+
+        let started = Instant::now();
+        let budget = queue_ring_pin_advance_budget(runtime);
+        let mut retry = false;
+        for (lane, _) in pin
+            .lanes
+            .iter()
+            .zip(stalled)
+            .filter(|(_, stalled)| *stalled || mostly_spent)
+        {
+            let mut parked_rows = 0;
+            loop {
+                match store
+                    .park_lane(
+                        &self.pool,
+                        &lane.queue,
+                        lane.priority,
+                        lane.enqueue_shard,
+                        pin.slot,
+                    )
+                    .await
+                {
+                    Ok(LaneParkOutcome::Moved { rows, more }) => {
+                        retry = true;
+                        parked_rows += rows;
+                        if !more || started.elapsed() >= budget {
+                            break;
+                        }
+                    }
+                    Ok(LaneParkOutcome::Blocked) => {
+                        retry = true;
+                        break;
+                    }
+                    Ok(_) => break,
+                    Err(err) => {
+                        self.control.record_reclamation_error(&err);
+                        branch_failed(&err);
+                        warn!(
+                            slot = pin.slot,
+                            queue = %lane.queue,
+                            priority = lane.priority,
+                            enqueue_shard = lane.enqueue_shard,
+                            error = %err,
+                            "Failed to park a lane pinning the queue ring",
+                        );
+                        break;
+                    }
+                }
+            }
+            if parked_rows > 0 {
+                self.metrics.record_queue_ring_parked_rows(
+                    &lane.queue,
+                    lane.priority,
+                    lane.enqueue_shard,
+                    parked_rows,
+                );
+                info!(
+                    slot = pin.slot,
+                    queue = %lane.queue,
+                    priority = lane.priority,
+                    enqueue_shard = lane.enqueue_shard,
+                    rows = parked_rows,
+                    "Parked unclaimed ready rows so that the queue ring can reclaim their slot; they are still claimed in order",
+                );
+            }
+            if started.elapsed() >= budget {
+                break;
+            }
+        }
+        retry
+    }
+
+    /// Moves attempts that have run or waited for at least
+    /// [`QUEUE_RING_PARK_AFTER`] out of the rings, for one pin read's budget.
+    /// Called when an open attempt keeps a full ring from reclaiming its oldest
+    /// slot. Returns whether any moved.
+    async fn park_long_attempts(&self, runtime: &QueueStorageRuntime) -> bool {
+        let started = Instant::now();
+        let budget = queue_ring_pin_advance_budget(runtime);
+        let min_age = queue_ring_park_after(runtime);
+        let mut parked = 0;
+        while self.control.allowed() {
+            match runtime.store.park_attempts(&self.pool, min_age).await {
+                Ok(AttemptParkOutcome::Parked { attempts, more }) => {
+                    parked += attempts;
+                    if !more || started.elapsed() >= budget {
+                        break;
+                    }
+                }
+                Ok(_) => break,
+                Err(err) => {
+                    self.control.record_reclamation_error(&err);
+                    branch_failed(&err);
+                    warn!(error = %err, "Failed to park long-running attempts");
+                    break;
+                }
+            }
+        }
+        if parked > 0 {
+            self.metrics.record_parked_attempts(parked as u64);
+            info!(
+                attempts = parked,
+                "Parked long-running attempts so that the storage rings can reclaim their slots; the attempts go on running",
+            );
+        }
+        parked > 0
+    }
+
+    /// Reclaims what claims have left behind in the parked slots, at most once
+    /// per [`PARKED_SLOTS_INTERVAL`] unless the last call ran out of time. A
+    /// schema that never enabled parking has none.
+    async fn maintain_parked_slots(&self) {
+        let Some(runtime) = self.storage.queue_storage() else {
+            return;
+        };
+        if !self.control.allowed() {
+            return;
+        }
+        let now = Instant::now();
+        {
+            let mut due = self
+                .parked_slots_due
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if due.is_some_and(|due| now < due) {
+                return;
+            }
+            *due = Some(now + PARKED_SLOTS_INTERVAL);
+        }
+        match runtime
+            .store
+            .compact_parked_slots(
+                &self.pool,
+                self.failed_retention,
+                queue_ring_pin_advance_budget(runtime),
+            )
+            .await
+        {
+            Ok(outcome) => {
+                if outcome.more || outcome.switched {
+                    *self
+                        .parked_slots_due
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                }
+                if outcome != Default::default() {
+                    debug!(?outcome, "Compacted the queue ring's parked slots");
+                }
+            }
+            Err(err) => {
+                self.control.record_reclamation_error(&err);
+                branch_failed(&err);
+                warn!(error = %err, "Failed to compact the queue ring's parked slots");
+            }
         }
     }
 
@@ -5082,9 +5411,11 @@ impl MaintenanceService {
             return false;
         };
 
+        let ring_full;
         let idle_cursor = match self.gated_rotate(runtime, GatedRing::Lease).await {
             Ok(outcome) => {
                 self.metrics.record_rotate_outcome("lease", &outcome);
+                ring_full = matches!(outcome, RotateOutcome::SkippedBusy { .. });
                 let idle_cursor = match &outcome {
                     RotateOutcome::SkippedIdle { slot, generation } => Some((*slot, *generation)),
                     _ => None,
@@ -5153,6 +5484,18 @@ impl MaintenanceService {
             Ok(outcome) => {
                 self.metrics.record_prune_outcome("lease", &outcome);
                 prune_tracker.record_outcome(PRUNE_BRANCH_LEASE, &outcome);
+                if ring_full
+                    && matches!(
+                        outcome,
+                        PruneOutcome::SkippedActive {
+                            reason: SkipReason::LeaseActive,
+                            ..
+                        }
+                    )
+                    && self.park_long_attempts(runtime).await
+                {
+                    prune_tracker.reset(PRUNE_BRANCH_LEASE);
+                }
                 match outcome {
                     PruneOutcome::Noop => {}
                     PruneOutcome::Pruned { slot, .. } => {
@@ -5193,9 +5536,11 @@ impl MaintenanceService {
             return false;
         };
 
+        let ring_full;
         let idle_cursor = match self.gated_rotate(runtime, GatedRing::Claim).await {
             Ok(outcome) => {
                 self.metrics.record_rotate_outcome("claim", &outcome);
+                ring_full = matches!(outcome, RotateOutcome::SkippedBusy { .. });
                 let idle_cursor = match &outcome {
                     RotateOutcome::SkippedIdle { slot, generation } => Some((*slot, *generation)),
                     _ => None,
@@ -5266,6 +5611,18 @@ impl MaintenanceService {
             Ok(outcome) => {
                 self.metrics.record_prune_outcome("claim", &outcome);
                 prune_tracker.record_outcome(PRUNE_BRANCH_CLAIM, &outcome);
+                if ring_full
+                    && matches!(
+                        outcome,
+                        PruneOutcome::SkippedActive {
+                            reason: SkipReason::ClaimOpen,
+                            ..
+                        }
+                    )
+                    && self.park_long_attempts(runtime).await
+                {
+                    prune_tracker.reset(PRUNE_BRANCH_CLAIM);
+                }
                 match outcome {
                     PruneOutcome::Noop => {}
                     PruneOutcome::Pruned { slot, .. } => {
@@ -8413,6 +8770,10 @@ mod tests {
             runtime = runtime.with_ring_pin_advance_budget(budget);
         }
         runtime.rotation_cadence = awa_model::RingRotationCadence::EAGER;
+        ring_pin_leader_with(pool, runtime)
+    }
+
+    fn ring_pin_leader_with(pool: &PgPool, runtime: QueueStorageRuntime) -> MaintenanceService {
         MaintenanceService::new(
             pool.clone(),
             metrics_for_test(),
@@ -8425,6 +8786,252 @@ mod tests {
             Arc::new(HashMap::new()),
             Arc::new(HashMap::new()),
         )
+    }
+
+    #[test]
+    fn a_lane_is_stalled_only_while_its_cursor_stands_still() {
+        let lane = || ("reports".to_string(), 2, 0);
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut stalls = LaneStalls::default();
+        assert_eq!(stalls.observe(lane(), 7, at(0)), Duration::ZERO);
+        assert_eq!(stalls.observe(lane(), 7, at(40)), Duration::from_secs(40));
+        assert_eq!(stalls.observe(lane(), 8, at(50)), Duration::ZERO);
+        assert_eq!(stalls.observe(lane(), 8, at(70)), Duration::from_secs(20));
+
+        assert_eq!(stalls.observe_blocked((0, 0), false, at(70)), None);
+        assert_eq!(
+            stalls.observe_blocked((0, 0), true, at(80)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            stalls.observe_blocked((0, 0), true, at(95)),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            stalls.observe_blocked((1, 1), true, at(96)),
+            Some(Duration::ZERO),
+            "another slot starts its own wait"
+        );
+        assert_eq!(
+            stalls.observe(lane(), 8, at(100)),
+            Duration::from_secs(50),
+            "a lane keeps its place when the ring moves on"
+        );
+        stalls.observe_blocked((1, 1), true, at(100 + 3600));
+        assert_eq!(stalls.observe(lane(), 8, at(3700)), Duration::ZERO);
+    }
+
+    /// A queue nobody serves holds the oldest slot. The leader parks it once
+    /// the ring is full, the ring turns again, and the jobs are still there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_leader_parks_a_stalled_lane_once_the_ring_is_full_and_prune_is_allowed() {
+        const JOBS: usize = 2_500;
+        let _guard = db_test_mutex().lock().await;
+        let pool = setup_pool(6).await;
+        reset_schema(&pool).await;
+        let drop_schema = "DROP SCHEMA IF EXISTS leader_parking CASCADE";
+        sqlx::raw_sql(drop_schema)
+            .execute(&pool)
+            .await
+            .expect("drop the schema an earlier run left");
+        migrations::run(&pool).await.expect("migrations");
+        let config = QueueStorageConfig {
+            schema: "leader_parking".into(),
+            queue_slot_count: 4,
+            ..Default::default()
+        };
+        let store = QueueStorage::new(config.clone()).expect("queue storage");
+        store.install(&pool).await.expect("install");
+        store
+            .configure_ring_parking(&pool, true)
+            .await
+            .expect("enable parking");
+        let jobs = |queue: &str, count: usize| -> Vec<_> {
+            (0..count)
+                .map(|id| awa_model::InsertParams {
+                    kind: "leader_parking".into(),
+                    args: serde_json::json!({ "id": id }),
+                    opts: awa_model::InsertOpts {
+                        queue: queue.into(),
+                        ..Default::default()
+                    },
+                })
+                .collect()
+        };
+        store
+            .enqueue_params_batch(&pool, &jobs("unserved", JOBS))
+            .await
+            .expect("enqueue");
+
+        let mut runtime =
+            QueueStorageRuntime::new(config, Duration::from_secs(1), Duration::from_secs(1))
+                .expect("queue storage runtime")
+                .with_ring_park_after(Duration::ZERO);
+        runtime.rotation_cadence = awa_model::RingRotationCadence::EAGER;
+        let service = ring_pin_leader_with(&pool, runtime);
+        let prune_tracker = PruneBackoffTracker::new();
+        let parked = |pool: PgPool| async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM leader_parking.ready_entries WHERE queue = 'unserved' AND ready_slot >= 1000",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("count parked rows")
+        };
+
+        let halt = awa_model::runtime_control::halt(
+            &pool,
+            awa_model::runtime_control::PRUNE_SCOPE,
+            "parking waits for this",
+            "drain",
+        )
+        .await
+        .expect("halt pruning");
+        let mut generation: i64 = 0;
+        for tick in 0..18 {
+            if tick == 6 {
+                awa_model::runtime_control::resume(
+                    &pool,
+                    awa_model::runtime_control::PRUNE_SCOPE,
+                    halt.halt_id.expect("a halt id"),
+                )
+                .await
+                .expect("resume pruning");
+            }
+            service
+                .control
+                .observe_pool(&pool)
+                .await
+                .expect("read prune control");
+            store
+                .enqueue_params_batch(&pool, &jobs("served", 1))
+                .await
+                .expect("enqueue");
+            let claimed = store
+                .claim_runtime_batch(&pool, "served", 10, Duration::from_secs(60))
+                .await
+                .expect("claim");
+            store
+                .complete_runtime_batch(&pool, &claimed)
+                .await
+                .expect("complete");
+            service.rotate_queue_storage_queue(&prune_tracker).await;
+            service.maintain_parked_slots().await;
+            generation = sqlx::query_scalar("SELECT max(ready_generation) FROM leader_parking.ready_entries WHERE ready_slot < 1000")
+            .fetch_one(&pool)
+            .await
+            .expect("read the newest generation");
+            // The ring is full from the third tick, but pruning is halted.
+            if tick < 6 {
+                assert_eq!(parked(pool.clone()).await, 0, "parked early, tick {tick}");
+            }
+        }
+        assert_eq!(parked(pool.clone()).await, JOBS as i64);
+        assert!(generation > 4, "the ring did not wrap: {generation}");
+        sqlx::raw_sql(drop_schema)
+            .execute(&pool)
+            .await
+            .expect("drop the test schema");
+    }
+
+    /// An attempt that never ends holds the queue ring through its ready row
+    /// and the claim ring through its claim. The leader parks it, and both
+    /// turn again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_leader_parks_a_long_attempt() {
+        let _guard = db_test_mutex().lock().await;
+        let pool = setup_pool(6).await;
+        reset_schema(&pool).await;
+        let drop_schema = "DROP SCHEMA IF EXISTS leader_attempts CASCADE";
+        sqlx::raw_sql(drop_schema)
+            .execute(&pool)
+            .await
+            .expect("drop the schema an earlier run left");
+        migrations::run(&pool).await.expect("migrations");
+        let config = QueueStorageConfig {
+            schema: "leader_attempts".into(),
+            queue_slot_count: 4,
+            lease_slot_count: 2,
+            claim_slot_count: 3,
+            ..Default::default()
+        };
+        let store = QueueStorage::new(config.clone()).expect("queue storage");
+        store.install(&pool).await.expect("install");
+        store
+            .configure_ring_parking(&pool, true)
+            .await
+            .expect("enable parking");
+        let job = |queue: &str| awa_model::InsertParams {
+            kind: "leader_attempts".into(),
+            args: serde_json::json!({}),
+            opts: awa_model::InsertOpts {
+                queue: queue.into(),
+                ..Default::default()
+            },
+        };
+        store
+            .enqueue_params_batch(&pool, &[job("long")])
+            .await
+            .expect("enqueue");
+        let long = store
+            .claim_runtime_batch(&pool, "long", 1, Duration::from_secs(3600))
+            .await
+            .expect("claim");
+        assert_eq!(long.len(), 1);
+
+        let mut runtime =
+            QueueStorageRuntime::new(config, Duration::from_secs(1), Duration::from_secs(1))
+                .expect("queue storage runtime")
+                .with_ring_park_after(Duration::ZERO);
+        runtime.rotation_cadence = awa_model::RingRotationCadence::EAGER;
+        let service = ring_pin_leader_with(&pool, runtime);
+        let prune_tracker = PruneBackoffTracker::new();
+        let (mut ready_generation, mut claims) = (0_i64, 0_i64);
+        for _ in 0..14 {
+            service
+                .control
+                .observe_pool(&pool)
+                .await
+                .expect("read prune control");
+            store
+                .enqueue_params_batch(&pool, &[job("short")])
+                .await
+                .expect("enqueue");
+            let claimed = store
+                .claim_runtime_batch(&pool, "short", 10, Duration::from_secs(60))
+                .await
+                .expect("claim");
+            store
+                .complete_runtime_batch(&pool, &claimed)
+                .await
+                .expect("complete");
+            service.rotate_queue_storage_queue(&prune_tracker).await;
+            service.rotate_queue_storage_claims(&prune_tracker).await;
+            service.maintain_parked_slots().await;
+            (ready_generation, claims) = sqlx::query_as(
+                "SELECT (SELECT max(ready_generation) FROM leader_attempts.ready_entries WHERE ready_slot < 1000),
+                        (SELECT count(*) FROM leader_attempts.lease_claim_batches WHERE $1 = ANY(job_ids))",
+            )
+            .bind(long[0].job.id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the rings");
+        }
+        assert!(
+            ready_generation > 4,
+            "the queue ring did not wrap: {ready_generation}"
+        );
+        assert_eq!(claims, 0, "the claim ring still holds the attempt's claim");
+        let completed = store
+            .complete_runtime_batch(&pool, &long)
+            .await
+            .expect("complete the long attempt");
+        assert_eq!(completed.len(), 1);
+        sqlx::raw_sql(drop_schema)
+            .execute(&pool)
+            .await
+            .expect("drop the test schema");
     }
 
     /// Lanes whose first row can still be claimed stay in the pin however long

@@ -1258,9 +1258,9 @@ fn unique_key_candidate_sql(schema: &str, scoped: bool) -> String {
 
 /// The ready rows of the physical queues in `$2` that hold the key `$1`,
 /// probed one ring slot at a time: the ready key leads with `ready_slot`, so
-/// a filter on `queue` alone scans every retained ready row. The slot count
-/// is the schema's own; the admin store only knows the default.
+/// a filter on `queue` alone scans every retained ready row.
 fn keyed_ready_rows_sql(schema: &str) -> String {
+    let slots = crate::queue_storage::queue_slots_sql(schema);
     format!(
         r#"
             SELECT
@@ -1271,8 +1271,7 @@ fn keyed_ready_rows_sql(schema: &str) -> String {
                 ready.priority,
                 ready.enqueue_shard,
                 ready.lane_seq
-            FROM {schema}.queue_ring_state AS ring
-            CROSS JOIN LATERAL generate_series(0, ring.slot_count - 1) AS slot(ready_slot)
+            FROM {slots} AS slot(ready_slot)
             CROSS JOIN LATERAL (
                 SELECT ready.*
                 FROM {schema}.ready_entries AS ready

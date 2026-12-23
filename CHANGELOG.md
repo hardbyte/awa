@@ -4,6 +4,18 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ## [Unreleased]
 
+### Upgrading
+
+- **Schema v068 adds [optional parked slots](docs/upgrade-0.6-to-0.7.md#optional-parked-slots-v068)**
+  ([ADR-056](docs/adr/056-parked-slots.md), #779). Once an owner enables
+  them, a backlog nobody claims and an attempt that runs or waits on a
+  callback for a long time no longer stop storage reclamation for every other
+  queue. When a ring is full, the maintenance leader moves the stalled jobs
+  out of it, in order, and the attempts without interrupting them. The
+  migration leaves parking off. New metrics
+  `awa.maintenance.prune.parked_rows` and
+  `awa.maintenance.prune.parked_attempts`.
+
 ## [0.7.0-alpha.2] — 2026-12-23
 
 The first published 0.7 build. The 0.7.0-alpha.1 section below was dated but

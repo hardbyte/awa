@@ -17,6 +17,14 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+mod attempt_parking;
+mod parking;
+pub use attempt_parking::{AttemptParkOutcome, PARKED_LEASE_SLOT};
+pub(crate) use parking::queue_slots_sql;
+pub use parking::{
+    LaneParkOutcome, ParkedSlots, ParkedSlotsOutcome, ParkedSlotsUsage, PARKED_QUEUE_SLOTS,
+};
+
 /// Transaction-local setting that marks a transaction holding a receipt
 /// attempt lock, so a later cancel in it does not wait for another.
 const ATTEMPT_LOCKS_HELD_SETTING: &str = "awa.attempt_locks_held";
@@ -10668,14 +10676,6 @@ impl QueueStorage {
             }
 
             if !materialized_claimed.is_empty() {
-                let ready_slots: Vec<i32> = materialized_claimed
-                    .iter()
-                    .map(|entry| entry.claim.ready_slot)
-                    .collect();
-                let ready_generations: Vec<i64> = materialized_claimed
-                    .iter()
-                    .map(|entry| entry.claim.ready_generation)
-                    .collect();
                 let job_ids: Vec<i64> = materialized_claimed
                     .iter()
                     .map(|entry| entry.job.id)
@@ -10703,20 +10703,20 @@ impl QueueStorage {
 
                 // CTE-as-DML: delete the leases and the matching attempt_state
                 // rows in one round-trip. Receipt claims may materialize a
-                // lease after the original claim, so the materialized lease can
-                // live in a newer lease slot than the claim carried. Match on
-                // the stable ready-lane and attempt identity instead.
+                // lease after the original claim, and maintenance can park the
+                // attempt, so the lease and its ready row can be in other
+                // slots than the claim carried. Match on the lane position
+                // and attempt identity, which never change, and write the
+                // terminal row where the lease says the ready row is.
                 let deleted: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
                     r#"
-                    WITH completed(ready_slot, ready_generation, job_id, queue, priority, enqueue_shard, lane_seq, run_lease) AS (
-                        SELECT * FROM unnest($1::int[], $2::bigint[], $3::bigint[], $4::text[], $5::smallint[], $6::smallint[], $7::bigint[], $8::bigint[])
+                    WITH completed(job_id, queue, priority, enqueue_shard, lane_seq, run_lease) AS (
+                        SELECT * FROM unnest($1::bigint[], $2::text[], $3::smallint[], $4::smallint[], $5::bigint[], $6::bigint[])
                     ),
                     deleted AS (
                         DELETE FROM {schema}.leases AS leases
                         USING completed
-                        WHERE leases.ready_slot = completed.ready_slot
-                          AND leases.ready_generation = completed.ready_generation
-                          AND leases.job_id = completed.job_id
+                        WHERE leases.job_id = completed.job_id
                           AND leases.queue = completed.queue
                           AND leases.priority = completed.priority
                           AND leases.enqueue_shard = completed.enqueue_shard
@@ -10767,8 +10767,6 @@ impl QueueStorage {
                     FROM deleted
                     "#
                 )))
-                .bind(&ready_slots)
-                .bind(&ready_generations)
                 .bind(&job_ids)
                 .bind(&queues)
                 .bind(&priorities)
@@ -10789,10 +10787,12 @@ impl QueueStorage {
 
                     let finalized_at = Utc::now();
                     for deleted_row in deleted {
-                        if let Some(runtime_job) = claimed_map
+                        if let Some(mut runtime_job) = claimed_map
                             .get(&(deleted_row.job_id, deleted_row.run_lease))
                             .cloned()
                         {
+                            runtime_job.claim.ready_slot = deleted_row.ready_slot;
+                            runtime_job.claim.ready_generation = deleted_row.ready_generation;
                             done_rows.push(runtime_job.into_done_row(finalized_at)?);
                             updated_all.push((deleted_row.job_id, deleted_row.run_lease));
                         }
@@ -15096,7 +15096,17 @@ impl QueueStorage {
         .fetch_one(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
-        Ok(updated as usize)
+        let mut updated = updated as usize;
+        if updated < jobs.len() {
+            let progress: HashMap<(i64, i64), serde_json::Value> = jobs
+                .iter()
+                .map(|(job_id, run_lease, progress)| ((*job_id, *run_lease), progress.clone()))
+                .collect();
+            updated += self
+                .heartbeat_parked_attempts_tx(tx, &receipt_jobs, Some(&progress))
+                .await?;
+        }
+        Ok(updated)
     }
 
     /// Skip children with only bounded empty-index metadata. Callers already
@@ -19846,8 +19856,15 @@ impl QueueStorage {
         .fetch_one(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
+        let mut updated = updated as usize;
+        if updated < claims.len() {
+            let pairs: Vec<(i64, i64)> = locked.into_iter().collect();
+            updated += self
+                .heartbeat_parked_attempts_tx(&mut tx, &pairs, None)
+                .await?;
+        }
         tx.commit().await.map_err(map_sqlx_error)?;
-        Ok(updated as usize)
+        Ok(updated)
     }
 
     /// Lock legacy lease rows without waiting behind a finalizer. Keep this
@@ -19906,6 +19923,11 @@ impl QueueStorage {
             updated += self
                 .upsert_attempt_state_from_receipts_tx(&mut tx, &locked)
                 .await?;
+            if updated < locked.len() {
+                updated += self
+                    .heartbeat_parked_attempts_tx(&mut tx, &locked, None)
+                    .await?;
+            }
         } else {
             // Legacy non-receipts mode (custom schemas with
             // `lease_claim_receipts=FALSE`): the `leases.heartbeat_at`
@@ -24200,8 +24222,6 @@ impl QueueStorage {
             .ring_cursor_tx(&mut tx, RingFamily::Queue, authority)
             .await?;
         let (slot_count, has_routes) = self.queue_ring_layout_tx(&mut tx).await?;
-        let state = (current_slot,);
-
         let Some((slot, generation)) =
             oldest_initialized_ring_slot(current_slot, current_generation, slot_count)
         else {
@@ -24247,6 +24267,31 @@ impl QueueStorage {
             return Ok(PruneOutcome::Noop);
         };
 
+        self.prune_queue_slot(
+            tx,
+            slot,
+            generation,
+            (current_slot, current_generation),
+            failed_retention,
+        )
+        .await
+    }
+
+    /// Truncate a queue-storage slot's partitions once nothing needs them,
+    /// folding its terminal counts and re-homing its retained failed rows into
+    /// `current`, the ring's current slot and generation. `tx` holds the queue
+    /// ring's serializer, so neither the ring cursor nor the parked slots
+    /// change meanwhile.
+    async fn prune_queue_slot(
+        &self,
+        mut tx: sqlx::Transaction<'_, Postgres>,
+        slot: i32,
+        generation: i64,
+        current: (i32, i64),
+        failed_retention: Duration,
+    ) -> Result<PruneOutcome, AwaError> {
+        let schema = self.schema();
+        let (current_slot, current_generation) = current;
         let ready_child = ready_child_name(schema, slot as usize);
         let claim_attempt_child = ready_claim_attempt_batch_child_name(schema, slot as usize);
         let done_child = done_child_name(schema, slot as usize);
@@ -24421,7 +24466,7 @@ impl QueueStorage {
                     "#
                 )))
                 .bind(failed_retention_secs)
-                .bind(state.0)
+                .bind(current_slot)
                 .bind(current_generation)
                 .fetch_all(tx.as_mut())
                 .await
@@ -24433,7 +24478,7 @@ impl QueueStorage {
                 let deltas = groups
                     .into_iter()
                     .map(|(queue, priority, shard, bucket, count)| {
-                        ((state.0, current_generation, queue, priority, shard, bucket), count)
+                        ((current_slot, current_generation, queue, priority, shard, bucket), count)
                     })
                     .collect();
                 self.append_terminal_count_deltas_tx(&mut tx, deltas).await?;
@@ -24604,7 +24649,7 @@ impl QueueStorage {
                 // their rollup reads.
                 self.append_terminal_rollup_deltas_tx(
                     &mut tx,
-                    pruned_terminal_counts.into_iter(),
+                    pruned_terminal_counts,
                 )
                 .await?;
             }
@@ -24630,6 +24675,9 @@ impl QueueStorage {
                 held_claims,
                 "Settled the unique claims of pruned jobs"
             );
+            if parking::is_parked_slot(slot) {
+                self.advance_parked_generation_tx(&mut tx, slot).await?;
+            }
             Ok(PruneOutcome::Pruned {
                 slot,
                 generation,
@@ -24680,7 +24728,6 @@ impl QueueStorage {
     /// probes, so it costs about as much as that gate.
     #[tracing::instrument(skip(self, pool), name = "queue_storage.queue_ring_pin")]
     pub async fn queue_ring_pin(&self, pool: &PgPool) -> Result<Option<QueueRingPin>, AwaError> {
-        let schema = self.schema();
         let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         // One snapshot for the oldest sealed slot and the rows in it: the
         // row probe counts every generation in the slot, so a rotation that
@@ -24704,6 +24751,26 @@ impl QueueStorage {
             return Ok(None);
         };
 
+        let lanes = self.pending_ready_lanes_tx(&mut tx, slot).await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        if lanes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(QueueRingPin {
+            slot,
+            generation,
+            lanes,
+        }))
+    }
+
+    /// The lanes with ready rows at or past their claim cursor in `slot`,
+    /// oldest head first.
+    async fn pending_ready_lanes_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        slot: i32,
+    ) -> Result<Vec<PendingReadyLane>, AwaError> {
+        let schema = self.schema();
         let ready_child = ready_child_name(schema, slot as usize);
         let segment_child = ready_segment_child_name(schema, slot as usize);
         let rows: Vec<PendingReadyLaneRow> = sqlx::query_as(audited_sql(format!(
@@ -24752,12 +24819,7 @@ impl QueueStorage {
         .fetch_all(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
-        tx.commit().await.map_err(map_sqlx_error)?;
-
-        if rows.is_empty() {
-            return Ok(None);
-        }
-        let lanes = rows
+        Ok(rows
             .into_iter()
             .map(
                 |(
@@ -24781,12 +24843,7 @@ impl QueueStorage {
                     }
                 },
             )
-            .collect();
-        Ok(Some(QueueRingPin {
-            slot,
-            generation,
-            lanes,
-        }))
+            .collect())
     }
 
     /// Whether each of `lane_queues`, the queues of ready lanes such as those
