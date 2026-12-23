@@ -503,6 +503,44 @@ If you grant privileges on all tables or all functions in `awa` after this migra
 
 Rolling back binaries needs no schema change. Runtimes without `maintenance_leader(false)` contend for leadership again.
 
+## v073: who may create lanes
+
+v073 restricts `provision_lane` and `provision_lane_sequences` in every queue-storage schema to the roles that may `INSERT` or `UPDATE` the lane head tables ([#677](https://github.com/hardbyte/awa/issues/677)). They were executable by `PUBLIC`, so any role with schema `USAGE` could create lanes as the schema owner. Both now also refuse a priority outside 1–4. A role that enqueues, claims or promotes already holds those table privileges and needs nothing. If you give a new role the table privileges after migrating, grant it `EXECUTE` on the two functions as well; the [runtime grants](security/database-roles.md#runtime-grants) do both.
+
+0.6 and earlier 0.7 binaries call the same functions as the same roles, so they run before or after the migration. The migration replaces functions and changes no table. External migration runners apply `awa migrate --sql --from 72 --to 73` as the schema owner.
+
+## v074: long queue names
+
+Inserting into a queue whose name is longer than 59 bytes failed on queue storage, because PostgreSQL limits a notification channel to 63 bytes ([#560](https://github.com/hardbyte/awa/issues/560)). v074 adds `awa.queue_notify_channel(queue)`, which returns `awa:<queue>` when that fits and a shortened name with a hash otherwise, and the insert functions use it. Channels of shorter names do not change. A worker from before this release that serves a long queue name never receives its wake-ups and picks jobs up by polling. If your own code runs `LISTEN` for a long queue name, use the function's result as the channel.
+
+## v075: new databases start on queue storage
+
+`awa migrate` now puts a database with no jobs and no live runtime on queue storage. Before, the first worker did that, and an application that enqueued before its first worker started left the database on the deprecated engine. A database with jobs on the old engine is not changed, and neither is one already on queue storage.
+
+If you use a custom storage schema in a new database, start a worker configured for it before anything enqueues: it takes over while the default schema is unused. `awa storage prepare` now answers that queue storage is already active on a new database.
+
+## Queue stripes are deprecated
+
+`queue_stripe_count` (Python `queue_storage_queue_stripe_count`) is deprecated and will be removed in 0.8 ([#752](https://github.com/hardbyte/awa/issues/752)). A value above 1 logs a warning, and Python also raises a `DeprecationWarning`. Use `enqueue_shards` for more throughput on one queue, or `PartitionedQueue` where partitions need their own policies; see [Scaling a hot queue](concepts/scaling-a-hot-queue.md).
+
+Striped jobs sit in physical queues named `<queue>#0`, `<queue>#1` and so on, and only a worker with stripes reads them. Drain them before removing the setting:
+
+1. Set the count to 1 on every direct-copy producer (`enqueue_params_copy`, `enqueue_many_copy`) and deploy. Other producers never stripe. Striped workers read the plain queue too.
+2. Keep the workers striped until no striped job is left, scheduled and retrying jobs included. This must return no rows:
+
+   ```sql
+   SELECT queue, state, count(*)
+   FROM awa.jobs
+   WHERE queue ~ '#[0-9]+$'
+     AND state NOT IN ('completed', 'failed', 'cancelled')
+   GROUP BY queue, state;
+   ```
+
+   If you use dead-letter queues, retry or purge the entries of the striped queues as well.
+3. Set the count to 1 on the workers and deploy.
+
+Jobs with one `ordering_key` can run out of order between steps 1 and 2, while older ones are still on a stripe.
+
 ## Tag indexes (ADR-049)
 
 Tags become the indexed way to find jobs on queue storage. There is no
@@ -550,8 +588,7 @@ The maintenance leader deletes the claims left by earlier releases in the backgr
 - the cluster's storage transition is **finalized** (`awa storage status` reports
   `state = active`, `current_engine = queue_storage`), or
 - the install is **fresh** — a brand-new database, or a schema with no jobs and no
-  recently-live runtimes (the same conditions that let a fresh install auto-finalize at
-  worker startup).
+  recently-live runtimes. The migration puts such a database on queue storage (v075).
 
 Any other shape — canonical with work, `prepared`, `mixed_transition` — is refused with an
 error naming the steps below. Nothing is applied on refusal; re-run `awa migrate` after

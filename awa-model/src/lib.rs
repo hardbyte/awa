@@ -30,6 +30,8 @@ pub mod unique_claims;
 mod wakeup;
 
 pub use wakeup::flush_wakeups;
+#[doc(hidden)]
+pub use wakeup::queue_channel;
 
 // Re-exports for ergonomics
 pub use adapter::postgres::{prepare_job_insert, prepare_raw_job_insert, PreparedJobInsert};

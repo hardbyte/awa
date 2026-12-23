@@ -178,7 +178,10 @@ async fn v062_installs_the_floor_and_rewrites_the_compat_producers(pool: PgPool)
         assert_eq!(released_oid, migrated_oid, "replaced in place");
         assert!(migrated_definition.contains("enqueue_ring_cursor()"));
     }
-    // A fresh install runs v018 and v057 and then v062, so the bodies match.
+    // A fresh install runs v018 and v057, then v062 and v074, so the bodies
+    // match once v074 is replayed too.
+    apply(&pool, 73, 74).await?;
+    let migrated = compat_functions(&pool).await?;
     assert_eq!(
         migrated.iter().map(|(_, d)| d).collect::<Vec<_>>(),
         installed.iter().map(|(_, d)| d).collect::<Vec<_>>(),

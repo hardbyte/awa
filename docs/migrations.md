@@ -48,6 +48,8 @@ awa --database-url "$DATABASE_URL" migrate
     await awa.migrate(database_url)
     ```
 
+A new database is ready for queue storage as soon as the migration finishes, so jobs can be enqueued before the first worker starts. To use a custom storage schema, see [Queue-storage substrate](queue-storage-substrate.md#default-and-custom-schemas).
+
 ## Upgrade an Existing Database
 
 Read the release-specific guide before applying migrations:

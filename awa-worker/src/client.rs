@@ -1699,7 +1699,23 @@ impl Client {
             return Ok(RuntimeStorage::Canonical);
         };
 
-        let status = transition::status(&self.pool).await?;
+        let mut status = transition::status(&self.pool).await?;
+        let configured_schema = runtime.store.schema();
+        if configured_schema != "awa"
+            && status.state == "active"
+            && status.details["auto_finalized"] == true
+            && status.details["schema"] == "awa"
+            && transition::default_schema_unused(&self.pool).await?
+        {
+            // `awa migrate` put this new database on the default schema. Take
+            // it over if nothing has used it; otherwise the mismatch below
+            // refuses to start.
+            if !transition::queue_storage_schema_ready(&self.pool, configured_schema).await? {
+                runtime.store.prepare_schema(&self.pool).await?;
+            }
+            transition::adopt_custom_schema_if_unused(&self.pool, configured_schema).await?;
+            status = transition::status(&self.pool).await?;
+        }
         let expected_schema = Self::expected_queue_storage_schema(&status)?;
         let mut prepared_schema_ready = if let Some(schema) = expected_schema.as_deref() {
             if runtime.store.schema() != schema {
@@ -3758,6 +3774,21 @@ mod tests {
         }
     }
 
+    /// Migrate the database and put it on the canonical engine, as a 0.6
+    /// database is before its storage transition.
+    async fn migrate_to_canonical(pool: &PgPool) {
+        migrations::run(pool).await.expect("migrate");
+        sqlx::raw_sql(
+            "UPDATE awa.storage_transition_state
+             SET current_engine = 'canonical', prepared_engine = NULL, state = 'canonical',
+                 details = '{}'::jsonb, finalized_at = NULL;
+             DELETE FROM awa.runtime_storage_backends;",
+        )
+        .execute(pool)
+        .await
+        .expect("reset to the canonical engine");
+    }
+
     async fn expire_runtime_instance(pool: &PgPool, instance_id: Uuid) {
         sqlx::query(
             "UPDATE awa.runtime_instances SET last_seen_at = now() - interval '1 hour' WHERE instance_id = $1",
@@ -3908,9 +3939,7 @@ mod tests {
         let pool = setup_pool(4).await;
         let queue_storage_schema = "awa_cutover_target_requires_prepare";
         reset_schema(&pool).await;
-        migrations::run(&pool)
-            .await
-            .expect("fresh 0.6 schema install should succeed");
+        migrate_to_canonical(&pool).await;
         drop_queue_storage_schema(&pool, queue_storage_schema).await;
 
         storage::prepare(
@@ -4165,9 +4194,7 @@ mod tests {
         let _guard = test_mutex().lock().await;
         let pool = setup_pool(4).await;
         reset_schema(&pool).await;
-        migrations::run(&pool)
-            .await
-            .expect("fresh 0.6 schema install should succeed");
+        migrate_to_canonical(&pool).await;
 
         sqlx::raw_sql(
             r#"
@@ -4559,9 +4586,7 @@ mod tests {
         let pool = setup_pool(8).await;
         let queue_storage_schema = "awa_cutover_target_runtime";
         reset_schema(&pool).await;
-        migrations::run(&pool)
-            .await
-            .expect("fresh 0.6 schema install should succeed");
+        migrate_to_canonical(&pool).await;
         drop_queue_storage_schema(&pool, queue_storage_schema).await;
 
         let canonical_seen = Arc::new(AtomicUsize::new(0));

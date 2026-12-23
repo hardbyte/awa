@@ -265,10 +265,10 @@ fn definer_call(schema: &str, name: &str) -> Option<String> {
         "sync_route_guards" => format!("SELECT {schema}.sync_route_guards()"),
         "enqueue_ring_cursor" => format!("SELECT * FROM {schema}.enqueue_ring_cursor()"),
         "provision_lane" => {
-            format!("SELECT {schema}.provision_lane('shadow_queue', 0::smallint, 0::smallint)")
+            format!("SELECT {schema}.provision_lane('shadow_queue', 1::smallint, 0::smallint)")
         }
         "provision_lane_sequences" => format!(
-            "SELECT {schema}.provision_lane_sequences('shadow_queue', 0::smallint, 1::smallint)"
+            "SELECT {schema}.provision_lane_sequences('shadow_queue', 1::smallint, 1::smallint)"
         ),
         // PUBLIC and the runtime roles may not run these two, but an operator
         // may, through its own grant.
@@ -301,7 +301,11 @@ async fn definer_functions_never_read_a_callers_temporary_relation(pool: PgPool)
             "SELECT awa.configure_claim_routes('awa',true);
              SELECT awa.sync_route_guards();
              GRANT INSERT ON awa.ready_segments TO {caller};
-             GRANT EXECUTE ON FUNCTION awa.sync_route_guards(boolean) TO {caller}"
+             GRANT EXECUTE ON FUNCTION awa.sync_route_guards(boolean) TO {caller};
+             GRANT EXECUTE ON FUNCTION awa.provision_lane(text, smallint, smallint),
+                 awa.provision_lane_sequences(text, smallint, smallint),
+                 {CUSTOM}.provision_lane(text, smallint, smallint),
+                 {CUSTOM}.provision_lane_sequences(text, smallint, smallint) TO {caller}"
         )))
         .execute(&pool)
         .await?;

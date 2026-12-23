@@ -967,7 +967,8 @@ enum StorageCommands {
         /// Enqueue shards to provision for every priority (1..=64)
         #[arg(long, default_value_t = 1)]
         enqueue_shards: i16,
-        /// Match the runtime's queue-storage stripe count
+        /// Match the runtime's queue-storage stripe count. Deprecated: use
+        /// --enqueue-shards for a hot queue
         #[arg(long, default_value_t = 1)]
         queue_stripe_count: usize,
     },

@@ -46,6 +46,8 @@ DECLARE
     v_schema_owner OID;
     v_function REGPROCEDURE;
     v_function_owner OID;
+    v_grantee TEXT;
+    v_previous_role TEXT;
     v_set_mode TEXT := CASE WHEN current_setting('server_version_num')::int >= 160000
                             THEN 'SET' ELSE 'MEMBER' END;
 BEGIN
@@ -83,7 +85,7 @@ BEGIN
                 ELSIF NOT has_schema_privilege(current_user, %1$L, 'CREATE') THEN
                     RAISE EXCEPTION 'lane sequence %%.%% has not been provisioned', %1$L, v_enqueue_seq
                         USING ERRCODE = '42501',
-                              HINT = 'Run awa migrate, or awa storage prepare-queue as the migrator, before starting producers or workers.';
+                              HINT = 'Run awa migrate, or awa storage prepare-queue as the migrator, before starting producers or workers. A role granted the head tables after the migration also needs EXECUTE on provision_lane and provision_lane_sequences.';
                 ELSE
                     EXECUTE format(
                         'CREATE SEQUENCE IF NOT EXISTS %%I.%%I AS bigint START WITH 1 MINVALUE 1 CACHE 1',
@@ -101,7 +103,7 @@ BEGIN
                 ELSIF NOT has_schema_privilege(current_user, %1$L, 'CREATE') THEN
                     RAISE EXCEPTION 'lane sequence %%.%% has not been provisioned', %1$L, v_claim_seq
                         USING ERRCODE = '42501',
-                              HINT = 'Run awa migrate, or awa storage prepare-queue as the migrator, before starting producers or workers.';
+                              HINT = 'Run awa migrate, or awa storage prepare-queue as the migrator, before starting producers or workers. A role granted the head tables after the migration also needs EXECUTE on provision_lane and provision_lane_sequences.';
                 ELSE
                     EXECUTE format(
                         'CREATE SEQUENCE IF NOT EXISTS %%I.%%I AS bigint START WITH 1 MINVALUE 1 CACHE 1',
@@ -220,7 +222,7 @@ BEGIN
                 ELSIF NOT has_schema_privilege(current_user, %1$L, 'CREATE') THEN
                     RAISE EXCEPTION 'lane sequence %%.%% has not been provisioned', %1$L, v_seq_name
                         USING ERRCODE = '42501',
-                              HINT = 'Run awa migrate, or awa storage prepare-queue as the migrator, before starting producers or workers.';
+                              HINT = 'Run awa migrate, or awa storage prepare-queue as the migrator, before starting producers or workers. A role granted the head tables after the migration also needs EXECUTE on provision_lane and provision_lane_sequences.';
                 ELSE
                     EXECUTE format(
                         'CREATE SEQUENCE IF NOT EXISTS %%I.%%I AS bigint START WITH 1 MINVALUE 1 CACHE 1',
@@ -309,7 +311,7 @@ BEGIN
                 ELSIF NOT has_schema_privilege(current_user, %1$L, 'CREATE') THEN
                     RAISE EXCEPTION 'lane sequence %%.%% has not been provisioned', %1$L, v_seq_name
                         USING ERRCODE = '42501',
-                              HINT = 'Run awa migrate, or awa storage prepare-queue as the migrator, before starting producers or workers.';
+                              HINT = 'Run awa migrate, or awa storage prepare-queue as the migrator, before starting producers or workers. A role granted the head tables after the migration also needs EXECUTE on provision_lane and provision_lane_sequences.';
                 ELSE
                     EXECUTE format(
                         'CREATE SEQUENCE IF NOT EXISTS %%I.%%I AS bigint START WITH 1 MINVALUE 1 CACHE 1',
@@ -335,7 +337,8 @@ BEGIN
     -- SECURITY DEFINER functions, whichever role first touches the lane, so
     -- every runtime role can use them. Their grants mirror the head table each
     -- sequence backs (see awa.lane_sequence_problems); they never depend on
-    -- the creating role's default privileges.
+    -- the creating role's default privileges. Only roles that may write the
+    -- head tables can execute them; see the EXECUTE reset below.
     EXECUTE format(
         $ddl$
         CREATE OR REPLACE FUNCTION %1$I.provision_lane_sequences(
@@ -353,7 +356,7 @@ BEGIN
             v_grant TEXT;
         BEGIN
             IF p_queue IS NULL
-               OR p_priority IS NULL
+               OR p_priority IS NULL OR p_priority NOT BETWEEN 1 AND 4
                OR p_enqueue_shard IS NULL OR p_enqueue_shard NOT BETWEEN 0 AND 63 THEN
                 RAISE EXCEPTION 'invalid queue lane: queue %%, priority %%, enqueue shard %%',
                     quote_nullable(p_queue), p_priority, p_enqueue_shard
@@ -404,13 +407,46 @@ BEGIN
         SECURITY DEFINER
         SET search_path = pg_catalog, pg_temp
         AS $func$
+        DECLARE
+            v_untrusted_trigger TEXT;
         BEGIN
             IF p_queue IS NULL
-               OR p_priority IS NULL
+               OR p_priority IS NULL OR p_priority NOT BETWEEN 1 AND 4
                OR p_enqueue_shard IS NULL OR p_enqueue_shard NOT BETWEEN 0 AND 63 THEN
                 RAISE EXCEPTION 'invalid queue lane: queue %%, priority %%, enqueue shard %%',
                     quote_nullable(p_queue), p_priority, p_enqueue_shard
                     USING ERRCODE = '22023';
+            END IF;
+
+            -- The inserts below fire these tables' triggers as this function's
+            -- owner. A role granted TRIGGER on one of them could attach a
+            -- function of its own, so only awa's triggers and those whose
+            -- function belongs to the table's owner or a superuser may run.
+            SELECT format('%%I on %%s', attached.tgname, attached.tgrelid::regclass)
+            INTO v_untrusted_trigger
+            FROM pg_trigger AS attached
+            JOIN pg_class AS lane_table ON lane_table.oid = attached.tgrelid
+            JOIN pg_proc AS routine ON routine.oid = attached.tgfoid
+            JOIN pg_roles AS routine_owner ON routine_owner.oid = routine.proowner
+            WHERE attached.tgrelid IN (
+                      '%1$I.queue_lanes'::regclass,
+                      '%1$I.queue_enqueue_heads'::regclass,
+                      '%1$I.queue_claim_heads'::regclass
+                  )
+              AND NOT attached.tgisinternal
+              AND attached.tgenabled <> 'D'
+              AND attached.tgfoid <> ALL (ARRAY[
+                      '%1$I.queue_enqueue_head_sequence_sync()'::regprocedure::oid,
+                      '%1$I.queue_claim_head_sequence_sync()'::regprocedure::oid
+                  ])
+              AND routine.proowner <> lane_table.relowner
+              AND NOT routine_owner.rolsuper
+            LIMIT 1;
+            IF FOUND THEN
+                RAISE EXCEPTION 'refusing to create a queue lane: trigger %% would run another role''s function as the schema owner',
+                    v_untrusted_trigger
+                    USING ERRCODE = '42501',
+                          HINT = 'Drop the trigger and revoke TRIGGER on the table from the role that created it.';
             END IF;
 
             -- The lane row comes before the lane lock, the order every
@@ -458,8 +494,6 @@ BEGIN
         format('%I.provision_lane_sequences(text,smallint,smallint)', p_schema)::regprocedure,
         format('%I.provision_lane(text,smallint,smallint)', p_schema)::regprocedure
     ] LOOP
-        EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO PUBLIC', v_function);
-
         SELECT routine.proowner INTO v_function_owner
         FROM pg_proc AS routine
         WHERE routine.oid = v_function;
@@ -472,6 +506,7 @@ BEGIN
                     v_function,
                     pg_get_userbyid(v_schema_owner)
                 );
+                v_function_owner := v_schema_owner;
             ELSE
                 RAISE WARNING '% is owned by %, not the owner % of schema %; lane sequences it creates will be owned by % too',
                     v_function, pg_get_userbyid(v_function_owner), pg_get_userbyid(v_schema_owner),
@@ -482,6 +517,43 @@ BEGIN
                         quote_ident(pg_get_userbyid(v_schema_owner))
                     );
             END IF;
+        END IF;
+
+        -- Reset EXECUTE to the roles that may write the head tables, which is
+        -- what a role needs to create a lane by hand. A function that this
+        -- run could not transfer, or a role that may only SET ROLE to the new
+        -- owner, is changed as the function's owner.
+        v_previous_role := NULL;
+        IF NOT pg_has_role(current_user, v_function_owner, 'USAGE') THEN
+            v_previous_role := current_setting('role');
+            PERFORM set_config('role', pg_get_userbyid(v_function_owner), true);
+        END IF;
+        FOR v_grantee IN
+            SELECT DISTINCT CASE WHEN acl.grantee = 0 THEN 'PUBLIC'
+                                 ELSE quote_ident(pg_get_userbyid(acl.grantee)) END
+            FROM pg_proc AS routine
+            CROSS JOIN LATERAL aclexplode(COALESCE(routine.proacl, acldefault('f', routine.proowner))) AS acl
+            WHERE routine.oid = v_function
+              AND acl.privilege_type = 'EXECUTE'
+              AND acl.grantee <> routine.proowner
+        LOOP
+            EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM %s', v_function, v_grantee);
+        END LOOP;
+        FOR v_grantee IN
+            SELECT DISTINCT CASE WHEN acl.grantee = 0 THEN 'PUBLIC'
+                                 ELSE quote_ident(pg_get_userbyid(acl.grantee)) END
+            FROM pg_class AS head
+            CROSS JOIN LATERAL aclexplode(COALESCE(head.relacl, acldefault('r', head.relowner))) AS acl
+            WHERE head.oid IN (
+                      to_regclass(format('%I.queue_enqueue_heads', p_schema)),
+                      to_regclass(format('%I.queue_claim_heads', p_schema))
+                  )
+              AND acl.privilege_type IN ('INSERT', 'UPDATE')
+        LOOP
+            EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %s', v_function, v_grantee);
+        END LOOP;
+        IF v_previous_role IS NOT NULL THEN
+            PERFORM set_config('role', v_previous_role, true);
         END IF;
     END LOOP;
 

@@ -166,6 +166,80 @@ pub async fn enter_mixed_transition_quiesced(pool: &PgPool) -> Result<StorageSta
     Ok(after)
 }
 
+/// Whether nothing has used the default queue-storage schema: no lane, deferred
+/// job or `awa.jobs` row exists, and no runtime was seen in the last 90 seconds.
+pub async fn default_schema_unused<'e, E>(executor: E) -> Result<bool, AwaError>
+where
+    E: PgExecutor<'e>,
+{
+    sqlx::query_scalar(
+        "SELECT NOT (
+             EXISTS (SELECT 1 FROM awa.queue_lanes)
+             OR EXISTS (SELECT 1 FROM awa.deferred_jobs)
+             OR EXISTS (SELECT 1 FROM awa.jobs)
+             OR EXISTS (
+                 SELECT 1 FROM awa.runtime_instances
+                 WHERE last_seen_at + make_interval(secs => 90) >= now()
+             )
+         )",
+    )
+    .fetch_one(executor)
+    .await
+    .map_err(AwaError::from)
+}
+
+/// Point a new database at the custom queue-storage schema `schema`, which
+/// must already be prepared. `awa migrate` activates the default `awa` schema
+/// on a new database (v075); a worker configured for another schema calls this
+/// at start to take the database over.
+///
+/// Returns `false`, changing nothing, unless the database still has the
+/// activation made for a new database and [`default_schema_unused`] holds.
+pub async fn adopt_custom_schema_if_unused(pool: &PgPool, schema: &str) -> Result<bool, AwaError> {
+    let mut tx = pool.begin_read_committed().await?;
+    let new_default: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM awa.storage_transition_state
+             WHERE singleton AND state = 'active' AND current_engine = 'queue_storage'
+               AND details->>'auto_finalized' = 'true' AND details->>'schema' = 'awa'
+             FOR UPDATE
+         )",
+    )
+    .fetch_one(tx.as_mut())
+    .await?;
+    if !new_default {
+        return Ok(false);
+    }
+    // The first enqueue into any queue inserts a lane or a deferred job, so
+    // this waits for one in flight before looking for it.
+    sqlx::query("LOCK TABLE awa.queue_lanes, awa.deferred_jobs IN SHARE ROW EXCLUSIVE MODE")
+        .execute(tx.as_mut())
+        .await?;
+    if !default_schema_unused(tx.as_mut()).await? {
+        return Ok(false);
+    }
+    sqlx::query(
+        "UPDATE awa.storage_transition_state
+         SET details = jsonb_set(details, '{schema}', to_jsonb($1::text)),
+             transition_epoch = transition_epoch + 1, entered_at = now(),
+             updated_at = now(), finalized_at = now()
+         WHERE singleton",
+    )
+    .bind(schema)
+    .execute(tx.as_mut())
+    .await?;
+    sqlx::query(
+        "INSERT INTO awa.runtime_storage_backends(backend,schema_name,updated_at)
+         VALUES ('queue_storage',$1,now()) ON CONFLICT(backend)
+         DO UPDATE SET schema_name=EXCLUDED.schema_name,updated_at=EXCLUDED.updated_at",
+    )
+    .bind(schema)
+    .execute(tx.as_mut())
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 pub async fn finalize<'e, E>(executor: E) -> Result<StorageStatus, AwaError>
 where
     E: PgExecutor<'e>,

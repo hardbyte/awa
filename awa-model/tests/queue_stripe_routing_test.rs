@@ -107,6 +107,16 @@ async fn fresh_store(pool: &PgPool, schema: &str, stripes: usize) -> QueueStorag
 /// Make `schema` the active queue-storage engine, so the SQL compat insert
 /// path (`awa.insert_job_compat`) writes into it.
 async fn activate_queue_storage(pool: &PgPool, schema: &str) {
+    // Migrating leaves a new database on queue storage; this helper stages the
+    // transition itself.
+    sqlx::query("UPDATE awa.storage_transition_state SET current_engine = 'canonical', state = 'canonical', details = '{}'::jsonb, finalized_at = NULL")
+        .execute(pool)
+        .await
+        .expect("reset storage transition state");
+    sqlx::query("DELETE FROM awa.runtime_storage_backends")
+        .execute(pool)
+        .await
+        .expect("reset runtime storage backend");
     storage::prepare(
         pool,
         "queue_storage",

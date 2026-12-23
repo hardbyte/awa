@@ -22,8 +22,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::PgPool;
+
+/// PostgreSQL's limit on a notification channel name, in bytes.
+const MAX_CHANNEL_BYTES: usize = 63;
+
+/// The channel that wakes `queue`'s claimers: `awa:<queue>` when PostgreSQL
+/// accepts a channel that long, otherwise `awa:#` and the first 40 hex digits
+/// of the name's SHA-256. The SQL function `awa.queue_notify_channel` computes
+/// the same name.
+pub fn queue_channel(queue: &str) -> String {
+    let channel = format!("awa:{queue}");
+    if channel.len() <= MAX_CHANNEL_BYTES {
+        return channel;
+    }
+    format!("awa:#{}", hex::encode(&Sha256::digest(queue)[..20]))
+}
 
 /// Shortest gap between two wake-ups of one channel from one pool.
 pub(crate) const WINDOW: Duration = Duration::from_millis(50);

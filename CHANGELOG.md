@@ -4,6 +4,28 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ## [Unreleased]
 
+### Upgrading
+
+- **A new database starts on queue storage as soon as `awa migrate` finishes**
+  (v075). Before, an application that enqueued before its first worker started
+  left the database on the deprecated canonical engine (#935). A worker
+  configured for a custom storage schema takes over a new database that has
+  not been used yet. See the
+  [upgrade guide](docs/upgrade-0.6-to-0.7.md#v075-new-databases-start-on-queue-storage).
+- **Only roles that write lanes may create them** (v073, #677). A role given
+  the lane table privileges after the migration also needs `EXECUTE` on
+  `provision_lane` and `provision_lane_sequences`. See the
+  [upgrade guide](docs/upgrade-0.6-to-0.7.md#v073-who-may-create-lanes).
+
+### Deprecated
+
+- **`queue_stripe_count` (Python `queue_storage_queue_stripe_count`) is deprecated and will be removed in 0.8** ([#752](https://github.com/hardbyte/awa/issues/752)). A value above 1 logs a warning. Use `enqueue_shards` or `PartitionedQueue`, and [drain the striped queues](docs/upgrade-0.6-to-0.7.md#queue-stripes-are-deprecated) first.
+
+### Fixed
+
+- **Inserting into a queue whose name is longer than 59 bytes works on queue storage** (v074, [#560](https://github.com/hardbyte/awa/issues/560)). The insert failed because the notification channel exceeded PostgreSQL's 63 bytes. A longer name now uses a shortened channel with a hash.
+- **Not every role with schema `USAGE` can call the lane-creating functions, and they refuse a priority outside 1–4** (v073, [#677](https://github.com/hardbyte/awa/issues/677)).
+
 ## [0.7.0-alpha.2] — 2026-12-23
 
 The first published 0.7 build. The 0.7.0-alpha.1 section below was dated but
