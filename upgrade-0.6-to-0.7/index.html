@@ -2078,6 +2078,50 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#v073-who-may-create-lanes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v073: who may create lanes
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#v074-long-queue-names" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v074: long queue names
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#v075-new-databases-start-on-queue-storage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v075: new databases start on queue storage
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#queue-stripes-are-deprecated" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Queue stripes are deprecated
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#tag-indexes-adr-049" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3289,6 +3333,50 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#v073-who-may-create-lanes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v073: who may create lanes
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#v074-long-queue-names" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v074: long queue names
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#v075-new-databases-start-on-queue-storage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v075: new databases start on queue storage
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#queue-stripes-are-deprecated" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Queue stripes are deprecated
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#tag-indexes-adr-049" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3953,12 +4041,36 @@ workers report not ready until the migration runs, as for any version bump.</p>
 <p>v070 replaces <code>awa.install_queue_storage_substrate</code> and <code>awa.apply_receipt_plane_fillfactor</code>. It replaces functions only: no schema is reinstalled, no table is locked, and the schema an install produces is the same.</p>
 <p>Before v070, preparing a schema that was already current locked nearly every table in it against writes, and could deadlock with producers and workers. From v070 it runs beside them: it locks a table only to make a change that is missing. Preparing a schema that does have changes to make, such as a custom schema that a migration did not discover, still locks the tables it changes until it commits, so do that in a quiet period and retry on <code>40P01</code>.</p>
 <p>Binaries before v070 can run before or after it. External migration runners apply <code>awa migrate --sql --from 69 --to 70</code>.</p>
+<h2 id="v073-who-may-create-lanes">v073: who may create lanes<a class="headerlink" href="#v073-who-may-create-lanes" title="Permanent link">&para;</a></h2>
+<p>v073 restricts <code>provision_lane</code> and <code>provision_lane_sequences</code> in every queue-storage schema to the roles that may <code>INSERT</code> or <code>UPDATE</code> the lane head tables (<a href="https://github.com/hardbyte/awa/issues/677">#677</a>). They were executable by <code>PUBLIC</code>, so any role with schema <code>USAGE</code> could create lanes as the schema owner. Both now also refuse a priority outside 1–4. A role that enqueues, claims or promotes already holds those table privileges and needs nothing. If you give a new role the table privileges after migrating, grant it <code>EXECUTE</code> on the two functions as well; the <a href="../security/database-roles/#runtime-grants">runtime grants</a> do both.</p>
+<p>0.6 and earlier 0.7 binaries call the same functions as the same roles, so they run before or after the migration. The migration replaces functions and changes no table. External migration runners apply <code>awa migrate --sql --from 72 --to 73</code> as the schema owner.</p>
+<h2 id="v074-long-queue-names">v074: long queue names<a class="headerlink" href="#v074-long-queue-names" title="Permanent link">&para;</a></h2>
+<p>Inserting into a queue whose name is longer than 59 bytes failed on queue storage, because PostgreSQL limits a notification channel to 63 bytes (<a href="https://github.com/hardbyte/awa/issues/560">#560</a>). v074 adds <code>awa.queue_notify_channel(queue)</code>, which returns <code>awa:&lt;queue&gt;</code> when that fits and a shortened name with a hash otherwise, and the insert functions use it. Channels of shorter names do not change. A worker from before this release that serves a long queue name never receives its wake-ups and picks jobs up by polling. If your own code runs <code>LISTEN</code> for a long queue name, use the function's result as the channel.</p>
+<h2 id="v075-new-databases-start-on-queue-storage">v075: new databases start on queue storage<a class="headerlink" href="#v075-new-databases-start-on-queue-storage" title="Permanent link">&para;</a></h2>
+<p><code>awa migrate</code> now puts a database with no jobs and no live runtime on queue storage. Before, the first worker did that, and an application that enqueued before its first worker started left the database on the deprecated engine. A database with jobs on the old engine is not changed, and neither is one already on queue storage.</p>
+<p>If you use a custom storage schema in a new database, start a worker configured for it before anything enqueues: it takes over while the default schema is unused. <code>awa storage prepare</code> now answers that queue storage is already active on a new database.</p>
+<h2 id="queue-stripes-are-deprecated">Queue stripes are deprecated<a class="headerlink" href="#queue-stripes-are-deprecated" title="Permanent link">&para;</a></h2>
+<p><code>queue_stripe_count</code> (Python <code>queue_storage_queue_stripe_count</code>) is deprecated and will be removed in 0.8 (<a href="https://github.com/hardbyte/awa/issues/752">#752</a>). A value above 1 logs a warning, and Python also raises a <code>DeprecationWarning</code>. Use <code>enqueue_shards</code> for more throughput on one queue, or <code>PartitionedQueue</code> where partitions need their own policies; see <a href="../concepts/scaling-a-hot-queue/">Scaling a hot queue</a>.</p>
+<p>Striped jobs sit in physical queues named <code>&lt;queue&gt;#0</code>, <code>&lt;queue&gt;#1</code> and so on, and only a worker with stripes reads them. Drain them before removing the setting:</p>
+<ol>
+<li>Set the count to 1 on every direct-copy producer (<code>enqueue_params_copy</code>, <code>enqueue_many_copy</code>) and deploy. Other producers never stripe. Striped workers read the plain queue too.</li>
+<li>Keep the workers striped until no striped job is left, scheduled and retrying jobs included. This must return no rows:</li>
+</ol>
+<div class="language-sql highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="k">SELECT</span><span class="w"> </span><span class="n">queue</span><span class="p">,</span><span class="w"> </span><span class="k">state</span><span class="p">,</span><span class="w"> </span><span class="k">count</span><span class="p">(</span><span class="o">*</span><span class="p">)</span>
+</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="k">FROM</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">jobs</span>
+</span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a><span class="k">WHERE</span><span class="w"> </span><span class="n">queue</span><span class="w"> </span><span class="o">~</span><span class="w"> </span><span class="s1">'#[0-9]+$'</span>
+</span><span id="__span-9-4"><a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a><span class="w">  </span><span class="k">AND</span><span class="w"> </span><span class="k">state</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">IN</span><span class="w"> </span><span class="p">(</span><span class="s1">'completed'</span><span class="p">,</span><span class="w"> </span><span class="s1">'failed'</span><span class="p">,</span><span class="w"> </span><span class="s1">'cancelled'</span><span class="p">)</span>
+</span><span id="__span-9-5"><a id="__codelineno-9-5" name="__codelineno-9-5" href="#__codelineno-9-5"></a><span class="k">GROUP</span><span class="w"> </span><span class="k">BY</span><span class="w"> </span><span class="n">queue</span><span class="p">,</span><span class="w"> </span><span class="k">state</span><span class="p">;</span>
+</span></code></pre></div>
+<p>If you use dead-letter queues, retry or purge the entries of the striped queues as well.
+3. Set the count to 1 on the workers and deploy.</p>
+<p>Jobs with one <code>ordering_key</code> can run out of order between steps 1 and 2, while older ones are still on a stripe.</p>
 <h2 id="tag-indexes-adr-049">Tag indexes (ADR-049)<a class="headerlink" href="#tag-indexes-adr-049" title="Permanent link">&para;</a></h2>
 <p>Tags become the indexed way to find jobs on queue storage. There is no
 migration: new schemas, and the empty partitions of existing ones, get their
 indexes when <code>awa migrate</code> or schema preparation runs. For the populated
 partitions of an existing schema, run as the migrator after upgrading:</p>
-<div class="language-text highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a>awa storage build-tag-index --wait
+<div class="language-text highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a>awa storage build-tag-index --wait
 </span></code></pre></div>
 <p>Each ring partition is indexed once pruning empties it, so <code>--wait</code> finishes
 within one ring cycle. <code>--now</code> builds populated partitions immediately with
@@ -3988,8 +4100,7 @@ state on 0.6 and is refused on 0.7.</p>
 <li>the cluster's storage transition is <strong>finalized</strong> (<code>awa storage status</code> reports
   <code>state = active</code>, <code>current_engine = queue_storage</code>), or</li>
 <li>the install is <strong>fresh</strong> — a brand-new database, or a schema with no jobs and no
-  recently-live runtimes (the same conditions that let a fresh install auto-finalize at
-  worker startup).</li>
+  recently-live runtimes. The migration puts such a database on queue storage (v075).</li>
 </ul>
 <p>Any other shape — canonical with work, <code>prepared</code>, <code>mixed_transition</code> — is refused with an
 error naming the steps below. Nothing is applied on refusal; re-run <code>awa migrate</code> after
@@ -4003,9 +4114,9 @@ needs a canonical implementation, and gives operators one unambiguous instructio
 <h2 id="if-you-are-on-06-not-yet-finalized">If you are on 0.6, not yet finalized<a class="headerlink" href="#if-you-are-on-06-not-yet-finalized" title="Permanent link">&para;</a></h2>
 <p>Complete the staged transition <strong>on your 0.6 binaries</strong> first
 (full procedure: <a href="../upgrade-0.5-to-0.6/">Upgrade 0.5 to 0.6</a>):</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a>awa<span class="w"> </span>storage<span class="w"> </span>prepare<span class="w"> </span>--engine<span class="w"> </span>queue_storage
-</span><span id="__span-10-2"><a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a>awa<span class="w"> </span>storage<span class="w"> </span>enter-mixed-transition
-</span><span id="__span-10-3"><a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a>awa<span class="w"> </span>storage<span class="w"> </span>finalize<span class="w"> </span>--wait
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a>awa<span class="w"> </span>storage<span class="w"> </span>prepare<span class="w"> </span>--engine<span class="w"> </span>queue_storage
+</span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a>awa<span class="w"> </span>storage<span class="w"> </span>enter-mixed-transition
+</span><span id="__span-11-3"><a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a>awa<span class="w"> </span>storage<span class="w"> </span>finalize<span class="w"> </span>--wait
 </span></code></pre></div>
 <p>For a stopped fleet, a CLI containing #457 can replace the middle command
 with <code>awa storage enter-mixed-transition --quiesced</code>; follow the
@@ -4223,7 +4334,7 @@ capable fleet agreement, while removals additionally wait through grace.</p>
 <p>v045 adds columns to <code>awa.cron_jobs</code>. A 0.6 runtime up to 0.6.20 that is still
 running loads its schedules with a prepared <code>SELECT *</code>, which PostgreSQL then
 rejects on every connection that ran it before the migration:</p>
-<div class="language-text highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a>Failed to load cron jobs for evaluation error=... cached plan must not change result type
+<div class="language-text highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a>Failed to load cron jobs for evaluation error=... cached plan must not change result type
 </span></code></pre></div>
 <p>The connection keeps failing until the pool replaces it, by default within 30
 minutes. While that runtime leads maintenance, schedules fire late, and a
@@ -4231,12 +4342,12 @@ schedule that comes due more than once in the gap follows its missed-fire
 policy. Jobs, claims and the other maintenance work are not affected.</p>
 <p>If a 0.6 runtime will stay up after <code>awa migrate</code> and you rely on cron, close
 the idle connections of the runtime role once, right after the migration:</p>
-<div class="language-sql highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a><span class="k">SELECT</span><span class="w"> </span><span class="k">count</span><span class="p">(</span><span class="n">pg_terminate_backend</span><span class="p">(</span><span class="n">pid</span><span class="p">))</span>
-</span><span id="__span-12-2"><a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a><span class="k">FROM</span><span class="w"> </span><span class="n">pg_stat_activity</span>
-</span><span id="__span-12-3"><a id="__codelineno-12-3" name="__codelineno-12-3" href="#__codelineno-12-3"></a><span class="k">WHERE</span><span class="w"> </span><span class="n">datname</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">current_database</span><span class="p">()</span>
-</span><span id="__span-12-4"><a id="__codelineno-12-4" name="__codelineno-12-4" href="#__codelineno-12-4"></a><span class="w">  </span><span class="k">AND</span><span class="w"> </span><span class="n">usename</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'awa_runtime'</span><span class="w">  </span><span class="c1">-- your runtime role</span>
-</span><span id="__span-12-5"><a id="__codelineno-12-5" name="__codelineno-12-5" href="#__codelineno-12-5"></a><span class="w">  </span><span class="k">AND</span><span class="w"> </span><span class="k">state</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'idle'</span>
-</span><span id="__span-12-6"><a id="__codelineno-12-6" name="__codelineno-12-6" href="#__codelineno-12-6"></a><span class="w">  </span><span class="k">AND</span><span class="w"> </span><span class="n">pid</span><span class="w"> </span><span class="o">&lt;&gt;</span><span class="w"> </span><span class="n">pg_backend_pid</span><span class="p">();</span>
+<div class="language-sql highlight"><pre><span></span><code><span id="__span-13-1"><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a><span class="k">SELECT</span><span class="w"> </span><span class="k">count</span><span class="p">(</span><span class="n">pg_terminate_backend</span><span class="p">(</span><span class="n">pid</span><span class="p">))</span>
+</span><span id="__span-13-2"><a id="__codelineno-13-2" name="__codelineno-13-2" href="#__codelineno-13-2"></a><span class="k">FROM</span><span class="w"> </span><span class="n">pg_stat_activity</span>
+</span><span id="__span-13-3"><a id="__codelineno-13-3" name="__codelineno-13-3" href="#__codelineno-13-3"></a><span class="k">WHERE</span><span class="w"> </span><span class="n">datname</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">current_database</span><span class="p">()</span>
+</span><span id="__span-13-4"><a id="__codelineno-13-4" name="__codelineno-13-4" href="#__codelineno-13-4"></a><span class="w">  </span><span class="k">AND</span><span class="w"> </span><span class="n">usename</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'awa_runtime'</span><span class="w">  </span><span class="c1">-- your runtime role</span>
+</span><span id="__span-13-5"><a id="__codelineno-13-5" name="__codelineno-13-5" href="#__codelineno-13-5"></a><span class="w">  </span><span class="k">AND</span><span class="w"> </span><span class="k">state</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'idle'</span>
+</span><span id="__span-13-6"><a id="__codelineno-13-6" name="__codelineno-13-6" href="#__codelineno-13-6"></a><span class="w">  </span><span class="k">AND</span><span class="w"> </span><span class="n">pid</span><span class="w"> </span><span class="o">&lt;&gt;</span><span class="w"> </span><span class="n">pg_backend_pid</span><span class="p">();</span>
 </span></code></pre></div>
 <p>This needs membership in the runtime role or <code>pg_signal_backend</code>. The pools
 reconnect and the maintenance leader may be re-elected. It closes idle

@@ -50,7 +50,7 @@ awa --database-url "$DATABASE_URL" migrate
     await awa.migrate(database_url)
     ```
 
-The first worker that starts on a fresh database moves it to queue storage. A job enqueued before that, such as a seed job or one from a producer deployed ahead of its workers, counts as a canonical job: the database then stays on canonical storage, which `awa storage status` shows as `state: canonical`, until it goes through the [staged transition](../upgrade-0.5-to-0.6/index.md). To start on queue storage, start a worker before anything enqueues.
+A new database is ready for queue storage as soon as the migration finishes, so jobs can be enqueued before the first worker starts. To use a custom storage schema, see [Queue-storage substrate](../queue-storage-substrate/index.md#default-and-custom-schemas).
 
 ## Upgrade an Existing Database
 
