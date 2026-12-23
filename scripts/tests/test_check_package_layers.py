@@ -66,6 +66,15 @@ class PackageLayerTests(unittest.TestCase):
             "high",
         )
 
+    def test_dependency_inherited_from_a_nested_workspace(self):
+        body = (
+            "[dev-dependencies]\nalias.workspace = true\n"
+            '[workspace.dependencies]\nalias = { package = "high", path = "../high" }'
+        )
+        self.assert_inverts(
+            {"Cargo.toml": "[workspace]", "low/Cargo.toml": crate("low", body)}, "high"
+        )
+
     def test_python_dependencies(self):
         project = '[project]\nname = "Low"\n'
         for body in [

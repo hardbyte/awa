@@ -93,20 +93,27 @@ def python_package(manifest: dict) -> tuple[str, list[tuple[str, str]]] | None:
     return normalize(project["name"]), dependencies
 
 
+def workspace_dependencies(path: Path, root: Path) -> dict:
+    """The [workspace.dependencies] that the manifest at `path` inherits from."""
+    for directory in path.parents:
+        candidate = directory / "Cargo.toml"
+        if candidate.exists():
+            workspace = tomllib.loads(candidate.read_text(encoding="utf-8")).get("workspace")
+            if workspace is not None:
+                return workspace.get("dependencies", {})
+        if directory == root:
+            break
+    return {}
+
+
 def findings(root: Path, layers=LAYERS) -> list[str]:
     layer_of = {package: i for i, (_, packages) in enumerate(layers) for package in packages}
-    root_manifest = root / "Cargo.toml"
-    workspace = {}
-    if root_manifest.exists():
-        workspace = tomllib.loads(root_manifest.read_text()).get("workspace", {})
-    workspace = workspace.get("dependencies", {})
-
     problems = []
     seen = set()
     for path in manifests(root):
-        manifest = tomllib.loads(path.read_text())
+        manifest = tomllib.loads(path.read_text(encoding="utf-8"))
         if path.name == "Cargo.toml":
-            package = cargo_package(manifest, workspace)
+            package = cargo_package(manifest, workspace_dependencies(path, root))
         else:
             package = python_package(manifest)
         if package is None:
