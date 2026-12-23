@@ -352,7 +352,7 @@ The escalated interval is used only when it is shorter than the configured `prio
 
 **What it costs.** While escalated, rows of the queue older than the lane's last write are served oldest-first across priorities, a bounded priority inversion that strict-priority queues may not want. It helps only when the starved rows are older than the heads of the lanes above them; if a higher lane's head is older, that lane is claimed first, as under strict priority. It does nothing for a paused or unserved queue, and rate limits, permits and `max_workers` apply as before. Each runtime that serves a queue with escalation enabled reads the pin every 10 seconds. While a lane pins the ring, the read is three queries: the pin itself, which probes each lane's rows in the slot by index (about 17 ms warm for 256 lanes over 2 million ready rows), whether the pinned queues are served, and the age of each queue's oldest pending segment, an index probe per lane (about 4 ms for the same lanes). `awa.dispatch.ring_pin_escalated_claims` counts the claims that returned jobs with an escalated interval, by `awa_job_queue`.
 
-No schema change. Runtimes on 0.6 before 0.6.21, or on 0.7.0-alpha.2 or earlier, do not escalate.
+No schema change. Runtimes on 0.6 before 0.6.21, or on 0.7 before 0.7.0-alpha.2, do not escalate.
 
 To turn escalation off for a queue, call `ClientBuilder::queue_ring_pin_aging_escalation(queue, false)` (Rust), or set `"ring_pin_aging_escalation": False` in a Python queue dict or pass `ring_pin_aging_escalation=False` to `PartitionedQueue.queue_configs`. The queue then always claims with `priority_aging_interval`. See [queue ring stops wrapping behind an unclaimed lane](../troubleshooting/index.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane).
 

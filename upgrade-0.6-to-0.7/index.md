@@ -452,6 +452,12 @@ When the first ready row at or after a lane's claim cursor is spent (cancelled, 
 
 v061 rewrites `<schema>.claim_ready_runtime` in the default and every discovered custom queue-storage schema from its own definition, so its signature, owner, privileges and settings are unchanged; the per-slot claim functions carry no spent prefix and are not touched. A function that already carries the change is left alone, so a replay and a fresh install are no-ops. On a database coming from 0.6.19, whose `claim_spent_prefix_gaps` schema patch crosses the gaps without the generation bound, v061 adds the bound. It reinstalls no table or trigger and takes no lock on any `awa` or queue-storage table; a claim in flight finishes on the old body.
 
+0.6.19 and 0.6.20 find the leading spent rows with a query PostgreSQL 15 and 16 cannot plan: a claim that meets a spent head row there fails with `WindowFunc not found in subplan target lists`, and so does every other claim on that queue, until the maintenance leader moves the lane's cursor. v061 replaces the query. Builds of `main` before 0.7.0-alpha.2 installed the same query, and a database they migrated past v061 keeps it, because applied versions are not replayed. To refresh it, replay v061 as the owner of the claim functions; it is safe on a live database and changes nothing else:
+
+```bash
+awa migrate --sql --from 60 --to 61 | psql "$DATABASE_URL" -v ON_ERROR_STOP=1
+```
+
 v061 changes only the function's body: its name, arguments and results are unchanged, so binaries before v061 call it the same way before and after the migration. The release gate's compat matrix and rolling-upgrade rehearsal run released 0.6.19 workers, and the compat matrix also 0.6.2 workers, against the migrated schema, but none of their workloads leaves rolled-back reservations at a lane's head; `claim_spent_prefix_gaps_test` checks that the rewrite keeps the function in place and matches the installer. External migration runners apply the complete `awa migrate --sql --from 60 --to 61` bundle as the owner of the claim functions, or as a role that can `SET ROLE` to it.
 
 ## v062: ring generation floor
