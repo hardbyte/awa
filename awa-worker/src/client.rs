@@ -173,6 +173,7 @@ pub struct ClientBuilder {
     callback_rescue_interval: Option<Duration>,
     rescue_pass_budget: Option<Duration>,
     rescue_pass_max_rows: Option<usize>,
+    ring_authority_auto_flip: bool,
     periodic_jobs: Vec<PeriodicJob>,
     periodic_reconciliation: Option<awa_model::PeriodicReconciliation>,
     global_max_workers: Option<u32>,
@@ -243,6 +244,7 @@ impl ClientBuilder {
             callback_rescue_interval: None,
             rescue_pass_budget: None,
             rescue_pass_max_rows: None,
+            ring_authority_auto_flip: true,
             periodic_jobs: Vec::new(),
             periodic_reconciliation: None,
             global_max_workers: None,
@@ -833,6 +835,20 @@ impl ClientBuilder {
         self
     }
 
+    /// Whether this runtime, as maintenance leader, may finish an upgrade from
+    /// 0.6 on its own (default: true).
+    ///
+    /// Once every live runtime has been on 0.7 for 10 minutes, the leader moves
+    /// the ring cursors to their append-only ledger. After that a 0.6 worker
+    /// can no longer turn the storage rings, so rolling back to 0.6 is not
+    /// possible. Pass `false` to keep that option open, on every runtime that
+    /// may lead, and run `awa storage flip-ring-authority` when you no longer
+    /// need it.
+    pub fn ring_authority_auto_flip(mut self, enabled: bool) -> Self {
+        self.ring_authority_auto_flip = enabled;
+        self
+    }
+
     /// Set the deadline rescue interval (default: 30s).
     pub fn deadline_rescue_interval(mut self, interval: Duration) -> Self {
         self.deadline_rescue_interval = Some(interval);
@@ -1403,6 +1419,7 @@ impl ClientBuilder {
             callback_rescue_interval: self.callback_rescue_interval,
             rescue_pass_budget: self.rescue_pass_budget,
             rescue_pass_max_rows: self.rescue_pass_max_rows,
+            ring_authority_auto_flip: self.ring_authority_auto_flip,
             periodic_jobs: Arc::new(self.periodic_jobs),
             periodic_reconciliation: self.periodic_reconciliation,
             periodic_manifest,
@@ -1512,6 +1529,7 @@ pub struct Client {
     callback_rescue_interval: Option<Duration>,
     rescue_pass_budget: Option<Duration>,
     rescue_pass_max_rows: Option<usize>,
+    ring_authority_auto_flip: bool,
     periodic_jobs: Arc<Vec<PeriodicJob>>,
     periodic_reconciliation: Option<awa_model::PeriodicReconciliation>,
     periodic_manifest: Option<Arc<awa_model::cron_reconciliation::PeriodicManifest>>,
@@ -2271,7 +2289,9 @@ impl Client {
         if let Some(interval) = self.leader_check_interval {
             maintenance = maintenance.leader_check_interval(interval);
         }
-        maintenance = maintenance.leader_eligible(self.maintenance_leader);
+        maintenance = maintenance
+            .leader_eligible(self.maintenance_leader)
+            .ring_authority_auto_flip(self.ring_authority_auto_flip);
         if let Some(interval) = self.priority_aging_interval {
             maintenance = maintenance.priority_aging_interval(interval);
         }
@@ -3524,6 +3544,14 @@ mod tests {
             .build()
             .unwrap();
         assert!(client.storage.queue_storage().is_none());
+    }
+
+    #[tokio::test]
+    async fn ring_authority_auto_flip_is_on_unless_turned_off() {
+        let builder = || Client::builder(lazy_pool()).queue("q", QueueConfig::default());
+        assert!(builder().build().unwrap().ring_authority_auto_flip);
+        let off = builder().ring_authority_auto_flip(false).build().unwrap();
+        assert!(!off.ring_authority_auto_flip);
     }
 
     #[tokio::test]
