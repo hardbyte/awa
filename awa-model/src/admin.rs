@@ -4692,6 +4692,7 @@ where
         .execute(tx.as_mut())
         .await?;
     let heads = LaneHeads::from(queue_storage_lane_heads(&mut tx, store).await?);
+    snapshot.enter_gate(tx.as_mut(), store.schema()).await?;
     let open = queue_storage_open_claims(&mut tx, store).await?;
     let value = read(tx.as_mut(), &heads, &open).await?;
     tx.commit().await?;
@@ -4772,6 +4773,7 @@ async fn queue_storage_job_kind_overviews(
         .execute(tx.as_mut())
         .await?;
     let heads = queue_storage_lane_heads(&mut tx, store).await?;
+    snapshot.enter_gate(tx.as_mut(), store.schema()).await?;
     let mut sources = queue_storage_base_kind_counts(&mut tx, store, heads.into()).await?;
     sources.extend(
         queue_storage_running_kind_counts(&mut tx, store)
@@ -5893,6 +5895,7 @@ async fn queue_storage_attention(
     .await?;
     begin_guard.begin_pending = false;
     snapshot.after_begin(tx.as_mut(), schema).await?;
+    snapshot.enter_gate(tx.as_mut(), schema).await?;
     sqlx::query("SET LOCAL jit = off")
         .execute(tx.as_mut())
         .await?;

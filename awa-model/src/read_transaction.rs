@@ -271,7 +271,8 @@ pub(crate) enum TruncationGuard {
 ///
 /// Call [`Self::before_begin`] on the read's connection before `BEGIN`,
 /// [`Self::after_begin`] after `BEGIN` and before any statement that takes the
-/// snapshot, and [`Self::untruncated`] after `COMMIT`.
+/// snapshot, [`Self::enter_gate`] before the long reads, and
+/// [`Self::untruncated`] after `COMMIT`.
 pub(crate) struct GuardedSnapshot {
     fingerprint: Option<PartitionFingerprint>,
     gate: PruneGate,
@@ -309,6 +310,19 @@ impl GuardedSnapshot {
             .execute(&mut *connection)
             .await?;
         }
+        Ok(())
+    }
+
+    /// Holds prune's gate until the transaction ends. Taking it is a query, so
+    /// it fixes the transaction's snapshot. A read that compares lanes with
+    /// their head sequences, which are outside the snapshot, captures the heads
+    /// first: a job claimed between the snapshot and the heads would be in
+    /// neither the unclaimed rows nor the claims.
+    pub(crate) async fn enter_gate(
+        &self,
+        connection: &mut PgConnection,
+        schema: &str,
+    ) -> Result<(), sqlx::Error> {
         self.gate.enter(connection, schema).await
     }
 
@@ -559,6 +573,7 @@ mod tests {
                     .await
                     .unwrap();
                     snapshot.after_begin(tx.as_mut(), schema).await.unwrap();
+                    snapshot.enter_gate(tx.as_mut(), schema).await.unwrap();
                     // Counted on passing the gate: prune can go ahead before a
                     // finished read's task gets to run again.
                     reads.fetch_add(1, Ordering::Relaxed);
@@ -618,6 +633,53 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         for reader in readers {
             reader.await.unwrap();
+        }
+    }
+
+    /// Entering the read's transaction must not fix its snapshot: the lane
+    /// heads, which no snapshot covers, are captured after it.
+    #[sqlx::test(migrations = false)]
+    async fn entering_a_guarded_transaction_takes_no_snapshot(pool: sqlx::PgPool) {
+        crate::migrations::run(&pool).await.unwrap();
+        sqlx::query("CREATE TABLE snapshot_probe (id int)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for guard in [TruncationGuard::Detect, TruncationGuard::Lock] {
+            let mut connection = pool.acquire().await.unwrap();
+            let snapshot =
+                GuardedSnapshot::before_begin(&mut connection, "awa", guard, PruneGate::Shared)
+                    .await
+                    .unwrap();
+            let mut tx = sqlx::Connection::begin_with(
+                &mut *connection,
+                "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+            )
+            .await
+            .unwrap();
+            snapshot.after_begin(tx.as_mut(), "awa").await.unwrap();
+            let mut seen = Vec::new();
+            for enter in [false, true] {
+                if enter {
+                    snapshot.enter_gate(tx.as_mut(), "awa").await.unwrap();
+                }
+                sqlx::query("INSERT INTO snapshot_probe VALUES (1)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                seen.push(
+                    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM snapshot_probe")
+                        .fetch_one(tx.as_mut())
+                        .await
+                        .unwrap(),
+                );
+            }
+            tx.rollback().await.unwrap();
+            assert_eq!(seen, [1, 1], "{guard:?}");
+            sqlx::query("TRUNCATE snapshot_probe")
+                .execute(&pool)
+                .await
+                .unwrap();
         }
     }
 

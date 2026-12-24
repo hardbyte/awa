@@ -241,6 +241,29 @@ async fn every_admin_scan_waits_for_ring_prune(pool: PgPool) {
     drop(held);
 }
 
+/// A read that took a second connection while it holds the gate could wait for
+/// one that a read queued behind a prune holds, while that prune waits for it.
+#[sqlx::test(migrations = false)]
+async fn every_gated_read_runs_on_one_connection(pool: PgPool) {
+    migrations::run(&pool).await.unwrap();
+    let single = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(3))
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    // A job for the reads that load what they find.
+    awa_model::insert_with(&single, &OneJob {}, awa_model::InsertOpts::default())
+        .await
+        .unwrap();
+    for (name, read) in gated_reads(&single) {
+        read.await.unwrap_or_else(|err| panic!("{name}: {err}"));
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, awa_model::JobArgs)]
+struct OneJob {}
+
 /// A new public function in these modules has to be placed: behind the gate,
 /// or in [`UNGATED`] with a reason.
 #[test]

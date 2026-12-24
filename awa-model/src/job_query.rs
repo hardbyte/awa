@@ -58,6 +58,15 @@ pub(crate) enum Bind {
     Json(serde_json::Value),
 }
 
+/// Each lane's claim head sequence, a column per field.
+#[derive(Clone, Default)]
+struct ClaimHeads {
+    queues: Vec<String>,
+    priorities: Vec<i64>,
+    shards: Vec<i64>,
+    claim_seqs: Vec<i64>,
+}
+
 #[derive(Clone)]
 struct Statement {
     sql: String,
@@ -236,6 +245,10 @@ struct Branch {
 }
 
 impl Branch {
+    fn reads_cursors(&self) -> bool {
+        self.from.contains("claim_cursors")
+    }
+
     fn compile(
         &self,
         statement: &mut Statement,
@@ -744,7 +757,7 @@ fn reachable_branches(
 /// The `WITH` prefix a statement needs when any of `branches` reads lane
 /// cursors, or nothing.
 fn cursor_prefix<'a>(schema: &str, mut branches: impl Iterator<Item = &'a Branch>) -> String {
-    if branches.any(|branch| branch.from.contains("claim_cursors")) {
+    if branches.any(Branch::reads_cursors) {
         // One cursor read per lane: the function is VOLATILE and would
         // otherwise run once per ready row (#422).
         format!(
@@ -756,6 +769,67 @@ fn cursor_prefix<'a>(schema: &str, mut branches: impl Iterator<Item = &'a Branch
     } else {
         String::new()
     }
+}
+
+/// Makes `statement` read its lane cursors from `heads`, which
+/// [`claim_heads`] captured earlier in the same transaction.
+fn with_captured_cursors(mut statement: Statement, heads: &ClaimHeads) -> Statement {
+    let queues = statement.param(Bind::States(heads.queues.clone()));
+    let priorities = statement.param(Bind::Ints(heads.priorities.clone()));
+    let shards = statement.param(Bind::Ints(heads.shards.clone()));
+    let claim_seqs = statement.param(Bind::Ints(heads.claim_seqs.clone()));
+    statement.sql = format!(
+        "WITH claim_cursors AS MATERIALIZED ( \
+           SELECT heads.queue, heads.priority::smallint AS priority, \
+                  heads.enqueue_shard::smallint AS enqueue_shard, heads.claim_seq \
+           FROM unnest({queues}::text[], {priorities}::bigint[], {shards}::bigint[], \
+                       {claim_seqs}::bigint[]) \
+             AS heads(queue, priority, enqueue_shard, claim_seq)) {}",
+        statement.sql
+    );
+    statement
+}
+
+/// Each lane's claim head, as the first query of a snapshot read. A sequence
+/// is outside the snapshot, so it has to be read no later than the snapshot is
+/// taken: a job claimed in between would be past its lane's head and in no
+/// claim the snapshot sees.
+async fn claim_heads(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema: &str,
+) -> Result<ClaimHeads, sqlx::Error> {
+    // The savepoint releases the locks on the sequences.
+    sqlx::query("SAVEPOINT awa_job_query_heads")
+        .execute(tx.as_mut())
+        .await?;
+    let rows: Vec<(String, i16, i16, i64)> = sqlx::query_as(audited_sql(format!(
+        "SELECT claims.queue, claims.priority, claims.enqueue_shard, \
+                {schema}.sequence_next_value(claims.seq_name) \
+         FROM {schema}.queue_claim_heads AS claims"
+    )))
+    .fetch_all(tx.as_mut())
+    .await?;
+    sqlx::query("ROLLBACK TO SAVEPOINT awa_job_query_heads")
+        .execute(tx.as_mut())
+        .await?;
+    sqlx::query("RELEASE SAVEPOINT awa_job_query_heads")
+        .execute(tx.as_mut())
+        .await?;
+    let mut heads = ClaimHeads::default();
+    for (queue, priority, shard, claim_seq) in rows {
+        heads.queues.push(queue);
+        heads.priorities.push(priority.into());
+        heads.shards.push(shard.into());
+        heads.claim_seqs.push(claim_seq);
+    }
+    Ok(heads)
+}
+
+/// One branch of a windowed read; see [`queue_storage_phases`].
+struct Phase {
+    /// Reads `claim_cursors`, which the statement leaves undefined.
+    reads_cursors: bool,
+    statement: Statement,
 }
 
 /// The count statement for queue storage, or `None` when no branch can hold
@@ -793,7 +867,7 @@ fn queue_storage_phases(
     filter: &JobFilter,
     eligible: &[JobState],
     window: Window,
-) -> Option<Vec<Statement>> {
+) -> Option<Vec<Phase>> {
     let (states, branches) = reachable_branches(schema, filter, eligible)?;
     Some(
         branches
@@ -804,9 +878,11 @@ fn queue_storage_phases(
                     binds: Vec::new(),
                 };
                 let part = branch.compile(&mut statement, filter, &states, window);
-                let cursors = cursor_prefix(schema, std::iter::once(branch));
-                statement.sql = format!("{cursors}SELECT job_id FROM {part} AS phase");
-                statement
+                statement.sql = format!("SELECT job_id FROM {part} AS phase");
+                Phase {
+                    reads_cursors: branch.reads_cursors(),
+                    statement,
+                }
             })
             .collect(),
     )
@@ -934,7 +1010,7 @@ async fn candidates(
 async fn fetch_phases(
     pool: &PgPool,
     schema: &str,
-    phases: &[Statement],
+    phases: &[Phase],
     timeout: Option<std::time::Duration>,
     guard: TruncationGuard,
 ) -> Result<(Vec<Vec<i64>>, bool), AwaError> {
@@ -961,15 +1037,28 @@ async fn fetch_phases(
         .after_begin(tx.as_mut(), schema)
         .await
         .map_err(map_sqlx_error)?;
+    let heads = if phases.iter().any(|phase| phase.reads_cursors) {
+        claim_heads(&mut tx, schema).await.map_err(map_sqlx_error)?
+    } else {
+        ClaimHeads::default()
+    };
+    snapshot
+        .enter_gate(tx.as_mut(), schema)
+        .await
+        .map_err(map_sqlx_error)?;
     let mut results = Vec::with_capacity(phases.len());
     for phase in phases {
         sqlx::query("SAVEPOINT awa_job_query_phase")
             .execute(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
+        let statement = if phase.reads_cursors {
+            with_captured_cursors(phase.statement.clone(), &heads)
+        } else {
+            phase.statement.clone()
+        };
         results.push(
-            phase
-                .clone()
+            statement
                 .query_scalar()
                 .fetch_all(tx.as_mut())
                 .await
@@ -1379,7 +1468,7 @@ mod tests {
         .map(|phases| {
             phases
                 .into_iter()
-                .map(|phase| phase.sql)
+                .map(|phase| phase.statement.sql)
                 .collect::<Vec<_>>()
                 .join(" UNION ALL ")
         })
@@ -1413,12 +1502,9 @@ mod tests {
             },
         )
         .unwrap();
-        let with_cursors: Vec<_> = phases
-            .iter()
-            .filter(|phase| phase.sql.starts_with("WITH claim_cursors"))
-            .collect();
+        let with_cursors: Vec<_> = phases.iter().filter(|phase| phase.reads_cursors).collect();
         assert_eq!(with_cursors.len(), 1);
-        assert!(with_cursors[0].sql.contains("pg_inherits"));
+        assert!(with_cursors[0].statement.sql.contains("pg_inherits"));
     }
 
     #[test]
