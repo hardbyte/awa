@@ -34,6 +34,9 @@ struct Sink {
     file: BufWriter<std::fs::File>,
     /// The first write error; later exports are dropped once the file is incomplete.
     error: Option<String>,
+    /// Set by [`Capture::finish`]. The periodic reader keeps exporting after it, and a
+    /// row half written while [`Capture::rows`] reads the file would fail the read.
+    finished: bool,
     summary: Accumulator,
 }
 
@@ -49,7 +52,7 @@ impl PushMetricExporter for StreamingExporter {
             .0
             .lock()
             .map_err(|_| OTelSdkError::InternalFailure("metrics sink poisoned".into()))?;
-        if sink.error.is_some() {
+        if sink.finished || sink.error.is_some() {
             return Ok(());
         }
         for row in &rows {
@@ -100,6 +103,7 @@ fn capture(dir: &Path) -> std::io::Result<Capture> {
     let sink = Arc::new(Mutex::new(Sink {
         file: BufWriter::new(std::fs::File::create(dir.join(FILE_NAME))?),
         error: None,
+        finished: false,
         summary: Accumulator::default(),
     }));
     let reader = PeriodicReader::builder(StreamingExporter(sink.clone()))
@@ -199,6 +203,7 @@ impl Capture {
         if let Err(error) = sink.file.flush() {
             sink.error.get_or_insert(error.to_string());
         }
+        sink.finished = true;
         match &sink.error {
             Some(error) => Err(format!("could not write {FILE_NAME}: {error}")),
             None => Ok(sink.summary.summary()),
@@ -424,6 +429,11 @@ mod tests {
             summary.prune_attempts,
             BTreeMap::from([("queue/pruned".to_string(), 6)])
         );
+        attempts.add(2, &pruned);
+        capture
+            .provider
+            .force_flush()
+            .expect("export after the finish");
         let rows = capture.rows().expect("read the file");
         assert!(rows.len() >= 3, "one row per export: {rows:?}");
         assert!(rows.iter().all(|row| row["name"] == PRUNE_ATTEMPTS));
