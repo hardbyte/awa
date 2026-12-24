@@ -2762,12 +2762,20 @@ runtimes than burst tokens, an instantaneous fleet burst can reach one job per r
   at the defaults), the fleet can start up to the newcomer's share above the limit.</li>
 <li><strong>A runtime shuts down gracefully:</strong> its snapshot is marked shutting down, and the others take up
   its share within one refresh interval. Until then the fleet runs under the limit.</li>
-<li><strong>A runtime dies:</strong> the others count it until its snapshot passes the stale cutoff (30 s at the
+<li>
+<p><strong>A runtime dies:</strong> the others count it until its snapshot passes the stale cutoff (30 s at the
   defaults), then take up its share on their next refresh. Until then the fleet runs under the
-  limit by that share.</li>
+  limit by that share.</p>
+</li>
+<li>
+<p><strong>A runtime's snapshots stop while it runs:</strong> the others drop it after the stale cutoff and take
+  up its share, but it still counts them and keeps its own. The fleet can run above the limit by
+  that share until its next snapshot and their next refresh.</p>
+</li>
 </ul>
-<p>The limit is exceeded only by the shares of runtimes that joined within the last window, and only
-for that window.
+<p>While every live runtime publishes on time, the limit is exceeded only by the shares of runtimes
+that joined within the last window, and only for that window. <code>AwaFleetRateShares</code> checks this, and
+that a runtime that has left stops holding back a share.
 Under-admission after a crash is the safe direction for a limit that protects a downstream API.</p>
 <h3 id="limits-change-live">Limits change live<a class="headerlink" href="#limits-change-live" title="Permanent link">&para;</a></h3>
 <p>Each runtime keeps one limiter per queue that can hold no bucket at all. An override can enable a
