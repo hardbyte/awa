@@ -1402,6 +1402,8 @@
       
         
       
+        
+      
     
     
     
@@ -1491,6 +1493,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../runtime-controls/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Runtime controls
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../deployment/" class="md-nav__link">
         
   
@@ -1555,6 +1585,10 @@
       
         
       
+        
+      
+        
+      
     
     
     
@@ -1568,10 +1602,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_5" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_6" >
         
           
-          <label class="md-nav__link" for="__nav_5_5" id="__nav_5_5_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_5_6" id="__nav_5_6_label" tabindex="0">
             
   
   
@@ -1589,8 +1623,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_5_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_5_5">
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5_6">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -1671,6 +1705,62 @@
     
   
     Upgrade 0.6 to 0.7
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../migration-notes-0.7/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.7 migration notes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../parked-slots-and-claim-routing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Parked slots and claim routing
   
 
     
@@ -2504,7 +2594,12 @@ claimable.</p>
    the <a href="../../upgrade-0.6-to-0.7/">0.6 to 0.7 upgrade guide</a> state the deprecation.</li>
 <li><strong>Removal in 0.8.</strong> Canonical claim, execution, and trigger paths are deleted. Upgrades
    step 0.5 → 0.6 (finalize) → 0.7 → 0.8. A read-only drain/inspection check may remain so
-   0.8 can still refuse legibly rather than misbehave against a canonical remnant.</li>
+   0.8 can still refuse legibly rather than misbehave against a canonical remnant.
+   <strong>Amendment (v075):</strong> <code>awa migrate</code> also finalizes a fresh database itself, with the
+   same check as worker startup. Before, an application that enqueued before its first
+   worker started left a new 0.7 database on the canonical engine for good
+   (<a href="https://github.com/hardbyte/awa/issues/935">#935</a>). A database with canonical jobs or a
+   live runtime is still never finalized by a migration.</li>
 <li><strong>Model coverage.</strong> <code>correctness/storage/AwaStorageTransition.tla</code> gains a <code>Migrate07</code>
    action gated by <code>Migrate07GateOpen</code>, with the invariant
    <code>Migrate07OnlyOnQuiescedCanonical</code>: a 0.7 migration never lands while canonical work

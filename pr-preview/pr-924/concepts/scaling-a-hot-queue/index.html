@@ -1018,6 +1018,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#moving-off-queue-stripes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Moving off queue stripes
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1515,6 +1526,8 @@
       
         
       
+        
+      
     
     
     
@@ -1604,6 +1617,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../runtime-controls/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Runtime controls
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../deployment/" class="md-nav__link">
         
   
@@ -1668,6 +1709,10 @@
       
         
       
+        
+      
+        
+      
     
     
     
@@ -1681,10 +1726,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_5" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_6" >
         
           
-          <label class="md-nav__link" for="__nav_5_5" id="__nav_5_5_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_5_6" id="__nav_5_6_label" tabindex="0">
             
   
   
@@ -1702,8 +1747,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_5_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_5_5">
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5_6">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -1784,6 +1829,62 @@
     
   
     Upgrade 0.6 to 0.7
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../migration-notes-0.7/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.7 migration notes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../parked-slots-and-claim-routing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Parked slots and claim routing
   
 
     
@@ -2546,6 +2647,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#moving-off-queue-stripes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Moving off queue stripes
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -2600,6 +2712,22 @@
 <li><a href="../batching/">Batching</a>: moving more jobs through each statement.</li>
 <li><a href="../../configuration/#sharding-the-enqueue-head-per-queue">Sharding the enqueue head</a>, <a href="../../configuration/#hot-queue-claim-control">Hot-queue claim control</a> and <a href="../../adr/025-sharded-enqueue-heads/">ADR-025</a>: settings and design records.</li>
 </ul>
+<h2 id="moving-off-queue-stripes">Moving off queue stripes<a class="headerlink" href="#moving-off-queue-stripes" title="Permanent link">&para;</a></h2>
+<p><code>queue_stripe_count</code> (Python <code>queue_storage_queue_stripe_count</code>) is deprecated and will be removed in 0.8 (<a href="https://github.com/hardbyte/awa/issues/752">#752</a>). A value above 1 logs a warning, and Python also raises a <code>DeprecationWarning</code>. Use <code>enqueue_shards</code> for more throughput on one queue, or <code>PartitionedQueue</code> where partitions need their own policies.</p>
+<p>Striped jobs sit in physical queues named <code>&lt;queue&gt;#0</code>, <code>&lt;queue&gt;#1</code> and so on, and only a worker with stripes reads them. Drain them before removing the setting:</p>
+<ol>
+<li>Set the count to 1 on every direct-copy producer (<code>enqueue_params_copy</code>, <code>enqueue_many_copy</code>) and deploy. Other producers never stripe. Striped workers read the plain queue too.</li>
+<li>Keep the workers striped until no striped job is left, scheduled and retrying jobs included. This must return no rows:</li>
+</ol>
+<div class="language-sql highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="k">SELECT</span><span class="w"> </span><span class="n">queue</span><span class="p">,</span><span class="w"> </span><span class="k">state</span><span class="p">,</span><span class="w"> </span><span class="k">count</span><span class="p">(</span><span class="o">*</span><span class="p">)</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="k">FROM</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">jobs</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="k">WHERE</span><span class="w"> </span><span class="n">queue</span><span class="w"> </span><span class="o">~</span><span class="w"> </span><span class="s1">'#[0-9]+$'</span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="w">  </span><span class="k">AND</span><span class="w"> </span><span class="k">state</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">IN</span><span class="w"> </span><span class="p">(</span><span class="s1">'completed'</span><span class="p">,</span><span class="w"> </span><span class="s1">'failed'</span><span class="p">,</span><span class="w"> </span><span class="s1">'cancelled'</span><span class="p">)</span>
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="k">GROUP</span><span class="w"> </span><span class="k">BY</span><span class="w"> </span><span class="n">queue</span><span class="p">,</span><span class="w"> </span><span class="k">state</span><span class="p">;</span>
+</span></code></pre></div>
+<p>If you use dead-letter queues, retry or purge the entries of the striped queues as well.
+3. Set the count to 1 on the workers and deploy.</p>
+<p>Jobs with one <code>ordering_key</code> can run out of order between steps 1 and 2, while older ones are still on a stripe.</p>
 
 
 

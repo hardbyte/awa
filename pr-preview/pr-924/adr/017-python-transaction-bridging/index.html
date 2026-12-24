@@ -1402,6 +1402,8 @@
       
         
       
+        
+      
     
     
     
@@ -1491,6 +1493,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../runtime-controls/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Runtime controls
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../deployment/" class="md-nav__link">
         
   
@@ -1555,6 +1585,10 @@
       
         
       
+        
+      
+        
+      
     
     
     
@@ -1568,10 +1602,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_5" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_6" >
         
           
-          <label class="md-nav__link" for="__nav_5_5" id="__nav_5_5_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_5_6" id="__nav_5_6_label" tabindex="0">
             
   
   
@@ -1589,8 +1623,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_5_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_5_5">
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5_6">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -1671,6 +1705,62 @@
     
   
     Upgrade 0.6 to 0.7
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../migration-notes-0.7/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.7 migration notes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../parked-slots-and-claim-routing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Parked slots and claim routing
   
 
     
@@ -2451,6 +2541,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#amendment-schedule-writes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Amendment: schedule writes
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#consequences" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2538,7 +2639,7 @@
 </ul>
 <h3 id="design-constraints">Design constraints<a class="headerlink" href="#design-constraints" title="Permanent link">&para;</a></h3>
 <ul>
-<li><strong>Insert-only.</strong> The bridge inserts jobs; it does not expose a general query API.</li>
+<li><strong>Insert-only.</strong> The bridge inserts jobs; it does not expose a general query API. Schedules are the one addition: see <a href="#amendment-schedule-writes">Amendment: schedule writes</a>.</li>
 <li><strong>No connection sharing.</strong> Awa does not share protocol state with another driver. The bridge executes SQL through the caller's own driver/session object.</li>
 <li><strong>Participates in the caller's transaction.</strong> Commit/rollback semantics are owned by the application framework or driver already in use.</li>
 <li><strong>Runtime detection is acceptable in Python.</strong> The bridge may inspect the passed object and dispatch to the appropriate adapter path.</li>
@@ -2551,6 +2652,13 @@
 <li><strong>No ORM abstraction layer.</strong> We support specific widely used connection/session types, not arbitrary ORM adapters.</li>
 <li><strong>No batch/COPY bridge.</strong> The bridge is for app-owned transactional enqueue of one or a few jobs. Awa's high-throughput bulk path is a driver-specific staging-and-COPY implementation, not a thin adapter surface, so bulk ingestion remains on Awa's native sqlx-backed APIs until there is a clear need for per-driver, explicitly tested bulk adapters.</li>
 <li><strong>No promise of every wrapper working.</strong> Wrapper compatibility is explicit and test-backed, not implicit.</li>
+</ul>
+<h2 id="amendment-schedule-writes">Amendment: schedule writes<a class="headerlink" href="#amendment-schedule-writes" title="Permanent link">&para;</a></h2>
+<p>The bridge also has <code>upsert_cron_job</code> and <code>delete_cron_job</code>, with <code>_sync</code> forms. An application whose users create schedules has to commit a schedule together with its own row, for the same reason it has to commit a job with one, and it can't do that through a client that uses its own connections. Each runs the same SQL as the client method, with the same validation.</p>
+<p>The bridge has no function that reads, pauses or resumes a schedule:</p>
+<ul>
+<li><strong>Reads.</strong> <code>awa.cron_jobs</code> is an internal table under the <a href="../../stability/">stability policy</a>, and a function that returned its rows would turn their shape into a public contract. Who owns a schedule, how many an owner may have and who changed it belong to the application, so it keeps them in its own table.</li>
+<li><strong>Pause and resume.</strong> These are operator actions and stay on the client. An application that lets its users pause a schedule records that in its own row and deletes the schedule in the same transaction. Resuming upserts it again, and the new schedule doesn't catch up on fires from before the last minute. An operator's own pause is lost when the schedule is deleted.</li>
 </ul>
 <h2 id="consequences">Consequences<a class="headerlink" href="#consequences" title="Permanent link">&para;</a></h2>
 <ul>

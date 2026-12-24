@@ -29,7 +29,7 @@ A job staying in `running` is not automatically a bug. It usually means one of t
 
 ### Inspect Running Jobs
 
-In 0.6 with the default queue-storage backend, running attempts live in `{schema}.leases` (lease-materialized attempts) and unmaterialized short-job claims live in `{schema}.lease_claims`. The `{schema}` is `awa` unless the operator chose a different name; replace below as needed.
+With the default queue-storage backend, running attempts live in `{schema}.leases` (lease-materialized attempts) and unmaterialized short-job claims live in `{schema}.lease_claims`. The `{schema}` is `awa` unless the operator chose a different name; replace below as needed.
 
 ```sql
 -- Materialized leases. heartbeat_at and deadline_at both populated.
@@ -210,6 +210,21 @@ Cancel a `stuck_job` whose mask leaves out `cancelled`. When the mask claims `ca
 
 Prevention: choose `unique_states` masks that are *closed under runtime transitions* — retry/rescue move `running -> retryable`, snooze moves `running -> scheduled`, and promotion moves `retryable -> available` or `scheduled -> available`. A mask a transition can enter from outside (for example `{scheduled, available, retryable}` without `running`) intentionally permits a newer enqueue during execution, so the superseded old attempt can end in a fallback cancellation. `{}` (no dedup) and the full non-terminal set `{scheduled, available, running, retryable}` avoid that race; pair the full mask with a short `by_period` bucket if you need "a change during a run still gets a fresh run" semantics.
 
+## Unique Insert Refused but No Job Holds the Key
+
+Symptom: an insert fails with a unique conflict, and no job with that key exists.
+
+Before 0.6.21 and 0.7.0-alpha.2, queue prune left the claim of each unique job it removed ([#577](https://github.com/hardbyte/awa/issues/577)). Once the maintenance leader runs one of those releases or later, it deletes those claims in the background. To see how many there are, or to delete them now:
+
+```bash
+awa storage release-unique-claims --dry-run
+awa storage release-unique-claims
+```
+
+It is safe on a live fleet. If an older worker is still the maintenance leader, it goes on leaving claims behind, so finish the rollout first.
+
+A row in `awa.job_unique_claims` with a negative `job_id` is not a leak. It holds a key inserted with `unique_for_period` until that epoch second.
+
 ## Producer Enqueue Is Slower Than Expected
 
 ### What It Usually Means
@@ -301,6 +316,21 @@ If no leader appears:
 - confirm the worker process actually called `start()`
 - make sure the pool is not exhausted
 
+### No Runtime May Lead
+
+A runtime started with `maintenance_leader(false)` (Python `maintenance_leader=False`) never takes leadership. If every live runtime is started that way, leadership stays vacant: jobs that are already available still run, but scheduled and retryable jobs stop being promoted, abandoned attempts are not rescued, and queue storage stops rotating. An alert on a missing maintenance leader fires and does not clear on its own.
+
+Signs:
+
+- an opted-out runtime logs `no live runtime that may lead is visible`
+- `awa.maintenance.leader_eligible_runtimes` is `0` on an opted-out runtime
+- `awa control status` shows `"leader_eligible_runtimes": 0`, and each runtime shows `"maintenance_leader": false`
+- the admin UI marks every runtime "Never leads"
+
+Start or scale up a deployment that may lead (the default), and leadership is taken within one `leader_election_interval`. If leadership instead keeps moving between deployments, or lands on one you would rather keep it off, opt those deployments out and keep at least two runtimes that may lead, so a restart of one does not leave leadership vacant.
+
+`awa control status` and the admin UI show opted-out runtimes only when the runtime role can write `awa.runtime_maintenance_eligibility` and the reader can read it. Otherwise every runtime reads as eligible. See [maintenance leader election](../configuration/index.md#leader-election).
+
 ### Tuning
 
 If you want faster leader failover:
@@ -312,9 +342,9 @@ Use lower values carefully. Faster checks mean more advisory-lock traffic.
 
 ### A Maintenance Statement Waits On A Lock
 
-The leader runs promotion and the three rescues (stale heartbeat, deadline, callback timeout) in one loop, and its other maintenance in another: cleanup, cron sync, metadata, batch operations, terminal-count rollup and ring rotation and prune. A statement in the second loop that waits on a lock, such as the cron sync upserting a schedule row another session holds, delays only that loop. Promotion and rescue keep running, and schedules already stored keep firing, because the cron evaluator runs on its own task.
+The leader runs promotion and the three rescues (stale heartbeat, deadline, callback timeout) in one loop, ring rotation and prune in a second, and its other maintenance in a third: cleanup, cron sync, metadata, batch operations and terminal-count rollup. A statement in the third loop that waits on a lock, such as the cron sync upserting a schedule row another session holds, delays only that loop. Promotion, rescue and the rings keep running, and schedules already stored keep firing, because the cron evaluator runs on its own task.
 
-Everything else in the second loop does wait. While that statement waits, cleanup does not run and the queue, lease and claim rings do not rotate or prune, so queue-storage partitions are not reclaimed. Shutdown also waits for it to finish.
+Everything else in the third loop does wait, so while that statement waits, cleanup does not run. Shutdown also waits for it to finish.
 
 A leader whose scheduled jobs are not promoted is therefore not blocked by its own cleanup or cron sync. Look instead at promotion's own lane locks (`awa.maintenance.promote.lane_contention`), at pool exhaustion, and at a long rescue pass. To find a stuck maintenance statement, list the sessions waiting on locks, and pick out the leader's by `application_name` or by its pid in `pg_locks`:
 
@@ -395,7 +425,7 @@ Symptoms on queue storage, while claims, completions and the other queues stay h
 - `awa.maintenance.prune.attempts` for the queue ring reports `skipped_active` with reason `queue.pending_ready`, and once rotation reaches the same slot `awa.maintenance.rotate.attempts` reports `skipped_busy` with blocker `queue.ready_rows`
 - `awa.ring.generation` for the queue ring stops advancing
 - the current slot's `ready_entries_*`, `done_entries_*`, `ready_segments_*` and `ready_claim_attempt_batches_*` partitions grow at the cluster's enqueue rate, for every queue
-- since 0.6.18, `awa.maintenance.prune.pinned_ready_age` reports the lane responsible, and the maintenance leader logs `Queue ring prune is pinned by unclaimed ready rows` with its `queue`, `priority`, `enqueue_shard` and `oldest_ready_age_secs`
+- since 0.6.18, `awa.maintenance.prune.pinned_ready_age` reports the lane responsible, and the maintenance leader logs `Queue ring prune is pinned by unclaimed ready rows` with its `queue`, `priority`, `enqueue_shard` and `oldest_ready_age_secs`; since 0.6.21 the warning also carries `cause`, why that oldest lane is not being claimed (below)
 
 Queue prune truncates the oldest sealed slot only once every lane's ready rows in it are behind that lane's claim cursor, and rotation cannot reuse a slot until prune has truncated it. A lane that nobody claims therefore holds the oldest slot, and with it storage reclamation for the whole ring, until it is claimed. The usual causes are:
 
@@ -403,13 +433,31 @@ Queue prune truncates the oldest sealed slot only once every lane's ready rows i
 - a queue no running worker serves, such as a deployment scaled to zero, or one rate-limited far below its arrival rate
 - a lower priority under strict priority (`priority_aging_interval` of zero) while a higher priority of the same queue stays backlogged
 
+The warning's `cause` field says which:
+
+| `cause` | Meaning |
+| --- | --- |
+| `paused` | the lane's queue is paused (`awa.queue_meta.paused`) |
+| `no_runtime` | the queue is not paused, but no live runtime on queue storage lists it among the queues it serves; a runtime still on canonical storage, or only draining it during a cutover, does not count |
+| `advancing` | a runtime serves the queue and the lane's claim cursor moved between two reads of the same slot: it is being claimed, more slowly than rows arrive or the ring rotates |
+| `starved` | a runtime serves the queue and the cursor did not move between two reads at least five seconds apart: a higher priority is taking every claim, or the queue is rate limited or out of workers, where nothing is claimed from any lane |
+| `unknown` | there are not yet two such reads of the lane in this slot, or the cause could not be read |
+
+The warning is logged when a lane first pins the ring and every five minutes after, so the first warning for a lane has no earlier read to compare with: it says `paused`, `no_runtime` or `unknown`, and `advancing` or `starved` appear on the repeats.
+
+Since 0.6.21 and 0.7.0, a `starved` lane above priority 1 is claimed without operator action unless the queue has `ring_pin_aging_escalation` off or a runtime before 0.6.21 serves it. Once a runtime reads the lane as `starved` on two consecutive reads, about 10 to 20 seconds after the pin is first seen, the queue claims with an aging interval of the time since the lane's last write in the slot over its priority minus one (at least one second, and raised so the oldest pending segment of the queue stays within the claim's priority arithmetic; a claim that overflows on an older row is made again with the configured interval), until the lane no longer pins the slot. For a queue that is rate limited or out of workers, `starved` as well, escalation serves the queue oldest-first across priorities as capacity frees. See [escalation while a lane pins the queue ring](../configuration/index.md#escalation-while-a-lane-pins-the-queue-ring) for the details and cost. `awa.dispatch.ring_pin_escalated_claims` shows when it is active. A lane that is `advancing` is not escalated, and escalation does not help when a higher lane's head is older than the starved one's, or when the queue is paused, unserved, rate limited or out of workers.
+
+If [parked slots](../parked-slots-and-claim-routing/index.md#parked-slots) are enabled (0.7, opt-in), the leader contains this by itself: once the ring is full and the lane's claim cursor has stood still for a minute, it moves the lane's unclaimed rows out of the ring and logs `Parked unclaimed ready rows`. The warning can still appear for the time that takes. Check with `SELECT enabled FROM awa.ring_parking_state`; the table is absent until parking is first enabled.
+
 A claim on the lane releases the slot:
 
-- on a queue with strict priority, set a non-zero `priority_aging_interval`; the waiting lower-priority rows then age ahead of newer higher-priority work and are claimed, which is the fastest fix for a starved lane
+- on a queue with strict priority, set a non-zero `priority_aging_interval`; the waiting lower-priority rows then age ahead of newer higher-priority work and are claimed. Since 0.6.21, escalation does this for a starved pinning lane on its own
 - resume a paused queue
 - start workers for the queue, or raise its rate limit
 
-Moving the stuck jobs to another queue or changing their priority does not release the slot: the old ready rows stay in place, tombstoned, and count until a claim on their lane passes them. Cancelling them releases it only when the cancels reach the lane's claim cursor in lane order, as `drain_queue`, one `bulk_cancel` of all the lane's waiting jobs, or `cancel` one job at a time in enqueue order do. Jobs cancelled in another order, or with `cancel_tx`, keep pinning the slot until the lane is claimed.
+Since 0.6.18, so does making the stuck jobs unclaimable, in any order and through any command: move them to another queue (`move_queue`), change their priority (`set_priority`), or cancel them (`cancel`, `cancel_tx`, `bulk_cancel`, `drain_queue`). Those tombstone the old ready rows without always moving the lane's claim cursor past them. When the leader reads the lanes pinning the slot, after a prune that skips it and at least every 15 seconds while prune backs off, it moves the claim cursor of each pinning lane whose first pending row is tombstoned or already claimed over those rows, up to the lane's first row that can still be claimed. Once the lane no longer pins the slot, the leader logs `Queue ring prune is no longer pinned by this lane` with the lane's `queue`, `priority`, `enqueue_shard` and the cursor's `from_lane_seq` and `to_lane_seq`, and queue prune retries on the next queue rotation tick. Each read steps the pinning lanes over 1,000 positions at a time, one short transaction each. The lanes take those steps in turn, so a long run of cancelled rows in one lane does not hold back the others: each gets one step per read, unless that round takes more than two seconds, and no further one starts after 400 ms, or half the queue rotation interval if that is shorter. The step in flight finishes, so a read can overrun. A read that used all of that and moved a cursor is followed by another on the next queue rotation tick, not 15 seconds later. Reads run only on rotation ticks, so the advance gets about that budget per rotation interval: about 400 ms of every second at a 1 s interval, and 400 ms per minute at a 60 s interval. A long run of moved or cancelled rows takes a few reads in a row, and at a long rotation interval it takes correspondingly longer. The default ring cadence decides when a slot seals, not how often the leader ticks, so once a slot is sealed the advance runs at this pace under it too; the 1 s figures assume a 1 s `queue_rotate_interval`, as the tests using `RingRotationCadence::EAGER` do. A lane with a live first row is left to its claimers. `awa.maintenance.prune.claim_cursor_advances` counts the advances by lane, with `awa_ring_outcome` `advanced`, or `failed` for a lane the leader could not advance; it then logs `Failed to advance the claim cursor of a lane pinning the queue ring` at warn, at most every 5 minutes, and moves on to the other lanes. Before 0.6.18, only cancelling in lane order released the slot: `drain_queue`, one `bulk_cancel` of all the lane's waiting jobs, or `cancel` one job at a time in enqueue order.
+
+The advance runs in short transactions that never wait for a lane a claim, cancel or move is using, or for a table prune holds; such a lane is retried on the next read. The query before them that finds lanes with a spent first row can wait up to 100 ms for a table prune holds, and then leaves every lane to the next read. Each transaction takes `ACCESS SHARE` on every partition of the ready, segment, tombstone and claim-attempt tables: four locks per queue slot plus the parents, about 70 on the default 16-slot ring, plus their indexes. Without lease-claim receipts it also locks every partition of `leases` and `done_entries`. Those come out of the shared lock table that `max_locks_per_transaction` sizes, as a claim's do; the default leaves room for them.
 
 `awa.maintenance.prune.pinned_ready_age` is a gauge of the age of each pinning lane's first pending row, by `awa_job_queue`, `awa_job_priority` and `awa_queue_enqueue_shard`. The leader updates it when queue prune runs and, while a lane pins the slot, at least every 15 seconds or queue rotation tick, whichever is longer, even while prune backs off; it sets a lane to `0` once it stops pinning the slot or the runtime loses leadership. A short-lived value is normal while a backlog drains through a full ring. Alert when a lane stays old:
 
@@ -424,6 +472,37 @@ Moving the stuck jobs to another queue or changing their priority does not relea
 Pick the threshold above the longest time a healthy lane's oldest row waits to be claimed. To list the lanes from Rust, `QueueStorage::queue_ring_pin` returns the oldest sealed slot and each pinning lane with its first pending row's `lane_seq`, `run_at` and age.
 
 The ring is shared by every queue in the database. To keep queues that are expected to sit paused, unserved or starved from holding back reclamation for the rest, serve them from a separate database; see [storage isolation](../deployment/index.md#storage-isolation). A separate queue-storage schema in the same database is not a boundary, since a database has one active queue-storage schema.
+
+## Ring Stops Wrapping Behind A Long-Running Attempt
+
+Symptoms on queue storage, while claims, completions and the other queues stay healthy:
+
+- `awa.maintenance.prune.attempts` for the queue ring reports `skipped_active` with reason `queue.active_leases` or `queue.unclosed_claim_refs`, and for the claim ring with reason `claim.open`
+- `awa.ring.generation` for those rings stops advancing, and the current slot's partitions grow at the cluster's write rate, for every queue
+- `awa.maintenance.prune.pinned_ready_age` stays at zero, because no lane is waiting to be claimed
+
+A running attempt needs its row in `ready_entries` for its arguments and its claim row for its identity, so prune keeps the queue slot the job was enqueued into and the claim slot it was claimed into until the attempt ends. An attempt that has a lease row (after a callback registration, for example) holds its lease slot too. A job in `waiting_external` is still in its attempt: it holds the same slots for as long as it waits.
+
+Rings are shared by every queue, so one attempt that outlives a trip round the ring stops reclamation for all of them. With the default slots and `ring_rotation_cadence` that trip takes about 80 seconds for the queue ring and 40 for the claim ring when every slot holds at least 256 rows, and up to 16 and 8 minutes under a trickle of writes. A steady stream of such attempts doesn't stop the ring for good. It stretches it: retained storage settles near the write rate of every queue times the longest attempt.
+
+To find the attempts, oldest first:
+
+```sql
+SELECT id, kind, queue, state, attempted_at
+FROM awa.jobs
+WHERE state IN ('running', 'waiting_external')
+ORDER BY attempted_at
+LIMIT 20;
+```
+
+If [parked slots](../parked-slots-and-claim-routing/index.md#parked-slots) are enabled (0.7, opt-in), the leader contains this by itself: once a ring is full it moves every attempt older than a minute out of the rings, without interrupting it, and logs `Parked long-running attempts`. `awa.maintenance.prune.parked_attempts` counts them.
+
+Without parked slots, the slots are released when the attempt completes, fails, is cancelled (`awa job cancel <id>`) or is rescued by its deadline. To avoid the stall:
+
+- serve queues with long attempts from [their own database](../deployment/index.md#storage-isolation)
+- split long work into a chain of shorter jobs, or have the callback receiver enqueue the next job instead of parking this one
+- on a [custom queue-storage schema](../queue-storage-substrate/index.md#default-and-custom-schemas), choose a larger `queue_slot_count` and `claim_slot_count` when creating it, which lengthens the trip round each ring; the default schema has fixed slot counts
+- snooze a job that is only waiting for time to pass: a snoozed job is in the deferred backlog and holds no slot
 
 ## Ring Prune Stays Blocked Under Claim Load
 
@@ -498,9 +577,9 @@ JOIN pg_stat_activity a ON a.pid = l.pid
 ORDER BY t.ring, c.relname, l.granted, a.xact_start;
 ```
 
-This fault shows as a few holders in every sample, each a different short transaction: on the queue ring, `AccessShareLock` from `claim_ready_runtime` or a `claim_ready_slot_<N>` function; on the claim ring, claims and completions that read or write the claim tables. A single long `xact_age`, or a reader that is not a claim, points instead to the slow readers described under [`prune_lock_timeout`](../configuration/index.md#what-the-knobs-mean).
+This fault shows as a few holders in every sample, each a different short transaction: on the queue ring, `AccessShareLock` from `claim_ready_runtime` or a `claim_ready_slot_<N>` function; on the claim ring, statements that search the claim tables without knowing the claim slot, such as callback registration and completion, an admin cancel or a rescue. A worker's heartbeats, completions, retries and failures lock only the claim slots of the attempts they name. A single long `xact_age`, or a reader that is not a claim, points instead to the slow readers described under [`prune_lock_timeout`](../configuration/index.md#what-the-knobs-mean).
 
-Long readers of the queue-storage tables stall prune the same way, without any claim load. A query that scans `leases`, `lease_claims`, `lease_claim_closures`, `done_entries`, `ready_entries` or another ring table through its parent holds `ACCESS SHARE` on every partition of that table, sealed slots included, until its transaction ends, and prune cannot truncate the oldest slot until it finishes. Monitoring and dashboard queries are the usual source: a count over these tables can run for minutes with millions of jobs in the ring, and polls issued back to back keep prune `blocked` and the ring from rotating for as long as they run. The query above covers only the queue and claim rings' prune targets; this one lists every transaction older than five seconds that holds a lock on any table in the queue-storage schema, for every ring:
+Long readers of the queue-storage tables stall prune the same way, without any claim load. A query that scans `leases`, `lease_claims`, `lease_claim_closures`, `done_entries`, `ready_entries` or another ring table through its parent holds `ACCESS SHARE` on every partition of that table, sealed slots included, until its transaction ends, and prune cannot truncate the oldest slot until it finishes. Monitoring and dashboard queries are the usual source: a count over these tables can run for minutes with millions of jobs in the ring, and polls issued back to back keep prune `blocked` and the ring from rotating for as long as they run. Awa's own long reads, from the admin UI, API and CLI and from bulk operations, give way: after two blocked prunes in a row the leader makes new ones wait, and prunes once those in progress end. It cannot do this for your own SQL, including the queries of the Postgres-only Grafana dashboard. The query above covers only the queue and claim rings' prune targets; this one lists every transaction older than five seconds that holds a lock on any table in the queue-storage schema, for every ring:
 
 ```sql
 SELECT a.pid, a.application_name, now() - a.xact_start AS xact_age,

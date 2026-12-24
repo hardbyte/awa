@@ -1515,6 +1515,8 @@
       
         
       
+        
+      
     
     
     
@@ -1604,6 +1606,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../runtime-controls/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Runtime controls
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../deployment/" class="md-nav__link">
         
   
@@ -1668,6 +1698,10 @@
       
         
       
+        
+      
+        
+      
     
     
     
@@ -1681,10 +1715,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_5" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_6" >
         
           
-          <label class="md-nav__link" for="__nav_5_5" id="__nav_5_5_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_5_6" id="__nav_5_6_label" tabindex="0">
             
   
   
@@ -1702,8 +1736,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_5_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_5_5">
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5_6">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -1784,6 +1818,62 @@
     
   
     Upgrade 0.6 to 0.7
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../migration-notes-0.7/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.7 migration notes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../parked-slots-and-claim-routing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Parked slots and claim routing
   
 
     
@@ -2632,7 +2722,7 @@
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="w">  </span>--queue-slot-count<span class="w"> </span><span class="m">32</span><span class="w"> </span><span class="se">\</span>
 </span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="w">  </span>--lease-slot-count<span class="w"> </span><span class="m">16</span>
 </span></code></pre></div>
-<p>The command invokes the idempotent <code>awa.install_queue_storage_substrate(...)</code> helper under a per-schema advisory transaction lock. The helper is activation-neutral: preparing a schema does not route work to it. Activation is a separate staged transition described in <a href="../upgrade-0.5-to-0.6/">Upgrading from 0.5 to 0.6</a>.</p>
+<p>The command invokes the idempotent <code>awa.install_queue_storage_substrate(...)</code> helper under a per-schema advisory transaction lock. Running it again on a current schema is safe while producers and workers are using it: it locks a table only to make a change that is missing. The helper is activation-neutral: preparing a schema does not route work to it. In a new database, a worker configured for the custom schema activates it: it takes over from the default schema if nothing has used that one yet, which means no lanes and no deferred jobs. Start that worker before anything enqueues. Once the default schema has been used, a worker configured for another schema refuses to start.</p>
 <p>A database has one active queue-storage schema. Producers write to it, and a runtime configured for any other schema refuses to start, so a custom schema replaces the default rather than running beside it. To isolate workloads from each other's ring stalls, use separate databases; see <a href="../deployment/#storage-isolation">storage isolation</a>.</p>
 <p>The installer is <code>SECURITY INVOKER</code>; its caller needs DDL privileges on the target schema. Workers need runtime DML, sequence <code>USAGE</code>/<code>SELECT</code>/<code>UPDATE</code>, and <code>TRUNCATE</code> for guarded ring reclamation. They do not need schema CREATE: lanes are created through the schema owner's provisioning functions. See <a href="../security/database-roles/">Database roles</a>.</p>
 <h2 id="operator-rules">Operator rules<a class="headerlink" href="#operator-rules" title="Permanent link">&para;</a></h2>

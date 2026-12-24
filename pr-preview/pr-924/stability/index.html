@@ -1408,6 +1408,8 @@
       
         
       
+        
+      
     
     
     
@@ -1497,6 +1499,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../runtime-controls/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Runtime controls
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../deployment/" class="md-nav__link">
         
   
@@ -1561,6 +1591,10 @@
       
         
       
+        
+      
+        
+      
     
     
     
@@ -1574,10 +1608,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_5" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_6" >
         
           
-          <label class="md-nav__link" for="__nav_5_5" id="__nav_5_5_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_5_6" id="__nav_5_6_label" tabindex="0">
             
   
   
@@ -1595,8 +1629,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_5_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_5_5">
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5_6">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -1677,6 +1711,62 @@
     
   
     Upgrade 0.6 to 0.7
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../migration-notes-0.7/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.7 migration notes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../parked-slots-and-claim-routing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Parked slots and claim routing
   
 
     
@@ -2724,7 +2814,7 @@ changelog will say so explicitly.</p>
 </tr>
 <tr>
 <td><strong>Attempt guard</strong> (ADR-042)</td>
-<td><code>&lt;queue_storage_schema&gt;.assert_attempt(job_id, run_lease, claim_slot, receipt_id, batch_id, batch_index, callback_id) RETURNS awa.job_state</code> from schema v069: its signature, that it holds the attempt for the rest of the caller's READ COMMITTED transaction, and its errors: <code>WA001</code> for an attempt that is no longer current, <code>55P03</code> when a closer holds the attempt's row, <code>0A000</code> outside READ COMMITTED, <code>22004</code> for a null <code>job_id</code> or <code>run_lease</code>. The Rust <code>AttemptToken</code>, <code>JobContext::assert_attempt_in_tx</code> and <code>AwaError::StaleAttempt</code>, and the Python <code>Job.attempt_token</code>, <code>Job.assert_attempt</code> and <code>awa.StaleAttempt</code>.</td>
+<td><code>&lt;queue_storage_schema&gt;.assert_attempt(job_id, run_lease, claim_slot, receipt_id, batch_id, batch_index, callback_id) RETURNS awa.job_state</code> from schema v078: its signature, that it holds the attempt for the rest of the caller's READ COMMITTED transaction, and its errors: <code>WA001</code> for an attempt that is no longer current, <code>55P03</code> when a closer holds the attempt's row, <code>0A000</code> outside READ COMMITTED, <code>22004</code> for a null <code>job_id</code> or <code>run_lease</code>. The Rust <code>AttemptToken</code>, <code>JobContext::assert_attempt_in_tx</code> and <code>AwaError::StaleAttempt</code>, and the Python <code>Job.attempt_token</code>, <code>Job.assert_attempt</code> and <code>awa.StaleAttempt</code>.</td>
 <td>How the guard locks, and the budget the clients apply.</td>
 </tr>
 <tr>
@@ -2794,8 +2884,10 @@ referenced conformance artifacts, and record any transition from an older covere
 the changelog and upgrade guide.</p>
 <p><strong>Reserved metadata namespace.</strong> Job <code>metadata</code> keys prefixed <code>awa:</code> are
 reserved for awa itself (today: <code>awa:traceparent</code>,
-<a href="../adr/039-trace-propagation/">ADR-039</a>). A caller-supplied value under a
-documented reserved key is honored as authoritative, but awa may add,
+<a href="../adr/039-trace-propagation/">ADR-039</a>, and <code>awa:unique_until</code>,
+<a href="../adr/057-unique-claim-lifetime/">ADR-057</a>). A caller-supplied value under a
+documented reserved key is honored as authoritative, except that asking for a
+period with <code>unique_for_period</code> or <code>period</code> sets <code>awa:unique_until</code>. Awa may add,
 interpret, or stop writing reserved keys in any release. Keys without the
 prefix are user-owned and pass through untouched.</p>
 <h2 id="what-supported-means-for-binaryschema-skew">What "supported" means for binary/schema skew<a class="headerlink" href="#what-supported-means-for-binaryschema-skew" title="Permanent link">&para;</a></h2>
@@ -2803,7 +2895,7 @@ prefix are user-owned and pass through untouched.</p>
 statement, asserted nightly by <code>scripts/compat-matrix.sh</code> against <strong>pinned release
 artifacts</strong> (<a href="https://github.com/hardbyte/awa/issues/367">#367</a>):</p>
 <ul>
-<li><strong>One minor behind (0.6.2 or later binary, 0.7 schema in <code>columns</code> authority):</strong> full lifecycle supported — enqueue, claim, complete, cancel — on a finalized cluster. 0.6.2 is the required stepping-stone and recognizes this exact forward-compatible schema shape; 0.6.19 is recommended, since the release gate rehearses the rolling upgrade from it; the matrix runs the lifecycle on the pinned <code>awa-pg==0.6.2</code> and <code>awa-pg==0.6.19</code> wheels. 0.6.0/0.6.1 are not supported rolling-upgrade sources and must never invoke <code>awa migrate</code> on a 0.7 schema. After the one-way ring-authority flip, binaries before 0.7 are unsupported: their workers refuse to start, and binaries that read the ring cursor columns directly (0.6.18 and earlier) fail loudly on their next ring write, which the matrix asserts against 0.6.2. 0.6.19 reads the cursor through <code>enqueue_ring_cursor()</code>, which follows the ledger after the flip.</li>
+<li><strong>One minor behind (0.6.2 or later binary, 0.7 schema in <code>columns</code> authority):</strong> full lifecycle supported — enqueue, claim, complete, cancel — on a finalized cluster. 0.6.2 is the oldest release accepted beside 0.7; <a href="../upgrade-0.6-to-0.7/">upgrade from 0.6.20 or later</a>. An application that calls <code>migrate()</code> at startup is the exception: a 0.6 process fails there on a 0.7 schema. The matrix runs the lifecycle on the pinned <code>awa-pg==0.6.2</code> and <code>awa-pg==0.6.19</code> wheels. 0.6.0/0.6.1 are not supported rolling-upgrade sources and must never invoke <code>awa migrate</code> on a 0.7 schema. After the one-way ring-authority flip, binaries before 0.7 are unsupported. Those that read the ring cursor columns directly (0.6.18 and earlier) fail loudly on their next ring write, which the matrix asserts against 0.6.2. 0.6.19 and later 0.6 releases read the cursor through <code>enqueue_ring_cursor()</code>, which follows the ledger, so their workers start and process jobs but cannot rotate the rings: storage is not reclaimed while one of them leads maintenance.</li>
 <li><strong>Two minors behind (0.5.x binary, finalized schema):</strong> asymmetric. <em>Producers</em> keep
   working — the <code>awa.jobs</code> compatibility routing sends their inserts to the active engine.
   <em>Workers</em> are inert: they claim from the canonical hot table, which is empty on a

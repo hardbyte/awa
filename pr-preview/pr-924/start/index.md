@@ -14,7 +14,7 @@ All AWA clients use the same PostgreSQL schema and job model. Choose by where th
 
 ## What every deployment needs
 
-1. A supported PostgreSQL database and credentials.
+1. A PostgreSQL 15 or newer database and credentials.
 2. A migration owner that can create or upgrade the `awa` schema.
 3. One or more producers that insert jobs.
 4. One or more workers registered for the queues and kinds they process.

@@ -1408,6 +1408,8 @@
       
         
       
+        
+      
     
     
     
@@ -1497,6 +1499,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../runtime-controls/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Runtime controls
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../deployment/" class="md-nav__link">
         
   
@@ -1561,6 +1591,10 @@
       
         
       
+        
+      
+        
+      
     
     
     
@@ -1574,10 +1608,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_5" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5_6" >
         
           
-          <label class="md-nav__link" for="__nav_5_5" id="__nav_5_5_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_5_6" id="__nav_5_6_label" tabindex="0">
             
   
   
@@ -1595,8 +1629,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_5_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_5_5">
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_5_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5_6">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -1677,6 +1711,62 @@
     
   
     Upgrade 0.6 to 0.7
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../migration-notes-0.7/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.7 migration notes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../parked-slots-and-claim-routing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Parked slots and claim routing
   
 
     
@@ -2188,6 +2278,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#settings-of-start" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Settings of start()
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#common-values" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2481,6 +2582,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#settings-of-start" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Settings of start()
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#common-values" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2546,6 +2658,42 @@
 <dt><code>awa.PartitionedQueue</code></dt>
 <dd>Deterministic routing across physical queues for a partitioned logical queue.</dd>
 </dl>
+<h2 id="settings-of-start">Settings of <code>start()</code><a class="headerlink" href="#settings-of-start" title="Permanent link">&para;</a></h2>
+<p><code>client.start()</code> takes the settings of Rust's <code>ClientBuilder</code> as keyword arguments, with the unit in the name. Leave one out to keep the default. <a href="../../configuration/">Configuration</a> explains what each does.</p>
+<table>
+<thead>
+<tr>
+<th>Python</th>
+<th>Setting</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>poll_interval_ms</code></td>
+<td><code>poll_interval</code>, for every queue</td>
+</tr>
+<tr>
+<td><code>promote_interval_ms</code></td>
+<td><code>promote_interval</code></td>
+</tr>
+<tr>
+<td><code>heartbeat_interval_ms</code>, <code>heartbeat_staleness_ms</code>, <code>heartbeat_rescue_interval_ms</code></td>
+<td><a href="../../configuration/#reliability-timings-heartbeat-deadline-rescue">Heartbeat</a> timings</td>
+</tr>
+<tr>
+<td><code>deadline_rescue_interval_ms</code>, <code>callback_rescue_interval_ms</code></td>
+<td>How often the leader looks for attempts past their deadline or callback timeout</td>
+</tr>
+<tr>
+<td><code>completed_retention_hours</code>, <code>failed_retention_hours</code></td>
+<td><code>completed_retention</code>, <code>failed_retention</code></td>
+</tr>
+<tr>
+<td><code>descriptor_retention_days</code></td>
+<td><code>descriptor_retention</code>; <code>0</code> turns the cleanup off</td>
+</tr>
+</tbody>
+</table>
 <h2 id="common-values">Common values<a class="headerlink" href="#common-values" title="Permanent link">&para;</a></h2>
 <ul>
 <li><code>Job</code> and <code>JobState</code> describe hydrated job state.</li>
