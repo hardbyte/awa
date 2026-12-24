@@ -10,7 +10,7 @@
 
 use crate::error::AwaError;
 use crate::job::{JobRow, JobState};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashSet;
 
@@ -20,6 +20,8 @@ pub const MAX_FILTER_IDS: usize = 1000;
 pub const MAX_FILTER_TAG_BYTES: usize = 256;
 /// Most tags a filter may require; a job carries at most this many.
 pub const MAX_FILTER_TAGS: usize = 20;
+/// Earliest year a filter may name: PostgreSQL stores no time before 4714 BC.
+const EARLIEST_FILTER_YEAR: i32 = -4712;
 /// Largest page `find_jobs` returns.
 pub const MAX_PAGE_LIMIT: i64 = 1000;
 /// Page size when none is given.
@@ -261,6 +263,17 @@ impl JobFilter {
             return Err(AwaError::Validation(format!(
                 "a filter tag may be at most {MAX_FILTER_TAG_BYTES} bytes, got {}",
                 tag.len()
+            )));
+        }
+        // PostgreSQL's timestamps start in 4714 BC; its latest is beyond any
+        // chrono holds.
+        if [self.created_at_gte, self.created_at_lt]
+            .into_iter()
+            .flatten()
+            .any(|at| at.year() < EARLIEST_FILTER_YEAR)
+        {
+            return Err(AwaError::Validation(format!(
+                "a filter's times must be in the year {EARLIEST_FILTER_YEAR} or later"
             )));
         }
         if let (Some(gte), Some(lt)) = (self.created_at_gte, self.created_at_lt) {
@@ -750,6 +763,14 @@ mod tests {
             .created_at_lt(now)
             .validate()
             .is_err());
+        // Stored by a batch operation, a time PostgreSQL can't hold would
+        // fail its every scan.
+        let ancient = DateTime::<Utc>::MIN_UTC;
+        assert!(JobFilter::new().created_at_gte(ancient).validate().is_err());
+        assert!(JobFilter::new()
+            .created_at_lt(DateTime::<Utc>::MAX_UTC)
+            .validate()
+            .is_ok());
     }
 
     #[test]

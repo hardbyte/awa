@@ -2,12 +2,26 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
+/// Whether PostgreSQL refused a value it can't store, such as text with a
+/// NUL byte or a date out of its range. Only a value from the request can be
+/// one, so the caller has to change it: the server is fine.
+fn refused_value(err: &awa_model::AwaError) -> bool {
+    let awa_model::AwaError::Database(sqlx::Error::Database(db)) = err else {
+        return false;
+    };
+    // character_not_in_repertoire, untranslatable_character,
+    // datetime_field_overflow.
+    matches!(db.code().as_deref(), Some("22021" | "22P05" | "22008"))
+}
+
 /// API error wrapper around AwaError, mapping to HTTP status codes.
 #[derive(Debug)]
 pub enum ApiError {
     Awa(awa_model::AwaError),
     ReadOnly,
     NotFound(String),
+    /// The request holds a value PostgreSQL can't store.
+    RefusedValue,
     Unauthorized(String),
     ObservationBusy,
     ObservationChanged,
@@ -15,13 +29,16 @@ pub enum ApiError {
 
 impl From<awa_model::AwaError> for ApiError {
     fn from(err: awa_model::AwaError) -> Self {
+        if refused_value(&err) {
+            return ApiError::RefusedValue;
+        }
         ApiError::Awa(err)
     }
 }
 
 impl From<sqlx::Error> for ApiError {
     fn from(err: sqlx::Error) -> Self {
-        ApiError::Awa(err.into())
+        ApiError::from(awa_model::AwaError::from(err))
     }
 }
 
@@ -41,6 +58,11 @@ impl From<std::sync::Arc<crate::cache::CacheError>> for ApiError {
             crate::cache::CacheError::Busy => ApiError::ObservationBusy,
             crate::cache::CacheError::Changed => ApiError::ObservationChanged,
             crate::cache::CacheError::Database(error) => {
+                // Checked while the database's own error is at hand: the
+                // description below has lost its code.
+                if refused_value(&error) {
+                    return ApiError::RefusedValue;
+                }
                 ApiError::Awa(std::sync::Arc::try_unwrap(error).unwrap_or_else(|arc| {
                     awa_model::AwaError::Database(sqlx::Error::Protocol(arc.to_string()))
                 }))
@@ -67,6 +89,12 @@ impl IntoResponse for ApiError {
                     .to_string(),
             ),
             ApiError::NotFound(message) => (StatusCode::NOT_FOUND, message),
+            ApiError::RefusedValue => (
+                StatusCode::BAD_REQUEST,
+                "the request holds a value PostgreSQL can't store, such as text with a NUL \
+                 character"
+                    .to_string(),
+            ),
             ApiError::Unauthorized(message) => (StatusCode::UNAUTHORIZED, message),
             ApiError::Awa(err) => match &err {
                 awa_model::AwaError::JobNotFound { .. } => (StatusCode::NOT_FOUND, err.to_string()),

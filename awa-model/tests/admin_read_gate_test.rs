@@ -296,15 +296,24 @@ fn every_admin_function_is_placed() {
     assert!(gone.is_empty(), "{gone:?} no longer exist");
 }
 
-/// Finished jobs are most of what the queue ring retains, so reading them all
-/// in one statement held every slot back from prune for as long as it took.
+/// One statement over the queue ring holds every slot back from prune for as
+/// long as it takes, and dashboards run such reads back to back.
 #[sqlx::test(migrations = false)]
-async fn finished_jobs_are_read_one_queue_slot_at_a_time(pool: PgPool) {
+async fn the_queue_ring_is_read_one_slot_at_a_time(pool: PgPool) {
     migrations::run(&pool).await.unwrap();
-    for name in ["distinct_kinds", "distinct_queues", "job_kind_overviews"] {
+    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
+    store.enqueue_batch(&pool, "slots", 1, 5).await.unwrap();
+    for name in [
+        "distinct_kinds",
+        "distinct_queues",
+        "job_kind_overviews",
+        "queue_overviews",
+        "state_counts",
+        "find_jobs",
+    ] {
         // The read stops at slot 5, after it has read some slots.
         let mut blocker = pool.begin().await.unwrap();
-        sqlx::query("LOCK TABLE awa.done_entries_5 IN ACCESS EXCLUSIVE MODE")
+        sqlx::query("LOCK TABLE awa.ready_entries_5, awa.done_entries_5 IN ACCESS EXCLUSIVE MODE")
             .execute(&mut *blocker)
             .await
             .unwrap();
@@ -314,18 +323,25 @@ async fn finished_jobs_are_read_one_queue_slot_at_a_time(pool: PgPool) {
                 match name {
                     "distinct_kinds" => admin::distinct_kinds(&pool).await.map(|_| ()),
                     "distinct_queues" => admin::distinct_queues(&pool).await.map(|_| ()),
-                    _ => admin::job_kind_overviews(&pool).await.map(|_| ()),
+                    "job_kind_overviews" => admin::job_kind_overviews(&pool).await.map(|_| ()),
+                    "queue_overviews" => admin::queue_overviews(&pool).await.map(|_| ()),
+                    "state_counts" => admin::state_counts(&pool).await.map(|_| ()),
+                    _ => admin::find_jobs(&pool, &JobFilter::default(), JobPage::default())
+                        .await
+                        .map(|_| ()),
                 }
             }
         });
         let held = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                let held: Vec<String> = sqlx::query_scalar(
+                // Null when the read waits for slot 5 and holds nothing.
+                let held: Vec<Option<String>> = sqlx::query_scalar(
                     "SELECT held.relation::regclass::text FROM pg_locks AS waiting \
-                     JOIN pg_locks AS held ON held.pid = waiting.pid AND held.granted \
+                     LEFT JOIN pg_locks AS held ON held.pid = waiting.pid AND held.granted \
+                       AND held.locktype = 'relation' \
                      WHERE NOT waiting.granted \
-                       AND waiting.relation = 'awa.done_entries_5'::regclass \
-                       AND held.locktype = 'relation'",
+                       AND waiting.relation IN ('awa.done_entries_5'::regclass, \
+                                                'awa.ready_entries_5'::regclass)",
                 )
                 .fetch_all(&pool)
                 .await
@@ -340,6 +356,7 @@ async fn finished_jobs_are_read_one_queue_slot_at_a_time(pool: PgPool) {
         .unwrap_or_else(|_| panic!("{name} never reached slot 5"));
         let of_ring: Vec<_> = held
             .iter()
+            .flatten()
             .filter(|relation| {
                 ["ready_", "done_entries", "receipt_completion_"]
                     .iter()

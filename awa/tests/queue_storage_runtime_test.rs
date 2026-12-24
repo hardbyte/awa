@@ -32849,6 +32849,115 @@ async fn test_ambiguous_attempts_filling_a_batch_do_not_starve_rescue() {
     );
 }
 
+/// One receipt claim whose retained ready bodies are ambiguous, first in its
+/// claim slot, with more stale claims behind it than one walk examines. The
+/// walk's cursor can't pass a claim that stays open, so the claims behind it
+/// are only reached because closed ones leave the walk.
+async fn ambiguous_claim_does_not_pin_its_slot(deadlines: bool) {
+    const BEHIND: i64 = 200;
+    let (_guard, pool) = setup_pool(4).await;
+    let schema = if deadlines {
+        "awa_qs_ambiguous_pin_deadline"
+    } else {
+        "awa_qs_ambiguous_pin_stale"
+    };
+    let store = create_store_with_config(
+        &pool,
+        QueueStorageConfig {
+            schema: schema.into(),
+            queue_stripe_count: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    let deadline = if deadlines {
+        Duration::from_millis(1)
+    } else {
+        Duration::ZERO
+    };
+
+    let queue = "qs_ambiguous_pin";
+    store
+        .enqueue_batch(&pool, queue, 2, 1)
+        .await
+        .expect("enqueue the ambiguous job");
+    let ambiguous = store
+        .claim_runtime_batch(&pool, queue, 1, deadline)
+        .await
+        .expect("claim the ambiguous job");
+    assert_eq!(ambiguous.len(), 1);
+    let ambiguous = ambiguous[0].job.id;
+    // Two bodies at one lane position and no record of the lane that was
+    // claimed, as versions before emitted lanes could leave.
+    sqlx::raw_sql(audited_sql(format!(
+        "INSERT INTO {schema}.ready_entries
+         (ready_slot,ready_generation,job_id,kind,queue,args,priority,attempt,run_lease,max_attempts,
+          lane_seq,enqueue_shard,run_at,attempted_at,created_at,unique_key,unique_states,payload)
+         SELECT ready_slot,ready_generation,job_id,kind,queue,args,priority-1,attempt,run_lease,
+          max_attempts,lane_seq,enqueue_shard,run_at,attempted_at,created_at,unique_key,
+          unique_states,payload
+         FROM {schema}.ready_entries WHERE queue='{queue}';
+         DELETE FROM {schema}.ready_claim_attempt_batches WHERE queue='{queue}'"
+    )))
+    .execute(&pool)
+    .await
+    .expect("make the claim's body ambiguous");
+
+    let other_queue = "qs_ambiguous_pin_other";
+    store
+        .enqueue_batch(&pool, other_queue, 2, BEHIND)
+        .await
+        .expect("enqueue the jobs behind it");
+    let mut behind = std::collections::BTreeSet::new();
+    while behind.len() < BEHIND as usize {
+        let claimed = store
+            .claim_runtime_batch(&pool, other_queue, 10, deadline)
+            .await
+            .expect("claim the jobs behind it");
+        assert!(!claimed.is_empty());
+        behind.extend(claimed.iter().map(|claim| claim.job.id));
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let options = awa::model::RescueBatchOptions {
+        cursor_scan_limit: Some(20),
+        ..Default::default()
+    };
+    let mut rescued = std::collections::BTreeSet::new();
+    for _ in 0..BEHIND / 10 {
+        let batch = if deadlines {
+            store
+                .rescue_expired_deadlines_batch(&pool, &|_| false, &options)
+                .await
+        } else {
+            store
+                .rescue_stale_heartbeats_batch(&pool, Duration::ZERO, &|_| false, &options)
+                .await
+        }
+        .expect("an ambiguous claim does not fail the pass");
+        rescued.extend(batch.rescued.iter().map(|job| job.id));
+    }
+    assert_eq!(rescued, behind, "every claim behind the ambiguous one");
+    let still = store
+        .load_job(&pool, ambiguous)
+        .await
+        .map(|job| job.map(|job| job.state));
+    assert!(
+        matches!(still, Ok(Some(JobState::Running)) | Err(_)),
+        "the ambiguous claim stays open: {still:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_an_ambiguous_claim_does_not_pin_the_stale_heartbeat_walk() {
+    ambiguous_claim_does_not_pin_its_slot(false).await;
+}
+
+#[tokio::test]
+async fn test_an_ambiguous_claim_does_not_pin_the_deadline_walk() {
+    ambiguous_claim_does_not_pin_its_slot(true).await;
+}
+
 #[tokio::test]
 async fn test_historical_tombstoned_legacy_ambiguous_lane_is_skipped_by_rescue() {
     moved_tombstoned_claim_lane(2, 4, false, false, false).await;

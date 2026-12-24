@@ -787,3 +787,19 @@ async def test_queue_storage_claim_ring_knobs_validate(client):
             poll_interval_ms=25,
             terminal_count_rollup_interval_ms=0,
         )
+
+    for option in (
+        "leader_election_interval",
+        "promote_interval",
+        "heartbeat_rescue_interval",
+        "deadline_rescue_interval",
+        "callback_rescue_interval",
+    ):
+        with pytest.raises(Exception, match=f"{option} must be > 0"):
+            await client.start([(queue, 1)], poll_interval_ms=25, **{f"{option}_ms": 0})
+
+    with pytest.raises(Exception, match="max_rate must be > 0.0"):
+        await client.start(
+            [{"name": queue, "max_workers": 1, "rate_limit": (float("nan"), 1)}],
+            poll_interval_ms=25,
+        )

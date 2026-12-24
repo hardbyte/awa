@@ -1356,7 +1356,7 @@ pub(crate) fn done_child_name(schema: &str, slot: usize) -> String {
     format!("{schema}.done_entries_{slot}")
 }
 
-fn ready_tombstone_child_name(schema: &str, slot: usize) -> String {
+pub(crate) fn ready_tombstone_child_name(schema: &str, slot: usize) -> String {
     format!("{schema}.ready_tombstones_{slot}")
 }
 
@@ -2252,6 +2252,7 @@ pub(crate) fn available_by_queue_sql_from(schema: &str, heads: &str) -> String {
         cap = AVAILABLE_LANE_EXACT_COUNT_CAP,
         lane_rows = available_lane_rows_sql(
             schema,
+            None,
             "heads",
             "count(*)::bigint AS walked, min(ready.run_at) AS oldest_run_at",
             "TRUE",
@@ -2260,6 +2261,133 @@ pub(crate) fn available_by_queue_sql_from(schema: &str, heads: &str) -> String {
                 limit: AVAILABLE_LANE_EXACT_COUNT_CAP + 1,
             }),
         ),
+    )
+}
+
+/// One ready slot's part of [`available_by_queue_sql`], per lane: `(lane,
+/// walked, oldest_run_at)` for each lane of [`CAPTURED_LANE_HEADS_SQL`], by its
+/// position from 1, with an unclaimed row in the slot. `walked` stops one past
+/// [`AVAILABLE_LANE_EXACT_COUNT_CAP`].
+pub(crate) fn available_lanes_in_slot_sql(schema: &str, slot: usize) -> String {
+    format!(
+        r#"
+        SELECT heads.lane, rows.walked, rows.oldest_run_at
+        FROM unnest($1::text[], $2::smallint[], $3::smallint[], $4::bigint[], $5::bigint[])
+             WITH ORDINALITY
+             AS heads(queue, priority, enqueue_shard, claim_seq, next_seq, lane)
+        CROSS JOIN LATERAL (
+            {lane_rows}
+        ) AS rows
+        WHERE rows.walked > 0
+        "#,
+        lane_rows = available_lane_rows_sql(
+            schema,
+            Some(slot),
+            "heads",
+            "count(*)::bigint AS walked, min(ready.run_at) AS oldest_run_at",
+            "TRUE",
+            Some(LaneWalk {
+                direction: LaneWalkDirection::FromClaimCursor,
+                limit: AVAILABLE_LANE_EXACT_COUNT_CAP + 1,
+            }),
+        ),
+    )
+}
+
+/// Finished jobs in one ready slot: `(queue, completed, failed, cancelled)`.
+///
+/// A completion batch carries its queue and size, so completed jobs are
+/// counted without expanding batches through `terminal_jobs`. Tombstones mark
+/// batch members deleted or retried since.
+pub(crate) fn finished_in_slot_sql(schema: &str, slot: usize) -> String {
+    let batches = receipt_completion_batch_child_name(schema, slot);
+    let tombstones = receipt_completion_tombstone_child_name(schema, slot);
+    let done = done_child_name(schema, slot);
+    format!(
+        r#"
+        SELECT queue, sum(completed)::bigint, sum(failed)::bigint, sum(cancelled)::bigint
+        FROM (
+            SELECT queue, sum(completed_count) AS completed, 0 AS failed, 0 AS cancelled
+            FROM {batches} GROUP BY queue
+            UNION ALL
+            SELECT queue, -count(*), 0, 0 FROM {tombstones} GROUP BY queue
+            UNION ALL
+            SELECT queue,
+                   count(*) FILTER (WHERE state = 'completed'),
+                   count(*) FILTER (WHERE state = 'failed'),
+                   count(*) FILTER (WHERE state = 'cancelled')
+            FROM {done} GROUP BY queue
+        ) AS finished
+        GROUP BY queue
+        "#
+    )
+}
+
+/// Like [`finished_in_slot_sql`], but `completed` counts only the last hour
+/// and `cancelled` is 0.
+pub(crate) fn recently_finished_in_slot_sql(schema: &str, slot: usize) -> String {
+    let batches = receipt_completion_batch_child_name(schema, slot);
+    let tombstones = receipt_completion_tombstone_child_name(schema, slot);
+    let done = done_child_name(schema, slot);
+    format!(
+        r#"
+        WITH recent_tombstones AS MATERIALIZED (
+            SELECT ready_slot, ready_generation, queue, priority, enqueue_shard,
+                   job_id, run_lease
+            FROM {tombstones}
+            WHERE deleted_at > clock_timestamp() - interval '1 hour'
+        ),
+        -- Recent batches in a lane with a recent tombstone: the only
+        -- ones whose members need reading. Selected before expanding
+        -- any member array, so retained batches are never expanded.
+        tombstoned_batches AS MATERIALIZED (
+            SELECT batch.queue, batch.ready_slot, batch.job_ids, batch.run_leases
+            FROM {batches} AS batch
+            WHERE batch.finalized_at > clock_timestamp() - interval '1 hour'
+              AND EXISTS (
+                  SELECT 1 FROM recent_tombstones AS tomb
+                  WHERE tomb.ready_slot = batch.ready_slot
+                    AND tomb.ready_generation = batch.ready_generation
+                    AND tomb.queue = batch.queue
+                    AND tomb.priority = batch.priority
+                    AND tomb.enqueue_shard = batch.enqueue_shard
+              )
+        )
+        SELECT queue, sum(completed)::bigint, sum(failed)::bigint, 0::bigint
+        FROM (
+            -- A batch carries its queue and size, so it is counted
+            -- without unnesting its members.
+            SELECT queue, completed_count::bigint AS completed, 0::bigint AS failed
+            FROM {batches}
+            WHERE finalized_at > clock_timestamp() - interval '1 hour'
+            UNION ALL
+            -- Less its members deleted or retried since, as
+            -- `terminal_jobs` drops them. A tombstone on a member
+            -- finalised within the hour is itself newer than that.
+            -- Each tombstoned batch is expanded once and its members
+            -- matched by hash, so the work follows the last hour's
+            -- completions and deletions, never one batch scan per
+            -- tombstone.
+            SELECT batch.queue, -1::bigint, 0::bigint
+            FROM tombstoned_batches AS batch
+            CROSS JOIN LATERAL unnest(batch.job_ids, batch.run_leases)
+                AS member(job_id, run_lease)
+            JOIN recent_tombstones AS tomb
+              ON tomb.ready_slot = batch.ready_slot
+             AND tomb.job_id = member.job_id
+             AND tomb.run_lease = member.run_lease
+            UNION ALL
+            SELECT queue, 1::bigint, 0::bigint
+            FROM {done}
+            WHERE state = 'completed'
+              AND finalized_at > clock_timestamp() - interval '1 hour'
+            UNION ALL
+            SELECT queue, 0::bigint, 1::bigint
+            FROM {done}
+            WHERE state = 'failed'
+        ) AS recent
+        GROUP BY queue
+        "#
     )
 }
 
@@ -2287,17 +2415,21 @@ pub(crate) struct LaneWalk {
 ///
 /// With a `walk`, only the first `limit` rows from its end of the lane are
 /// read, and `condition` applies to those rows rather than choosing them.
+///
+/// With a `slot`, only the lane's rows in that ready slot, from the slot's own
+/// partitions.
 pub(crate) fn available_lane_rows_sql(
     schema: &str,
+    slot: Option<usize>,
     heads: &str,
     columns: &str,
     condition: &str,
     walk: Option<LaneWalk>,
 ) -> String {
     match walk {
-        None => lane_walk_sql(schema, heads, columns, condition, None),
+        None => lane_walk_sql(schema, slot, heads, columns, condition, None),
         Some(walk) => {
-            let walked = lane_walk_sql(schema, heads, "ready.*", "TRUE", Some(walk));
+            let walked = lane_walk_sql(schema, slot, heads, "ready.*", "TRUE", Some(walk));
             format!(
                 r#"
             SELECT {columns}
@@ -2311,11 +2443,19 @@ pub(crate) fn available_lane_rows_sql(
 
 fn lane_walk_sql(
     schema: &str,
+    slot: Option<usize>,
     heads: &str,
     columns: &str,
     condition: &str,
     walk: Option<LaneWalk>,
 ) -> String {
+    let table = |parent: &str, child: fn(&str, usize) -> String| match slot {
+        Some(slot) => child(schema, slot),
+        None => format!("{schema}.{parent}"),
+    };
+    let segments = table("ready_segments", ready_segment_child_name);
+    let ready = table("ready_entries", ready_child_name);
+    let tombstones = table("ready_tombstones", ready_tombstone_child_name);
     let from_seq = format!("GREATEST(segment.first_lane_seq, {heads}.claim_seq)");
     let to_seq = format!("LEAST(segment.next_lane_seq, {heads}.next_seq)");
     let (direction, bounded_from, bounded_to, limit) = match walk {
@@ -2331,7 +2471,7 @@ fn lane_walk_sql(
             // end hold `limit` unclaimed rows or the whole segment.
             let window = format!(
                 "{limit} + (
-                    SELECT count(*) FROM {schema}.ready_tombstones AS tomb
+                    SELECT count(*) FROM {tombstones} AS tomb
                     WHERE tomb.ready_slot = segment.ready_slot
                       AND tomb.ready_generation = segment.ready_generation
                       AND tomb.queue = {heads}.queue
@@ -2383,7 +2523,7 @@ fn lane_walk_sql(
                     segment.next_lane_seq,
                     {from_seq} AS from_seq,
                     {to_seq} AS to_seq
-                FROM {schema}.ready_segments AS segment
+                FROM {segments} AS segment
                 WHERE segment.queue = {heads}.queue
                   AND segment.priority = {heads}.priority
                   AND segment.enqueue_shard = {heads}.enqueue_shard
@@ -2401,7 +2541,7 @@ fn lane_walk_sql(
             -- range of a segment longer than its limit.
             CROSS JOIN LATERAL (
                 SELECT ready.*
-                FROM {schema}.ready_entries AS ready
+                FROM {ready} AS ready
                 WHERE ready.ready_slot = segment.ready_slot
                   AND ready.ready_generation = segment.ready_generation
                   AND ready.queue = {heads}.queue
@@ -2417,7 +2557,7 @@ fn lane_walk_sql(
               -- the whole tombstone table against each lane's rows, so the
               -- cost follows the tombstones rather than the rows walked.
               AND NOT EXISTS (
-                  SELECT 1 FROM {schema}.ready_tombstones AS tomb
+                  SELECT 1 FROM {tombstones} AS tomb
                   WHERE tomb.ready_slot = ready.ready_slot
                     AND tomb.ready_generation = ready.ready_generation
                     AND tomb.queue = ready.queue
@@ -2443,10 +2583,12 @@ pub enum QueueSignalReads {
     /// claims and completions in the last hour from completion batches and
     /// `done_entries`. For the admin queue views.
     ///
-    /// Reads no claim-ring partition and no head sequence itself: `$1` to
-    /// `$5` are the lane heads captured earlier in the read's snapshot (see
-    /// [`CAPTURED_LANE_HEADS_SQL`]), and `$6` is the queue of each open
-    /// receipt claim, a `text[]` read one claim slot at a time.
+    /// Reads no queue-ring or claim-ring partition itself: both are read slot
+    /// by slot earlier in the read's snapshot. `$1` to `$6` are a row for each
+    /// queue the queue ring holds, as parallel arrays of `queue`, `available`,
+    /// `available_is_estimate`, the oldest available job's `run_at`, `failed`
+    /// and `completed_last_hour`, and `$7` is the queue of each open receipt
+    /// claim, a `text[]`.
     Admin,
 }
 
@@ -2546,8 +2688,14 @@ pub fn queue_signals_sql(schema: &str, reads: QueueSignalReads) -> String {
             "SELECT NULL::text AS queue, 0::bigint AS completed_last_hour WHERE false".to_string(),
         ),
         QueueSignalReads::Admin => (
-            CAPTURED_LANE_HEADS_SQL.to_string(),
-            available_by_queue_sql_from(schema, CAPTURED_LANE_HEADS_SQL),
+            "SELECT queue, available, available_is_estimate, oldest_run_at, failed, \
+                    completed_last_hour \
+             FROM unnest($1::text[], $2::bigint[], $3::boolean[], $4::timestamptz[], \
+                         $5::bigint[], $6::bigint[]) \
+               AS ring(queue, available, available_is_estimate, oldest_run_at, failed, \
+                       completed_last_hour)"
+                .to_string(),
+            "SELECT queue, available, available_is_estimate FROM head_signal".to_string(),
             // The oldest available job, as before queue storage: it reads the
             // same backlog rows the exact count already reads.
             r#"
@@ -2555,72 +2703,28 @@ pub fn queue_signals_sql(schema: &str, reads: QueueSignalReads) -> String {
                 queue,
                 EXTRACT(EPOCH FROM clock_timestamp() - oldest_run_at)::double precision
                     AS lag_seconds
-            FROM ready
+            FROM head_signal
             WHERE oldest_run_at IS NOT NULL
             "#
             .to_string(),
-            // Open receipt claims, read slot by slot beforehand and bound
-            // as `$6` (see `admin::queue_storage_open_claims`).
             "SELECT queue, count(*)::bigint AS running \
-             FROM unnest($6::text[]) AS open_claims(queue) GROUP BY queue"
+             FROM unnest($7::text[]) AS open_claims(queue) GROUP BY queue"
                 .to_string(),
-            format!(
-                r#"
-                WITH recent_tombstones AS MATERIALIZED (
-                    SELECT ready_slot, ready_generation, queue, priority, enqueue_shard,
-                           job_id, run_lease
-                    FROM {schema}.receipt_completion_tombstones
-                    WHERE deleted_at > clock_timestamp() - interval '1 hour'
-                ),
-                -- Recent batches in a lane with a recent tombstone: the only
-                -- ones whose members need reading. Selected before expanding
-                -- any member array, so retained batches are never expanded.
-                tombstoned_batches AS MATERIALIZED (
-                    SELECT batch.queue, batch.ready_slot, batch.job_ids, batch.run_leases
-                    FROM {schema}.receipt_completion_batches AS batch
-                    WHERE batch.finalized_at > clock_timestamp() - interval '1 hour'
-                      AND EXISTS (
-                          SELECT 1 FROM recent_tombstones AS tomb
-                          WHERE tomb.ready_slot = batch.ready_slot
-                            AND tomb.ready_generation = batch.ready_generation
-                            AND tomb.queue = batch.queue
-                            AND tomb.priority = batch.priority
-                            AND tomb.enqueue_shard = batch.enqueue_shard
-                      )
-                )
-                SELECT queue, sum(completed)::bigint AS completed_last_hour
-                FROM (
-                    -- A batch carries its queue and size, so it is counted
-                    -- without unnesting its members.
-                    SELECT queue, completed_count::bigint AS completed
-                    FROM {schema}.receipt_completion_batches
-                    WHERE finalized_at > clock_timestamp() - interval '1 hour'
-                    UNION ALL
-                    -- Less its members deleted or retried since, as
-                    -- `terminal_jobs` drops them. A tombstone on a member
-                    -- finalised within the hour is itself newer than that.
-                    -- Each tombstoned batch is expanded once and its members
-                    -- matched by hash, so the work follows the last hour's
-                    -- completions and deletions, never one batch scan per
-                    -- tombstone.
-                    SELECT batch.queue, -1::bigint
-                    FROM tombstoned_batches AS batch
-                    CROSS JOIN LATERAL unnest(batch.job_ids, batch.run_leases)
-                        AS member(job_id, run_lease)
-                    JOIN recent_tombstones AS tomb
-                      ON tomb.ready_slot = batch.ready_slot
-                     AND tomb.job_id = member.job_id
-                     AND tomb.run_lease = member.run_lease
-                    UNION ALL
-                    SELECT queue, 1::bigint
-                    FROM {schema}.done_entries
-                    WHERE state = 'completed'
-                      AND finalized_at > clock_timestamp() - interval '1 hour'
-                ) AS recent
-                GROUP BY queue
-                "#
-            ),
+            "SELECT queue, completed_last_hour FROM head_signal".to_string(),
         ),
+    };
+    let terminal = match reads {
+        QueueSignalReads::Gauge => format!(
+            r#"
+            SELECT
+                queue,
+                count(*)::bigint AS failed_done
+            FROM {schema}.done_entries
+            WHERE state = 'failed'
+            GROUP BY queue
+            "#
+        ),
+        QueueSignalReads::Admin => "SELECT queue, failed AS failed_done FROM head_signal".into(),
     };
     format!(
         r#"
@@ -2689,12 +2793,7 @@ pub fn queue_signals_sql(schema: &str, reads: QueueSignalReads) -> String {
             GROUP BY queue
         ),
         terminal AS (
-            SELECT
-                queue,
-                count(*)::bigint AS failed_done
-            FROM {schema}.done_entries
-            WHERE state = 'failed'
-            GROUP BY queue
+            {terminal}
         ),
         dlq AS (
             SELECT
@@ -2773,20 +2872,413 @@ pub fn open_receipt_running_claims_sql(schema: &str) -> String {
 /// (see `ensure_claim_batch_job_index_tx`) and otherwise reads every retained
 /// batch header; only batches holding one of the jobs are unnested and checked.
 pub(crate) fn open_receipt_running_claims_sql_for(schema: &str, job_ids: Option<&str>) -> String {
-    open_receipt_running_claims_sql_from(schema, job_ids, None, false)
+    open_receipt_running_claims_sql_from(schema, job_ids, None, ClaimRead::Identity)
 }
 
 /// The same open-claim projection, scoped to one physical claim slot.
 /// Ready and terminal history are deliberately not restricted to that slot.
+#[cfg(test)]
 pub(crate) fn open_receipt_running_claims_sql_in_slot(schema: &str, slot: usize) -> String {
-    open_receipt_running_claims_sql_from(schema, None, Some(slot), false)
+    open_receipt_running_claims_sql_from(schema, None, Some(slot), ClaimRead::Identity)
 }
 
 /// [`open_receipt_running_claims_sql_in_slot`] with each claim's
 /// `deadline_at` and `claimed_at` after `job_id`, `run_lease` and `queue`. A
 /// compact batch's deadline and claim time are its members'.
 pub(crate) fn open_receipt_running_claim_times_sql_in_slot(schema: &str, slot: usize) -> String {
-    open_receipt_running_claims_sql_from(schema, None, Some(slot), true)
+    open_receipt_running_claims_sql_from(schema, None, Some(slot), ClaimRead::Times)
+}
+
+/// [`open_receipt_running_claim_times_sql_in_slot`] with each claim's
+/// `ready_slot` last, and without the check for a `done_entries` row. Reads
+/// no queue-ring partition; the caller settles each claim against its ready
+/// slot with [`claim_settlement_sql`].
+pub(crate) fn unsettled_receipt_claims_sql_in_slot(schema: &str, slot: usize) -> String {
+    open_receipt_running_claims_sql_from(schema, None, Some(slot), ClaimRead::Unsettled)
+}
+
+/// Whether each claim `($1, $2)`, parallel arrays of `job_id` and `run_lease`,
+/// has a `done_entries` row, and the kind of its job's ready row, in the
+/// partitions of ready slot `slot`, or in the whole queue ring for `None`.
+/// Rows are `(ord, done, kind)`, `ord` counting from 1.
+///
+/// An attempt's terminal row goes into the slot of the ready row it claimed,
+/// and that ready row stays there while the claim is open. So a claim with
+/// neither in its slot had its job moved to another slot, by parking or by a
+/// prune that kept a failed row, and only then does the ring need reading.
+pub(crate) fn claim_settlement_sql(schema: &str, slot: Option<usize>) -> String {
+    let (ready_rel, done_rel) = match slot {
+        Some(slot) => (
+            ready_child_name(schema, slot),
+            done_child_name(schema, slot),
+        ),
+        None => (
+            format!("{schema}.ready_entries"),
+            format!("{schema}.done_entries"),
+        ),
+    };
+    // `LIMIT 1` keeps each lookup an index probe per claim.
+    format!(
+        r#"
+        SELECT claim.ord, done.found IS NOT NULL AS done, ready.kind
+        FROM unnest($1::bigint[], $2::bigint[])
+             WITH ORDINALITY AS claim(job_id, run_lease, ord)
+        LEFT JOIN LATERAL (
+            SELECT true AS found FROM {done_rel} AS d
+            WHERE d.job_id = claim.job_id AND d.run_lease = claim.run_lease
+            LIMIT 1
+        ) AS done ON true
+        LEFT JOIN LATERAL (
+            -- A queue or priority move copies a ready row with its kind, so
+            -- any one of the job's ready rows gives it.
+            SELECT r.kind FROM {ready_rel} AS r
+            WHERE r.job_id = claim.job_id
+            LIMIT 1
+        ) AS ready ON true
+        "#
+    )
+}
+
+/// The attempts of the jobs in `$1` that run or wait for a callback, as
+/// `(ready_slot, attempt)`, one statement for each place an attempt is
+/// recorded: `leases`, `lease_claims` and `lease_claim_batches`. A receipt
+/// claim still needs its ready slot's check for a terminal row; none of these
+/// reads the queue ring. [`JobsInSlotSql`] takes the attempts back.
+fn job_attempts_sql(schema: &str) -> [String; 3] {
+    let closed_evidence = receipt_evidence_sql_from(
+        schema,
+        &format!("{schema}.lease_claim_closures"),
+        &format!("{schema}.lease_claim_closure_batches"),
+        "claims",
+        ReceiptEvidence::Closed,
+        None,
+        false,
+    );
+    let select = |columns: &str, from: String| {
+        format!(
+            "SELECT active.ready_slot, to_jsonb(active) FROM (SELECT {columns} {from}) AS active"
+        )
+    };
+    [
+        select(
+            "false AS receipt, lease.ready_slot, lease.ready_generation, lease.job_id, \
+             lease.enqueue_shard, lease.queue, lease.state, lease.priority, lease.attempt, \
+             lease.run_lease, lease.max_attempts, lease.lane_seq, lease.heartbeat_at, \
+             lease.deadline_at, lease.attempted_at, lease.callback_id, lease.callback_timeout_at",
+            format!("FROM {schema}.leases AS lease WHERE lease.job_id = ANY($1)"),
+        ),
+        select(
+            "true AS receipt, claims.ready_slot, claims.ready_generation, claims.job_id, \
+             claims.enqueue_shard, claims.queue, 'running' AS state, claims.priority, \
+             claims.attempt, claims.run_lease, claims.max_attempts, claims.lane_seq, \
+             claims.deadline_at, claims.claimed_at AS attempted_at",
+            format!(
+                r#"
+                FROM {schema}.lease_claims AS claims
+                WHERE claims.job_id = ANY($1)
+                  AND NOT {closed_evidence}
+                  -- A claim materialised into `leases` is reported from there.
+                  AND NOT EXISTS (
+                      SELECT 1 FROM {schema}.leases AS lease
+                      WHERE lease.job_id = claims.job_id
+                        AND lease.run_lease = claims.run_lease
+                  )
+                "#
+            ),
+        ),
+        select(
+            "true AS receipt, batches.ready_slot, batches.ready_generation, items.job_id, \
+             batches.enqueue_shard, batches.queue, 'running' AS state, batches.priority, \
+             items.attempt, items.run_lease, items.max_attempts, items.lane_seq, \
+             batches.deadline_at, batches.claimed_at AS attempted_at",
+            format!(
+                r#"
+                FROM {schema}.lease_claim_batches AS batches
+                CROSS JOIN LATERAL unnest(
+                    batches.job_ids,
+                    batches.run_leases,
+                    batches.receipt_ids,
+                    batches.lane_seqs,
+                    batches.attempts,
+                    batches.max_attempts
+                ) AS items(job_id, run_lease, receipt_id, lane_seq, attempt, max_attempts)
+                WHERE batches.job_ids && $1
+                  AND items.job_id = ANY($1)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM {schema}.lease_claim_closures AS closures
+                      WHERE closures.claim_slot = batches.claim_slot
+                        AND closures.job_id = items.job_id
+                        AND closures.run_lease = items.run_lease
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM {schema}.lease_claim_closure_batches AS closure_batches
+                      WHERE closure_batches.claim_slot = batches.claim_slot
+                        AND closure_batches.receipt_ranges @> items.receipt_id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM {schema}.leases AS lease
+                      WHERE lease.job_id = items.job_id
+                        AND lease.run_lease = items.run_lease
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM {schema}.deferred_jobs AS deferred
+                      WHERE deferred.job_id = items.job_id
+                        AND deferred.run_lease = items.run_lease
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM {schema}.dlq_entries AS dlq
+                      WHERE dlq.job_id = items.job_id
+                        AND dlq.run_lease = items.run_lease
+                  )
+                "#
+            ),
+        ),
+    ]
+}
+
+/// The statements that load jobs from one ready slot's partitions.
+struct JobsInSlotSql {
+    /// The ready rows of the jobs in `$1`.
+    ready: String,
+    /// The attempts in `$1`, a JSON array of [`job_attempts_sql`] rows, each
+    /// with its ready row; `body_job_id` is `NULL` where the slot has none.
+    attempts: String,
+    /// What `terminal_jobs` holds for the jobs in `$1`. Read through the view,
+    /// a lookup expands every retained completion batch.
+    done: String,
+}
+
+impl JobsInSlotSql {
+    fn new(schema: &str, slot: usize, include_output: bool) -> Self {
+        let ready = ready_child_name(schema, slot);
+        let tombstones = ready_tombstone_child_name(schema, slot);
+        let done = done_child_name(schema, slot);
+        let completions = receipt_completion_batch_child_name(schema, slot);
+        let completion_tombstones = receipt_completion_tombstone_child_name(schema, slot);
+        let (done_output, batch_output) = if include_output {
+            (", done.output", ", batch.outputs[item.ord] AS output")
+        } else {
+            ("", "")
+        };
+        let ready_sql = format!(
+            r#"
+            SELECT
+                job_id,
+                kind,
+                queue,
+                args,
+                priority,
+                attempt,
+                run_lease,
+                max_attempts,
+                run_at,
+                attempted_at,
+                created_at,
+                unique_key,
+                unique_states,
+                COALESCE(payload, '{{}}'::jsonb) AS payload
+            FROM {ready} AS r
+            WHERE job_id = ANY($1)
+              -- A priority or queue move tombstones the old row and copies
+              -- its lease and times to the new one, so the two would tie.
+              AND NOT EXISTS (
+                  SELECT 1 FROM {tombstones} AS tomb
+                  WHERE tomb.ready_slot = r.ready_slot
+                    AND tomb.ready_generation = r.ready_generation
+                    AND tomb.queue = r.queue
+                    AND tomb.priority = r.priority
+                    AND tomb.enqueue_shard = r.enqueue_shard
+                    AND tomb.lane_seq = r.lane_seq
+              )
+            ORDER BY run_lease DESC, attempted_at DESC NULLS LAST, run_at DESC
+            "#
+        );
+        let attempts = format!(
+            r#"
+            SELECT
+                ready.job_id AS body_job_id,
+                active.ready_slot,
+                active.ready_generation,
+                active.job_id,
+                active.enqueue_shard,
+                ready.kind,
+                active.queue,
+                ready.args,
+                active.state,
+                active.priority,
+                active.attempt,
+                active.run_lease,
+                active.max_attempts,
+                active.lane_seq,
+                ready.run_at,
+                COALESCE(attempt.heartbeat_at, active.heartbeat_at) AS heartbeat_at,
+                active.deadline_at,
+                active.attempted_at,
+                NULL::timestamptz AS finalized_at,
+                ready.created_at,
+                ready.unique_key,
+                ready.unique_states,
+                active.callback_id,
+                active.callback_timeout_at,
+                attempt.callback_filter,
+                attempt.callback_on_complete,
+                attempt.callback_on_fail,
+                attempt.callback_transform,
+                COALESCE(ready.payload, '{{}}'::jsonb) AS payload,
+                attempt.progress,
+                attempt.callback_result
+            FROM jsonb_to_recordset($1::jsonb) AS active(
+                receipt boolean, ready_slot integer, ready_generation bigint, job_id bigint,
+                enqueue_shard smallint, queue text, state awa.job_state, priority smallint,
+                attempt smallint, run_lease bigint, max_attempts smallint, lane_seq bigint,
+                heartbeat_at timestamptz, deadline_at timestamptz, attempted_at timestamptz,
+                callback_id uuid, callback_timeout_at timestamptz
+            )
+            LEFT JOIN LATERAL (
+                SELECT *
+                FROM {ready} AS ready_probe
+                WHERE ready_probe.job_id = active.job_id
+                  AND ready_probe.ready_generation = active.ready_generation
+                  AND ready_probe.queue = active.queue
+                  AND ready_probe.enqueue_shard = active.enqueue_shard
+                  AND ready_probe.lane_seq = active.lane_seq
+                  -- Claims and leases record the aged effective priority while
+                  -- the ready row keeps its lane priority, so match the
+                  -- attempt instead.
+                  AND ready_probe.run_lease + 1 = active.run_lease
+                  -- Moving a ready row tombstones the old one and re-inserts
+                  -- the same attempt, which can reuse the old lane_seq.
+                  AND NOT EXISTS (
+                      SELECT 1 FROM {tombstones} AS tomb
+                      WHERE tomb.ready_slot = ready_probe.ready_slot
+                        AND tomb.ready_generation = ready_probe.ready_generation
+                        AND tomb.queue = ready_probe.queue
+                        AND tomb.priority = ready_probe.priority
+                        AND tomb.enqueue_shard = ready_probe.enqueue_shard
+                        AND tomb.lane_seq = ready_probe.lane_seq
+                  )
+                OFFSET 0
+            ) AS ready ON true
+            LEFT JOIN {schema}.attempt_state AS attempt
+              ON attempt.job_id = active.job_id
+             AND attempt.run_lease = active.run_lease
+            WHERE NOT (active.receipt AND EXISTS (
+                SELECT 1 FROM {done} AS done
+                WHERE done.job_id = active.job_id
+                  AND done.run_lease = active.run_lease
+                OFFSET 0
+            ))
+            ORDER BY active.run_lease DESC
+            "#
+        );
+        let done_sql = format!(
+            r#"
+            SELECT
+                done.ready_slot,
+                done.ready_generation,
+                done.job_id,
+                done.kind,
+                done.queue,
+                COALESCE(done.args, ready.args, '{{}}'::jsonb) AS args,
+                done.state,
+                done.priority,
+                done.attempt,
+                done.run_lease,
+                COALESCE(done.max_attempts, ready.max_attempts, 25::smallint) AS max_attempts,
+                done.lane_seq,
+                done.enqueue_shard,
+                COALESCE(done.run_at, ready.run_at, done.finalized_at) AS run_at,
+                COALESCE(done.attempted_at, ready.attempted_at) AS attempted_at,
+                done.finalized_at,
+                COALESCE(done.created_at, ready.created_at, done.finalized_at) AS created_at,
+                COALESCE(done.unique_key, ready.unique_key) AS unique_key,
+                COALESCE(done.unique_states, ready.unique_states) AS unique_states,
+                COALESCE(done.payload, ready.payload, '{{}}'::jsonb) AS payload{done_output}
+            FROM {done} AS done
+            LEFT JOIN LATERAL (
+                SELECT *
+                FROM {ready} AS ready_probe
+                WHERE ready_probe.ready_slot = done.ready_slot
+                  AND ready_probe.ready_generation = done.ready_generation
+                  AND ready_probe.queue = done.queue
+                  AND ready_probe.priority = done.priority
+                  AND ready_probe.enqueue_shard = done.enqueue_shard
+                  AND ready_probe.lane_seq = done.lane_seq
+                OFFSET 0
+            ) AS ready ON true
+            WHERE done.job_id = ANY($1)
+            UNION ALL
+            SELECT
+                batch.ready_slot,
+                batch.ready_generation,
+                item.job_id,
+                ready.kind,
+                batch.queue,
+                ready.args,
+                'completed'::awa.job_state AS state,
+                batch.priority,
+                item.attempt,
+                item.run_lease,
+                ready.max_attempts,
+                item.lane_seq,
+                batch.enqueue_shard,
+                ready.run_at,
+                item.attempted_at,
+                batch.finalized_at,
+                ready.created_at,
+                ready.unique_key,
+                ready.unique_states,
+                COALESCE(ready.payload, '{{}}'::jsonb) AS payload{batch_output}
+            FROM {completions} AS batch
+            CROSS JOIN LATERAL unnest(
+                batch.job_ids,
+                batch.run_leases,
+                batch.lane_seqs,
+                batch.attempts,
+                batch.attempted_ats
+            ) WITH ORDINALITY AS item(job_id, run_lease, lane_seq, attempt, attempted_at, ord)
+            CROSS JOIN LATERAL (
+                SELECT *
+                FROM {ready} AS ready_probe
+                WHERE ready_probe.job_id = item.job_id
+                  AND ready_probe.ready_slot = batch.ready_slot
+                  AND ready_probe.ready_generation = batch.ready_generation
+                  AND ready_probe.queue = batch.queue
+                  AND ready_probe.priority = batch.priority
+                  AND ready_probe.enqueue_shard = batch.enqueue_shard
+                  AND ready_probe.lane_seq = item.lane_seq
+                OFFSET 0
+            ) AS ready
+            WHERE batch.job_ids && $1
+              AND item.job_id = ANY($1)
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM {completion_tombstones} AS tomb
+                  WHERE tomb.ready_slot = batch.ready_slot
+                    AND tomb.ready_generation = batch.ready_generation
+                    AND tomb.job_id = item.job_id
+                    AND tomb.run_lease = item.run_lease
+              )
+            ORDER BY run_lease DESC, finalized_at DESC
+            "#
+        );
+        Self {
+            ready: ready_sql,
+            attempts,
+            done: done_sql,
+        }
+    }
+}
+
+/// What [`open_receipt_running_claims_sql_from`] selects for each claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimRead {
+    /// `job_id`, `run_lease` and `queue`.
+    Identity,
+    /// And `deadline_at` and `claimed_at`.
+    Times,
+    /// And `ready_slot`, without the check for a `done_entries` row.
+    Unsettled,
 }
 
 /// The retained claim batches that may hold an open receipt, each with its
@@ -2818,16 +3310,20 @@ fn open_receipt_running_claims_sql_from(
     schema: &str,
     job_ids: Option<&str>,
     slot: Option<usize>,
-    with_times: bool,
+    read: ClaimRead,
 ) -> String {
-    let (row_times, batch_times) = if with_times {
-        (
+    let (row_columns, batch_columns) = match read {
+        ClaimRead::Identity => ("", ""),
+        ClaimRead::Times => (
             ", claims.deadline_at, claims.claimed_at",
             ", batches.deadline_at, batches.claimed_at",
-        )
-    } else {
-        ("", "")
+        ),
+        ClaimRead::Unsettled => (
+            ", claims.deadline_at, claims.claimed_at, claims.ready_slot",
+            ", batches.deadline_at, batches.claimed_at, batches.ready_slot",
+        ),
     };
+    let checks_done = read != ClaimRead::Unsettled;
     let (claims_rel, batches_rel, closure_rel, closure_batch_rel) = match slot {
         Some(slot) => (
             claim_child_name(schema, slot),
@@ -2855,14 +3351,26 @@ fn open_receipt_running_claims_sql_from(
         ),
         None => (String::new(), None),
     };
-    let row_open = receipt_evidence_sql(
+    let row_open = receipt_evidence_sql_from(
         schema,
         &closure_rel,
         &closure_batch_rel,
         "claims",
         ReceiptEvidence::Open,
         closed_ranges,
+        checks_done,
     );
+    let item_not_done = if checks_done {
+        format!(
+            "AND NOT EXISTS (
+                  SELECT 1 FROM {schema}.done_entries AS done
+                  WHERE done.job_id = items.job_id
+                    AND done.run_lease = items.run_lease
+              )"
+        )
+    } else {
+        String::new()
+    };
     // Comparing a batch's whole span is a binary search in the closed ranges.
     // Comparing its ranges with theirs reads all of them, once per batch.
     let (batches_from, batch_closed, item_closed) = match (closed_ranges, job_ids) {
@@ -2909,7 +3417,7 @@ fn open_receipt_running_claims_sql_from(
     format!(
         r#"
         {prelude}
-        SELECT claims.job_id, claims.run_lease, claims.queue{row_times}
+        SELECT claims.job_id, claims.run_lease, claims.queue{row_columns}
         FROM {claims_rel} AS claims
         WHERE {row_filter}{row_open}
           AND NOT EXISTS (
@@ -2918,7 +3426,7 @@ fn open_receipt_running_claims_sql_from(
                 AND lease.run_lease = claims.run_lease
           )
         UNION ALL
-        SELECT items.job_id, items.run_lease, batches.queue{batch_times}
+        SELECT items.job_id, items.run_lease, batches.queue{batch_columns}
         FROM {batches_from}
         CROSS JOIN LATERAL unnest(
             batches.job_ids,
@@ -2940,11 +3448,7 @@ fn open_receipt_running_claims_sql_from(
                   WHERE lease.job_id = items.job_id
                     AND lease.run_lease = items.run_lease
               )
-          AND NOT EXISTS (
-                  SELECT 1 FROM {schema}.done_entries AS done
-                  WHERE done.job_id = items.job_id
-                    AND done.run_lease = items.run_lease
-              )
+          {item_not_done}
           AND NOT EXISTS (
                   SELECT 1 FROM {schema}.deferred_jobs AS deferred
                   WHERE deferred.job_id = items.job_id
@@ -19683,7 +20187,7 @@ impl QueueStorage {
     /// Load the current row of each job in `job_ids`, in that order,
     /// skipping ids with no retained row. Each query reads every place a
     /// job's row can live once for the whole list, so a page of jobs costs
-    /// the same seven round trips as one job.
+    /// about the same round trips as one job.
     async fn load_jobs_inner(
         &self,
         pool: &PgPool,
@@ -19694,24 +20198,29 @@ impl QueueStorage {
         if job_ids.is_empty() {
             return Ok(Vec::new());
         }
+        let include_output = include_output && self.supports_job_output_from_pool(pool).await?;
+        crate::read_transaction::read_until_untruncated(|guard| {
+            self.load_jobs_once(pool, job_ids, include_output, timeout, guard)
+        })
+        .await
+    }
+
+    /// One run of [`Self::load_jobs_inner`], and whether no ring partition was
+    /// truncated while its snapshot was in use.
+    ///
+    /// The queue ring is read one slot at a time, in a savepoint that is then
+    /// rolled back to release the slot's locks. Only the search for the slots
+    /// to read, a few index probes, names the ring's parents and so locks
+    /// every slot.
+    async fn load_jobs_once(
+        &self,
+        pool: &PgPool,
+        job_ids: &[i64],
+        include_output: bool,
+        timeout: Option<std::time::Duration>,
+        guard: crate::read_transaction::TruncationGuard,
+    ) -> Result<(Vec<(JobRow, bool)>, bool), AwaError> {
         let schema = self.schema();
-        let (done_output, batch_output) =
-            if include_output && self.supports_job_output_from_pool(pool).await? {
-                (", done.output", ", batch.outputs[item.ord] AS output")
-            } else {
-                ("", "")
-            };
-        let closure_rel = format!("{schema}.lease_claim_closures");
-        let closure_batch_rel = format!("{schema}.lease_claim_closure_batches");
-        let closed_evidence =
-            receipt_closed_evidence_sql(schema, &closure_rel, &closure_batch_rel, "claims");
-        let mut candidates = Vec::new();
-        // One read-only transaction, so these statements get the settings
-        // the filter reads use. They are fixed-shape probes by `job_id`, so a
-        // connection plans each once rather than once per call; a custom plan
-        // costs more than running it, because each probe expands to every
-        // partition.
-        //
         // REPEATABLE READ gives every probe one snapshot. Under READ
         // COMMITTED a job that moves to a table already read (a promotion,
         // retry or DLQ retry committing between two probes) is in none of
@@ -19719,6 +20228,14 @@ impl QueueStorage {
         let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool)
             .await
             .map_err(map_sqlx_error)?;
+        let snapshot = crate::read_transaction::GuardedSnapshot::before_begin(
+            &mut begin_guard.connection,
+            schema,
+            guard,
+            crate::read_transaction::PruneGate::Unused,
+        )
+        .await
+        .map_err(map_sqlx_error)?;
         let mut tx = sqlx::Connection::begin_with(
             &mut *begin_guard.connection,
             "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
@@ -19726,70 +20243,110 @@ impl QueueStorage {
         .await
         .map_err(map_sqlx_error)?;
         begin_guard.begin_pending = false;
-        // Neither SET nor LOCK TABLE takes the snapshot, so the timeout also
-        // bounds the lock wait below.
+        // The statements outside the ring's slots are fixed-shape probes by
+        // `job_id`, so a connection plans each once rather than once per call.
         crate::job_query::plan_reads(&mut tx, true).await?;
         if let Some(timeout) = timeout {
             crate::job_query::set_statement_timeout(&mut tx, timeout).await?;
         }
-        // TRUNCATE is not MVCC-safe: a partition that prune empties after the
-        // snapshot reads as empty, while the completion that let prune run is
-        // newer than the snapshot, so the job could read as available or
-        // missing. A query takes its snapshot before it locks the relations it
-        // reads, so lock every ring prune can truncate first; LOCK TABLE takes
-        // no snapshot. Queue prune takes the ready child with NOWAIT before its
-        // done and receipt-completion children, so holding `ready_entries`
-        // covers them and that prune reports `Blocked`. Lease and claim prune
-        // wait or time out to `Blocked`; the claim tables are listed in claim
-        // prune's order, so the two cannot deadlock.
-        sqlx::query(audited_sql(format!(
-            "LOCK TABLE {schema}.ready_entries, {schema}.leases, {schema}.lease_claims, \
-             {schema}.lease_claim_batches, {schema}.lease_claim_closures, \
-             {schema}.lease_claim_closure_batches IN ACCESS SHARE MODE"
-        )))
-        .execute(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?;
+        snapshot
+            .after_begin(tx.as_mut(), schema)
+            .await
+            .map_err(map_sqlx_error)?;
+        sqlx::query("SAVEPOINT awa_load_jobs")
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
 
-        let ready_rows: Vec<ReadyJobRow> = sqlx::query_as(audited_sql(format!(
-            r#"
-            SELECT
-                job_id,
-                kind,
-                queue,
-                args,
-                priority,
-                attempt,
-                run_lease,
-                max_attempts,
-                run_at,
-                attempted_at,
-                created_at,
-                unique_key,
-                unique_states,
-                COALESCE(payload, '{{}}'::jsonb) AS payload
-            FROM {schema}.ready_entries AS r
-            WHERE job_id = ANY($1)
-              -- A priority or queue move tombstones the old row and copies
-              -- its lease and times to the new one, so the two would tie.
-              AND NOT EXISTS (
-                  SELECT 1 FROM {schema}.ready_tombstones AS tomb
-                  WHERE tomb.ready_slot = r.ready_slot
-                    AND tomb.ready_generation = r.ready_generation
-                    AND tomb.queue = r.queue
-                    AND tomb.priority = r.priority
-                    AND tomb.enqueue_shard = r.enqueue_shard
-                    AND tomb.lane_seq = r.lane_seq
-              )
-            ORDER BY run_lease DESC, attempted_at DESC NULLS LAST, run_at DESC
-            "#,
+        // Attempts that run or wait, without their ready rows.
+        let mut attempts: BTreeMap<i32, Vec<serde_json::Value>> = BTreeMap::new();
+        for sql in job_attempts_sql(schema) {
+            let rows: Vec<(i32, serde_json::Value)> = sqlx::query_as(audited_sql(sql))
+                .bind(job_ids)
+                .fetch_all(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
+            for (ready_slot, attempt) in rows {
+                attempts.entry(ready_slot).or_default().push(attempt);
+            }
+            sqlx::query("ROLLBACK TO SAVEPOINT awa_load_jobs")
+                .execute(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
+        }
+
+        let mut slots: BTreeSet<i32> = sqlx::query_scalar::<_, i32>(audited_sql(format!(
+            "SELECT ready_slot FROM {schema}.ready_entries WHERE job_id = ANY($1) \
+             UNION SELECT ready_slot FROM {schema}.done_entries WHERE job_id = ANY($1)"
         )))
         .bind(job_ids)
         .fetch_all(tx.as_mut())
         .await
-        .map_err(map_sqlx_error)?;
-        for row in ready_rows {
-            candidates.push((row.into_job_row()?, false));
+        .map_err(map_sqlx_error)?
+        .into_iter()
+        .collect();
+        sqlx::query("ROLLBACK TO SAVEPOINT awa_load_jobs")
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        slots.extend(attempts.keys());
+
+        // Where candidates tie, the later one wins: unclaimed and deferred
+        // rows, then attempts, then terminal rows, then dead letters.
+        let mut candidates = Vec::new();
+        let mut active = Vec::new();
+        let mut terminal = Vec::new();
+        for ready_slot in slots {
+            let slot = ring_slot_number(ready_slot, "queue")?;
+            let sql = JobsInSlotSql::new(schema, slot, include_output);
+            let ready_rows: Vec<ReadyJobRow> = sqlx::query_as(audited_sql(sql.ready))
+                .bind(job_ids)
+                .persistent(false)
+                .fetch_all(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
+            for row in ready_rows {
+                candidates.push((row.into_job_row()?, false));
+            }
+            let mut bodiless = Vec::new();
+            if let Some(attempts) = attempts.remove(&ready_slot) {
+                let rows = sqlx::query(audited_sql(sql.attempts))
+                    .bind(serde_json::Value::Array(attempts))
+                    .persistent(false)
+                    .fetch_all(tx.as_mut())
+                    .await
+                    .map_err(map_sqlx_error)?;
+                for row in rows {
+                    let body: Option<i64> = row.try_get("body_job_id").map_err(map_sqlx_error)?;
+                    if body.is_none() {
+                        bodiless.push(row);
+                    } else if let Some(job) = self.active_job_read_row_tx(&mut tx, row).await? {
+                        active.push((job, false));
+                    }
+                }
+            }
+            let done_rows: Vec<DoneJobRow> = sqlx::query_as(audited_sql(sql.done))
+                .bind(job_ids)
+                .persistent(false)
+                .fetch_all(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
+            for row in done_rows {
+                terminal.push((row.into_job_row()?, false));
+            }
+            sqlx::query("ROLLBACK TO SAVEPOINT awa_load_jobs")
+                .execute(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
+            for row in bodiless {
+                if let Some(job) = self.active_job_read_row_tx(&mut tx, row).await? {
+                    active.push((job, false));
+                }
+                sqlx::query("ROLLBACK TO SAVEPOINT awa_load_jobs")
+                    .execute(tx.as_mut())
+                    .await
+                    .map_err(map_sqlx_error)?;
+            }
         }
 
         let deferred_rows: Vec<DeferredJobRow> = sqlx::query_as(audited_sql(format!(
@@ -19823,393 +20380,8 @@ impl QueueStorage {
             candidates.push((row.into_job_row()?, false));
         }
 
-        let lease_rows = sqlx::query(audited_sql(format!(
-            r#"
-            SELECT
-                ready.job_id AS body_job_id,
-                lease.ready_slot,
-                lease.ready_generation,
-                lease.job_id,
-                lease.enqueue_shard,
-                ready.kind,
-                lease.queue,
-                ready.args,
-                lease.state,
-                lease.priority,
-                lease.attempt,
-                lease.run_lease,
-                lease.max_attempts,
-                lease.lane_seq,
-                ready.run_at,
-                COALESCE(attempt.heartbeat_at, lease.heartbeat_at) AS heartbeat_at,
-                lease.deadline_at,
-                lease.attempted_at,
-                NULL::timestamptz AS finalized_at,
-                ready.created_at,
-                ready.unique_key,
-                ready.unique_states,
-                lease.callback_id,
-                lease.callback_timeout_at,
-                attempt.callback_filter,
-                attempt.callback_on_complete,
-                attempt.callback_on_fail,
-                attempt.callback_transform,
-                COALESCE(ready.payload, '{{}}'::jsonb) AS payload,
-                attempt.progress,
-                attempt.callback_result
-            FROM {schema}.leases AS lease
-            LEFT JOIN {schema}.ready_entries AS ready
-              ON ready.ready_slot = lease.ready_slot
-             AND ready.ready_generation = lease.ready_generation
-             AND ready.queue = lease.queue
-             -- Claims and leases record the aged effective priority while the
-             -- ready row keeps its lane priority, so match the attempt instead.
-             AND ready.job_id = lease.job_id
-             AND ready.run_lease + 1 = lease.run_lease
-             AND ready.enqueue_shard = lease.enqueue_shard
-             AND ready.lane_seq = lease.lane_seq
-             -- Moving a ready row tombstones the old one and re-inserts the same
-             -- attempt, which can reuse the old lane_seq on the new lane.
-             AND NOT EXISTS (
-                 SELECT 1 FROM {schema}.ready_tombstones AS tomb
-                 WHERE tomb.ready_slot = ready.ready_slot
-                   AND tomb.ready_generation = ready.ready_generation
-                   AND tomb.queue = ready.queue
-                   AND tomb.priority = ready.priority
-                   AND tomb.enqueue_shard = ready.enqueue_shard
-                   AND tomb.lane_seq = ready.lane_seq
-             )
-            LEFT JOIN {schema}.attempt_state AS attempt
-              ON attempt.job_id = lease.job_id
-             AND attempt.run_lease = lease.run_lease
-            WHERE lease.job_id = ANY($1)
-            ORDER BY lease.run_lease DESC
-            "#,
-        )))
-        .bind(job_ids)
-        .fetch_all(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?;
-        for row in lease_rows {
-            if let Some(job) = self.active_job_read_row_tx(&mut tx, row).await? {
-                candidates.push((job, false));
-            }
-        }
-
-        // Report receipt-backed attempts as running by anti-joining
-        // lease_claims against every durable closure evidence shape.
-        let lease_claim_rows = sqlx::query(audited_sql(format!(
-            r#"
-            SELECT
-                ready.job_id AS body_job_id,
-                claims.ready_slot,
-                claims.ready_generation,
-                claims.job_id,
-                claims.enqueue_shard,
-                ready.kind,
-                claims.queue,
-                ready.args,
-                'running'::awa.job_state AS state,
-                claims.priority,
-                claims.attempt,
-                claims.run_lease,
-                claims.max_attempts,
-                claims.lane_seq,
-                ready.run_at,
-                attempt.heartbeat_at,
-                claims.deadline_at,
-                claims.claimed_at AS attempted_at,
-                NULL::timestamptz AS finalized_at,
-                ready.created_at,
-                ready.unique_key,
-                ready.unique_states,
-                NULL::uuid AS callback_id,
-                NULL::timestamptz AS callback_timeout_at,
-                attempt.callback_filter,
-                attempt.callback_on_complete,
-                attempt.callback_on_fail,
-                attempt.callback_transform,
-                COALESCE(ready.payload, '{{}}'::jsonb) AS payload,
-                attempt.progress,
-                attempt.callback_result
-            FROM {schema}.lease_claims AS claims
-            LEFT JOIN {schema}.ready_entries AS ready
-              ON ready.ready_slot = claims.ready_slot
-             AND ready.ready_generation = claims.ready_generation
-             AND ready.queue = claims.queue
-             -- Claims and leases record the aged effective priority while the
-             -- ready row keeps its lane priority, so match the attempt instead.
-             AND ready.job_id = claims.job_id
-             AND ready.run_lease + 1 = claims.run_lease
-             AND ready.enqueue_shard = claims.enqueue_shard
-             AND ready.lane_seq = claims.lane_seq
-             -- Moving a ready row tombstones the old one and re-inserts the same
-             -- attempt, which can reuse the old lane_seq on the new lane.
-             AND NOT EXISTS (
-                 SELECT 1 FROM {schema}.ready_tombstones AS tomb
-                 WHERE tomb.ready_slot = ready.ready_slot
-                   AND tomb.ready_generation = ready.ready_generation
-                   AND tomb.queue = ready.queue
-                   AND tomb.priority = ready.priority
-                   AND tomb.enqueue_shard = ready.enqueue_shard
-                   AND tomb.lane_seq = ready.lane_seq
-             )
-            LEFT JOIN {schema}.attempt_state AS attempt
-              ON attempt.job_id = claims.job_id
-             AND attempt.run_lease = claims.run_lease
-            WHERE claims.job_id = ANY($1)
-              AND NOT {closed_evidence}
-              -- Exclude claims that have already been materialized into
-              -- leases — the lease-backed branch above already reports
-              -- those.
-              AND NOT EXISTS (
-                  SELECT 1 FROM {schema}.leases AS lease
-                  WHERE lease.job_id = claims.job_id
-                    AND lease.run_lease = claims.run_lease
-              )
-            ORDER BY claims.run_lease DESC
-            "#,
-        )))
-        .bind(job_ids)
-        .fetch_all(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?;
-        for row in lease_claim_rows {
-            if let Some(job) = self.active_job_read_row_tx(&mut tx, row).await? {
-                candidates.push((job, false));
-            }
-        }
-
-        // Receipt claims are stored as compact batches. Expand
-        // them only for this admin read, and report still-open items as
-        // running until durable closure, terminal, or materialized-lease
-        // evidence supersedes the claim.
-        let lease_claim_batch_rows = sqlx::query(audited_sql(format!(
-            r#"
-            SELECT
-                ready.job_id AS body_job_id,
-                claim_batches.ready_slot,
-                claim_batches.ready_generation,
-                items.job_id,
-                claim_batches.enqueue_shard,
-                ready.kind,
-                claim_batches.queue,
-                ready.args,
-                'running'::awa.job_state AS state,
-                claim_batches.priority,
-                items.attempt,
-                items.run_lease,
-                items.max_attempts,
-                items.lane_seq,
-                ready.run_at,
-                attempt.heartbeat_at,
-                claim_batches.deadline_at,
-                claim_batches.claimed_at AS attempted_at,
-                NULL::timestamptz AS finalized_at,
-                ready.created_at,
-                ready.unique_key,
-                ready.unique_states,
-                NULL::uuid AS callback_id,
-                NULL::timestamptz AS callback_timeout_at,
-                attempt.callback_filter,
-                attempt.callback_on_complete,
-                attempt.callback_on_fail,
-                attempt.callback_transform,
-                COALESCE(ready.payload, '{{}}'::jsonb) AS payload,
-                attempt.progress,
-                attempt.callback_result
-            FROM {schema}.lease_claim_batches AS claim_batches
-            CROSS JOIN LATERAL unnest(
-                claim_batches.job_ids,
-                claim_batches.run_leases,
-                claim_batches.receipt_ids,
-                claim_batches.lane_seqs,
-                claim_batches.attempts,
-                claim_batches.max_attempts
-            ) AS items(job_id, run_lease, receipt_id, lane_seq, attempt, max_attempts)
-            -- A `job_id` probe in the batch's ring slot. Joined plainly, the
-            -- planner can match every batch against every ready row in its
-            -- lane before unnesting.
-            LEFT JOIN LATERAL (
-                SELECT *
-                FROM {schema}.ready_entries AS ready_probe
-                WHERE ready_probe.job_id = items.job_id
-                  AND ready_probe.ready_slot = claim_batches.ready_slot
-                  AND ready_probe.ready_generation = claim_batches.ready_generation
-                  AND ready_probe.queue = claim_batches.queue
-                  AND ready_probe.enqueue_shard = claim_batches.enqueue_shard
-                  AND ready_probe.lane_seq = items.lane_seq
-                  AND ready_probe.run_lease + 1 = items.run_lease
-                  -- Moving a ready row tombstones the old one and re-inserts
-                  -- the same attempt, which can reuse the old lane_seq.
-                  AND NOT EXISTS (
-                      SELECT 1 FROM {schema}.ready_tombstones AS tomb
-                      WHERE tomb.ready_slot = ready_probe.ready_slot
-                        AND tomb.ready_generation = ready_probe.ready_generation
-                        AND tomb.queue = ready_probe.queue
-                        AND tomb.priority = ready_probe.priority
-                        AND tomb.enqueue_shard = ready_probe.enqueue_shard
-                        AND tomb.lane_seq = ready_probe.lane_seq
-                  )
-                OFFSET 0
-            ) AS ready ON true
-            LEFT JOIN {schema}.attempt_state AS attempt
-              ON attempt.job_id = items.job_id
-             AND attempt.run_lease = items.run_lease
-            WHERE claim_batches.job_ids && $1
-              AND items.job_id = ANY($1)
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM {schema}.lease_claim_closures AS closures
-                  WHERE closures.claim_slot = claim_batches.claim_slot
-                    AND closures.job_id = items.job_id
-                    AND closures.run_lease = items.run_lease
-              )
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM {schema}.lease_claim_closure_batches AS closure_batches
-                  WHERE closure_batches.claim_slot = claim_batches.claim_slot
-                    AND closure_batches.receipt_ranges @> items.receipt_id
-              )
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM {schema}.leases AS lease
-                  WHERE lease.job_id = items.job_id
-                    AND lease.run_lease = items.run_lease
-              )
-              AND NOT EXISTS (
-                  SELECT 1 FROM {schema}.done_entries AS done
-                  WHERE done.job_id = items.job_id
-                    AND done.run_lease = items.run_lease
-              )
-              AND NOT EXISTS (
-                  SELECT 1 FROM {schema}.deferred_jobs AS deferred
-                  WHERE deferred.job_id = items.job_id
-                    AND deferred.run_lease = items.run_lease
-              )
-              AND NOT EXISTS (
-                  SELECT 1 FROM {schema}.dlq_entries AS dlq
-                  WHERE dlq.job_id = items.job_id
-                    AND dlq.run_lease = items.run_lease
-              )
-            ORDER BY items.run_lease DESC
-            "#,
-        )))
-        .bind(job_ids)
-        .fetch_all(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?;
-        for row in lease_claim_batch_rows {
-            if let Some(job) = self.active_job_read_row_tx(&mut tx, row).await? {
-                candidates.push((job, false));
-            }
-        }
-
-        // What `terminal_jobs` holds for these jobs. Read through the view, a
-        // lookup expands every retained completion batch and hashes every
-        // retained ready row. A compact completion keeps its ready row, so
-        // the `job_id` index names the ring slots whose batches to look in.
-        let done_rows: Vec<DoneJobRow> = sqlx::query_as(audited_sql(format!(
-            r#"
-            SELECT
-                done.ready_slot,
-                done.ready_generation,
-                done.job_id,
-                done.kind,
-                done.queue,
-                COALESCE(done.args, ready.args, '{{}}'::jsonb) AS args,
-                done.state,
-                done.priority,
-                done.attempt,
-                done.run_lease,
-                COALESCE(done.max_attempts, ready.max_attempts, 25::smallint) AS max_attempts,
-                done.lane_seq,
-                done.enqueue_shard,
-                COALESCE(done.run_at, ready.run_at, done.finalized_at) AS run_at,
-                COALESCE(done.attempted_at, ready.attempted_at) AS attempted_at,
-                done.finalized_at,
-                COALESCE(done.created_at, ready.created_at, done.finalized_at) AS created_at,
-                COALESCE(done.unique_key, ready.unique_key) AS unique_key,
-                COALESCE(done.unique_states, ready.unique_states) AS unique_states,
-                COALESCE(done.payload, ready.payload, '{{}}'::jsonb) AS payload{done_output}
-            FROM {schema}.done_entries AS done
-            LEFT JOIN LATERAL (
-                SELECT *
-                FROM {schema}.ready_entries AS ready_probe
-                WHERE ready_probe.ready_slot = done.ready_slot
-                  AND ready_probe.ready_generation = done.ready_generation
-                  AND ready_probe.queue = done.queue
-                  AND ready_probe.priority = done.priority
-                  AND ready_probe.enqueue_shard = done.enqueue_shard
-                  AND ready_probe.lane_seq = done.lane_seq
-                OFFSET 0
-            ) AS ready ON true
-            WHERE done.job_id = ANY($1)
-            UNION ALL
-            SELECT
-                batch.ready_slot,
-                batch.ready_generation,
-                item.job_id,
-                ready.kind,
-                batch.queue,
-                ready.args,
-                'completed'::awa.job_state AS state,
-                batch.priority,
-                item.attempt,
-                item.run_lease,
-                ready.max_attempts,
-                item.lane_seq,
-                batch.enqueue_shard,
-                ready.run_at,
-                item.attempted_at,
-                batch.finalized_at,
-                ready.created_at,
-                ready.unique_key,
-                ready.unique_states,
-                COALESCE(ready.payload, '{{}}'::jsonb) AS payload{batch_output}
-            FROM {schema}.receipt_completion_batches AS batch
-            CROSS JOIN LATERAL unnest(
-                batch.job_ids,
-                batch.run_leases,
-                batch.lane_seqs,
-                batch.attempts,
-                batch.attempted_ats
-            ) WITH ORDINALITY AS item(job_id, run_lease, lane_seq, attempt, attempted_at, ord)
-            CROSS JOIN LATERAL (
-                SELECT *
-                FROM {schema}.ready_entries AS ready_probe
-                WHERE ready_probe.job_id = item.job_id
-                  AND ready_probe.ready_slot = batch.ready_slot
-                  AND ready_probe.ready_generation = batch.ready_generation
-                  AND ready_probe.queue = batch.queue
-                  AND ready_probe.priority = batch.priority
-                  AND ready_probe.enqueue_shard = batch.enqueue_shard
-                  AND ready_probe.lane_seq = item.lane_seq
-                OFFSET 0
-            ) AS ready
-            WHERE batch.ready_slot = ANY(ARRAY(
-                SELECT ready_slot FROM {schema}.ready_entries WHERE job_id = ANY($1)
-            ))
-              AND batch.job_ids && $1
-              AND item.job_id = ANY($1)
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM {schema}.receipt_completion_tombstones AS tomb
-                  WHERE tomb.ready_slot = batch.ready_slot
-                    AND tomb.ready_generation = batch.ready_generation
-                    AND tomb.job_id = item.job_id
-                    AND tomb.run_lease = item.run_lease
-              )
-            ORDER BY run_lease DESC, finalized_at DESC
-            "#,
-        )))
-        .bind(job_ids)
-        .fetch_all(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?;
-        for row in done_rows {
-            candidates.push((row.into_job_row()?, false));
-        }
+        candidates.append(&mut active);
+        candidates.append(&mut terminal);
 
         let dlq_rows: Vec<DlqJobRow> = sqlx::query_as(audited_sql(format!(
             r#"
@@ -20247,6 +20419,10 @@ impl QueueStorage {
         }
 
         tx.commit().await.map_err(map_sqlx_error)?;
+        let untruncated = snapshot
+            .untruncated(&mut begin_guard.connection, schema)
+            .await
+            .map_err(map_sqlx_error)?;
         drop(begin_guard);
 
         let mut current: HashMap<i64, (JobRow, bool)> = HashMap::with_capacity(job_ids.len());
@@ -20267,10 +20443,11 @@ impl QueueStorage {
                 }
             }
         }
-        Ok(job_ids
+        let jobs = job_ids
             .iter()
             .filter_map(|job_id| current.remove(job_id))
-            .collect())
+            .collect();
+        Ok((jobs, untruncated))
     }
 
     pub async fn register_callback(
