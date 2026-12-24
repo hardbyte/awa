@@ -62,6 +62,7 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ### Fixed
 
+- **A batch operation whose scan is interrupted now resumes it** (#578). The scan's position was saved only at the end, so after a leader change or a query that timed out it started again from the first job, with a new upper bound. It could then include jobs inserted later and report a `total_matched` that did not add up, and a scan that kept being interrupted never got further. Each page now commits with a checkpoint, and `total_matched` is counted from the captured jobs. No migration.
 - **Ring cleanup no longer stops under a bulk operation or a busy admin UI** ([#721](https://github.com/hardbyte/awa/issues/721)). A ring that stops turning puts all new work in one partition, which slows claims, completions and the admin UI. No schema change.
   - Rotation and prune shared one maintenance loop with cleanup, cron sync and bulk cancel, retry, move and reprioritise scans, and waited for whichever was running. They now have a loop of their own ([ADR-051](docs/adr/051-maintenance-recovery-loop.md)), and a leader can hold one more pool connection. While it holds reads back, it uses up to three more connections outside its pool.
   - Overlapping admin reads could keep a partition locked for as long as a dashboard was open. When prune is blocked twice in a row, new admin scans and bulk-operation scans wait while those in progress finish and prune runs. Claims, completions, heartbeats and single-job reads never wait for this.
