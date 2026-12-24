@@ -57,6 +57,8 @@ pub struct JobContext {
     pool: PgPool,
     /// Active runtime storage backend.
     storage: RuntimeStorage,
+    /// The claim slot that holds this attempt's receipt, if it has one.
+    claim_slot: Option<i32>,
     /// Shared progress buffer — written by handler, read by heartbeat service.
     progress: Arc<std::sync::Mutex<ProgressState>>,
     /// Follow-ups staged for this attempt's completion (ADR-046).
@@ -80,10 +82,23 @@ impl JobContext {
             state,
             pool,
             storage,
+            claim_slot: None,
             progress,
             follow_ups: FollowUps::new(),
             output: OutputSlot::new(),
         }
+    }
+
+    pub(crate) fn with_claim_slot(mut self, claim_slot: Option<i32>) -> Self {
+        self.claim_slot = claim_slot;
+        self
+    }
+
+    /// The claim slot that holds this attempt's receipt, for language bridges
+    /// that flush progress themselves.
+    #[doc(hidden)]
+    pub fn claim_slot(&self) -> Option<i32> {
+        self.claim_slot
     }
 
     #[doc(hidden)]
@@ -511,11 +526,12 @@ impl JobContext {
             RuntimeStorage::QueueStorage(runtime) => {
                 runtime
                     .store
-                    .flush_progress(
+                    .flush_progress_in_slot(
                         &self.pool,
                         self.job.id,
                         self.job.run_lease,
                         snapshot.clone(),
+                        self.claim_slot,
                     )
                     .await?;
             }

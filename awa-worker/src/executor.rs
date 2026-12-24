@@ -471,6 +471,11 @@ impl JobExecutor {
                 pool.clone(),
                 storage.clone(),
                 progress_state.clone(),
+            )
+            .with_claim_slot(
+                queue_storage_claim
+                    .as_ref()
+                    .and_then(ClaimedEntry::receipt_claim_slot),
             );
 
             let mut started_event = None;
