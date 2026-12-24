@@ -443,6 +443,11 @@ fn ordering_hash_text(row: &PreparedRow) -> Option<String> {
 /// [`AwaError::Validation`] asking for `awa migrate`; PostgreSQL has then
 /// aborted the caller's transaction, if there is one. [`insert_many_copy`]
 /// works on such a schema, one row at a time.
+///
+/// The whole batch travels in one message, which PostgreSQL limits to 1 GB. A
+/// larger batch returns [`AwaError::Validation`] and sends nothing. The server
+/// needs 10 to 20 times the payload in memory while the batch runs, so keep it
+/// to tens of megabytes, or use [`insert_many_copy`].
 #[tracing::instrument(
     skip(executor, jobs),
     fields(
@@ -536,6 +541,57 @@ where
     insert_batch(executor, &rows, true, "insert_many_skip_unique_conflicts").await
 }
 
+/// The longest message PostgreSQL accepts from a client (`MaxAllocSize - 1`).
+/// It drops the connection on a longer one, without an error the client sees.
+const MAX_MESSAGE_BYTES: usize = 0x3fff_fffe;
+
+/// Counts the bytes written to it.
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// At most this many bytes per row go to array length prefixes and to the
+/// columns with a bounded size.
+const ROW_OVERHEAD_BYTES: usize = 96;
+
+/// How many bytes `rows` take up in the batch statement's parameters, or
+/// slightly more.
+fn batch_payload_bytes(rows: &[PreparedRow]) -> Result<usize, AwaError> {
+    let mut bytes = ByteCount(0);
+    for row in rows {
+        serde_json::to_writer(&mut bytes, &row.args)?;
+        serde_json::to_writer(&mut bytes, &row.metadata)?;
+        serde_json::to_writer(&mut bytes, &row.tags)?;
+        bytes.0 += ROW_OVERHEAD_BYTES
+            + row.kind.len()
+            + row.queue.len()
+            + row.unique_key.as_ref().map_or(0, Vec::len)
+            + row.unique_states.as_ref().map_or(0, |states| states.len());
+    }
+    Ok(bytes.0)
+}
+
+/// Refuse a batch that PostgreSQL would drop the connection over.
+fn check_batch_fits_a_message(rows: &[PreparedRow], limit: usize) -> Result<(), AwaError> {
+    let bytes = batch_payload_bytes(rows)?;
+    if bytes > limit {
+        return Err(AwaError::Validation(format!(
+            "a batch of {} jobs takes about {bytes} bytes, over PostgreSQL's message limit of {limit} bytes; insert it in smaller batches",
+            rows.len()
+        )));
+    }
+    Ok(())
+}
+
 /// Run [`INSERT_MANY_BATCH_SQL`] on behalf of the public function `caller`.
 async fn insert_batch<'e, E>(
     executor: E,
@@ -546,6 +602,7 @@ async fn insert_batch<'e, E>(
 where
     E: PgExecutor<'e>,
 {
+    check_batch_fits_a_message(rows, MAX_MESSAGE_BYTES)?;
     match bind_batch_columns(sqlx::query_as::<_, JobRow>(INSERT_MANY_BATCH_SQL), rows)
         .bind(skip_unique_conflicts)
         .fetch_all(executor)
@@ -1239,6 +1296,34 @@ mod tests {
     use super::*;
     use crate::job::UniqueOpts;
     use chrono::TimeZone;
+
+    #[test]
+    fn a_batch_over_the_message_limit_is_refused() {
+        let row = |text: &str| {
+            prepare_row_raw(
+                "kind".into(),
+                serde_json::json!({ "text": text }),
+                InsertOpts::default(),
+            )
+            .unwrap()
+        };
+        let rows = [row("a\"é"), row("b")];
+        let expected: usize = rows
+            .iter()
+            .map(|row| {
+                ROW_OVERHEAD_BYTES
+                    + "[]".len()
+                    + row.kind.len()
+                    + row.queue.len()
+                    + row.args.to_string().len()
+                    + row.metadata.to_string().len()
+            })
+            .sum();
+        assert_eq!(batch_payload_bytes(&rows).unwrap(), expected);
+        assert!(check_batch_fits_a_message(&rows, expected).is_ok());
+        let refused = check_batch_fits_a_message(&rows, expected - 1).unwrap_err();
+        assert!(matches!(refused, AwaError::Validation(_)), "{refused:?}");
+    }
 
     #[derive(serde::Serialize)]
     struct SendEmail {
