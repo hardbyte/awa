@@ -1408,6 +1408,68 @@ async fn a_long_attempt_claimed_from_a_parked_slot_is_parked(pool: PgPool) -> Te
     Ok(())
 }
 
+/// Moves fill the parked partition faster than statistics are gathered on it.
+/// A heartbeat must look its attempts up one by one even so: comparing every
+/// one of them with every parked lease takes seconds once there are thousands.
+#[sqlx::test(migrations = false)]
+async fn a_heartbeat_reads_only_its_own_parked_leases(pool: PgPool) -> TestResult {
+    const PARKED: usize = 1_000;
+    const NAMED: usize = 20;
+    let store = install(&pool, "parking_heartbeat").await?;
+    enqueue(&pool, &store, LANE, 0..PARKED as i64).await?;
+    let mut claimed = Vec::new();
+    while claimed.len() < PARKED {
+        let batch = store
+            .claim_runtime_batch(&pool, LANE, 200, Duration::from_secs(600))
+            .await?;
+        assert!(!batch.is_empty());
+        claimed.extend(batch);
+    }
+    let found = store
+        .long_attempts_in_rings(&pool, Duration::ZERO, PARKED)
+        .await?;
+    for batch in found.chunks(PARK_ATTEMPT_BATCH) {
+        store.park_attempts_found(&pool, batch).await?;
+    }
+    let refs: Vec<_> = claimed[..NAMED]
+        .iter()
+        .map(|job| {
+            ClaimHeartbeatRef::from_claim(job.job.id, job.job.run_lease, &job.claim)
+                .expect("a compact claim")
+        })
+        .collect();
+
+    let parked: i64 = sqlx::query_scalar("SELECT count(*) FROM parking_heartbeat.leases_1000")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(parked as usize, PARKED);
+    let rows_read = || async {
+        // A backend reports what it read at most once a second.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        for _ in 0..pool.size() {
+            sqlx::query("SELECT pg_stat_force_next_flush()")
+                .execute(&pool)
+                .await?;
+        }
+        TestResult::Ok(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_all_tables \
+                 WHERE schemaname = 'parking_heartbeat' AND relname = 'leases_1000'",
+            )
+            .fetch_one(&pool)
+            .await?,
+        )
+    };
+    let before = rows_read().await?;
+    assert_eq!(store.heartbeat_claims_batch(&pool, &refs).await?, NAMED);
+    let read = rows_read().await? - before;
+    assert!(
+        (1..=5 * NAMED as i64).contains(&read),
+        "{NAMED} heartbeats read {read} of {PARKED} parked leases"
+    );
+    Ok(())
+}
+
 /// Under load some transaction nearly always has a lock on `leases`. Only an
 /// attempt that has a lease needs the table to itself, and the ones that wait
 /// for it do not hold up the ones behind them.

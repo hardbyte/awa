@@ -121,6 +121,12 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   lease gets one there directly. That partition is number 1,000, so a worker
   configured with more than 1,000 lease slots (the default is 8) now refuses to
   start.
+- **Heartbeats stay fast after thousands of attempts are parked at once**
+  (#779). PostgreSQL has no statistics on newly parked leases, so a pass
+  compared each of them with each heartbeat: 2,750 leases took up to four
+  seconds per 500 heartbeats on a busy server. With a low staleness limit,
+  attempts that were still running could be rescued. Each heartbeat now looks
+  up its own lease.
 - **Parking a running attempt rarely costs it a heartbeat now** (#779). A
   heartbeat skipped the attempts that were being moved and came back to them
   only in the next pass. With a staleness limit of a few heartbeats and a slow

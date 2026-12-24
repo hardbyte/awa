@@ -532,15 +532,24 @@ impl QueueStorage {
     ) -> Result<usize, AwaError> {
         let schema = self.schema();
         let (job_ids, run_leases): (Vec<i64>, Vec<i64>) = jobs.iter().copied().unzip();
+        // Moves fill the partition faster than statistics are gathered on it.
+        // Joined to the input, it is taken for a small one and every parked
+        // lease is compared with every heartbeat. The lateral lookup, which
+        // takes its row locks inside, leaves no plan but one probe per attempt.
         let live: Vec<(i64, i64)> = sqlx::query_as(audited_sql(format!(
             r#"
-            SELECT lease.job_id, lease.run_lease
-            FROM {schema}.leases AS lease
-            JOIN unnest($1::bigint[], $2::bigint[]) AS input(job_id, run_lease)
-              ON lease.job_id = input.job_id AND lease.run_lease = input.run_lease
-            WHERE lease.lease_slot = {PARKED_LEASE_SLOT} AND lease.state = 'running'
-            ORDER BY lease.job_id, lease.run_lease
-            FOR UPDATE OF lease SKIP LOCKED
+            SELECT parked.job_id, parked.run_lease
+            FROM unnest($1::bigint[], $2::bigint[]) AS input(job_id, run_lease)
+            CROSS JOIN LATERAL (
+                SELECT lease.job_id, lease.run_lease
+                FROM {schema}.leases AS lease
+                WHERE lease.lease_slot = {PARKED_LEASE_SLOT}
+                  AND lease.job_id = input.job_id
+                  AND lease.run_lease = input.run_lease
+                  AND lease.state = 'running'
+                FOR UPDATE SKIP LOCKED
+            ) AS parked
+            ORDER BY parked.job_id, parked.run_lease
             "#
         )))
         .bind(&job_ids)
