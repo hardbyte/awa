@@ -841,6 +841,23 @@ struct ReceiptRescueBatch {
     scan_progress: Vec<RescueScanProgress>,
 }
 
+/// What the look at one claim slot found.
+struct StaleReceiptClaims {
+    slot: i32,
+    /// Stale claims with no sign of a closure outside `done_entries`.
+    open: Vec<(i64, i64)>,
+    scan_full: bool,
+    cursor: Option<(DateTime<Utc>, i64, i64)>,
+}
+
+type StaleReceiptLookRow = (
+    bool,
+    Vec<i64>,
+    Vec<i64>,
+    Option<DateTime<Utc>>,
+    Option<i64>,
+    Option<i64>,
+);
 type ReceiptRescueScan = (
     Vec<DeletedLeaseRow>,
     bool,
@@ -1608,6 +1625,308 @@ fn done_evidence_sql(schema: &str, claims_alias: &str) -> String {
                             WHERE done.job_id = {claims_alias}.job_id
                               AND done.run_lease = {claims_alias}.run_lease
                         )"#
+    )
+}
+
+/// The CTEs of the stale-heartbeat walk over claim slot `slot`: the first `$3`
+/// claims after the slot's cursor taken before `$2`, as `candidate_rows`, and
+/// what became of them, as `judged`. With `confirm`, only the claims in `$10`
+/// (job ids) and `$11` (run leases) are judged, and `done_entries` counts as
+/// evidence, which locks every queue partition.
+fn stale_claim_window_sql(schema: &str, slot: usize, confirm: bool) -> String {
+    let claim_child = claim_child_name(schema, slot);
+    let claim_batch_child = claim_batch_child_name(schema, slot);
+    let closure_child = closure_child_name(schema, slot);
+    let closure_batch_child = claim_closure_batch_child_name(schema, slot);
+    let (only_open, done_evidence) = if confirm {
+        (
+            "JOIN unnest($10::bigint[], $11::bigint[]) AS open(job_id, run_lease)
+                  USING (job_id, run_lease)",
+            done_evidence_sql(schema, "candidate_rows"),
+        )
+    } else {
+        ("", String::new())
+    };
+    format!(
+        r#"
+            cursor_row AS (
+                SELECT
+                    rescue_cursor_claimed_at,
+                    rescue_cursor_job_id,
+                    rescue_cursor_run_lease
+                FROM {schema}.claim_ring_slots
+                WHERE slot = $1
+                FOR UPDATE
+            ),
+            -- The walk takes the first $3 claims after the cursor in
+            -- (claimed_at, job_id, run_lease) order, then wraps to the
+            -- first claims at or before it. Each side reads only the claims
+            -- it can return: row-local claims through the cursor index, and
+            -- compact batches (whose members share claimed_at) only up to
+            -- the batch at which $3 members are certainly covered.
+            after_batch_bound AS (
+                SELECT min(running.claimed_at) AS claimed_at
+                FROM (
+                    SELECT
+                        claim_batches.claimed_at,
+                        sum(claim_batches.claimed_count) FILTER (
+                            WHERE claim_batches.claimed_at > (SELECT rescue_cursor_claimed_at FROM cursor_row)
+                        ) OVER (
+                            ORDER BY claim_batches.claimed_at, claim_batches.batch_id
+                        ) AS covered
+                    FROM {claim_batch_child} AS claim_batches
+                    WHERE claim_batches.claim_slot = $1
+                      AND claim_batches.claimed_at < $2
+                      AND claim_batches.claimed_at >= (SELECT rescue_cursor_claimed_at FROM cursor_row)
+                ) AS running
+                WHERE running.covered >= $3
+            ),
+            after_source AS (
+                (
+                    SELECT
+                    claims.claim_slot,
+                    NULL::bigint AS batch_id,
+                    claims.ready_slot,
+                    claims.ready_generation,
+                    claims.job_id,
+                    claims.queue,
+                    claims.priority,
+                    claims.attempt,
+                    claims.run_lease,
+                    claims.max_attempts,
+                    claims.lane_seq,
+                    claims.enqueue_shard,
+                    claims.receipt_id,
+                    claims.claimed_at,
+                    claims.closed_at,
+                    false AS compact_batch
+                    FROM {claim_child} AS claims
+                    WHERE claims.claim_slot = $1
+                      AND claims.claimed_at < $2
+                      AND (claims.claimed_at, claims.job_id, claims.run_lease)
+                          > (
+                          (SELECT rescue_cursor_claimed_at FROM cursor_row),
+                          (SELECT rescue_cursor_job_id FROM cursor_row),
+                          (SELECT rescue_cursor_run_lease FROM cursor_row)
+                        )
+                    ORDER BY claims.claimed_at, claims.job_id, claims.run_lease
+                    LIMIT $3
+                )
+                UNION ALL
+                SELECT
+                    claim_batches.claim_slot,
+                    claim_batches.batch_id,
+                    claim_batches.ready_slot,
+                    claim_batches.ready_generation,
+                    items.job_id,
+                    claim_batches.queue,
+                    claim_batches.priority,
+                    items.attempt,
+                    items.run_lease,
+                    items.max_attempts,
+                    items.lane_seq,
+                    claim_batches.enqueue_shard,
+                    items.receipt_id,
+                    claim_batches.claimed_at,
+                    NULL::timestamptz AS closed_at,
+                    true AS compact_batch
+                FROM {claim_batch_child} AS claim_batches
+                CROSS JOIN after_batch_bound
+                CROSS JOIN LATERAL unnest(
+                    claim_batches.job_ids,
+                    claim_batches.run_leases,
+                    claim_batches.receipt_ids,
+                    claim_batches.lane_seqs,
+                    claim_batches.attempts,
+                    claim_batches.max_attempts
+                ) AS items(job_id, run_lease, receipt_id, lane_seq, attempt, max_attempts)
+                WHERE claim_batches.claim_slot = $1
+                  AND claim_batches.claimed_at < $2
+                  AND claim_batches.claimed_at >= (SELECT rescue_cursor_claimed_at FROM cursor_row)
+                  AND claim_batches.claimed_at
+                      <= COALESCE(after_batch_bound.claimed_at, 'infinity'::timestamptz)
+                  AND (claim_batches.claimed_at, items.job_id, items.run_lease)
+                      > (
+                          (SELECT rescue_cursor_claimed_at FROM cursor_row),
+                          (SELECT rescue_cursor_job_id FROM cursor_row),
+                          (SELECT rescue_cursor_run_lease FROM cursor_row)
+                        )
+            ),
+            after_cursor AS MATERIALIZED (
+                SELECT
+                    after_source.*,
+                    row_number() OVER (
+                        ORDER BY after_source.claimed_at, after_source.job_id, after_source.run_lease
+                    ) AS rn
+                FROM after_source
+                ORDER BY after_source.claimed_at, after_source.job_id, after_source.run_lease
+                LIMIT $3
+            ),
+            after_count AS MATERIALIZED (
+                SELECT count(*)::bigint AS count FROM after_cursor
+            ),
+            before_batch_bound AS (
+                SELECT min(running.claimed_at) AS claimed_at
+                FROM (
+                    SELECT
+                        claim_batches.claimed_at,
+                        sum(claim_batches.claimed_count) FILTER (
+                            WHERE claim_batches.claimed_at < (SELECT rescue_cursor_claimed_at FROM cursor_row)
+                        ) OVER (
+                            ORDER BY claim_batches.claimed_at, claim_batches.batch_id
+                        ) AS covered
+                    FROM {claim_batch_child} AS claim_batches
+                    WHERE claim_batches.claim_slot = $1
+                      AND claim_batches.claimed_at < $2
+                      AND claim_batches.claimed_at <= (SELECT rescue_cursor_claimed_at FROM cursor_row)
+                ) AS running
+                WHERE running.covered >= $3
+            ),
+            before_source AS (
+                (
+                    SELECT
+                    claims.claim_slot,
+                    NULL::bigint AS batch_id,
+                    claims.ready_slot,
+                    claims.ready_generation,
+                    claims.job_id,
+                    claims.queue,
+                    claims.priority,
+                    claims.attempt,
+                    claims.run_lease,
+                    claims.max_attempts,
+                    claims.lane_seq,
+                    claims.enqueue_shard,
+                    claims.receipt_id,
+                    claims.claimed_at,
+                    claims.closed_at,
+                    false AS compact_batch
+                    FROM {claim_child} AS claims
+                    WHERE (SELECT count FROM after_count) < $3
+                      AND claims.claim_slot = $1
+                      AND claims.claimed_at < $2
+                      AND (claims.claimed_at, claims.job_id, claims.run_lease)
+                          <= (
+                          (SELECT rescue_cursor_claimed_at FROM cursor_row),
+                          (SELECT rescue_cursor_job_id FROM cursor_row),
+                          (SELECT rescue_cursor_run_lease FROM cursor_row)
+                        )
+                    ORDER BY claims.claimed_at, claims.job_id, claims.run_lease
+                    LIMIT $3
+                )
+                UNION ALL
+                SELECT
+                    claim_batches.claim_slot,
+                    claim_batches.batch_id,
+                    claim_batches.ready_slot,
+                    claim_batches.ready_generation,
+                    items.job_id,
+                    claim_batches.queue,
+                    claim_batches.priority,
+                    items.attempt,
+                    items.run_lease,
+                    items.max_attempts,
+                    items.lane_seq,
+                    claim_batches.enqueue_shard,
+                    items.receipt_id,
+                    claim_batches.claimed_at,
+                    NULL::timestamptz AS closed_at,
+                    true AS compact_batch
+                FROM {claim_batch_child} AS claim_batches
+                CROSS JOIN before_batch_bound
+                CROSS JOIN LATERAL unnest(
+                    claim_batches.job_ids,
+                    claim_batches.run_leases,
+                    claim_batches.receipt_ids,
+                    claim_batches.lane_seqs,
+                    claim_batches.attempts,
+                    claim_batches.max_attempts
+                ) AS items(job_id, run_lease, receipt_id, lane_seq, attempt, max_attempts)
+                WHERE (SELECT count FROM after_count) < $3
+                  AND claim_batches.claim_slot = $1
+                  AND claim_batches.claimed_at < $2
+                  AND claim_batches.claimed_at <= (SELECT rescue_cursor_claimed_at FROM cursor_row)
+                  AND claim_batches.claimed_at
+                      <= COALESCE(before_batch_bound.claimed_at, 'infinity'::timestamptz)
+                  AND (claim_batches.claimed_at, items.job_id, items.run_lease)
+                      <= (
+                          (SELECT rescue_cursor_claimed_at FROM cursor_row),
+                          (SELECT rescue_cursor_job_id FROM cursor_row),
+                          (SELECT rescue_cursor_run_lease FROM cursor_row)
+                        )
+            ),
+            before_cursor AS MATERIALIZED (
+                SELECT
+                    before_source.*,
+                    after_count.count + row_number() OVER (
+                        ORDER BY before_source.claimed_at, before_source.job_id, before_source.run_lease
+                    ) AS rn
+                FROM before_source
+                CROSS JOIN after_count
+                ORDER BY before_source.claimed_at, before_source.job_id, before_source.run_lease
+                LIMIT (SELECT GREATEST($3 - count, 0) FROM after_count)
+            ),
+            candidate_rows AS MATERIALIZED (
+                SELECT * FROM after_cursor
+                UNION ALL
+                SELECT * FROM before_cursor
+            ),
+            judged AS MATERIALIZED (
+                SELECT
+                    candidate_rows.claim_slot,
+                    candidate_rows.batch_id,
+                    candidate_rows.ready_slot,
+                    candidate_rows.ready_generation,
+                    candidate_rows.job_id,
+                    candidate_rows.queue,
+                    candidate_rows.priority,
+                    candidate_rows.attempt,
+                    candidate_rows.run_lease,
+                    candidate_rows.max_attempts,
+                    candidate_rows.lane_seq,
+                    candidate_rows.enqueue_shard,
+                    candidate_rows.receipt_id,
+                    candidate_rows.claimed_at,
+                    candidate_rows.closed_at,
+                    candidate_rows.compact_batch,
+                    COALESCE(attempt.heartbeat_at, candidate_rows.claimed_at) < $2 AS is_stale,
+                    (
+                        candidate_rows.closed_at IS NOT NULL
+                        OR EXISTS (
+                            SELECT 1 FROM {closure_child} AS closures
+                            WHERE closures.claim_slot = candidate_rows.claim_slot
+                              AND closures.job_id = candidate_rows.job_id
+                              AND closures.run_lease = candidate_rows.run_lease
+                        )
+                        OR EXISTS (
+                            SELECT 1
+                            FROM {closure_batch_child} AS closure_batches
+                            WHERE closure_batches.receipt_ranges @> candidate_rows.receipt_id
+                        )
+                        {done_evidence}
+                        OR EXISTS (
+                            SELECT 1 FROM {schema}.deferred_jobs AS deferred
+                            WHERE deferred.job_id = candidate_rows.job_id
+                              AND deferred.run_lease = candidate_rows.run_lease
+                        )
+                        OR EXISTS (
+                            SELECT 1 FROM {schema}.dlq_entries AS dlq
+                            WHERE dlq.job_id = candidate_rows.job_id
+                              AND dlq.run_lease = candidate_rows.run_lease
+                        )
+                    ) AS is_closed,
+                    EXISTS (
+                        SELECT 1 FROM {schema}.leases AS lease
+                        WHERE lease.job_id = candidate_rows.job_id
+                          AND lease.run_lease = candidate_rows.run_lease
+                    ) AS is_lease_managed,
+                    candidate_rows.rn
+                FROM candidate_rows
+                {only_open}
+                LEFT JOIN {schema}.attempt_state AS attempt
+                  ON attempt.job_id = candidate_rows.job_id
+                 AND attempt.run_lease = candidate_rows.run_lease
+            )"#
     )
 }
 
@@ -17094,42 +17413,66 @@ impl QueueStorage {
         selected: Option<&BTreeSet<(i64, i64)>>,
         batch: &mut ReceiptRescueBatch,
     ) -> Result<(), AwaError> {
-        let mut remaining = RECEIPT_RESCUE_BATCH_LIMIT;
-        for slot in self.rescue_slot_order_tx(tx, options).await? {
-            self.lock_rescue_claim_child_tx(tx, slot).await?;
-            let (slot_rescued, scan_full, cursor) = self
-                .rescue_stale_receipt_claims_for_slot_tx(
-                    tx,
-                    slot,
-                    cutoff,
-                    options
-                        .cursor_scan_limit
-                        .map_or(RECEIPT_RESCUE_CURSOR_SCAN_LIMIT, |limit| {
-                            limit.max(1) as i64
-                        }),
-                    remaining,
-                    excluded,
-                    selected,
-                )
-                .await?;
-            batch.saturated |= scan_full;
-            if !scan_full && slot_rescued.is_empty() {
-                batch.idle_slots.push(slot);
-            }
-            batch.scan_progress.push(RescueScanProgress {
-                slot,
-                cursors: vec![RescueScanCursor {
-                    position: cursor,
-                    saturated: scan_full,
-                }],
+        let scan_limit = options
+            .cursor_scan_limit
+            .map_or(RECEIPT_RESCUE_CURSOR_SCAN_LIMIT, |limit| {
+                limit.max(1) as i64
             });
-            remaining = remaining.saturating_sub(slot_rescued.len() as i64);
-            batch.rescued.extend(slot_rescued);
-            if remaining == 0 {
-                batch.saturated = true;
-                break;
+        let eligible = |claim: &&(i64, i64)| {
+            !excluded.contains(claim) && selected.is_none_or(|selected| selected.contains(claim))
+        };
+        let mut remaining = RECEIPT_RESCUE_BATCH_LIMIT;
+        let mut slots = self.rescue_slot_order_tx(tx, options).await?.into_iter();
+        // Closing a claim locks the whole queue ring until the transaction
+        // ends, and looking for one can take seconds. So look first, at as
+        // many slots as it takes to fill the batch, and close afterwards.
+        // Another round is needed only when `done_entries` settled so many
+        // of the claims found that the batch has room left.
+        while remaining > 0 {
+            let mut found = Vec::new();
+            let mut claims = 0;
+            for slot in slots.by_ref() {
+                self.lock_rescue_claim_child_tx(tx, slot).await?;
+                let looked = self
+                    .look_for_stale_receipt_claims_tx(tx, slot, cutoff, scan_limit)
+                    .await?;
+                claims += looked.open.iter().filter(eligible).count() as i64;
+                found.push(looked);
+                if claims >= remaining {
+                    break;
+                }
+            }
+            if found.is_empty() {
+                return Ok(());
+            }
+            for looked in found {
+                let slot = looked.slot;
+                let (rescued, scan_full, cursor) = if looked.open.is_empty() {
+                    (Vec::new(), looked.scan_full, looked.cursor)
+                } else if remaining == 0 {
+                    continue;
+                } else {
+                    self.close_stale_receipt_claims_tx(
+                        tx, &looked, cutoff, scan_limit, remaining, excluded, selected,
+                    )
+                    .await?
+                };
+                batch.saturated |= scan_full;
+                if !scan_full && rescued.is_empty() {
+                    batch.idle_slots.push(slot);
+                }
+                batch.scan_progress.push(RescueScanProgress {
+                    slot,
+                    cursors: vec![RescueScanCursor {
+                        position: cursor,
+                        saturated: scan_full,
+                    }],
+                });
+                remaining = remaining.saturating_sub(rescued.len() as i64);
+                batch.rescued.extend(rescued);
             }
         }
+        batch.saturated = true;
         Ok(())
     }
 
@@ -17310,16 +17653,90 @@ impl QueueStorage {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn rescue_stale_receipt_claims_for_slot_tx<'a>(
+    /// Walk one claim slot's next window of claims for stale ones that seem
+    /// open, reading everything but `done_entries`. The slot's cursor moves
+    /// past the window only when there are none.
+    async fn look_for_stale_receipt_claims_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         slot: i32,
+        cutoff: DateTime<Utc>,
+        scan_limit: i64,
+    ) -> Result<StaleReceiptClaims, AwaError> {
+        let schema = self.schema();
+        let window = stale_claim_window_sql(schema, slot as usize, false);
+        let (
+            scan_full,
+            open_job_ids,
+            open_run_leases,
+            cursor_at,
+            cursor_job_id,
+            cursor_run_lease,
+        ): StaleReceiptLookRow = sqlx::query_as(audited_sql(format!(
+            r#"
+            WITH {window},
+            open AS (
+                SELECT job_id, run_lease FROM judged
+                WHERE is_stale AND NOT is_closed AND NOT is_lease_managed
+            ),
+            advance_cursor AS (
+                UPDATE {schema}.claim_ring_slots AS slots
+                SET rescue_cursor_claimed_at = last.claimed_at,
+                    rescue_cursor_job_id = last.job_id,
+                    rescue_cursor_run_lease = last.run_lease
+                FROM (
+                    SELECT claimed_at, job_id, run_lease
+                    FROM judged
+                    WHERE NOT EXISTS (SELECT 1 FROM open)
+                    ORDER BY rn DESC
+                    LIMIT 1
+                ) AS last
+                WHERE slots.slot = $1
+                RETURNING slots.rescue_cursor_claimed_at, slots.rescue_cursor_job_id, slots.rescue_cursor_run_lease
+            )
+            SELECT
+                (SELECT count(*) >= $3 FROM judged),
+                ARRAY(SELECT job_id FROM open ORDER BY job_id, run_lease),
+                ARRAY(SELECT run_lease FROM open ORDER BY job_id, run_lease),
+                (SELECT rescue_cursor_claimed_at FROM advance_cursor),
+                (SELECT rescue_cursor_job_id FROM advance_cursor),
+                (SELECT rescue_cursor_run_lease FROM advance_cursor)
+            "#
+        )))
+        .persistent(false)
+        .bind(slot)
+        .bind(cutoff)
+        .bind(scan_limit)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(StaleReceiptClaims {
+            slot,
+            open: open_job_ids.into_iter().zip(open_run_leases).collect(),
+            scan_full,
+            cursor: cursor_at
+                .zip(cursor_job_id)
+                .zip(cursor_run_lease)
+                .map(|((at, id), lease)| (at, id, lease)),
+        })
+    }
+
+    /// Close those of `found.open` that are still stale and open, now that
+    /// `done_entries` is read too. That locks every queue partition until the
+    /// transaction ends, which holds back queue prune.
+    #[allow(clippy::too_many_arguments)]
+    async fn close_stale_receipt_claims_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        found: &StaleReceiptClaims,
         cutoff: DateTime<Utc>,
         scan_limit: i64,
         rescue_limit: i64,
         excluded: &BTreeSet<(i64, i64)>,
         selected: Option<&BTreeSet<(i64, i64)>>,
     ) -> Result<ReceiptRescueScan, AwaError> {
+        let slot = found.slot;
+        let (open_job_ids, open_run_leases): (Vec<_>, Vec<_>) = found.open.iter().copied().unzip();
         let (excluded_job_ids, excluded_run_leases): (Vec<_>, Vec<_>) =
             excluded.iter().copied().unzip();
         let (selected_job_ids, selected_run_leases): (Vec<i64>, Vec<i64>) = selected
@@ -17330,285 +17747,19 @@ impl QueueStorage {
         let claim_batch_child = claim_batch_child_name(schema, slot as usize);
         let closure_child = closure_child_name(schema, slot as usize);
         let closure_batch_child = claim_closure_batch_child_name(schema, slot as usize);
-        let candidate_ctes = |done_evidence: &str| {
-            format!(
-                r#"
-            cursor_row AS (
-                SELECT
-                    rescue_cursor_claimed_at,
-                    rescue_cursor_job_id,
-                    rescue_cursor_run_lease
-                FROM {schema}.claim_ring_slots
-                WHERE slot = $1
-                FOR UPDATE
-            ),
-            -- The walk takes the first $3 claims after the cursor in
-            -- (claimed_at, job_id, run_lease) order, then wraps to the
-            -- first claims at or before it. Each side reads only the claims
-            -- it can return: row-local claims through the cursor index, and
-            -- compact batches (whose members share claimed_at) only up to
-            -- the batch at which $3 members are certainly covered.
-            after_batch_bound AS (
-                SELECT min(running.claimed_at) AS claimed_at
-                FROM (
-                    SELECT
-                        claim_batches.claimed_at,
-                        sum(claim_batches.claimed_count) FILTER (
-                            WHERE claim_batches.claimed_at > (SELECT rescue_cursor_claimed_at FROM cursor_row)
-                        ) OVER (
-                            ORDER BY claim_batches.claimed_at, claim_batches.batch_id
-                        ) AS covered
-                    FROM {claim_batch_child} AS claim_batches
-                    WHERE claim_batches.claim_slot = $1
-                      AND claim_batches.claimed_at < $2
-                      AND claim_batches.claimed_at >= (SELECT rescue_cursor_claimed_at FROM cursor_row)
-                ) AS running
-                WHERE running.covered >= $3
-            ),
-            after_source AS (
-                (
-                    SELECT
-                    claims.claim_slot,
-                    NULL::bigint AS batch_id,
-                    claims.ready_slot,
-                    claims.ready_generation,
-                    claims.job_id,
-                    claims.queue,
-                    claims.priority,
-                    claims.attempt,
-                    claims.run_lease,
-                    claims.max_attempts,
-                    claims.lane_seq,
-                    claims.enqueue_shard,
-                    claims.receipt_id,
-                    claims.claimed_at,
-                    claims.closed_at,
-                    false AS compact_batch
-                    FROM {claim_child} AS claims
-                    WHERE claims.claim_slot = $1
-                      AND claims.claimed_at < $2
-                      AND (claims.claimed_at, claims.job_id, claims.run_lease)
-                          > (
-                          (SELECT rescue_cursor_claimed_at FROM cursor_row),
-                          (SELECT rescue_cursor_job_id FROM cursor_row),
-                          (SELECT rescue_cursor_run_lease FROM cursor_row)
-                        )
-                    ORDER BY claims.claimed_at, claims.job_id, claims.run_lease
-                    LIMIT $3
-                )
-                UNION ALL
-                SELECT
-                    claim_batches.claim_slot,
-                    claim_batches.batch_id,
-                    claim_batches.ready_slot,
-                    claim_batches.ready_generation,
-                    items.job_id,
-                    claim_batches.queue,
-                    claim_batches.priority,
-                    items.attempt,
-                    items.run_lease,
-                    items.max_attempts,
-                    items.lane_seq,
-                    claim_batches.enqueue_shard,
-                    items.receipt_id,
-                    claim_batches.claimed_at,
-                    NULL::timestamptz AS closed_at,
-                    true AS compact_batch
-                FROM {claim_batch_child} AS claim_batches
-                CROSS JOIN after_batch_bound
-                CROSS JOIN LATERAL unnest(
-                    claim_batches.job_ids,
-                    claim_batches.run_leases,
-                    claim_batches.receipt_ids,
-                    claim_batches.lane_seqs,
-                    claim_batches.attempts,
-                    claim_batches.max_attempts
-                ) AS items(job_id, run_lease, receipt_id, lane_seq, attempt, max_attempts)
-                WHERE claim_batches.claim_slot = $1
-                  AND claim_batches.claimed_at < $2
-                  AND claim_batches.claimed_at >= (SELECT rescue_cursor_claimed_at FROM cursor_row)
-                  AND claim_batches.claimed_at
-                      <= COALESCE(after_batch_bound.claimed_at, 'infinity'::timestamptz)
-                  AND (claim_batches.claimed_at, items.job_id, items.run_lease)
-                      > (
-                          (SELECT rescue_cursor_claimed_at FROM cursor_row),
-                          (SELECT rescue_cursor_job_id FROM cursor_row),
-                          (SELECT rescue_cursor_run_lease FROM cursor_row)
-                        )
-            ),
-            after_cursor AS MATERIALIZED (
-                SELECT
-                    after_source.*,
-                    row_number() OVER (
-                        ORDER BY after_source.claimed_at, after_source.job_id, after_source.run_lease
-                    ) AS rn
-                FROM after_source
-                ORDER BY after_source.claimed_at, after_source.job_id, after_source.run_lease
-                LIMIT $3
-            ),
-            after_count AS MATERIALIZED (
-                SELECT count(*)::bigint AS count FROM after_cursor
-            ),
-            before_batch_bound AS (
-                SELECT min(running.claimed_at) AS claimed_at
-                FROM (
-                    SELECT
-                        claim_batches.claimed_at,
-                        sum(claim_batches.claimed_count) FILTER (
-                            WHERE claim_batches.claimed_at < (SELECT rescue_cursor_claimed_at FROM cursor_row)
-                        ) OVER (
-                            ORDER BY claim_batches.claimed_at, claim_batches.batch_id
-                        ) AS covered
-                    FROM {claim_batch_child} AS claim_batches
-                    WHERE claim_batches.claim_slot = $1
-                      AND claim_batches.claimed_at < $2
-                      AND claim_batches.claimed_at <= (SELECT rescue_cursor_claimed_at FROM cursor_row)
-                ) AS running
-                WHERE running.covered >= $3
-            ),
-            before_source AS (
-                (
-                    SELECT
-                    claims.claim_slot,
-                    NULL::bigint AS batch_id,
-                    claims.ready_slot,
-                    claims.ready_generation,
-                    claims.job_id,
-                    claims.queue,
-                    claims.priority,
-                    claims.attempt,
-                    claims.run_lease,
-                    claims.max_attempts,
-                    claims.lane_seq,
-                    claims.enqueue_shard,
-                    claims.receipt_id,
-                    claims.claimed_at,
-                    claims.closed_at,
-                    false AS compact_batch
-                    FROM {claim_child} AS claims
-                    WHERE (SELECT count FROM after_count) < $3
-                      AND claims.claim_slot = $1
-                      AND claims.claimed_at < $2
-                      AND (claims.claimed_at, claims.job_id, claims.run_lease)
-                          <= (
-                          (SELECT rescue_cursor_claimed_at FROM cursor_row),
-                          (SELECT rescue_cursor_job_id FROM cursor_row),
-                          (SELECT rescue_cursor_run_lease FROM cursor_row)
-                        )
-                    ORDER BY claims.claimed_at, claims.job_id, claims.run_lease
-                    LIMIT $3
-                )
-                UNION ALL
-                SELECT
-                    claim_batches.claim_slot,
-                    claim_batches.batch_id,
-                    claim_batches.ready_slot,
-                    claim_batches.ready_generation,
-                    items.job_id,
-                    claim_batches.queue,
-                    claim_batches.priority,
-                    items.attempt,
-                    items.run_lease,
-                    items.max_attempts,
-                    items.lane_seq,
-                    claim_batches.enqueue_shard,
-                    items.receipt_id,
-                    claim_batches.claimed_at,
-                    NULL::timestamptz AS closed_at,
-                    true AS compact_batch
-                FROM {claim_batch_child} AS claim_batches
-                CROSS JOIN before_batch_bound
-                CROSS JOIN LATERAL unnest(
-                    claim_batches.job_ids,
-                    claim_batches.run_leases,
-                    claim_batches.receipt_ids,
-                    claim_batches.lane_seqs,
-                    claim_batches.attempts,
-                    claim_batches.max_attempts
-                ) AS items(job_id, run_lease, receipt_id, lane_seq, attempt, max_attempts)
-                WHERE (SELECT count FROM after_count) < $3
-                  AND claim_batches.claim_slot = $1
-                  AND claim_batches.claimed_at < $2
-                  AND claim_batches.claimed_at <= (SELECT rescue_cursor_claimed_at FROM cursor_row)
-                  AND claim_batches.claimed_at
-                      <= COALESCE(before_batch_bound.claimed_at, 'infinity'::timestamptz)
-                  AND (claim_batches.claimed_at, items.job_id, items.run_lease)
-                      <= (
-                          (SELECT rescue_cursor_claimed_at FROM cursor_row),
-                          (SELECT rescue_cursor_job_id FROM cursor_row),
-                          (SELECT rescue_cursor_run_lease FROM cursor_row)
-                        )
-            ),
-            before_cursor AS MATERIALIZED (
-                SELECT
-                    before_source.*,
-                    after_count.count + row_number() OVER (
-                        ORDER BY before_source.claimed_at, before_source.job_id, before_source.run_lease
-                    ) AS rn
-                FROM before_source
-                CROSS JOIN after_count
-                ORDER BY before_source.claimed_at, before_source.job_id, before_source.run_lease
-                LIMIT (SELECT GREATEST($3 - count, 0) FROM after_count)
-            ),
-            candidate_rows AS MATERIALIZED (
-                SELECT * FROM after_cursor
-                UNION ALL
-                SELECT * FROM before_cursor
-            ),
+        let window = stale_claim_window_sql(schema, slot as usize, true);
+        let candidate_ctes = format!(
+            r#"{window},
+            -- Claims the look did not report are past rescuing: closed, taken
+            -- over by a lease, or heartbeated since the cutoff.
             candidates AS MATERIALIZED (
                 SELECT
-                    candidate_rows.claim_slot,
-                    candidate_rows.batch_id,
-                    candidate_rows.ready_slot,
-                    candidate_rows.ready_generation,
-                    candidate_rows.job_id,
-                    candidate_rows.queue,
-                    candidate_rows.priority,
-                    candidate_rows.attempt,
-                    candidate_rows.run_lease,
-                    candidate_rows.max_attempts,
-                    candidate_rows.lane_seq,
-                    candidate_rows.enqueue_shard,
-                    candidate_rows.receipt_id,
-                    candidate_rows.claimed_at,
-                    candidate_rows.closed_at,
-                    candidate_rows.compact_batch,
-                    COALESCE(attempt.heartbeat_at, candidate_rows.claimed_at) < $2 AS is_stale,
-                    (
-                        candidate_rows.closed_at IS NOT NULL
-                        OR EXISTS (
-                            SELECT 1 FROM {closure_child} AS closures
-                            WHERE closures.claim_slot = candidate_rows.claim_slot
-                              AND closures.job_id = candidate_rows.job_id
-                              AND closures.run_lease = candidate_rows.run_lease
-                        )
-                        OR EXISTS (
-                            SELECT 1
-                            FROM {closure_batch_child} AS closure_batches
-                            WHERE closure_batches.receipt_ranges @> candidate_rows.receipt_id
-                        )
-                        {done_evidence}
-                        OR EXISTS (
-                            SELECT 1 FROM {schema}.deferred_jobs AS deferred
-                            WHERE deferred.job_id = candidate_rows.job_id
-                              AND deferred.run_lease = candidate_rows.run_lease
-                        )
-                        OR EXISTS (
-                            SELECT 1 FROM {schema}.dlq_entries AS dlq
-                            WHERE dlq.job_id = candidate_rows.job_id
-                              AND dlq.run_lease = candidate_rows.run_lease
-                        )
-                    ) AS is_closed,
-                    EXISTS (
-                        SELECT 1 FROM {schema}.leases AS lease
-                        WHERE lease.job_id = candidate_rows.job_id
-                          AND lease.run_lease = candidate_rows.run_lease
-                    ) AS is_lease_managed,
-                    candidate_rows.rn
+                    candidate_rows.*,
+                    COALESCE(judged.is_stale, false) AS is_stale,
+                    COALESCE(judged.is_closed, true) AS is_closed,
+                    COALESCE(judged.is_lease_managed, false) AS is_lease_managed
                 FROM candidate_rows
-                LEFT JOIN {schema}.attempt_state AS attempt
-                  ON attempt.job_id = candidate_rows.job_id
-                 AND attempt.run_lease = candidate_rows.run_lease
+                LEFT JOIN judged USING (job_id, run_lease)
             ),
             stale_candidates AS (
                 SELECT candidates.*
@@ -17627,73 +17778,7 @@ impl QueueStorage {
                 ORDER BY rn
                 LIMIT $4
             )"#
-            )
-        };
-        // Almost every walk finds nothing to rescue, and only `done_entries`
-        // needs the queue ring, so look without it first. A statement that
-        // names it locks every queue partition until the rescue transaction
-        // ends, which holds back queue prune.
-        let (open, scan_full, cursor_at, cursor_job_id, cursor_run_lease): ReceiptRescueLookRow =
-            sqlx::query_as(audited_sql(format!(
-                r#"
-                WITH {candidate_ctes},
-                seen AS (
-                    SELECT
-                        count(*) AS count,
-                        count(*) FILTER (
-                            WHERE is_stale AND NOT is_closed AND NOT is_lease_managed
-                        ) AS open
-                    FROM candidates
-                ),
-                advance_cursor AS (
-                    UPDATE {schema}.claim_ring_slots AS slots
-                    SET rescue_cursor_claimed_at = last.claimed_at,
-                        rescue_cursor_job_id = last.job_id,
-                        rescue_cursor_run_lease = last.run_lease
-                    FROM (
-                        SELECT claimed_at, job_id, run_lease
-                        FROM candidates
-                        WHERE (SELECT open FROM seen) = 0
-                        ORDER BY rn DESC
-                        LIMIT 1
-                    ) AS last
-                    WHERE slots.slot = $1
-                    RETURNING slots.rescue_cursor_claimed_at, slots.rescue_cursor_job_id, slots.rescue_cursor_run_lease
-                )
-                SELECT
-                    seen.open > 0,
-                    seen.count >= $3,
-                    (SELECT rescue_cursor_claimed_at FROM advance_cursor),
-                    (SELECT rescue_cursor_job_id FROM advance_cursor),
-                    (SELECT rescue_cursor_run_lease FROM advance_cursor)
-                FROM seen
-                "#,
-                candidate_ctes = candidate_ctes("")
-            )))
-            .persistent(false)
-            .bind(slot)
-            .bind(cutoff)
-            .bind(scan_limit)
-            .bind(rescue_limit)
-            .bind(&excluded_job_ids)
-            .bind(&excluded_run_leases)
-            .bind(selected.is_none())
-            .bind(&selected_job_ids)
-            .bind(&selected_run_leases)
-            .fetch_one(tx.as_mut())
-            .await
-            .map_err(map_sqlx_error)?;
-        if !open {
-            return Ok((
-                Vec::new(),
-                scan_full,
-                cursor_at
-                    .zip(cursor_job_id)
-                    .zip(cursor_run_lease)
-                    .map(|((at, id), lease)| (at, id, lease)),
-            ));
-        }
-        let candidate_ctes = candidate_ctes(&done_evidence_sql(schema, "candidate_rows"));
+        );
         // Closers take the attempt's advisory lock before their statement
         // snapshot. Rescue takes the same locks in a statement of its own,
         // so the statement that decides and writes the closure starts after
@@ -17723,6 +17808,8 @@ impl QueueStorage {
             .bind(selected.is_none())
             .bind(&selected_job_ids)
             .bind(&selected_run_leases)
+            .bind(&open_job_ids)
+            .bind(&open_run_leases)
             .fetch_all(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?
@@ -17768,7 +17855,7 @@ impl QueueStorage {
                   )
                   AND (claims.job_id, claims.run_lease) IN (
                       SELECT locked.job_id, locked.run_lease
-                      FROM unnest($10::bigint[], $11::bigint[]) AS locked(job_id, run_lease)
+                      FROM unnest($12::bigint[], $13::bigint[]) AS locked(job_id, run_lease)
                   )
                   -- A claim that already materialized into `leases` is
                   -- on the lease-side heartbeat-rescue path (see
@@ -17817,7 +17904,7 @@ impl QueueStorage {
                   )
                   AND (stale_candidates.job_id, stale_candidates.run_lease) IN (
                       SELECT locked.job_id, locked.run_lease
-                      FROM unnest($10::bigint[], $11::bigint[]) AS locked(job_id, run_lease)
+                      FROM unnest($12::bigint[], $13::bigint[]) AS locked(job_id, run_lease)
                   )
                   AND NOT EXISTS (
                       SELECT 1 FROM {schema}.leases AS lease
@@ -17964,6 +18051,8 @@ impl QueueStorage {
         .bind(selected.is_none())
         .bind(&selected_job_ids)
         .bind(&selected_run_leases)
+        .bind(&open_job_ids)
+        .bind(&open_run_leases)
         .bind(&locked_job_ids)
         .bind(&locked_run_leases)
         .fetch_one(tx.as_mut())
@@ -18243,7 +18332,7 @@ impl QueueStorage {
             )
         };
         // Look without the queue ring first; see
-        // `rescue_stale_receipt_claims_for_slot_tx`.
+        // `rescue_stale_receipt_claims_tx`.
         let (open, scan_full, cursor_at, cursor_id, cursor_run_lease): ReceiptRescueLookRow =
             sqlx::query_as(audited_sql(format!(
                 r#"
@@ -18304,7 +18393,7 @@ impl QueueStorage {
             ));
         }
         let candidate_ctes = candidate_ctes(&closed_evidence);
-        // Lock before deciding; see `rescue_stale_receipt_claims_for_slot_tx`.
+        // Lock before deciding; see `close_stale_receipt_claims_tx`.
         let (locked_job_ids, locked_run_leases): (Vec<i64>, Vec<i64>) =
             sqlx::query_as::<_, (i64, i64)>(audited_sql(format!(
                 r#"
@@ -18694,7 +18783,7 @@ impl QueueStorage {
             )
         };
         // Look without the queue ring first; see
-        // `rescue_stale_receipt_claims_for_slot_tx`.
+        // `rescue_stale_receipt_claims_tx`.
         let (open, scan_full, cursor_at, cursor_id, cursor_run_lease): ReceiptRescueLookRow =
             sqlx::query_as(audited_sql(format!(
                 r#"
@@ -18752,7 +18841,7 @@ impl QueueStorage {
             ));
         }
         let candidate_ctes = candidate_ctes(&done_evidence_sql(schema, "items"));
-        // Lock before deciding; see `rescue_stale_receipt_claims_for_slot_tx`.
+        // Lock before deciding; see `close_stale_receipt_claims_tx`.
         let (locked_job_ids, locked_run_leases): (Vec<i64>, Vec<i64>) =
             sqlx::query_as::<_, (i64, i64)>(audited_sql(format!(
                 r#"

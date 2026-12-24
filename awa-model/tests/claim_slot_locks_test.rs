@@ -437,3 +437,80 @@ async fn receipt_rescue_of_closed_claims_leaves_the_queue_ring_alone(pool: PgPoo
     }
     Ok(())
 }
+
+/// Rescue closes claims under locks on the whole queue ring, so it must finish
+/// looking through every claim slot before it takes them.
+#[sqlx::test(migrations = false)]
+async fn receipt_rescue_looks_at_every_slot_before_it_locks_the_queue_ring(
+    pool: PgPool,
+) -> TestResult {
+    migrations::run(&pool).await?;
+    let store = QueueStorage::new(QueueStorageConfig {
+        schema: SCHEMA.into(),
+        claim_slot_count: SLOTS as usize,
+        ..Default::default()
+    })?;
+    store.install(&pool).await?;
+
+    let mut stale = claim(&pool, &store, 3, false).await?;
+    assert!(matches!(
+        store.rotate_claims(&pool).await?,
+        RotateOutcome::Rotated { .. }
+    ));
+    stale.extend(claim(&pool, &store, 3, false).await?);
+    let last = stale[5].claim.receipt_claim_slot().ok_or("a receipt")?;
+    assert_ne!(stale[0].claim.receipt_claim_slot(), Some(last));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Hold rescue up at the second slot, after it found the first one's claims.
+    let mut blocker = pool.begin().await?;
+    sqlx::query(audited_sql(format!(
+        "LOCK TABLE {SCHEMA}.lease_claims_{last} IN ACCESS EXCLUSIVE MODE"
+    )))
+    .execute(blocker.as_mut())
+    .await?;
+    let rescue = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            store
+                .rescue_stale_heartbeats_batch(
+                    &pool,
+                    Duration::from_millis(1),
+                    &|_| false,
+                    &RescueBatchOptions::default(),
+                )
+                .await
+        }
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = $1::regclass AND NOT granted)",
+        )
+        .bind(format!("{SCHEMA}.lease_claims_{last}"))
+        .fetch_one(&pool)
+        .await?;
+        if waiting {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline && !rescue.is_finished(),
+            "rescue never reached the second slot"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut prune = pool.begin().await?;
+    let queue_ring = sqlx::query(audited_sql(format!(
+        "LOCK TABLE {SCHEMA}.done_entries IN ACCESS EXCLUSIVE MODE NOWAIT"
+    )))
+    .execute(prune.as_mut())
+    .await;
+    prune.rollback().await?;
+    blocker.rollback().await?;
+
+    let batch = rescue.await??;
+    assert_eq!(batch.rescued.len(), stale.len());
+    assert!(!batch.saturated);
+    queue_ring?;
+    Ok(())
+}
