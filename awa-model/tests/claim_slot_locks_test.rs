@@ -427,11 +427,13 @@ async fn receipt_rescue_of_closed_claims_leaves_the_queue_ring_alone(pool: PgPoo
             .find(|progress| progress.slot == slot)
             .ok_or("the slot was not walked")?;
         assert_eq!(walked.cursors.len(), cursors, "{what}");
+        // The walk over claims with a row of their own is the last one. The
+        // others are in batches with nothing open, which no walk stops at.
         assert!(
             walked
                 .cursors
-                .iter()
-                .all(|cursor| cursor.position.is_some()),
+                .last()
+                .is_some_and(|cursor| cursor.position.is_some()),
             "{what}: the cursor stayed behind: {walked:?}"
         );
     }

@@ -12691,7 +12691,7 @@ async fn test_queue_storage_receipt_deadline_rescue_force_closes_expired_claim()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_queue_storage_receipt_deadline_rescue_cursor_advances_over_terminal_evidence() {
+async fn test_queue_storage_receipt_deadline_rescue_skips_completed_batches() {
     let (_db_guard, pool) = setup_pool(10).await;
     let queue = "qs_receipt_deadline_cursor";
     let schema = "awa_qs_receipt_deadline_cursor";
@@ -12729,9 +12729,7 @@ async fn test_queue_storage_receipt_deadline_rescue_cursor_advances_over_termina
     )
     .await;
 
-    // Two separate claim calls produce two compact claim batches (#246),
-    // so the batch deadline cursor has two distinct (deadline_at, batch_id)
-    // entries to sweep.
+    // Two separate claim calls produce two compact claim batches (#246).
     let claimed_first = store
         .claim_runtime_batch(&pool, queue, 1, Duration::from_secs(30))
         .await
@@ -12783,26 +12781,26 @@ async fn test_queue_storage_receipt_deadline_rescue_cursor_advances_over_termina
     .await
     .expect("set claim batch deadlines");
 
-    let rescued = store
-        .rescue_expired_deadlines(&pool)
-        .await
-        .expect("deadline rescue should advance over terminal evidence");
-    assert!(
-        rescued.is_empty(),
-        "terminal evidence should close the expired first claim and the future second claim must not be rescued"
-    );
-
-    let cursor_batch: i64 = sqlx::query_scalar(audited_sql(format!(
-        "SELECT batch_deadline_cursor_batch_id FROM {schema}.claim_ring_slots WHERE slot = $1"
-    )))
-    .bind(claimed[0].claim.claim_slot)
-    .fetch_one(&pool)
-    .await
-    .expect("read batch deadline cursor");
-    assert_eq!(
-        cursor_batch, first_batch,
-        "batch deadline cursor should advance past the completed batch instead of rechecking it forever"
-    );
+    // Even a window of one claim has room left: the walk does not count the
+    // completed batch, however often it runs.
+    let options = awa::model::RescueBatchOptions {
+        cursor_scan_limit: Some(1),
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        let batch = store
+            .rescue_expired_deadlines_batch(&pool, &|_| false, &options)
+            .await
+            .expect("deadline rescue over a completed batch");
+        assert!(
+            batch.rescued.is_empty(),
+            "the first claim is completed and the second has not expired"
+        );
+        assert!(
+            !batch.saturated,
+            "a completed batch must not fill the window"
+        );
+    }
 
     sqlx::query(audited_sql(format!(
         "UPDATE {schema}.lease_claim_batches \
@@ -12817,7 +12815,7 @@ async fn test_queue_storage_receipt_deadline_rescue_cursor_advances_over_termina
     let rescued = store
         .rescue_expired_deadlines(&pool)
         .await
-        .expect("deadline rescue should continue after cursor");
+        .expect("deadline rescue should find the second claim");
     assert_eq!(rescued.len(), 1);
     assert_eq!(rescued[0].id, second);
 
@@ -13582,8 +13580,11 @@ async fn test_per_slot_maintenance_statements_are_not_prepared() {
     session.close().await;
 }
 
+/// Finished claims ahead of an abandoned one do not fill a scan window, so
+/// the first batch finds it. Claims that are alive do, and the batches after
+/// that continue past them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_rescue_batch_continues_past_closed_scan_windows() {
+async fn test_rescue_batch_continues_past_closed_and_live_claims() {
     for (deadline, fresh_history) in [(false, false), (true, false), (false, true)] {
         let (_db_guard, pool) = setup_pool(10).await;
         let suffix = if deadline {
@@ -13671,17 +13672,21 @@ async fn test_rescue_batch_continues_past_closed_scan_windows() {
                 .rescue_stale_heartbeats_batch(&pool, Duration::from_secs(90), &|_| false, &options)
                 .await
         }
-        .expect("walk first closed window");
-        assert!(batch.rescued.is_empty());
+        .expect("walk the first window");
         assert!(
             batch.saturated,
-            "a full closed scan window must continue toward unseen abandoned claims ({suffix})"
+            "a full scan window must continue toward unseen abandoned claims ({suffix})"
         );
         assert!(
             !batch.idle_slots.contains(&claims[0].claim.claim_slot),
             "cursor progress is not an idle slot"
         );
-        let mut rescued = Vec::new();
+        assert_eq!(
+            batch.rescued.len(),
+            usize::from(!fresh_history),
+            "claims rescued by the first batch ({suffix})"
+        );
+        let mut rescued = batch.rescued;
         for _ in 0..3 {
             let batch = if deadline {
                 store
