@@ -68,6 +68,11 @@ between the two. It checks every queue-storage schema in the database, since
 they share the claims table. It deletes nothing if it finds one whose tables it
 should not read, or one installed after it listed them.
 
+`AwaUniqueClaimLifetime` models one key with its jobs, prune and two sweeps. A
+retained job owns its key, a period accepts one job, and a pruned job leaves no
+claim behind. Each of the release, the hold, the match on the job id and the
+sweep's table lock breaks one of these when removed.
+
 ## Consequences
 
 - Duplicates that the leak refused are now accepted. Applications that relied on

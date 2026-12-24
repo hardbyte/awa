@@ -85,8 +85,13 @@ Every runtime enforces locally, so the bound depends on runtimes agreeing on the
   defaults), then take up its share on their next refresh. Until then the fleet runs under the
   limit by that share.
 
-The limit is exceeded only by the shares of runtimes that joined within the last window, and only
-for that window.
+- **A runtime's snapshots stop while it runs:** the others drop it after the stale cutoff and take
+  up its share, but it still counts them and keeps its own. The fleet can run above the limit by
+  that share until its next snapshot and their next refresh.
+
+While every live runtime publishes on time, the limit is exceeded only by the shares of runtimes
+that joined within the last window, and only for that window. `AwaFleetRateShares` checks this, and
+that a runtime that has left stops holding back a share.
 Under-admission after a crash is the safe direction for a limit that protects a downstream API.
 
 ### Limits change live
