@@ -110,6 +110,14 @@ impl TryFrom<&str> for BatchOperationKind {
     type Error = AwaError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl std::str::FromStr for BatchOperationKind {
+    type Err = AwaError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "set_priority" => Ok(Self::SetPriority),
             "move_queue" => Ok(Self::MoveQueue),
@@ -142,6 +150,14 @@ impl TryFrom<&str> for BatchOperationState {
     type Error = AwaError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl std::str::FromStr for BatchOperationState {
+    type Err = AwaError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "pending" => Ok(Self::Pending),
             "scanning" => Ok(Self::Scanning),
