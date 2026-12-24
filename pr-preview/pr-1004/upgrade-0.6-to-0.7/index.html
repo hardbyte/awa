@@ -3012,13 +3012,13 @@
 <h2 id="3-roll-the-workers-and-producers">3. Roll the workers and producers<a class="headerlink" href="#3-roll-the-workers-and-producers" title="Permanent link">&para;</a></h2>
 <p>Deploy 0.7 as you would any release. 0.6.20 and 0.7 processes work side by side on the migrated database.</p>
 <p>Migrating first matters: a 0.7 worker refuses to start on a 0.6 schema.</p>
-<p><strong>Decide when to give up the way back.</strong> About 10 minutes after the last 0.6 worker is gone, the maintenance leader switches the storage rings to their 0.7 bookkeeping. That is the point of no return: see <a href="#roll-back">Roll back</a>. There is no setting to turn it off, but it never happens while a 0.6 worker is live, so keep one 0.6.20 worker running for as long as you want to be able to go back. Check the state at any time:</p>
+<p><strong>Decide when to give up the way back.</strong> About 10 minutes after the last 0.6 worker is gone, the maintenance leader switches the storage rings to their 0.7 bookkeeping. That is the point of no return: see <a href="#roll-back">Roll back</a>. To be able to go back for longer, start every 0.7 worker with <code>ring_authority_auto_flip(false)</code> on the client builder (Python: <code>client.start(ring_authority_auto_flip=False)</code>). The switch also never happens while a 0.6 worker is live. Check the state at any time:</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>awa<span class="w"> </span>--database-url<span class="w"> </span><span class="s2">"</span><span class="nv">$DATABASE_URL</span><span class="s2">"</span><span class="w"> </span>storage<span class="w"> </span>flip-ring-authority<span class="w"> </span>--check
 </span></code></pre></div>
 <p><code>authority=columns</code> means you can still roll back. <code>authority=ledger</code> means the switch has happened. Only workers count in this check, so roll your producers before you stop the last 0.6 worker.</p>
 <h2 id="4-finish">4. Finish<a class="headerlink" href="#4-finish" title="Permanent link">&para;</a></h2>
 <ol>
-<li>Stop the last 0.6 worker. The switch follows by itself, or run it at once as the schema owner with <code>awa storage flip-ring-authority</code>.</li>
+<li>Stop the last 0.6 worker. The switch follows by itself, unless you turned that off. To run it at once, use <code>awa storage flip-ring-authority</code> as the schema owner.</li>
 <li>Build the indexes that make finding jobs by tag fast, as the migrator: <code>awa storage build-tag-index --wait</code>. See <a href="../finding-jobs/#building-the-tag-indexes">Building the tag indexes</a>.</li>
 <li>Import the 0.7 <a href="../grafana/">Grafana dashboards and alert rules</a>.</li>
 </ol>
@@ -3087,7 +3087,7 @@
 <li><code>bulk_retry_from_dlq</code> and <code>purge_dlq</code> return the batch operation as a dict, not a count.</li>
 <li><code>purge_dlq(before_id=..., before_dlq_at=...)</code> is now <code>purge_dlq_before(...)</code>.</li>
 <li><code>awa.schema_patches()</code> is gone. 0.7 has numbered migrations only.</li>
-<li><code>insert_many</code> on a transaction sends its jobs as one batch instead of one at a time, so large batches are much faster. It needs the same function as <a href="#rust">Rust's</a>.</li>
+<li><code>insert_many</code> on a transaction sends its jobs as one batch instead of one at a time, so large batches are much faster. It needs the same function as <a href="#rust">Rust's</a>, and refuses a batch with more than 1 GB of payload: split it.</li>
 </ul>
 <h3 id="rust">Rust<a class="headerlink" href="#rust" title="Permanent link">&para;</a></h3>
 <ul>
