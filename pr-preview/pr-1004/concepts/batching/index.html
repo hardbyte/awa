@@ -2690,15 +2690,15 @@
 </tr>
 <tr>
 <td><code>insert_many_copy</code>, <code>insert_many_skip_unique_conflicts</code></td>
-<td>the batch insert function, which can skip unique-key conflicts in the same statement</td>
+<td>the batch insert function, skipping unique-key conflicts in the same statement</td>
 <td>the caller's</td>
 <td>batches that commit with the business write</td>
 </tr>
 <tr>
-<td><code>insert_many</code></td>
-<td>one statement that inserts each row in turn</td>
+<td><code>insert_many</code> (Rust), <code>Transaction.insert_many</code> (Python)</td>
+<td>the batch insert function; a unique-key conflict fails the batch</td>
 <td>the caller's</td>
-<td>small batches inside an existing transaction</td>
+<td>batches that must land whole</td>
 </tr>
 </tbody>
 </table>
