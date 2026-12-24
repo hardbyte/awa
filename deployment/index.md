@@ -10,7 +10,7 @@ Awa workers are stateless. Queue state lives in Postgres. A worker process typic
 
 - one dispatcher per configured queue
 - one heartbeat loop
-- the maintenance service: on the leader, a recovery loop (promotion and rescue) and a hygiene loop (cleanup, cron sync, rotation and the rest)
+- the maintenance service: on the leader, a recovery loop (promotion and rescue), a ring loop (rotation and prune) and a hygiene loop (cleanup, cron sync, batch operations and the rest)
 - one elected leader per database for rescue, promotion, cleanup, and cron evaluation
 
 That means you scale by running more worker processes, not by adding local state.

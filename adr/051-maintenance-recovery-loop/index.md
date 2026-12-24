@@ -28,7 +28,7 @@ The branch metrics do not show this either. The leader's startup cron sync is no
 
 ## Decision
 
-The leader term runs three futures concurrently:
+The leader term runs three futures concurrently (four since [the amendment below](#amendment-a-third-loop-for-the-rings)):
 
 - **Recovery loop:** promotion and the three rescues.
 - **Hygiene loop:** the initial cron sync and every other branch.
@@ -55,7 +55,7 @@ Before the split, two branches never ran at once on one leader. They could alrea
 The pairs that newly overlap within one leader:
 
 - **Rescue and lease prune.** Lease prune takes `ACCESS EXCLUSIVE` on the partition under a short `lock_timeout` and re-checks emptiness under the lock. A rescue transaction holding row locks makes it time out and retry, counted as `blocked`.
-- **Rescue and claim prune.** Receipt rescue locks the claim slot's `claim_ring_slots` row `FOR UPDATE`. Claim prune takes the claim-ring serializer and then that same slot row `FOR UPDATE` before setting any `lock_timeout`, so it waits for the rescue batch's transaction to commit. That blocks the hygiene loop for one rescue batch per collision, which is routine while a backlog drains and rescue re-arms every second. There is no lock cycle: rescue does not take the ring serializer, only rotation and prune do (both in the hygiene loop), and where rescue's closure inserts meet prune's `ACCESS EXCLUSIVE`, prune's `lock_timeout` breaks the wait.
+- **Rescue and claim prune.** Receipt rescue locks the claim slot's `claim_ring_slots` row `FOR UPDATE`. Claim prune takes the claim-ring serializer and then that same slot row `FOR UPDATE` before setting any `lock_timeout`, so it waits for the rescue batch's transaction to commit. That blocks the ring loop for one rescue batch per collision, which is routine while a backlog drains and rescue re-arms every second. There is no lock cycle: rescue does not take the ring serializer, only rotation and prune do (both in one loop), and where rescue's closure inserts meet prune's `ACCESS EXCLUSIVE`, prune's `lock_timeout` breaks the wait.
 - **Promotion and queue rotation.** Promotion re-enqueues through the same insert path as retries and callback resumes, reading the current ready slot without a lock. Rotation serialises on its own ring serializer and its busy checks, which already tolerate those writers.
 - **Promotion and batch operations.** Both are already concurrent with operator API calls and take row locks in their own transactions.
 
@@ -76,7 +76,15 @@ The leader still runs one rescue batch at a time, because all three rescues run 
 
 - A leader now holds one more pool connection at a time. The total is its lock session, one connection per loop, the cron evaluator's, and up to `lane_waiter_limit` promotion lane waiters: one in eight pool connections, clamped to between one and four. A 10-connection pool gives about five to maintenance instead of four. The pool is not partitioned, so under pool pressure the hygiene loop can still slow recovery's acquires. Reserving recovery capacity is left for later.
 - Lease prune may report more `blocked` outcomes while a rescue pass runs, and claim prune may wait out a rescue batch, as described above.
-- Hygiene branches still delay one another. A stuck cleanup, cron sync, batch-operation scan or metadata refresh holds back ring rotation and prune, rollup and the other hygiene branches until it finishes, and the overrun counter still does not show a branch blocked in its body. Bounding those statements individually, or exporting the age of the in-flight branch, is left for later.
+- Hygiene branches still delay one another. A stuck cleanup, cron sync, batch-operation scan or metadata refresh holds back rollup and the other hygiene branches until it finishes (and, until the amendment below, ring rotation and prune), and the overrun counter still does not show a branch blocked in its body. Bounding those statements individually, or exporting the age of the in-flight branch, is left for later.
+
+## Amendment: a third loop for the rings
+
+Ring rotation and prune first stayed in the hygiene loop. In one- and three-hour soaks of 0.6, rotation and prune of the queue and claim rings went unattempted for about a third of the run, up to 150 s at a time. In many of those stretches a batch-operation scan was what the loop was busy with. A ring that does not turn puts every new row in one partition, which slows the statements that read it, including the scan.
+
+The three rotate-and-prune branches now run in a loop of their own, one at a time and in the same order as before. Parking runs there too, as part of the queue ring's branch. The new overlaps within one leader are a ring branch with a hygiene branch. Each pair already ran at once across an old and a new leader. A leader can hold one more pool connection.
+
+The ring loop also holds back long admin reads when they keep prune blocked. Overlapping reads can leave a sealed partition locked for as long as a dashboard is open, whatever prune's own lock wait. So the long admin reads and the batch-operation scans take a shared advisory lock, the prune gate, before they read. After two blocked prunes in a row on one ring, the leader takes the gate exclusively: the reads in progress finish, new ones wait, and the loop prunes every ring for up to 5 s before it lets them go on. The leader waits at most 30 s for the reads in progress, and holds no snapshot meanwhile. Claims, completions, heartbeats and reads of a single job never take the gate. The reads wait on connections of their own pool, which can be the leader's, so the leader waits and prunes on up to three connections outside it, open only for that pass. While the leader waits, the loop keeps rotating and pruning, and only this loop prunes, so a gated pass never overlaps another prune or parking.
 
 ## Alternatives considered
 
@@ -88,4 +96,4 @@ The leader still runs one rescue batch at a time, because all three rescues run 
 ## Relationship to other ADRs
 
 - **ADR-028 (maintenance-only role)** is a separate process dedicated to maintenance. This ADR is about scheduling within whichever process leads. They compose.
-- **ADR-030 (batch operations)** runs in the hygiene loop. Its scans no longer delay recovery, but they still delay other hygiene branches.
+- **ADR-030 (batch operations)** runs in the hygiene loop. Its scans no longer delay recovery or the rings, but they still delay other hygiene branches.
