@@ -482,7 +482,7 @@ ADR-054 states the obligations these leave on a mover, and `AwaParkedSlots` chec
 
 | Model | Code |
 | --- | --- |
-| `Park` | `QueueStorage::park_attempts`, and `park_standby_attempts` when the parked slots swap; `TableLock` is its `EXCLUSIVE` lock on `leases` |
+| `Park` | `QueueStorage::park_attempts_within`, and `park_standby_attempts` when the parked slots swap; `TableLock` is its `EXCLUSIVE` lock on `leases`, taken only for attempts that have a lease |
 | `Look`, `Act` | the snapshot and the row lock of a lease `DELETE`; `complete` is the batch completion, `take` is cancel, rescue and the callback calls. `ByIdentity` is the completion's match on `job_id` and `run_lease`, and `ByPriority` the match on the lane's priority that caused #969 |
 | `BeatLook`, `BeatWrite` | the heartbeat paths; `BeatParked` and `LockLease` are `heartbeat_parked_attempts_tx` |
 | `PruneQueue`, `PruneClaims` | queue prune and `compact_parked_slots`; claim prune |

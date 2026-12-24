@@ -81,6 +81,13 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   hundred attempts per tick, and could wait 32 seconds before it looked at the
   ring again. It now moves them for up to 2 seconds per tick and looks every 5
   seconds.
+- **Long-running attempts are parked on a busy database too** (#779). With parked
+  slots enabled, every move took a lock on the whole `leases` table and gave up
+  after 100 ms, so under load most moves failed and the rings stayed full. Only
+  attempts that already have a lease, such as those waiting for a callback, need
+  that lock now. The search for them no longer spends seconds compiling its
+  query, and runs once per tick instead of once per 200 attempts. New
+  `QueueStorage::park_attempts_within`. No migration is required.
 - **Reading `awa.jobs` no longer takes minutes on a busy database** (v077). The view compared every retained claim with every batch of finished claims, and could compare every retained job with every completion batch in its lane, so a count could run for minutes once a few hundred thousand jobs were retained. Such a read also stops storage reclamation until it ends. The Postgres-only Grafana dashboard and alert rules run these reads every 30 to 60 seconds.
 
 - **Preparing a schema that is already in use no longer deadlocks with the fleet** (migration v070). `QueueStorage::prepare_schema` and `install`, `awa storage prepare-queue-storage-schema` and the Python client's `prepare_queue_storage_schema` and `install_queue_storage` can run against a live database. The installer behind them locked about 200 tables in modes that block writes even when the schema was current, so it or a producer could fail with `deadlock detected`. It now looks in the catalog first and locks a table only when it has something to change there. An ordinary worker start was not affected: it does not run the installer once queue storage is active. See [v070](docs/migration-notes-0.7.md#v070-repeat-installs-beside-a-live-fleet).

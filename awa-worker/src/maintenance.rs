@@ -5409,26 +5409,23 @@ impl MaintenanceService {
                 return;
             }
         }
-        let started = Instant::now();
-        let min_age = queue_ring_park_after(runtime);
-        let mut parked = 0;
-        while self.control.allowed() {
-            match runtime.store.park_attempts(pool, min_age).await {
-                Ok(AttemptParkOutcome::Parked { attempts, more }) => {
-                    parked += attempts;
-                    if !more || started.elapsed() >= PARK_ATTEMPTS_BUDGET {
-                        break;
-                    }
-                }
-                Ok(_) => break,
-                Err(err) => {
-                    self.control.record_reclamation_error(&err);
-                    branch_failed(&err);
-                    warn!(error = %err, "Failed to park long-running attempts");
-                    break;
-                }
-            }
+        if !self.control.allowed() {
+            return;
         }
+        let parked = match runtime
+            .store
+            .park_attempts_within(pool, queue_ring_park_after(runtime), PARK_ATTEMPTS_BUDGET)
+            .await
+        {
+            Ok(AttemptParkOutcome::Parked { attempts, .. }) => attempts,
+            Ok(_) => 0,
+            Err(err) => {
+                self.control.record_reclamation_error(&err);
+                branch_failed(&err);
+                warn!(error = %err, "Failed to park long-running attempts");
+                0
+            }
+        };
         if parked == 0 {
             prune_tracker.retry_within(branch, PARK_ATTEMPTS_RETRY);
             return;

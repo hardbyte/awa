@@ -1366,6 +1366,63 @@ async fn an_aged_attempt_with_a_lease_completes(pool: PgPool) -> TestResult {
     Ok(())
 }
 
+/// Under load some transaction nearly always has a lock on `leases`. Only an
+/// attempt that has a lease needs the table to itself, and the ones that wait
+/// for it do not hold up the ones behind them.
+#[sqlx::test(migrations = false)]
+async fn attempts_without_a_lease_are_parked_while_leases_is_in_use(pool: PgPool) -> TestResult {
+    const LEASED: usize = 250;
+    let store = install(&pool, "parking_busy").await?;
+    enqueue(&pool, &store, LANE, 0..LEASED as i64 + 50).await?;
+    let mut claimed = Vec::new();
+    while claimed.len() < LEASED + 50 {
+        let batch = store
+            .claim_runtime_batch(&pool, LANE, 100, Duration::from_secs(600))
+            .await?;
+        assert!(!batch.is_empty());
+        claimed.extend(batch);
+    }
+    claimed.sort_by_key(|entry| (entry.job.attempted_at, entry.job.id));
+    for entry in &claimed[..LEASED] {
+        store
+            .register_callback(
+                &pool,
+                entry.job.id,
+                entry.job.run_lease,
+                Duration::from_secs(600),
+            )
+            .await?;
+    }
+    let park = || store.park_attempts_within(&pool, Duration::ZERO, Duration::from_secs(60));
+
+    let mut writer = pool.begin().await?;
+    sqlx::query("LOCK TABLE parking_busy.leases IN ROW EXCLUSIVE MODE")
+        .execute(&mut *writer)
+        .await?;
+    assert_eq!(
+        park().await?,
+        AttemptParkOutcome::Parked {
+            attempts: 50,
+            more: true
+        }
+    );
+    assert_eq!(park().await?, AttemptParkOutcome::Blocked);
+    writer.commit().await?;
+    assert_eq!(
+        park().await?,
+        AttemptParkOutcome::Parked {
+            attempts: LEASED,
+            more: false
+        }
+    );
+    assert_eq!(park().await?, AttemptParkOutcome::Nothing);
+    assert_eq!(
+        store.complete_runtime_batch(&pool, &claimed).await?.len(),
+        claimed.len()
+    );
+    Ok(())
+}
+
 /// A binary that cannot find a moved attempt may join after parking was
 /// enabled. While one is live, attempts stay where it can find them.
 #[sqlx::test(migrations = false)]
