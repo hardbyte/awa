@@ -6,6 +6,10 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Fixed
 
+- **Reads of jobs no longer slow down sharply as finished jobs pile up.** A slow read also holds back storage cleanup until it ends. Run `awa migrate` for the first fix; the schema version does not change, and earlier 0.6 workers run the same before and after it.
+  - A read of the `awa.jobs` view could compare every retained job with every batch of completions. With 200,000 retained jobs, a count that ran for over 45 seconds takes about 2.5. The view returns the same rows. It still reads every retained job, whatever the `WHERE` clause, so prefer the admin API or `awa job` on a busy database.
+  - `QueueStorage::queue_counts` looked each claim up in the closure ledger: 24 s for the same 200,000 jobs, now about 1 s. Cancelling by unique key without a queue made the same lookups.
+  - Looking up one job, which the job list does for each row, read every retained completion batch. It now reads only those in the ring slots that hold the job.
 - **Retrying a cancelled job no longer brings back an old priority.** This could happen to a job that had run, was waiting to run again, got a new priority and was then cancelled. The retry could take the priority of its first run. No schema change.
 
 ## [0.6.21] — 2026-12-24
