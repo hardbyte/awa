@@ -17652,7 +17652,6 @@ impl QueueStorage {
         proven.map_err(map_sqlx_error)
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// Walk one claim slot's next window of claims for stale ones that seem
     /// open, reading everything but `done_entries`. The slot's cursor moves
     /// past the window only when there are none.
