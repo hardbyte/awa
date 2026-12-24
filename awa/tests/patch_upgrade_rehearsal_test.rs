@@ -90,7 +90,8 @@ fn env_path(var: &str) -> PathBuf {
 struct Released {
     version: &'static str,
     /// The schema patches this version shipped. A database it installed has
-    /// these and lacks every later one.
+    /// these and lacks every later one. A patch whose contents have changed since
+    /// applies again, so it is left out.
     shipped_patches: &'static [&'static str],
     /// Whether its runtimes report runtime-control observations.
     observes_runtime_controls: bool,
@@ -162,6 +163,40 @@ const RELEASED: &[Released] = &[
             "runtime_maintenance_eligibility",
             "correlated_claim_tombstones",
             "replica_identity",
+        ],
+        observes_runtime_controls: true,
+    },
+    Released {
+        version: "0.6.19",
+        // 0.6.21 changed ring_generation_floor and spent_claim_prefix_gaps.
+        shipped_patches: &[
+            "wait_free_dirty_marks",
+            "prepared_lane_sequences",
+            "definer_lane_provisioning",
+            "claim_batch_job_index",
+            "insert_jobs_compat_batch",
+            "prune_controls",
+            "runtime_maintenance_eligibility",
+            "correlated_claim_tombstones",
+            "replica_identity",
+            "sequence_lock_cancel_release",
+        ],
+        observes_runtime_controls: true,
+    },
+    Released {
+        version: "0.6.20",
+        // 0.6.21 changed ring_generation_floor and spent_claim_prefix_gaps.
+        shipped_patches: &[
+            "wait_free_dirty_marks",
+            "prepared_lane_sequences",
+            "definer_lane_provisioning",
+            "claim_batch_job_index",
+            "insert_jobs_compat_batch",
+            "prune_controls",
+            "runtime_maintenance_eligibility",
+            "correlated_claim_tombstones",
+            "replica_identity",
+            "sequence_lock_cancel_release",
         ],
         observes_runtime_controls: true,
     },
