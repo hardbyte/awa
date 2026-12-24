@@ -18,8 +18,7 @@ use awa_testing::setup::TestDatabase;
 use ci_timing::scaled_timeout;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 use tracing_subscriber::layer::SubscriberExt;
 
@@ -253,19 +252,16 @@ async fn stored_schedules_fire_while_the_startup_sync_waits() {
     );
 }
 
-/// Counts the promotion passes started on this thread. A `#[tokio::test]`
-/// runtime polls its spawned tasks on the test's own thread, so a
-/// thread-local subscriber sees this test's runtimes and no other test's.
-#[derive(Clone, Default)]
-struct PromotionStarts(Arc<AtomicUsize>);
-
-impl PromotionStarts {
-    fn count(&self) -> usize {
-        self.0.load(Ordering::SeqCst)
-    }
+thread_local! {
+    /// Promotion passes started on this thread. A `#[tokio::test]` runtime
+    /// polls its spawned tasks on the test's own thread, so each test counts
+    /// only its own runtimes.
+    static PROMOTION_STARTS: Cell<usize> = const { Cell::new(0) };
 }
 
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PromotionStarts {
+struct CountPromotionStarts;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CountPromotionStarts {
     fn on_new_span(
         &self,
         attrs: &tracing::span::Attributes<'_>,
@@ -273,9 +269,20 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PromotionStarts {
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
         if attrs.metadata().name() == "maintenance.promote" {
-            self.0.fetch_add(1, Ordering::SeqCst);
+            PROMOTION_STARTS.set(PROMOTION_STARTS.get() + 1);
         }
     }
+}
+
+/// Installs the counter for the whole binary. With a subscriber on one thread
+/// only, a parallel test that reaches the span first caches it as disabled for
+/// every thread. The rebuild clears any such entry cached before the install.
+fn count_promotion_starts() {
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::registry().with(CountPromotionStarts),
+    )
+    .unwrap();
+    tracing::callsite::rebuild_interest_cache();
 }
 
 /// Losing the leader lock while the hygiene loop is stuck must still be
@@ -284,17 +291,15 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PromotionStarts {
 /// (ADR-051), so the test counts starts rather than promoted jobs.
 #[tokio::test]
 async fn losing_leadership_while_hygiene_is_stuck_stops_promotion() {
-    let starts = PromotionStarts::default();
-    let _subscriber =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(starts.clone()));
+    count_promotion_starts();
     let db = TestDatabase::queue_storage().await;
     let pool = db.pool().clone();
     let (leader, holder) = leader_with_blocked_cron_sync(&pool).await;
 
     // The count is only evidence if this leader's passes reach it.
-    let before = starts.count();
+    let before = PROMOTION_STARTS.get();
     let deadline = tokio::time::Instant::now() + scaled_timeout(Duration::from_secs(10));
-    while starts.count() == before {
+    while PROMOTION_STARTS.get() == before {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the leader never started a promotion pass"
@@ -328,9 +333,9 @@ async fn losing_leadership_while_hygiene_is_stuck_stops_promotion() {
 
     // Promotion runs every 50 ms while leading, so 2 s covers many passes. The
     // cron row stays locked, so this runtime cannot start another term.
-    let at_loss = starts.count();
+    let at_loss = PROMOTION_STARTS.get();
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let after_loss = starts.count() - at_loss;
+    let after_loss = PROMOTION_STARTS.get() - at_loss;
 
     drop(holder);
     leader.shutdown(Duration::from_secs(5)).await;
