@@ -5503,12 +5503,18 @@ impl MaintenanceService {
                                 self.rotate_queue_storage_leases(&pool, prune_tracker).await;
                             }
                             let (blocked, pruned) = prune_tracker.progress(branch);
-                            if (!blocked && pruned == pruned_before) || Instant::now() >= deadline {
+                            if !blocked && pruned == pruned_before {
                                 break;
                             }
-                            if blocked {
-                                tokio::time::sleep(GATED_PRUNE_RETRY_GAP).await;
+                            let gap = if blocked {
+                                GATED_PRUNE_RETRY_GAP
+                            } else {
+                                Duration::ZERO
+                            };
+                            if Instant::now() + gap >= deadline {
+                                break;
                             }
+                            tokio::time::sleep(gap).await;
                         }
                     }
                     // Each ring gets at least one try, and the parked slots what
