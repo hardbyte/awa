@@ -182,7 +182,7 @@ fn slope(segments: &[Vec<(f64, f64)>]) -> Option<f64> {
             .sum::<f64>();
         points += segment.len();
     }
-    (points >= 3 && spread > 0.0).then(|| covariance / spread)
+    (points >= 3 && spread > 0.0).then_some(covariance / spread)
 }
 
 /// Records the gate's verdict and raises `memory_growth` when resident memory grows
