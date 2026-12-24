@@ -32,6 +32,11 @@ pub use parking::{
 /// attempt lock, so a later cancel in it does not wait for another.
 const ATTEMPT_LOCKS_HELD_SETTING: &str = "awa.attempt_locks_held";
 
+/// Error entry of a job cancelled when a worker claimed it, because another
+/// job held its unique key.
+pub const CLAIMED_DUPLICATE_ERROR: &str =
+    "claimed as duplicate: another job holds this job's unique key";
+
 const DEFAULT_SCHEMA: &str = "awa";
 const DEFAULT_QUEUE_SLOT_COUNT: usize = 16;
 const DEFAULT_LEASE_SLOT_COUNT: usize = 8;
@@ -3837,7 +3842,8 @@ pub(crate) const DUPLICATE_CANCEL_MASK_KEY: &str = "duplicate_unique_states";
 
 /// The messages of the error entries awa writes when it cancels a job as a
 /// duplicate. A recorded mask is trusted only on an entry with one of them.
-pub(crate) const DUPLICATE_CANCEL_ERRORS: [&str; 8] = [
+pub(crate) const DUPLICATE_CANCEL_ERRORS: [&str; 9] = [
+    CLAIMED_DUPLICATE_ERROR,
     SNOOZED_DUPLICATE_ERROR,
     RETRIED_DUPLICATE_ERROR,
     RESCUED_DUPLICATE_ERROR,
@@ -4008,8 +4014,8 @@ fn unique_claim_change<'k>(
     let old_claim = old_state.is_some_and(|state| unique_state_claims(unique_states, state));
     let new_claim = new_state.is_some_and(|state| unique_state_claims(unique_states, state));
     // A terminal row's mask can name its state while another job holds the
-    // key, as for a cancelled duplicate, so reviving it re-checks ownership
-    // through the claim upsert.
+    // key: finishing never fails on a key taken while the job ran. So
+    // reviving it re-checks ownership through the claim upsert.
     let recheck = new_claim
         && old_state.is_some_and(|state| state.is_terminal())
         && !new_state.is_some_and(|state| state.is_terminal());
@@ -9318,6 +9324,15 @@ impl QueueStorage {
         Ok(rows.len())
     }
 
+    /// Write `rows` into `done_entries` and apply the claim changes that
+    /// makes.
+    ///
+    /// A job leaving a live state always reaches its outcome. If another job
+    /// took its key while its mask left out the live state, that job keeps
+    /// the key and the row is written without a claim. Its mask is kept: a
+    /// retry checks the key again ([`unique_claim_change`]), and releasing a
+    /// claim matches the job id. A row from outside job storage (`old_state`
+    /// is `None`) must take its key, and a conflict is an error.
     async fn insert_done_rows_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
@@ -9328,7 +9343,7 @@ impl QueueStorage {
             return Ok(0);
         }
         let changes = done_claim_changes(rows, old_state).collect();
-        self.apply_unique_claim_changes_tx(tx, changes, false)
+        self.apply_unique_claim_changes_tx(tx, changes, old_state.is_some())
             .await?;
         self.write_done_rows_tx(tx, rows, old_state).await
     }
@@ -9819,6 +9834,9 @@ impl QueueStorage {
         Ok(payloads)
     }
 
+    /// Write `rows` into `dlq_entries` and apply the claim changes that
+    /// makes. A key another job holds stays with it, as in
+    /// [`Self::insert_done_rows_tx`].
     async fn insert_dlq_rows_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
@@ -9829,7 +9847,7 @@ impl QueueStorage {
             return Ok(0);
         }
         let changes = dlq_claim_changes(rows, old_state).collect();
-        self.apply_unique_claim_changes_tx(tx, changes, false)
+        self.apply_unique_claim_changes_tx(tx, changes, old_state.is_some())
             .await?;
         self.write_dlq_rows_tx(tx, rows).await
     }
@@ -10335,6 +10353,75 @@ impl QueueStorage {
         Ok(total)
     }
 
+    /// Move the unique claims of the jobs a claim took from `available` to
+    /// `running`, and return the jobs to run.
+    ///
+    /// A mask that names `running` but not `available` lets duplicates wait
+    /// together, so another job can hold the key by now. That job keeps it,
+    /// and the claimed one is cancelled as a duplicate, as promotion does.
+    /// Failing the claim instead would stop the lane: every later claim reads
+    /// the same rows.
+    async fn sync_running_unique_claims_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        claimed: Vec<ReadyJobLeaseRow>,
+    ) -> Result<Vec<ReadyJobLeaseRow>, AwaError> {
+        let changes = claimed
+            .iter()
+            .filter_map(|row| {
+                unique_claim_change(
+                    row.job_id,
+                    row.unique_key.as_deref(),
+                    row.unique_states.as_deref(),
+                    Some(JobState::Available),
+                    Some(JobState::Running),
+                )
+            })
+            .collect();
+        let conflicts = self
+            .apply_unique_claim_changes_tx(tx, changes, true)
+            .await?;
+        if conflicts.is_empty() {
+            return Ok(claimed);
+        }
+
+        let finalized_at = Utc::now().trunc_subsecs(6);
+        let (duplicates, claimed): (Vec<_>, Vec<_>) = claimed
+            .into_iter()
+            .partition(|row| conflicts.contains(&row.job_id));
+        for duplicate in duplicates {
+            let Some(row) = self
+                .take_running_attempt_tx(
+                    tx,
+                    duplicate.job_id,
+                    duplicate.run_lease,
+                    "cancelled",
+                    None,
+                )
+                .await?
+            else {
+                return Err(AwaError::Validation(format!(
+                    "claimed job {} has no running attempt to cancel",
+                    duplicate.job_id
+                )));
+            };
+            let payload = row.payload.clone();
+            let (done, cleared) =
+                duplicate_cancelled_row(row, payload, CLAIMED_DUPLICATE_ERROR, finalized_at)?;
+            // A row whose mask changed is written with its own copy of it.
+            let old_state = (!cleared).then_some(JobState::Running);
+            self.write_done_rows_tx(tx, std::slice::from_ref(&done), old_state)
+                .await?;
+            tracing::info!(
+                job_id = done.job_id,
+                kind = %done.kind,
+                queue = %done.queue,
+                "Cancelled a claimed job: another job holds its unique key"
+            );
+        }
+        Ok(claimed)
+    }
+
     #[tracing::instrument(skip(self, pool), name = "queue_storage.claim_batch")]
     pub async fn claim_batch(
         &self,
@@ -10370,8 +10457,11 @@ impl QueueStorage {
                 .await?,
             );
         }
+        // The cursor passes a cancelled duplicate too.
         let claim_cursor_advances = Self::claim_cursor_advances(&claimed_rows);
-        let claimed = claimed_rows
+        let claimed = self
+            .sync_running_unique_claims_tx(&mut tx, claimed_rows)
+            .await?
             .into_iter()
             .map(|row| row.claim_ref(self.lease_claim_receipts()))
             .collect();
@@ -10483,20 +10573,9 @@ impl QueueStorage {
                 .await?,
         );
 
-        let changes = claimed
-            .iter()
-            .filter_map(|row| {
-                unique_claim_change(
-                    row.job_id,
-                    row.unique_key.as_deref(),
-                    row.unique_states.as_deref(),
-                    Some(JobState::Available),
-                    Some(JobState::Running),
-                )
-            })
-            .collect();
-        self.apply_unique_claim_changes_tx(&mut tx, changes, false)
-            .await?;
+        // The cursor passes a cancelled duplicate too.
+        let claim_cursor_advances = Self::claim_cursor_advances(&claimed);
+        let claimed = self.sync_running_unique_claims_tx(&mut tx, claimed).await?;
 
         let use_lease_claim_receipts = self.use_lease_claim_receipts_for_runtime(deadline_duration);
         if !use_lease_claim_receipts && deadline_duration.is_zero() {
@@ -10509,14 +10588,11 @@ impl QueueStorage {
                 .cloned()
                 .map(|row| row.into_claimed_runtime_job(use_lease_claim_receipts))
                 .collect::<Result<Vec<_>, _>>()?;
-            let claim_cursor_advances = Self::claim_cursor_advances(&claimed);
             tx.commit().await.map_err(map_sqlx_error)?;
             self.advance_claim_cursors(pool, &claim_cursor_advances)
                 .await;
             return Ok(converted);
         }
-
-        let claim_cursor_advances = Self::claim_cursor_advances(&claimed);
 
         // Release claim locks before doing Rust-side payload conversion; this
         // keeps the hot claim transaction focused on database state changes.
@@ -13949,7 +14025,8 @@ impl QueueStorage {
         Ok(Some(result.row))
     }
 
-    /// Apply the claim changes of `results` in one key-ordered pass.
+    /// Apply the claim changes of `results` in one key-ordered pass. A key
+    /// another job holds stays with it, as in [`Self::insert_done_rows_tx`].
     async fn apply_cancel_claim_changes_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
@@ -13960,7 +14037,7 @@ impl QueueStorage {
             .filter_map(|result| result.claim_change.as_ref())
             .map(|(key, claim, job_id)| (key.as_slice(), *claim, *job_id))
             .collect();
-        self.apply_unique_claim_changes_tx(tx, changes, false)
+        self.apply_unique_claim_changes_tx(tx, changes, true)
             .await?;
         Ok(())
     }
@@ -14227,7 +14304,7 @@ impl QueueStorage {
             .iter()
             .flat_map(|(old_state, rows)| done_claim_changes(rows, Some(*old_state)))
             .collect();
-        self.apply_unique_claim_changes_tx(tx, changes, false)
+        self.apply_unique_claim_changes_tx(tx, changes, true)
             .await?;
         for (old_state, rows) in &by_state {
             self.write_done_rows_tx(tx, rows, Some(*old_state)).await?;
