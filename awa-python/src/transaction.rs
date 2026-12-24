@@ -3,7 +3,7 @@ use crate::client::{build_periodic_job, schedule_kind, PeriodicJobSpec};
 use crate::errors::{map_awa_error, map_sqlx_error, state_error, validation_error};
 use crate::job::{json_to_py, py_to_json, PyJob};
 use awa_model::unique::compute_unique_key;
-use awa_model::{InsertOpts, JobRow, JobState, UniqueOpts};
+use awa_model::{InsertOpts, InsertParams, JobRow, JobState, UniqueOpts};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -290,51 +290,29 @@ impl PyTransaction {
         ordering_key: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let tx = self.tx.clone();
-        let prepared_jobs = Python::attach(|py| {
-            jobs.iter()
-                .map(|job| {
-                    prepare_insert(
-                        py,
-                        job.bind(py),
-                        kind.clone(),
-                        metadata.as_ref(),
-                        run_at.as_ref(),
-                    )
-                })
-                .collect::<PyResult<Vec<_>>>()
-        })?;
-        let ordering_key = Python::attach(|py| {
-            ordering_key
-                .as_ref()
-                .map(|value| parse_ordering_key(py, value.bind(py)))
-                .transpose()
-        })?;
+        let params = prepare_insert_many(
+            py,
+            &jobs,
+            kind,
+            metadata.as_ref(),
+            run_at.as_ref(),
+            ordering_key.as_ref(),
+            InsertOpts {
+                queue,
+                priority,
+                max_attempts,
+                tags,
+                ..Default::default()
+            },
+        )?;
 
         crate::async_bridge::future_into_py(py, async move {
             let mut guard = tx.lock().await;
             let tx_ref = tx_ref(&mut guard)?;
-            let mut inserted = Vec::with_capacity(prepared_jobs.len());
-            for prepared in prepared_jobs {
-                let row = insert_raw_job(
-                    &mut **tx_ref,
-                    &prepared.kind,
-                    &prepared.args_json,
-                    InsertOpts {
-                        queue: queue.clone(),
-                        priority,
-                        max_attempts,
-                        run_at: prepared.run_at,
-                        metadata: prepared.metadata_json,
-                        tags: tags.clone(),
-                        ordering_key: ordering_key.clone(),
-                        ..Default::default()
-                    },
-                )
+            let rows = awa_model::insert_many(&mut **tx_ref, &params)
                 .await
                 .map_err(map_awa_error)?;
-                inserted.push(PyJob::from(row));
-            }
-            Ok(inserted)
+            Ok(rows.into_iter().map(PyJob::from).collect::<Vec<_>>())
         })
     }
 
@@ -395,6 +373,36 @@ struct PreparedInsert {
     args_json: serde_json::Value,
     metadata_json: serde_json::Value,
     run_at: Option<DateTime<Utc>>,
+}
+
+/// One batch entry per job, each with the shared `opts` and its own args.
+fn prepare_insert_many(
+    py: Python<'_>,
+    jobs: &[Py<PyAny>],
+    kind: Option<String>,
+    metadata: Option<&Py<PyAny>>,
+    run_at: Option<&Py<PyAny>>,
+    ordering_key: Option<&Py<PyAny>>,
+    opts: InsertOpts,
+) -> PyResult<Vec<InsertParams>> {
+    let ordering_key = ordering_key
+        .map(|value| parse_ordering_key(py, value.bind(py)))
+        .transpose()?;
+    jobs.iter()
+        .map(|job| {
+            let prepared = prepare_insert(py, job.bind(py), kind.clone(), metadata, run_at)?;
+            Ok(InsertParams {
+                kind: prepared.kind,
+                args: prepared.args_json,
+                opts: InsertOpts {
+                    run_at: prepared.run_at,
+                    metadata: prepared.metadata_json,
+                    ordering_key: ordering_key.clone(),
+                    ..opts.clone()
+                },
+            })
+        })
+        .collect()
 }
 
 fn prepare_insert(
@@ -936,49 +944,30 @@ impl PySyncTransaction {
         run_at: Option<Py<PyAny>>,
         ordering_key: Option<Py<PyAny>>,
     ) -> PyResult<Vec<PyJob>> {
-        let prepared_jobs = jobs
-            .iter()
-            .map(|job| {
-                prepare_insert(
-                    py,
-                    job.bind(py),
-                    kind.clone(),
-                    metadata.as_ref(),
-                    run_at.as_ref(),
-                )
-            })
-            .collect::<PyResult<Vec<_>>>()?;
-        let ordering_key = ordering_key
-            .as_ref()
-            .map(|value| parse_ordering_key(py, value.bind(py)))
-            .transpose()?;
+        let params = prepare_insert_many(
+            py,
+            &jobs,
+            kind,
+            metadata.as_ref(),
+            run_at.as_ref(),
+            ordering_key.as_ref(),
+            InsertOpts {
+                queue,
+                priority,
+                max_attempts,
+                tags,
+                ..Default::default()
+            },
+        )?;
         let tx = self.tx.clone();
         py.detach(|| {
             pyo3_async_runtimes::tokio::get_runtime().block_on(async {
                 let mut guard = tx.lock().await;
                 let tx_ref = sync_tx_ref(&mut guard)?;
-                let mut inserted = Vec::with_capacity(prepared_jobs.len());
-                for prepared in prepared_jobs {
-                    let row = insert_raw_job(
-                        &mut **tx_ref,
-                        &prepared.kind,
-                        &prepared.args_json,
-                        InsertOpts {
-                            queue: queue.clone(),
-                            priority,
-                            max_attempts,
-                            run_at: prepared.run_at,
-                            metadata: prepared.metadata_json,
-                            tags: tags.clone(),
-                            ordering_key: ordering_key.clone(),
-                            ..Default::default()
-                        },
-                    )
+                let rows = awa_model::insert_many(&mut **tx_ref, &params)
                     .await
                     .map_err(map_awa_error)?;
-                    inserted.push(PyJob::from(row));
-                }
-                Ok(inserted)
+                Ok(rows.into_iter().map(PyJob::from).collect::<Vec<_>>())
             })
         })
     }
