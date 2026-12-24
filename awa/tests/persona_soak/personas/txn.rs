@@ -8,10 +8,11 @@
 //!
 //! Stresses the ready-ring generation an enqueue writes when its snapshot predates a
 //! ring rotation and a lane-lock wait: a job placed in an older generation than a job
-//! ahead of it in the same lane can be passed by claims and pruned unrun. Each producer
-//! checks the placement of its own rows right after every commit, and a sampler counts
-//! misplaced ready rows across the queues once a second; the oracle reports any committed
-//! job that never ran.
+//! ahead of it in the same lane can be passed by claims and pruned unrun. Every committed
+//! row is compared with its neighbours in the lane within a fraction of a second, and a
+//! sampler scans the whole lanes every few seconds; the oracle reports any committed job
+//! that never ran. These reads lock every queue partition while they run, which holds off
+//! prune, so they are batched and looked up by index.
 
 use super::super::config::Persona;
 use super::super::db::{connect_pool, ClientFactory};
@@ -41,6 +42,14 @@ const WORKERS_PER_QUEUE: u32 = 12;
 const MAX_BATCH: u64 = 4;
 /// Serialization failures one transaction may retry before it is given up.
 const MAX_SERIALIZATION_RETRIES: u32 = 20;
+/// How often newly committed rows are compared with their lane neighbours. Prune may remove
+/// a misplaced row soon after its commit, so this stays well below the rotation interval.
+const PLACEMENT_EVERY: Duration = Duration::from_millis(250);
+/// Placement passes between two scans of the whole lanes.
+const PASSES_PER_LANE_SCAN: u32 = 20;
+/// Names of the periodic checks in the sampler counts.
+const PLACEMENT_CHECK: &str = "txn_placement";
+const LANE_CHECK: &str = "txn_lane_order";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Isolation {
@@ -184,12 +193,68 @@ async fn transaction(
 /// Committed job ids and the isolation level of the transaction that wrote them.
 type Committed = Arc<Mutex<HashMap<i64, Isolation>>>;
 
+/// Compares each of `ids` still in the ring with the rows directly before and after it in its
+/// lane. Returns how many were found, and the rows that sit in an older ring generation than
+/// the row before them.
+///
+/// A lane whose generations ever go backwards does so between two neighbours. Each row is
+/// checked after its commit and in both directions, so the check of whichever neighbour
+/// committed last sees the pair.
+async fn misplaced_neighbours(
+    pool: &PgPool,
+    schema: &str,
+    ids: &[i64],
+) -> Result<(usize, Vec<i64>), sqlx::Error> {
+    // The partitions' lane index starts with ready_slot, so each slot is probed on its own.
+    let neighbour = |comparison: &str, order: &str| {
+        format!(
+            "SELECT near.job_id, near.ready_generation
+             FROM {schema}.queue_ring_slots AS slots
+             CROSS JOIN LATERAL (
+                 SELECT p.job_id, p.ready_generation, p.lane_seq
+                 FROM {schema}.ready_entries AS p
+                 WHERE p.ready_slot = slots.slot AND p.queue = mine.queue
+                   AND p.priority = mine.priority AND p.enqueue_shard = mine.enqueue_shard
+                   AND p.lane_seq {comparison} mine.lane_seq
+                 ORDER BY p.lane_seq {order} LIMIT 1
+             ) AS near
+             ORDER BY near.lane_seq {order} LIMIT 1"
+        )
+    };
+    let rows: Vec<(i64, bool, Option<i64>)> = sqlx::query_as(&format!(
+        "WITH mine AS MATERIALIZED (
+             SELECT job_id, queue, priority, enqueue_shard, lane_seq, ready_generation
+             FROM {schema}.ready_entries WHERE job_id = ANY($1)
+         )
+         SELECT mine.job_id,
+                COALESCE(before.ready_generation > mine.ready_generation, false),
+                CASE WHEN after.ready_generation < mine.ready_generation THEN after.job_id END
+         FROM mine
+         LEFT JOIN LATERAL ({}) AS before ON true
+         LEFT JOIN LATERAL ({}) AS after ON true",
+        neighbour("<", "DESC"),
+        neighbour(">", "ASC"),
+    ))
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    let found: HashSet<i64> = rows.iter().map(|(id, ..)| *id).collect();
+    let misplaced = rows
+        .into_iter()
+        .flat_map(|(id, misplaced, after)| [misplaced.then_some(id), after])
+        .flatten()
+        .collect();
+    Ok((found.len(), misplaced))
+}
+
 /// Lane-placement evidence gathered through short, bounded reads: the rows found in an
 /// older ring generation than an earlier row of their lane.
 struct Placement {
     pool: PgPool,
     schema: String,
     misplaced: Mutex<HashSet<i64>>,
+    /// Committed rows whose placement has not been checked yet.
+    pending: Mutex<Vec<i64>>,
 }
 
 impl Placement {
@@ -209,43 +274,40 @@ impl Placement {
         }
     }
 
-    /// Checks the rows a producer just committed: each one is misplaced when an earlier row
-    /// of its lane sits in a newer ring generation. Rows already pruned cannot be checked
-    /// and are counted apart. A read cut short by its timeout is a skipped sample.
-    async fn check_batch(&self, shared: &Shared, ids: &[i64]) {
+    fn committed(&self, ids: impl IntoIterator<Item = i64>) {
+        self.pending.lock().expect("txn pending").extend(ids);
+    }
+
+    /// Checks the rows committed since the last call. Rows already pruned cannot be checked
+    /// and are counted apart. A read cut short by its timeout leaves its rows to the next one.
+    async fn check_pending(&self, shared: &Shared) {
+        let ids = std::mem::take(&mut *self.pending.lock().expect("txn pending"));
+        if ids.is_empty() {
+            return;
+        }
+        if !self.check_batch(shared, &ids).await {
+            self.committed(ids);
+        }
+    }
+
+    /// Returns whether the read answered.
+    async fn check_batch(&self, shared: &Shared, ids: &[i64]) -> bool {
         let stats = shared.stats(Persona::Txn);
-        shared.sample_attempted("txn_placement");
-        let schema = &self.schema;
-        let rows: Result<Vec<(i64, bool)>, _> = sqlx::query_as(&format!(
-            "SELECT r.job_id,
-                    EXISTS (SELECT 1 FROM {schema}.ready_entries p
-                            WHERE p.queue = r.queue AND p.priority = r.priority
-                              AND p.enqueue_shard = r.enqueue_shard
-                              AND p.lane_seq < r.lane_seq
-                              AND p.ready_generation > r.ready_generation)
-             FROM {schema}.ready_entries r WHERE r.job_id = ANY($1)"
-        ))
-        .bind(ids)
-        .fetch_all(&self.pool)
-        .await;
-        match rows {
-            Ok(rows) => {
-                let found: HashSet<i64> = rows.iter().map(|(id, _)| *id).collect();
+        shared.sample_attempted(PLACEMENT_CHECK);
+        match misplaced_neighbours(&self.pool, &self.schema, ids).await {
+            Ok((found, misplaced)) => {
                 stats.add("placement_batches_checked", 1);
-                stats.add("placement_rows_checked", found.len() as i64);
+                stats.add("placement_rows_checked", found as i64);
                 stats.add(
                     "placement_rows_not_checked",
-                    ids.len().saturating_sub(found.len()) as i64,
+                    ids.len().saturating_sub(found) as i64,
                 );
-                self.record(
-                    shared,
-                    rows.into_iter()
-                        .filter_map(|(id, misplaced)| misplaced.then_some(id))
-                        .collect(),
-                );
+                self.record(shared, misplaced);
+                true
             }
             Err(error) => {
-                shared.sample_failed("txn_placement", "txn placement check failed", &error, false)
+                shared.sample_failed(PLACEMENT_CHECK, "txn placement check failed", &error, false);
+                false
             }
         }
     }
@@ -253,10 +315,10 @@ impl Placement {
     /// Ready rows of this persona's queues placed in an older ring generation than a row
     /// at an earlier position of the same lane. Returns whether the sample completed.
     async fn sample(&self, shared: &Shared, queues: &[String], is_final: bool) -> bool {
-        if !is_final {
-            shared.sample_attempted("txn_sampler");
-        }
         let schema = &self.schema;
+        if !is_final {
+            shared.sample_attempted(LANE_CHECK);
+        }
         let misplaced: Result<Vec<i64>, _> = sqlx::query_scalar(&format!(
             "SELECT job_id FROM (
                 SELECT job_id, ready_generation,
@@ -275,7 +337,7 @@ impl Placement {
                 true
             }
             Err(error) => {
-                shared.sample_failed("txn_sampler", "txn lane sampler failed", &error, is_final);
+                shared.sample_failed(LANE_CHECK, "txn lane sampler failed", &error, is_final);
                 false
             }
         }
@@ -358,8 +420,7 @@ async fn produce(
                         }
                     }
                     register_rows(&shared, persona, &rows, |_| expect::COMPLETED, 0);
-                    let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
-                    placement.check_batch(&shared, &ids).await;
+                    placement.committed(rows.iter().map(|row| row.id));
                     break;
                 }
                 Err(error) if is_serialization_failure(&error) => {
@@ -394,10 +455,11 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
     );
     let queue_names: Vec<String> = queues.iter().map(|queue| queue.name.clone()).collect();
 
+    // Chaos spares application names that contain "oracle".
     let diag_pool = super::super::db::connect_sampler_pool(
         &shared.config.database_url,
-        "soak_txn_diagnostics",
-        shared.budget.reserve("txn-diagnostics", 5, 2),
+        "soak_txn_oracle",
+        shared.budget.reserve("txn-diagnostics", 2, 1),
         shared.config.diag_statement_timeout,
         shared.config.diag_lock_timeout,
     )
@@ -460,6 +522,7 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
         pool: diag_pool.clone(),
         schema,
         misplaced: Mutex::new(HashSet::new()),
+        pending: Mutex::new(Vec::new()),
     });
     let committed: Committed = Arc::new(Mutex::new(HashMap::new()));
     let tasks: Vec<_> = (0..producers)
@@ -476,8 +539,13 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
         .collect();
 
     let mut completed_samples = 0u64;
-    while !shared.load_stop.sleep(Duration::from_secs(1)).await {
-        completed_samples += u64::from(placement.sample(&shared, &queue_names, false).await);
+    let mut passes = 0u32;
+    while !shared.load_stop.sleep(PLACEMENT_EVERY).await {
+        placement.check_pending(&shared).await;
+        passes += 1;
+        if passes.is_multiple_of(PASSES_PER_LANE_SCAN) {
+            completed_samples += u64::from(placement.sample(&shared, &queue_names, false).await);
+        }
     }
     let mut producer_failure = None;
     for task in tasks {
@@ -485,6 +553,7 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
             producer_failure.get_or_insert(format!("txn producer: {error}"));
         }
     }
+    placement.check_pending(&shared).await;
     completed_samples += u64::from(placement.sample(&shared, &queue_names, true).await);
     if completed_samples == 0 {
         shared.incomplete("the txn lane sampler never completed a sample", vec![]);
@@ -560,4 +629,79 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
 
     fleet.shutdown_all(Duration::from_secs(20), &shared).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::config::{replace_database_name, SoakConfig};
+    use super::super::super::db::recreate_database;
+    use super::*;
+    use awa::model::{QueueStorage, QueueStorageConfig};
+
+    #[tokio::test]
+    async fn placement_check_finds_a_backwards_generation_from_either_neighbour() {
+        let base = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://postgres:test@localhost:15432/awa_test".to_string());
+        let name = format!("awa_soak_txn_{}", uuid::Uuid::new_v4().simple());
+        let config = SoakConfig::for_test(replace_database_name(&base, &name));
+        recreate_database(&config).await.expect("isolated database");
+        let pool = connect_pool(&config.database_url, "txn_placement_test", 2)
+            .await
+            .expect("pool");
+        let store = QueueStorage::new(QueueStorageConfig::default()).expect("store");
+        store
+            .enqueue_batch(&pool, "txn_placement", 2, 4)
+            .await
+            .expect("enqueue");
+        let ids: Vec<i64> =
+            sqlx::query_scalar("SELECT job_id FROM awa.ready_entries ORDER BY lane_seq")
+                .fetch_all(&pool)
+                .await
+                .expect("ids");
+        assert_eq!(
+            misplaced_neighbours(&pool, "awa", &ids)
+                .await
+                .expect("check"),
+            (4, vec![])
+        );
+
+        // The second row moves to the next slot and generation, so the third is behind it.
+        sqlx::query(
+            "UPDATE awa.ready_entries SET ready_slot = ready_slot + 1,
+                    ready_generation = ready_generation + 1 WHERE job_id = $1",
+        )
+        .bind(ids[1])
+        .execute(&pool)
+        .await
+        .expect("move a row");
+        for (checked, expected) in [
+            (1, vec![ids[2]]),
+            (2, vec![ids[2]]),
+            (0, vec![]),
+            (3, vec![]),
+        ] {
+            assert_eq!(
+                misplaced_neighbours(&pool, "awa", &ids[checked..=checked])
+                    .await
+                    .expect("check"),
+                (1, expected),
+                "row {checked}"
+            );
+        }
+        assert_eq!(
+            misplaced_neighbours(&pool, "awa", &[-1])
+                .await
+                .expect("check"),
+            (0, vec![])
+        );
+
+        pool.close().await;
+        let admin = connect_pool(&config.admin_url(), "txn_placement_cleanup", 1)
+            .await
+            .expect("cleanup connection");
+        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+            .execute(&admin)
+            .await
+            .expect("drop database");
+    }
 }
