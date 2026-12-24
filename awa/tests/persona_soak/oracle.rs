@@ -262,11 +262,7 @@ impl Oracle {
         )
         .execute(&mut *conn)
         .await?;
-        let slots: Vec<i32> = sqlx::query_scalar(awa::audited_sql(format!(
-            "SELECT slot FROM {schema}.queue_ring_slots ORDER BY slot"
-        )))
-        .fetch_all(&mut *conn)
-        .await?;
+        let slots = super::terminal_proof::queue_slots(&mut *conn, &schema).await?;
         sqlx::query(awa::audited_sql(format!(
             "INSERT INTO soak_terminal SELECT job_id, run_lease FROM {schema}.dlq_entries"
         )))
@@ -1484,7 +1480,18 @@ mod tests {
     /// or between a terminal row and a live one, must still be found.
     #[tokio::test]
     async fn terminal_check_finds_contradictions_across_queue_slots() {
-        let mut run = TestRun::create().await;
+        terminal_check_finds_contradictions_in("(d.ready_slot + 1) % 16").await;
+    }
+
+    /// Parked slots lie outside the queue ring.
+    #[tokio::test]
+    async fn terminal_check_finds_contradictions_in_a_parked_slot() {
+        terminal_check_finds_contradictions_in("1000").await;
+    }
+
+    async fn terminal_check_finds_contradictions_in(slot: &str) {
+        let mut run =
+            TestRun::create_configured(true, true, |config| config.ring_parking = true).await;
         let schema = schema(&run.shared);
         for queue in ["oracle_done", "oracle_live"] {
             run.store
@@ -1507,12 +1514,12 @@ mod tests {
         .fetch_one(&run.pool)
         .await
         .expect("the live job");
-        // A second terminal row for the cancelled job in the next slot, and one for the live job.
+        // A second terminal row for the cancelled job in another slot, and one for the live job.
         for job_id in [None, Some(live)] {
             sqlx::query(awa::audited_sql(format!(
                 "INSERT INTO {schema}.done_entries
                  SELECT (jsonb_populate_record(d, jsonb_build_object(
-                            'ready_slot', (d.ready_slot + 1) % 16,
+                            'ready_slot', {slot},
                             'lane_seq', d.lane_seq + coalesce($1, 0),
                             'job_id', coalesce($1, d.job_id)))).*
                  FROM {schema}.done_entries d WHERE queue = 'oracle_done' ORDER BY job_id, lane_seq LIMIT 1"
