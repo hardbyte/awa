@@ -116,7 +116,7 @@ A weighted queue reaches its ceiling only while no other queue wants overflow, s
 
 ### Partitioned queues
 
-A [partitioned queue](../configuration/index.md#partitioned-queues) is several physical queues: `email`, `email__p1`, `email__p2` and so on. The overview's **Queues** table and charts list each partition by its own name. On the queue detail dashboard, choosing `email` adds up all its partitions, and the **Partitions** row at the bottom lists them side by side; choosing `email__p1` shows that partition alone. The first partition has the queue's own name, so it can only be told apart in that table.
+A [partitioned queue](../configuration/index.md#partitioned-queues) is several physical queues: `email`, `email__p1`, `email__p2` and so on. The overview's **Queues** table and charts list each partition by its own name. On the queue detail dashboard, choosing `email` adds up all its partitions, and the **Partitions** row at the bottom lists them side by side; choosing `email__p1` shows that partition alone. The first partition has the queue's own name, so it can only be told apart in that table. The dashboard finds partitions by these default names: it leaves out partitions you gave names of your own, and would add in an unrelated queue called `email__p1`. In weighted mode the **Worker slots** capacity counts the shared overflow pool once per partition, so it reads higher than the queue can reach.
 
 ### What the dashboards cannot show
 
@@ -130,14 +130,26 @@ A [partitioned queue](../configuration/index.md#partitioned-queues) is several p
 Every tile and the **Queues** table share one query a minute. No panel reads the `awa.jobs` view, which visits every retained job and takes many seconds on a busy fleet; they read the live storage tables instead, as awa's own queue metrics do. The **Recent work** row runs its two queries only while it is open.
 
 - **Waiting** is enqueued minus claimed, so it can briefly count a job that was just claimed or cancelled. **Running** comes from each runtime's last snapshot.
-- Failure counts include jobs that moved to the dead-letter queue.
+- Failure counts include jobs in the dead-letter queue, by the time they failed, not the time they were moved.
+- **Failures in the last hour** (in the **Recent work** row) shows the first 200 characters of each latest error as your handlers wrote it. If errors can hold sensitive text, remove that panel or limit who can open the dashboard.
 
 - Completed jobs leave storage as the queue ring rotates, often within minutes. The dashboard counts the last minute only; use the Prometheus dashboards for history.
-- **Storage rings** reports a ring as *stalled* when it has not rotated for 5 minutes and its current slot holds jobs. It finds the storage schema with `awa.active_queue_storage_schema()`.
+- **Storage rings** reports a ring as *stalled* when it has not rotated for 5 minutes and still holds rows. An empty ring is *idle*. It finds the storage schema with `awa.active_queue_storage_schema()`.
 - **Oldest open transactions** lists other roles' sessions only when the datasource's role is a member of `pg_read_all_stats`.
 - **Descriptor health** lists stale and drifted descriptors (see `docs/architecture.md#descriptors-and-runtime-liveness` for the model). An empty table means a healthy fleet.
 
-To set it up, add a PostgreSQL datasource whose role can read the `awa` schema, import or provision `awa-dashboard-postgres.json`, and choose the datasource with the **Datasource** variable.
+To set it up, give the datasource's role read access, add a PostgreSQL datasource that uses it, import or provision `awa-dashboard-postgres.json`, and choose the datasource with the **Datasource** variable. The role needs `SELECT` on tables and on sequences: without the sequences, the **Queues** table and the tiles that share its query fail.
+
+```sql
+GRANT USAGE ON SCHEMA awa TO grafana;
+GRANT SELECT ON ALL TABLES IN SCHEMA awa TO grafana;
+GRANT SELECT ON ALL SEQUENCES IN SCHEMA awa TO grafana;
+-- Tables and lane sequences created later. awa_owner is the role that owns the schema's objects.
+ALTER DEFAULT PRIVILEGES FOR ROLE awa_owner IN SCHEMA awa GRANT SELECT ON TABLES TO grafana;
+ALTER DEFAULT PRIVILEGES FOR ROLE awa_owner IN SCHEMA awa GRANT SELECT ON SEQUENCES TO grafana;
+```
+
+If queue storage uses another schema (`SELECT awa.active_queue_storage_schema()`), repeat all five statements for it.
 
 ## Setup
 

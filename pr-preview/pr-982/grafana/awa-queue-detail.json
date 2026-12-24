@@ -372,7 +372,7 @@
       },
       "targets": [
         {
-          "expr": "sum(rate(awa_job_failed_total{awa_job_queue=~`${queue:regex}(__p[0-9]+)?`, awa_job_kind=~\"$kind\"}[5m])) / clamp_min(sum(rate(awa_job_completed_total{awa_job_queue=~`${queue:regex}(__p[0-9]+)?`, awa_job_kind=~\"$kind\"}[5m])) + sum(rate(awa_job_failed_total{awa_job_queue=~`${queue:regex}(__p[0-9]+)?`, awa_job_kind=~\"$kind\"}[5m])), 1e-9)",
+          "expr": "sum(rate(awa_job_failed_total{awa_job_queue=~`${queue:regex}(__p[0-9]+)?`, awa_job_kind=~\"$kind\"}[5m])) / clamp_min((sum(rate(awa_job_completed_total{awa_job_queue=~`${queue:regex}(__p[0-9]+)?`, awa_job_kind=~\"$kind\"}[5m])) or vector(0)) + sum(rate(awa_job_failed_total{awa_job_queue=~`${queue:regex}(__p[0-9]+)?`, awa_job_kind=~\"$kind\"}[5m])), 1e-9)",
           "legendFormat": "",
           "datasource": {
             "type": "prometheus",
@@ -837,7 +837,7 @@
       "id": 1070,
       "type": "timeseries",
       "title": "Worker slots",
-      "description": "Slots in use against the slots this queue can have, over all runtimes. In use at capacity while jobs wait means the queue needs more workers. In weighted mode the capacity counts the whole overflow pool.",
+      "description": "Slots in use against the slots this queue can have, over all runtimes. In use at capacity while jobs wait means the queue needs more workers. In weighted mode the capacity counts the whole overflow pool, once for each partition of a partitioned queue, so it reads higher than the queue can reach.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2882,7 +2882,7 @@
           "id": 1072,
           "type": "table",
           "title": "Partitions",
-          "description": "One row for each physical queue that carries jobs of this queue. A partitioned queue has a row per partition: the first keeps the queue's own name, the rest add __p1, __p2 and so on. One partition far behind the others points at a hot ordering key. Click a partition to see it alone.",
+          "description": "One row for each physical queue that carries jobs of this queue. A partitioned queue has a row per partition: the first keeps the queue's own name, the rest add __p1, __p2 and so on. A partition with a name of its own is not included. One partition far behind the others points at a hot ordering key. Click a partition to see it alone.",
           "datasource": {
             "type": "prometheus",
             "uid": "${datasource}"
@@ -3323,7 +3323,7 @@
               "format": "table"
             },
             {
-              "expr": "sum by (awa_job_queue) (rate(awa_job_failed_total{awa_job_queue=~`${queue:regex}(__p[0-9]+)?`}[5m])) / (sum by (awa_job_queue) (rate(awa_job_completed_total{awa_job_queue=~`${queue:regex}(__p[0-9]+)?`}[5m])) + sum by (awa_job_queue) (rate(awa_job_failed_total{awa_job_queue=~`${queue:regex}(__p[0-9]+)?`}[5m])) > 0)",
+              "expr": "(sum by (awa_job_queue) (rate(awa_job_failed_total{awa_job_queue=~`${queue:regex}(__p[0-9]+)?`}[5m])) or sum by (awa_job_queue) (rate(awa_job_completed_total{awa_job_queue=~`${queue:regex}(__p[0-9]+)?`}[5m])) * 0) / ((sum by (awa_job_queue) (rate(awa_job_completed_total{awa_job_queue=~`${queue:regex}(__p[0-9]+)?`}[5m])) or sum by (awa_job_queue) (rate(awa_job_failed_total{awa_job_queue=~`${queue:regex}(__p[0-9]+)?`}[5m])) * 0) + (sum by (awa_job_queue) (rate(awa_job_failed_total{awa_job_queue=~`${queue:regex}(__p[0-9]+)?`}[5m])) or sum by (awa_job_queue) (rate(awa_job_completed_total{awa_job_queue=~`${queue:regex}(__p[0-9]+)?`}[5m])) * 0) > 0)",
               "legendFormat": "",
               "datasource": {
                 "type": "prometheus",

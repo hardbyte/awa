@@ -104,7 +104,7 @@ groups:
               expr: |
                 sum(rate(awa_job_failed_total[5m]))
                   / clamp_min(
-                    sum(rate(awa_job_completed_total[5m]))
+                    (sum(rate(awa_job_completed_total[5m])) or vector(0))
                       + sum(rate(awa_job_failed_total[5m])),
                     1e-9
                   )
