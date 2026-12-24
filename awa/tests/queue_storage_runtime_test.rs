@@ -30676,6 +30676,10 @@ async fn test_receipt_list_refills_pages_past_closed_and_other_kind_claims() {
 /// A point read's snapshot can outlive completion. TRUNCATE is not MVCC-safe:
 /// pruning its claim/lease partition before the reader visits it would erase
 /// the old running evidence, while the new completion is outside that snapshot.
+///
+/// The read meets the gate while it reads the claims, whose partitions it
+/// holds, so prune waits for it. It has released the leases by then, so prune
+/// goes ahead, and the read notices and starts again.
 async fn point_read_snapshot_survives_ring_prune(receipts: bool) {
     let (_db_guard, pool) = setup_pool(6).await;
     let schema = if receipts {
@@ -30818,23 +30822,27 @@ async fn point_read_snapshot_survives_ring_prune(receipts: bool) {
         .expect("the job remains in its snapshot");
     let during_read =
         during_read.expect("completion/prune must not wait on the deferred read gate");
-    assert_eq!(
-        (
-            matches!(during_read, PruneOutcome::Blocked { slot: 0 }),
-            snapshot.state
-        ),
-        (true, JobState::Running),
-        "prune must retain the snapshot's running evidence: {during_read:?}"
-    );
     assert_eq!(snapshot.run_lease, claimed[0].job.run_lease);
     reader_pool.close().await;
-    let ring = if receipts {
-        PruneRing::Claim
+    if receipts {
+        assert!(
+            matches!(during_read, PruneOutcome::Blocked { slot: 0 }),
+            "prune must retain the evidence being read: {during_read:?}"
+        );
+        assert_eq!(snapshot.state, JobState::Running);
+        let after_read = prune_ring_retrying_blocked(&store, &pool, PruneRing::Claim, 0).await;
+        assert!(matches!(after_read, PruneOutcome::Pruned { slot: 0, .. }));
     } else {
-        PruneRing::Lease
-    };
-    let after_read = prune_ring_retrying_blocked(&store, &pool, ring, 0).await;
-    assert!(matches!(after_read, PruneOutcome::Pruned { slot: 0, .. }));
+        assert!(
+            matches!(during_read, PruneOutcome::Pruned { slot: 0, .. }),
+            "a read must not hold the leases it has read: {during_read:?}"
+        );
+        assert_eq!(
+            snapshot.state,
+            JobState::Completed,
+            "the read must start again after a truncation"
+        );
+    }
     assert_eq!(
         store.load_job(&pool, job_id).await.unwrap().unwrap().state,
         JobState::Completed
@@ -30847,7 +30855,7 @@ async fn test_point_read_snapshot_blocks_compact_claim_prune() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_point_read_snapshot_blocks_lease_prune() {
+async fn test_point_read_starts_again_after_a_lease_prune() {
     point_read_snapshot_survives_ring_prune(false).await;
 }
 
@@ -32847,6 +32855,115 @@ async fn test_ambiguous_attempts_filling_a_batch_do_not_starve_rescue() {
         AMBIGUOUS,
         "the ambiguous attempts stay running"
     );
+}
+
+/// One receipt claim whose retained ready bodies are ambiguous, first in its
+/// claim slot, with more stale claims behind it than one walk examines. The
+/// walk's cursor can't pass a claim that stays open, so the claims behind it
+/// are only reached because closed ones leave the walk.
+async fn ambiguous_claim_does_not_pin_its_slot(deadlines: bool) {
+    const BEHIND: i64 = 200;
+    let (_guard, pool) = setup_pool(4).await;
+    let schema = if deadlines {
+        "awa_qs_ambiguous_pin_deadline"
+    } else {
+        "awa_qs_ambiguous_pin_stale"
+    };
+    let store = create_store_with_config(
+        &pool,
+        QueueStorageConfig {
+            schema: schema.into(),
+            queue_stripe_count: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    let deadline = if deadlines {
+        Duration::from_millis(1)
+    } else {
+        Duration::ZERO
+    };
+
+    let queue = "qs_ambiguous_pin";
+    store
+        .enqueue_batch(&pool, queue, 2, 1)
+        .await
+        .expect("enqueue the ambiguous job");
+    let ambiguous = store
+        .claim_runtime_batch(&pool, queue, 1, deadline)
+        .await
+        .expect("claim the ambiguous job");
+    assert_eq!(ambiguous.len(), 1);
+    let ambiguous = ambiguous[0].job.id;
+    // Two bodies at one lane position and no record of the lane that was
+    // claimed, as versions before emitted lanes could leave.
+    sqlx::raw_sql(audited_sql(format!(
+        "INSERT INTO {schema}.ready_entries
+         (ready_slot,ready_generation,job_id,kind,queue,args,priority,attempt,run_lease,max_attempts,
+          lane_seq,enqueue_shard,run_at,attempted_at,created_at,unique_key,unique_states,payload)
+         SELECT ready_slot,ready_generation,job_id,kind,queue,args,priority-1,attempt,run_lease,
+          max_attempts,lane_seq,enqueue_shard,run_at,attempted_at,created_at,unique_key,
+          unique_states,payload
+         FROM {schema}.ready_entries WHERE queue='{queue}';
+         DELETE FROM {schema}.ready_claim_attempt_batches WHERE queue='{queue}'"
+    )))
+    .execute(&pool)
+    .await
+    .expect("make the claim's body ambiguous");
+
+    let other_queue = "qs_ambiguous_pin_other";
+    store
+        .enqueue_batch(&pool, other_queue, 2, BEHIND)
+        .await
+        .expect("enqueue the jobs behind it");
+    let mut behind = std::collections::BTreeSet::new();
+    while behind.len() < BEHIND as usize {
+        let claimed = store
+            .claim_runtime_batch(&pool, other_queue, 10, deadline)
+            .await
+            .expect("claim the jobs behind it");
+        assert!(!claimed.is_empty());
+        behind.extend(claimed.iter().map(|claim| claim.job.id));
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let options = awa::model::RescueBatchOptions {
+        cursor_scan_limit: Some(20),
+        ..Default::default()
+    };
+    let mut rescued = std::collections::BTreeSet::new();
+    for _ in 0..BEHIND / 10 {
+        let batch = if deadlines {
+            store
+                .rescue_expired_deadlines_batch(&pool, &|_| false, &options)
+                .await
+        } else {
+            store
+                .rescue_stale_heartbeats_batch(&pool, Duration::ZERO, &|_| false, &options)
+                .await
+        }
+        .expect("an ambiguous claim does not fail the pass");
+        rescued.extend(batch.rescued.iter().map(|job| job.id));
+    }
+    assert_eq!(rescued, behind, "every claim behind the ambiguous one");
+    let still = store
+        .load_job(&pool, ambiguous)
+        .await
+        .map(|job| job.map(|job| job.state));
+    assert!(
+        matches!(still, Ok(Some(JobState::Running)) | Err(_)),
+        "the ambiguous claim stays open: {still:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_an_ambiguous_claim_does_not_pin_the_stale_heartbeat_walk() {
+    ambiguous_claim_does_not_pin_its_slot(false).await;
+}
+
+#[tokio::test]
+async fn test_an_ambiguous_claim_does_not_pin_the_deadline_walk() {
+    ambiguous_claim_does_not_pin_its_slot(true).await;
 }
 
 #[tokio::test]

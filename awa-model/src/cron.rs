@@ -273,10 +273,15 @@ pub struct CronJobRow {
     pub timezone: String,
     pub kind: String,
     pub queue: String,
+    // One schedule with a value that can't be read must not stop the others,
+    // which are read by the same statement.
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     pub args: serde_json::Value,
     pub priority: i16,
     pub max_attempts: i16,
+    #[sqlx(try_from = "crate::readable::ReadableTexts")]
     pub tags: Vec<String>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     pub metadata: serde_json::Value,
     pub missed_fire_policy: String,
     pub last_enqueued_at: Option<DateTime<Utc>>,

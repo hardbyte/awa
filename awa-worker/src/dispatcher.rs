@@ -673,7 +673,7 @@ impl Dispatcher {
     /// one worker the queue stops. `None` when the queue has no deadline.
     fn abandon_after(&self) -> Option<Duration> {
         let deadline = self.config.deadline_duration;
-        (!deadline.is_zero()).then(|| deadline + self.abandon_grace)
+        (!deadline.is_zero()).then(|| deadline.saturating_add(self.abandon_grace))
     }
 
     /// Run the poll loop. Returns when cancelled.

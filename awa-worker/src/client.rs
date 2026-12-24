@@ -68,6 +68,10 @@ pub enum BuildError {
     InvalidTerminalCountRollupInterval,
     #[error("heartbeat_interval must be > 0")]
     InvalidHeartbeatInterval,
+    /// A timer set to run every zero seconds. The field is the builder
+    /// setting's name.
+    #[error("{0} must be > 0")]
+    ZeroInterval(&'static str),
     #[error("invalid queue storage config: {0}")]
     InvalidQueueStorage(String),
     #[error("invalid AWA_HEALTH_ADDR '{0}': expected a socket address like 0.0.0.0:8321")]
@@ -242,7 +246,11 @@ impl ClientBuilder {
         ]
         .into_iter()
         .filter_map(Option::as_mut);
-        for duration in [&mut self.runtime_snapshot_interval]
+        let required = [
+            &mut self.runtime_snapshot_interval,
+            &mut self.heartbeat_interval,
+        ];
+        for duration in required
             .into_iter()
             .chain(queues)
             .chain(overrides)
@@ -1323,7 +1331,9 @@ impl ClientBuilder {
                 .into_iter()
                 .flatten()
             {
-                if rl.max_rate <= 0.0 {
+                // NaN compares false with everything, and a bucket that
+                // refills at NaN never limits.
+                if rl.max_rate.is_nan() || rl.max_rate <= 0.0 {
                     return Err(BuildError::InvalidRateLimit);
                 }
             }
@@ -1358,10 +1368,43 @@ impl ClientBuilder {
         if self.heartbeat_interval.is_zero() {
             return Err(BuildError::InvalidHeartbeatInterval);
         }
+        // Tokio's timers panic on a zero period, which would end the
+        // maintenance task and leave the client running without one.
+        let mut intervals = vec![
+            ("promote_interval", Some(self.promote_interval)),
+            ("heartbeat_rescue_interval", self.heartbeat_rescue_interval),
+            ("deadline_rescue_interval", self.deadline_rescue_interval),
+            ("callback_rescue_interval", self.callback_rescue_interval),
+            ("leader_election_interval", self.leader_election_interval),
+            ("leader_check_interval", self.leader_check_interval),
+            ("cleanup_interval", self.cleanup_interval),
+            (
+                "runtime_snapshot_interval",
+                Some(self.runtime_snapshot_interval),
+            ),
+            ("priority_aging_interval", self.priority_aging_interval),
+            ("queue_stats_interval", self.queue_stats_interval),
+        ];
+        if let Some(runtime) = self.storage.queue_storage() {
+            intervals.extend([
+                ("queue_rotate_interval", Some(runtime.queue_rotate_interval)),
+                ("lease_rotate_interval", Some(runtime.lease_rotate_interval)),
+                ("claim_rotate_interval", Some(runtime.claim_rotate_interval)),
+            ]);
+        }
+        if let Some((name, _)) = intervals
+            .into_iter()
+            .find(|(_, interval)| interval.is_some_and(|interval| interval.is_zero()))
+        {
+            return Err(BuildError::ZeroInterval(name));
+        }
 
         // Validate weighted mode constraints
         let overflow_pool = if let Some(global_max) = self.global_max_workers {
-            let total_min: u32 = self.queues.iter().map(|(_, c)| c.min_workers).sum();
+            let total_min = self
+                .queues
+                .iter()
+                .fold(0u32, |sum, (_, c)| sum.saturating_add(c.min_workers));
             if total_min > global_max {
                 return Err(BuildError::MinWorkersExceedGlobal {
                     total_min,
@@ -1381,7 +1424,7 @@ impl ClientBuilder {
 
         // Warn if heartbeat_staleness is less than 3× heartbeat_interval
         if let Some(staleness) = self.heartbeat_staleness {
-            let min_safe = self.heartbeat_interval * 3;
+            let min_safe = self.heartbeat_interval.saturating_mul(3);
             if staleness < min_safe {
                 tracing::warn!(
                     heartbeat_staleness_ms = staleness.as_millis() as u64,
@@ -2581,7 +2624,12 @@ impl Client {
 
         // Claim queries can still be blocked in PostgreSQL after cancellation.
         // Dispatcher exit and worker drain share the caller's time budget.
-        let drain_deadline = tokio::time::Instant::now() + timeout;
+        // An `Instant` can't hold `Duration::MAX`, the usual way to write "for
+        // as long as it takes".
+        let now = tokio::time::Instant::now();
+        let drain_deadline = now
+            .checked_add(timeout)
+            .unwrap_or(now + awa_model::reschedule::MAX_DELAY);
         // Phase 3: Wait for dispatchers to exit their poll loops
         let mut dispatcher_handles: Vec<_> = {
             let mut guard = self.dispatcher_handles.write().await;
@@ -4251,6 +4299,92 @@ mod tests {
             .build();
 
         assert!(matches!(result, Err(BuildError::InvalidDlqBatchSize)));
+    }
+
+    #[tokio::test]
+    async fn settings_that_would_stop_a_timer_or_a_limit_are_refused() {
+        let builder = || Client::builder(lazy_pool()).queue("default", QueueConfig::default());
+        let zero = Duration::ZERO;
+        let storage =
+            |queue, lease| builder().queue_storage(QueueStorageConfig::default(), queue, lease);
+        let second = Duration::from_secs(1);
+        for (name, builder) in [
+            ("promote_interval", builder().promote_interval(zero)),
+            (
+                "heartbeat_rescue_interval",
+                builder().heartbeat_rescue_interval(zero),
+            ),
+            (
+                "deadline_rescue_interval",
+                builder().deadline_rescue_interval(zero),
+            ),
+            (
+                "callback_rescue_interval",
+                builder().callback_rescue_interval(zero),
+            ),
+            (
+                "leader_election_interval",
+                builder().leader_election_interval(zero),
+            ),
+            (
+                "leader_check_interval",
+                builder().leader_check_interval(zero),
+            ),
+            ("cleanup_interval", builder().cleanup_interval(zero)),
+            (
+                "runtime_snapshot_interval",
+                builder().runtime_snapshot_interval(zero),
+            ),
+            (
+                "priority_aging_interval",
+                builder().priority_aging_interval(zero),
+            ),
+            ("queue_stats_interval", builder().queue_stats_interval(zero)),
+            ("queue_rotate_interval", storage(zero, second)),
+            ("lease_rotate_interval", storage(second, zero)),
+            (
+                "claim_rotate_interval",
+                storage(second, second).claim_rotate_interval(zero),
+            ),
+        ] {
+            assert_eq!(
+                builder.build().err(),
+                Some(BuildError::ZeroInterval(name)),
+                "{name}"
+            );
+        }
+
+        let limited = |max_rate| {
+            Client::builder(lazy_pool())
+                .queue(
+                    "default",
+                    QueueConfig {
+                        rate_limit: Some(crate::RateLimit { max_rate, burst: 1 }),
+                        ..Default::default()
+                    },
+                )
+                .build()
+        };
+        for rate in [f64::NAN, 0.0, -1.0, f64::NEG_INFINITY] {
+            assert!(
+                matches!(limited(rate), Err(BuildError::InvalidRateLimit)),
+                "{rate}"
+            );
+        }
+
+        let floor = QueueConfig {
+            min_workers: u32::MAX,
+            ..Default::default()
+        };
+        let floors = Client::builder(lazy_pool())
+            .queue("a", floor.clone())
+            .queue("b", floor)
+            .global_max_workers(10)
+            .build();
+        assert!(matches!(
+            floors,
+            Err(BuildError::MinWorkersExceedGlobal { .. })
+        ));
     }
 
     #[tokio::test]

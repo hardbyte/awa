@@ -83,3 +83,8 @@ def test_invalid_max_lifetime_is_rejected(value):
 def test_max_lifetime_is_keyword_only():
     with pytest.raises(TypeError):
         awa.Client(DATABASE_URL, 5, 300)
+
+
+def test_a_pool_of_no_connections_is_rejected():
+    with pytest.raises(awa.ValidationError, match="max_connections must be > 0"):
+        awa.Client(DATABASE_URL, max_connections=0)

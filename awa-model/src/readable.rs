@@ -56,6 +56,34 @@ impl From<ReadableJson> for Value {
     }
 }
 
+/// A `text[]` column, which SQL can store with `NULL` elements: those are left
+/// out.
+#[derive(Debug)]
+pub(crate) struct ReadableTexts(Vec<String>);
+
+impl Type<Postgres> for ReadableTexts {
+    fn type_info() -> PgTypeInfo {
+        <Vec<String> as Type<Postgres>>::type_info()
+    }
+
+    fn compatible(ty: &PgTypeInfo) -> bool {
+        <Vec<String> as Type<Postgres>>::compatible(ty)
+    }
+}
+
+impl<'r> Decode<'r, Postgres> for ReadableTexts {
+    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
+        let texts = <Vec<Option<String>> as Decode<Postgres>>::decode(value)?;
+        Ok(Self(texts.into_iter().flatten().collect()))
+    }
+}
+
+impl From<ReadableTexts> for Vec<String> {
+    fn from(texts: ReadableTexts) -> Self {
+        texts.0
+    }
+}
+
 /// A job's `run_at`. A time chrono can't hold becomes the latest one it can,
 /// or the Unix epoch, which is as good as any other time that has passed.
 #[derive(Debug)]

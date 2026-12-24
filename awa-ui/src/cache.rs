@@ -13,6 +13,9 @@ use moka::future::Cache;
 
 use crate::handlers::runtime::RuntimeControls;
 
+/// Longest time a cached value is kept: moka panics on more than 1,000 years.
+const MAX_TTL: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
 /// Typed, TTL-based caches for the dashboard's hot endpoints.
 ///
 /// Each endpoint gets its own `moka::future::Cache` so values are
@@ -123,7 +126,7 @@ impl<V: Clone + Send + Sync + 'static, K: CacheKey> FencedCache<V, K> {
     fn with_capacity(ttl: Duration, capacity: u64) -> Self {
         Self {
             values: Cache::builder()
-                .time_to_live(ttl)
+                .time_to_live(ttl.min(MAX_TTL))
                 .max_capacity(capacity)
                 .build(),
             generation: Arc::new(AtomicU64::new(0)),

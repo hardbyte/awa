@@ -10,6 +10,7 @@
 //! loader settles each candidate's current row and the filter is re-checked
 //! against it.
 
+use crate::admin::OpenClaims;
 use crate::audited_sql;
 use crate::error::{map_sqlx_error, AwaError};
 use crate::filter::{JobCount, JobFilter};
@@ -56,6 +57,65 @@ pub(crate) enum Bind {
     Time(DateTime<Utc>),
     States(Vec<String>),
     Json(serde_json::Value),
+}
+
+/// Which queue-ring partitions a branch reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ring {
+    /// Every slot, through the parent tables, in one statement.
+    All,
+    /// One slot, through its own partitions. Running receipt claims come from
+    /// `open_claims`, read beforehand, rather than from the claim ring.
+    Slot(usize),
+}
+
+impl Ring {
+    fn table(self, schema: &str, parent: &str, child: fn(&str, usize) -> String) -> String {
+        match self {
+            Self::All => format!("{schema}.{parent}"),
+            Self::Slot(slot) => child(schema, slot),
+        }
+    }
+
+    fn ready(self, schema: &str) -> String {
+        self.table(
+            schema,
+            "ready_entries",
+            crate::queue_storage::ready_child_name,
+        )
+    }
+
+    fn ready_tombstones(self, schema: &str) -> String {
+        self.table(
+            schema,
+            "ready_tombstones",
+            crate::queue_storage::ready_tombstone_child_name,
+        )
+    }
+
+    fn done(self, schema: &str) -> String {
+        self.table(
+            schema,
+            "done_entries",
+            crate::queue_storage::done_child_name,
+        )
+    }
+
+    fn completions(self, schema: &str) -> String {
+        self.table(
+            schema,
+            "receipt_completion_batches",
+            crate::queue_storage::receipt_completion_batch_child_name,
+        )
+    }
+
+    fn completion_tombstones(self, schema: &str) -> String {
+        self.table(
+            schema,
+            "receipt_completion_tombstones",
+            crate::queue_storage::receipt_completion_tombstone_child_name,
+        )
+    }
 }
 
 /// Each lane's claim head sequence, a column per field.
@@ -223,6 +283,8 @@ fn state_names(states: &[JobState]) -> Vec<String> {
 /// One place a job's row can live, described by the expressions a filter
 /// predicate needs.
 struct Branch {
+    /// Reads queue-ring partitions.
+    in_ring: bool,
     /// The states a row in this branch can report.
     states: &'static [JobState],
     dead_lettered: bool,
@@ -247,6 +309,10 @@ struct Branch {
 impl Branch {
     fn reads_cursors(&self) -> bool {
         self.from.contains("claim_cursors")
+    }
+
+    fn reads_open_claims(&self) -> bool {
+        self.from.starts_with("open_claims")
     }
 
     fn compile(
@@ -408,10 +474,19 @@ fn counted_branch(select: String, window: Window) -> String {
 /// the `job_id` index in that ring slot's partition. The lane's priority is
 /// not compared: a lease records the priority it was claimed at, which aging
 /// can leave different from its ready row's.
-fn ready_join(schema: &str, alias: &str, id: &str, run_lease: &str, lane_seq: &str) -> String {
+fn ready_join(
+    ring: Ring,
+    schema: &str,
+    alias: &str,
+    id: &str,
+    run_lease: &str,
+    lane_seq: &str,
+) -> String {
+    let ready = ring.ready(schema);
+    let tombstones = ring.ready_tombstones(schema);
     format!(
         "CROSS JOIN LATERAL ( \
-           SELECT * FROM {schema}.ready_entries AS rp \
+           SELECT * FROM {ready} AS rp \
            WHERE rp.job_id = {id} \
              AND rp.ready_slot = {alias}.ready_slot \
              AND rp.ready_generation = {alias}.ready_generation \
@@ -420,7 +495,7 @@ fn ready_join(schema: &str, alias: &str, id: &str, run_lease: &str, lane_seq: &s
              AND rp.enqueue_shard = {alias}.enqueue_shard \
              AND rp.lane_seq = {lane_seq} \
              AND NOT EXISTS ( \
-                 SELECT 1 FROM {schema}.ready_tombstones AS tomb \
+                 SELECT 1 FROM {tombstones} AS tomb \
                  WHERE tomb.ready_slot = rp.ready_slot \
                    AND tomb.ready_generation = rp.ready_generation \
                    AND tomb.queue = rp.queue \
@@ -447,9 +522,9 @@ fn open_receipt_conditions(schema: &str, id: &str, run_lease: &str) -> Vec<Strin
 
 /// `{probe}`'s row with the same ring position as `{outer}`'s, as a lateral
 /// primary-key probe.
-fn same_position(schema: &str, table: &str, probe: &str, outer: &str, extra: &str) -> String {
+fn same_position(table: &str, probe: &str, outer: &str, extra: &str) -> String {
     format!(
-        "(SELECT * FROM {schema}.{table} AS {probe} \
+        "(SELECT * FROM {table} AS {probe} \
           WHERE {probe}.ready_slot = {outer}.ready_slot \
             AND {probe}.ready_generation = {outer}.ready_generation \
             AND {probe}.queue = {outer}.queue \
@@ -460,92 +535,11 @@ fn same_position(schema: &str, table: &str, probe: &str, outer: &str, extra: &st
     )
 }
 
-fn queue_storage_branches(schema: &str, filter: &JobFilter) -> Vec<Branch> {
-    use JobState::*;
-    let tagged = !filter.tags.is_empty();
-    // Lateral probes with `OFFSET 0` keep each lookup a primary-key range or
-    // probe. Joined plainly, the planner overestimates partial-index hits and
-    // the cursor's reach, and hashes every retained row of the other table.
-
-    // Unclaimed rows sit above each lane's cursor, in whichever ring slot
-    // they were written to. Untagged, that is one primary-key range per lane
-    // and slot. Tagged, the tag index finds the rows and the cursor only
-    // checks them, so the cost follows the matches rather than the backlog.
-    let slots = crate::queue_storage::queue_slots_sql(schema);
-    let available_from = if tagged {
-        format!(
-            "{schema}.ready_entries AS r \
-             JOIN claim_cursors AS cc \
-               ON cc.queue = r.queue AND cc.priority = r.priority \
-              AND cc.enqueue_shard = r.enqueue_shard \
-              AND r.lane_seq >= cc.claim_seq"
-        )
-    } else {
-        format!(
-            "claim_cursors AS cc CROSS JOIN {slots} AS rs \
-             CROSS JOIN LATERAL ( \
-               SELECT * FROM {schema}.ready_entries AS lane \
-               WHERE lane.ready_slot = rs.slot AND lane.queue = cc.queue \
-                 AND lane.priority = cc.priority \
-                 AND lane.enqueue_shard = cc.enqueue_shard \
-                 AND lane.lane_seq >= cc.claim_seq \
-               OFFSET 0) AS r"
-        )
-    };
-    let mut branches = vec![Branch {
-        states: &[Available],
-        dead_lettered: false,
-        from: available_from,
-        conditions: vec![format!(
-            "NOT EXISTS (SELECT 1 FROM {schema}.ready_tombstones AS tomb \
-                 WHERE tomb.ready_slot = r.ready_slot \
-                   AND tomb.ready_generation = r.ready_generation \
-                   AND tomb.queue = r.queue AND tomb.priority = r.priority \
-                   AND tomb.enqueue_shard = r.enqueue_shard \
-                   AND tomb.lane_seq = r.lane_seq \
-                 OFFSET 0)"
-        )],
-        id: "r.job_id",
-        kind: "r.kind",
-        // On the cursor, so a queue filter narrows the lanes probed.
-        queue: "cc.queue",
-        state: None,
-        created_at: "r.created_at",
-        payload: Some("r.payload"),
-        cron_name: Some(cron_name_of("r.payload")),
-        dlq_reason: None,
-    }];
-    branches.push(Branch {
-        states: &[Scheduled, Retryable],
-        dead_lettered: false,
-        from: format!("{schema}.deferred_jobs AS d"),
-        conditions: vec![],
-        id: "d.job_id",
-        kind: "d.kind",
-        queue: "d.queue",
-        state: Some("d.state"),
-        created_at: "d.created_at",
-        payload: Some("d.payload"),
-        cron_name: Some(cron_name_of("d.payload")),
-        dlq_reason: None,
-    });
-    branches.push(Branch {
-        states: &[Running, WaitingExternal],
-        dead_lettered: false,
-        from: format!(
-            "{schema}.leases AS l {}",
-            ready_join(schema, "l", "l.job_id", "l.run_lease", "l.lane_seq")
-        ),
-        conditions: vec![],
-        id: "l.job_id",
-        kind: "r.kind",
-        queue: "l.queue",
-        state: Some("l.state"),
-        created_at: "r.created_at",
-        payload: Some("r.payload"),
-        cron_name: Some(cron_name_of("r.payload")),
-        dlq_reason: None,
-    });
+/// The running receipt claims, in one statement over the claim ring.
+fn open_claim_ring_branches(schema: &str) -> Vec<Branch> {
+    use JobState::Running;
+    let ring = Ring::All;
+    let mut branches = Vec::new();
     let mut claim_conditions = vec![
         "c.closed_at IS NULL".to_string(),
         format!(
@@ -560,11 +554,12 @@ fn queue_storage_branches(schema: &str, filter: &JobFilter) -> Vec<Branch> {
     ];
     claim_conditions.extend(open_receipt_conditions(schema, "c.job_id", "c.run_lease"));
     branches.push(Branch {
+        in_ring: true,
         states: &[Running],
         dead_lettered: false,
         from: format!(
             "{schema}.lease_claims AS c {}",
-            ready_join(schema, "c", "c.job_id", "c.run_lease", "c.lane_seq")
+            ready_join(ring, schema, "c", "c.job_id", "c.run_lease", "c.lane_seq")
         ),
         conditions: claim_conditions,
         id: "c.job_id",
@@ -583,6 +578,7 @@ fn queue_storage_branches(schema: &str, filter: &JobFilter) -> Vec<Branch> {
     )];
     batch_conditions.extend(open_receipt_conditions(schema, "i.job_id", "i.run_lease"));
     branches.push(Branch {
+        in_ring: true,
         states: &[Running],
         dead_lettered: false,
         from: format!(
@@ -593,7 +589,7 @@ fn queue_storage_branches(schema: &str, filter: &JobFilter) -> Vec<Branch> {
                WHERE (b.closed_ranges @> items.receipt_id) IS NOT TRUE \
                OFFSET 0) AS i {}",
             crate::queue_storage::batches_with_closed_receipts_sql(schema),
-            ready_join(schema, "b", "i.job_id", "i.run_lease", "i.lane_seq")
+            ready_join(ring, schema, "b", "i.job_id", "i.run_lease", "i.lane_seq")
         ),
         conditions: batch_conditions,
         id: "i.job_id",
@@ -605,6 +601,142 @@ fn queue_storage_branches(schema: &str, filter: &JobFilter) -> Vec<Branch> {
         cron_name: Some(cron_name_of("r.payload")),
         dlq_reason: None,
     });
+    branches
+}
+
+fn queue_storage_branches(schema: &str, filter: &JobFilter, ring: Ring) -> Vec<Branch> {
+    let ready = ring.ready(schema);
+    let ready_tombstones = ring.ready_tombstones(schema);
+    let done = ring.done(schema);
+    let completions = ring.completions(schema);
+    let completion_tombstones = ring.completion_tombstones(schema);
+    use JobState::*;
+    let tagged = !filter.tags.is_empty();
+    // Lateral probes with `OFFSET 0` keep each lookup a primary-key range or
+    // probe. Joined plainly, the planner overestimates partial-index hits and
+    // the cursor's reach, and hashes every retained row of the other table.
+
+    // Unclaimed rows sit above each lane's cursor, in whichever ring slot
+    // they were written to. Untagged, that is one primary-key range per lane
+    // and slot. Tagged, the tag index finds the rows and the cursor only
+    // checks them, so the cost follows the matches rather than the backlog.
+    let slots = match ring {
+        Ring::All => crate::queue_storage::queue_slots_sql(schema),
+        Ring::Slot(slot) => format!("(SELECT {slot} AS slot)"),
+    };
+    let available_from = if tagged {
+        format!(
+            "{ready} AS r \
+             JOIN claim_cursors AS cc \
+               ON cc.queue = r.queue AND cc.priority = r.priority \
+              AND cc.enqueue_shard = r.enqueue_shard \
+              AND r.lane_seq >= cc.claim_seq"
+        )
+    } else {
+        format!(
+            "claim_cursors AS cc CROSS JOIN {slots} AS rs \
+             CROSS JOIN LATERAL ( \
+               SELECT * FROM {ready} AS lane \
+               WHERE lane.ready_slot = rs.slot AND lane.queue = cc.queue \
+                 AND lane.priority = cc.priority \
+                 AND lane.enqueue_shard = cc.enqueue_shard \
+                 AND lane.lane_seq >= cc.claim_seq \
+               OFFSET 0) AS r"
+        )
+    };
+    let mut branches = vec![Branch {
+        in_ring: true,
+        states: &[Available],
+        dead_lettered: false,
+        from: available_from,
+        conditions: vec![format!(
+            "NOT EXISTS (SELECT 1 FROM {ready_tombstones} AS tomb \
+                 WHERE tomb.ready_slot = r.ready_slot \
+                   AND tomb.ready_generation = r.ready_generation \
+                   AND tomb.queue = r.queue AND tomb.priority = r.priority \
+                   AND tomb.enqueue_shard = r.enqueue_shard \
+                   AND tomb.lane_seq = r.lane_seq \
+                 OFFSET 0)"
+        )],
+        id: "r.job_id",
+        kind: "r.kind",
+        // On the cursor, so a queue filter narrows the lanes probed.
+        queue: "cc.queue",
+        state: None,
+        created_at: "r.created_at",
+        payload: Some("r.payload"),
+        cron_name: Some(cron_name_of("r.payload")),
+        dlq_reason: None,
+    }];
+    branches.push(Branch {
+        in_ring: false,
+        states: &[Scheduled, Retryable],
+        dead_lettered: false,
+        from: format!("{schema}.deferred_jobs AS d"),
+        conditions: vec![],
+        id: "d.job_id",
+        kind: "d.kind",
+        queue: "d.queue",
+        state: Some("d.state"),
+        created_at: "d.created_at",
+        payload: Some("d.payload"),
+        cron_name: Some(cron_name_of("d.payload")),
+        dlq_reason: None,
+    });
+    branches.push(Branch {
+        in_ring: true,
+        states: &[Running, WaitingExternal],
+        dead_lettered: false,
+        from: format!(
+            "{schema}.leases AS l {}",
+            ready_join(ring, schema, "l", "l.job_id", "l.run_lease", "l.lane_seq")
+        ),
+        conditions: match ring {
+            Ring::All => vec![],
+            Ring::Slot(slot) => vec![format!("l.ready_slot = {slot}")],
+        },
+        id: "l.job_id",
+        kind: "r.kind",
+        queue: "l.queue",
+        state: Some("l.state"),
+        created_at: "r.created_at",
+        payload: Some("r.payload"),
+        cron_name: Some(cron_name_of("r.payload")),
+        dlq_reason: None,
+    });
+    match ring {
+        Ring::All => branches.extend(open_claim_ring_branches(schema)),
+        Ring::Slot(_) => branches.push(Branch {
+            in_ring: true,
+            states: &[Running],
+            dead_lettered: false,
+            // Settled as open already, so its ready row is found by the
+            // attempt alone.
+            from: format!(
+                "open_claims AS c CROSS JOIN LATERAL ( \
+                   SELECT * FROM {ready} AS rp \
+                   WHERE rp.job_id = c.job_id AND rp.run_lease + 1 = c.run_lease \
+                     AND NOT EXISTS ( \
+                         SELECT 1 FROM {ready_tombstones} AS tomb \
+                         WHERE tomb.ready_slot = rp.ready_slot \
+                           AND tomb.ready_generation = rp.ready_generation \
+                           AND tomb.queue = rp.queue AND tomb.priority = rp.priority \
+                           AND tomb.enqueue_shard = rp.enqueue_shard \
+                           AND tomb.lane_seq = rp.lane_seq \
+                         OFFSET 0) \
+                   OFFSET 0) AS r"
+            ),
+            conditions: vec![],
+            id: "c.job_id",
+            kind: "r.kind",
+            queue: "r.queue",
+            state: None,
+            created_at: "r.created_at",
+            payload: Some("r.payload"),
+            cron_name: Some(cron_name_of("r.payload")),
+            dlq_reason: None,
+        }),
+    }
     let done_created = "COALESCE(d.created_at, r.created_at, d.finalized_at)";
     // A done row with a NULL payload, or a narrow one without metadata,
     // takes its metadata from the ready row in the same ring slot.
@@ -618,11 +750,12 @@ fn queue_storage_branches(schema: &str, filter: &JobFilter) -> Vec<Branch> {
         // tags live on the ready row in the same ring slot. Each half reads
         // the payload an index covers, and the NULL test keeps them disjoint.
         branches.push(Branch {
+            in_ring: true,
             states: &[Completed, Failed, Cancelled],
             dead_lettered: false,
             from: format!(
-                "{schema}.done_entries AS d LEFT JOIN LATERAL {} AS r ON true",
-                same_position(schema, "ready_entries", "rp", "d", "")
+                "{done} AS d LEFT JOIN LATERAL {} AS r ON true",
+                same_position(&ready, "rp", "d", "")
             ),
             conditions: vec!["d.payload IS NOT NULL".to_string()],
             id: "d.job_id",
@@ -635,11 +768,12 @@ fn queue_storage_branches(schema: &str, filter: &JobFilter) -> Vec<Branch> {
             dlq_reason: None,
         });
         branches.push(Branch {
+            in_ring: true,
             states: &[Completed, Failed, Cancelled],
             dead_lettered: false,
             from: format!(
-                "{schema}.ready_entries AS r CROSS JOIN LATERAL {} AS d",
-                same_position(schema, "done_entries", "dp", "r", " AND dp.payload IS NULL")
+                "{ready} AS r CROSS JOIN LATERAL {} AS d",
+                same_position(&done, "dp", "r", " AND dp.payload IS NULL")
             ),
             conditions: vec![],
             id: "d.job_id",
@@ -653,11 +787,12 @@ fn queue_storage_branches(schema: &str, filter: &JobFilter) -> Vec<Branch> {
         });
     } else {
         branches.push(Branch {
+            in_ring: true,
             states: &[Completed, Failed, Cancelled],
             dead_lettered: false,
             from: format!(
-                "{schema}.done_entries AS d LEFT JOIN LATERAL {} AS r ON true",
-                same_position(schema, "ready_entries", "rp", "d", "")
+                "{done} AS d LEFT JOIN LATERAL {} AS r ON true",
+                same_position(&ready, "rp", "d", "")
             ),
             conditions: vec![],
             id: "d.job_id",
@@ -674,14 +809,15 @@ fn queue_storage_branches(schema: &str, filter: &JobFilter) -> Vec<Branch> {
         // tag filters skip it. Nor does a job with metadata, such as a cron
         // job, so cron filters skip it too.
         branches.push(Branch {
+            in_ring: true,
             states: &[Completed],
             dead_lettered: false,
             from: format!(
-                "{schema}.receipt_completion_batches AS b \
+                "{completions} AS b \
                  CROSS JOIN LATERAL unnest(b.job_ids, b.run_leases, b.lane_seqs) \
                    AS i(job_id, run_lease, lane_seq) \
                  CROSS JOIN LATERAL ( \
-                   SELECT * FROM {schema}.ready_entries AS rp \
+                   SELECT * FROM {ready} AS rp \
                    WHERE rp.job_id = i.job_id \
                      AND rp.ready_slot = b.ready_slot \
                      AND rp.ready_generation = b.ready_generation \
@@ -691,7 +827,7 @@ fn queue_storage_branches(schema: &str, filter: &JobFilter) -> Vec<Branch> {
                    OFFSET 0) AS r"
             ),
             conditions: vec![format!(
-                "NOT EXISTS (SELECT 1 FROM {schema}.receipt_completion_tombstones AS tomb \
+                "NOT EXISTS (SELECT 1 FROM {completion_tombstones} AS tomb \
                  WHERE tomb.ready_slot = b.ready_slot \
                    AND tomb.ready_generation = b.ready_generation \
                    AND tomb.job_id = i.job_id AND tomb.run_lease = i.run_lease)"
@@ -707,6 +843,7 @@ fn queue_storage_branches(schema: &str, filter: &JobFilter) -> Vec<Branch> {
         });
     }
     branches.push(Branch {
+        in_ring: false,
         states: &[Failed],
         dead_lettered: true,
         from: format!("{schema}.dlq_entries AS q"),
@@ -729,9 +866,10 @@ fn reachable_branches(
     schema: &str,
     filter: &JobFilter,
     eligible: &[JobState],
+    ring: Ring,
 ) -> Option<(Vec<JobState>, Vec<Branch>)> {
     let states = filter.effective_states(eligible);
-    let branches: Vec<Branch> = queue_storage_branches(schema, filter)
+    let branches: Vec<Branch> = queue_storage_branches(schema, filter, ring)
         .into_iter()
         .filter(|branch| branch.states.iter().any(|state| states.contains(state)))
         .filter(|branch| {
@@ -762,22 +900,45 @@ fn cursor_prefix<'a>(schema: &str, mut branches: impl Iterator<Item = &'a Branch
     }
 }
 
-/// Makes `statement` read its lane cursors from `heads`, which
-/// [`claim_heads`] captured earlier in the same transaction.
-fn with_captured_cursors(mut statement: Statement, heads: &ClaimHeads) -> Statement {
-    let queues = statement.param(Bind::States(heads.queues.clone()));
-    let priorities = statement.param(Bind::Ints(heads.priorities.clone()));
-    let shards = statement.param(Bind::Ints(heads.shards.clone()));
-    let claim_seqs = statement.param(Bind::Ints(heads.claim_seqs.clone()));
-    statement.sql = format!(
-        "WITH claim_cursors AS MATERIALIZED ( \
-           SELECT heads.queue, heads.priority::smallint AS priority, \
-                  heads.enqueue_shard::smallint AS enqueue_shard, heads.claim_seq \
-           FROM unnest({queues}::text[], {priorities}::bigint[], {shards}::bigint[], \
-                       {claim_seqs}::bigint[]) \
-             AS heads(queue, priority, enqueue_shard, claim_seq)) {}",
-        statement.sql
-    );
+/// Makes `statement` read what `phase` leaves undefined: its lane cursors from
+/// `heads`, which [`claim_heads`] captured earlier in the same transaction,
+/// and the receipt claims `open` found running in ready slot `phase.slot`.
+fn with_captured(phase: &Phase, heads: &ClaimHeads, open: &OpenClaims) -> Statement {
+    let mut statement = phase.statement.clone();
+    let mut ctes = Vec::new();
+    if phase.reads_cursors {
+        let queues = statement.param(Bind::States(heads.queues.clone()));
+        let priorities = statement.param(Bind::Ints(heads.priorities.clone()));
+        let shards = statement.param(Bind::Ints(heads.shards.clone()));
+        let claim_seqs = statement.param(Bind::Ints(heads.claim_seqs.clone()));
+        ctes.push(format!(
+            "claim_cursors AS MATERIALIZED ( \
+               SELECT heads.queue, heads.priority::smallint AS priority, \
+                      heads.enqueue_shard::smallint AS enqueue_shard, heads.claim_seq \
+               FROM unnest({queues}::text[], {priorities}::bigint[], {shards}::bigint[], \
+                           {claim_seqs}::bigint[]) \
+                 AS heads(queue, priority, enqueue_shard, claim_seq))"
+        ));
+    }
+    if phase.reads_open_claims {
+        let (job_ids, run_leases): (Vec<i64>, Vec<i64>) = open
+            .ready_slots
+            .iter()
+            .zip(open.job_ids.iter().zip(&open.run_leases))
+            .filter(|(slot, _)| usize::try_from(**slot).ok() == phase.slot)
+            .map(|(_, (job_id, run_lease))| (*job_id, *run_lease))
+            .unzip();
+        let job_ids = statement.param(Bind::Ints(job_ids));
+        let run_leases = statement.param(Bind::Ints(run_leases));
+        ctes.push(format!(
+            "open_claims AS MATERIALIZED ( \
+               SELECT * FROM unnest({job_ids}::bigint[], {run_leases}::bigint[]) \
+                 AS claims(job_id, run_lease))"
+        ));
+    }
+    if !ctes.is_empty() {
+        statement.sql = format!("WITH {} {}", ctes.join(", "), statement.sql);
+    }
     statement
 }
 
@@ -816,10 +977,15 @@ async fn claim_heads(
     Ok(heads)
 }
 
-/// One branch of a windowed read; see [`queue_storage_phases`].
+/// One statement of a windowed read; see [`queue_storage_phases`].
 struct Phase {
+    /// The ready slot whose partitions it reads, or `None` for the tables
+    /// outside the queue ring.
+    slot: Option<usize>,
     /// Reads `claim_cursors`, which the statement leaves undefined.
     reads_cursors: bool,
+    /// Reads `open_claims`, which the statement leaves undefined.
+    reads_open_claims: bool,
     statement: Statement,
 }
 
@@ -831,7 +997,7 @@ fn queue_storage_statement(
     eligible: &[JobState],
     window: Window,
 ) -> Option<Statement> {
-    let (states, branches) = reachable_branches(schema, filter, eligible)?;
+    let (states, branches) = reachable_branches(schema, filter, eligible, Ring::All)?;
     let mut statement = Statement {
         sql: String::new(),
         binds: Vec::new(),
@@ -845,38 +1011,62 @@ fn queue_storage_statement(
     Some(statement)
 }
 
-/// One candidate statement per branch for a windowed read, or `None` when no
-/// branch can hold a match. Each returns that branch's first `limit` ids in
-/// window order; [`merge_window`] combines them.
+/// The candidate statements of a windowed read: one per ready slot in `slots`
+/// that a match can be in, then one for each table outside the queue ring.
+/// Each returns every branch's first `limit` ids; [`merge_window`] combines
+/// them.
 ///
-/// Run as separate phases, each branch's partitions are locked only while it
-/// reads them (see [`fetch_phases`]), rather than every retained partition of
-/// every branch for the whole read, which prune's exclusive locks would wait
-/// behind.
+/// Run as separate phases, each slot's partitions are locked only while its
+/// own statement reads them (see [`fetch_phases`]). One statement over the
+/// ring would lock every slot until it ends, and a slot that prune wants with
+/// them.
 fn queue_storage_phases(
     schema: &str,
     filter: &JobFilter,
     eligible: &[JobState],
     window: Window,
-) -> Option<Vec<Phase>> {
-    let (states, branches) = reachable_branches(schema, filter, eligible)?;
-    Some(
-        branches
+    slots: &[usize],
+) -> Vec<Phase> {
+    let mut phases = Vec::new();
+    let mut push = |slot: Option<usize>, states: &[JobState], branches: Vec<Branch>| {
+        if branches.is_empty() {
+            return;
+        }
+        let mut statement = Statement {
+            sql: String::new(),
+            binds: Vec::new(),
+        };
+        let parts: Vec<String> = branches
             .iter()
-            .map(|branch| {
-                let mut statement = Statement {
-                    sql: String::new(),
-                    binds: Vec::new(),
-                };
-                let part = branch.compile(&mut statement, filter, &states, window);
-                statement.sql = format!("SELECT job_id FROM {part} AS phase");
-                Phase {
-                    reads_cursors: branch.reads_cursors(),
-                    statement,
-                }
-            })
-            .collect(),
-    )
+            .map(|branch| branch.compile(&mut statement, filter, states, window))
+            .collect();
+        statement.sql = format!(
+            "SELECT job_id FROM ({}) AS phase",
+            parts.join(" UNION ALL ")
+        );
+        phases.push(Phase {
+            slot,
+            reads_cursors: branches.iter().any(Branch::reads_cursors),
+            reads_open_claims: branches.iter().any(Branch::reads_open_claims),
+            statement,
+        });
+    };
+    for &slot in slots {
+        if let Some((states, branches)) =
+            reachable_branches(schema, filter, eligible, Ring::Slot(slot))
+        {
+            let in_ring = branches.into_iter().filter(|branch| branch.in_ring);
+            push(Some(slot), &states, in_ring.collect());
+        }
+    }
+    if let Some((states, branches)) = reachable_branches(schema, filter, eligible, Ring::All) {
+        for branch in branches {
+            if !branch.in_ring {
+                push(None, &states, vec![branch]);
+            }
+        }
+    }
+    phases
 }
 
 /// The distinct ids across `phases`, in `window` order, up to its limit:
@@ -979,32 +1169,35 @@ async fn candidates(
     let Some(store) = active_store(pool).await? else {
         return Ok(None);
     };
-    let Some(phases) = queue_storage_phases(store.schema(), filter, eligible, window) else {
+    if reachable_branches(store.schema(), filter, eligible, Ring::All).is_none() {
         return Ok(None);
-    };
+    }
     let deadline = timeout.map(|timeout| std::time::Instant::now() + timeout);
     let results = read_until_untruncated(|guard| {
         let timeout =
             deadline.map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
-        fetch_phases(pool, store.schema(), &phases, timeout, guard)
+        fetch_phases(pool, &store, filter, eligible, window, timeout, guard)
     })
     .await?;
     let ids = merge_window(results, window);
     Ok(Some((store, ids)))
 }
 
-/// Run each candidate phase in one `REPEATABLE READ` snapshot, so a job that
+/// Run a windowed read's candidate phases in one `REPEATABLE READ` snapshot, so a job that
 /// moves between branches mid-read is still seen in one of them. Rolling
 /// back to a savepoint after each phase releases the locks that phase took
 /// on its partitions while keeping the snapshot. Also returns whether no ring
 /// partition was truncated while the snapshot was in use.
 async fn fetch_phases(
     pool: &PgPool,
-    schema: &str,
-    phases: &[Phase],
+    store: &QueueStorage,
+    filter: &JobFilter,
+    eligible: &[JobState],
+    window: Window,
     timeout: Option<std::time::Duration>,
     guard: TruncationGuard,
 ) -> Result<(Vec<Vec<i64>>, bool), AwaError> {
+    let schema = store.schema();
     let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool)
         .await
         .map_err(map_sqlx_error)?;
@@ -1028,7 +1221,10 @@ async fn fetch_phases(
         .after_begin(tx.as_mut(), schema)
         .await
         .map_err(map_sqlx_error)?;
-    let heads = if phases.iter().any(|phase| phase.reads_cursors) {
+    let reachable = reachable_branches(schema, filter, eligible, Ring::Slot(0))
+        .map(|(_, branches)| branches)
+        .unwrap_or_default();
+    let heads = if reachable.iter().any(Branch::reads_cursors) {
         claim_heads(&mut tx, schema).await.map_err(map_sqlx_error)?
     } else {
         ClaimHeads::default()
@@ -1037,29 +1233,34 @@ async fn fetch_phases(
         .enter_gate(tx.as_mut(), schema)
         .await
         .map_err(map_sqlx_error)?;
+    let slots = if reachable.iter().any(|branch| branch.in_ring) {
+        crate::admin::queue_storage_ready_slots(tx.as_mut(), schema).await?
+    } else {
+        Vec::new()
+    };
+    let open = if reachable.iter().any(Branch::reads_open_claims) {
+        crate::admin::queue_storage_open_claims(&mut tx, store).await?
+    } else {
+        OpenClaims::default()
+    };
+    let phases = queue_storage_phases(schema, filter, eligible, window, &slots);
+    sqlx::query("SAVEPOINT awa_job_query_phase")
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
     let mut results = Vec::with_capacity(phases.len());
-    for phase in phases {
-        sqlx::query("SAVEPOINT awa_job_query_phase")
-            .execute(tx.as_mut())
-            .await
-            .map_err(map_sqlx_error)?;
-        let statement = if phase.reads_cursors {
-            with_captured_cursors(phase.statement.clone(), &heads)
-        } else {
-            phase.statement.clone()
-        };
+    for phase in &phases {
+        // A slot's statement names its partitions, so it runs unprepared
+        // rather than staying in a pooled connection's statement cache.
         results.push(
-            statement
+            with_captured(phase, &heads, &open)
                 .query_scalar()
+                .persistent(phase.slot.is_none())
                 .fetch_all(tx.as_mut())
                 .await
                 .map_err(map_sqlx_error)?,
         );
         sqlx::query("ROLLBACK TO SAVEPOINT awa_job_query_phase")
-            .execute(tx.as_mut())
-            .await
-            .map_err(map_sqlx_error)?;
-        sqlx::query("RELEASE SAVEPOINT awa_job_query_phase")
             .execute(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
@@ -1445,24 +1646,49 @@ mod tests {
         assert!(err.to_string().contains("narrow the filter"), "{err}");
     }
 
-    /// Every phase of a listing read, joined for inspection.
+    const NEWEST: Window = Window::NewestFirst {
+        before_id: None,
+        limit: 10,
+    };
+
+    /// Every phase of a listing read of two ready slots, joined for
+    /// inspection, or `None` when there is none.
     fn sql(filter: &JobFilter, eligible: &[JobState]) -> Option<String> {
-        queue_storage_phases(
-            "awa",
-            filter,
-            eligible,
-            Window::NewestFirst {
-                before_id: None,
-                limit: 10,
-            },
-        )
-        .map(|phases| {
+        let phases = queue_storage_phases("awa", filter, eligible, NEWEST, &[0, 1000]);
+        (!phases.is_empty()).then(|| {
             phases
                 .into_iter()
                 .map(|phase| phase.statement.sql)
                 .collect::<Vec<_>>()
                 .join(" UNION ALL ")
         })
+    }
+
+    /// A statement that names a ring's parent locks every slot, which holds
+    /// back prune for as long as the statement runs.
+    #[test]
+    fn a_phase_names_one_slots_partitions() {
+        for filter in [JobFilter::new(), JobFilter::new().tag("t")] {
+            for phase in queue_storage_phases("awa", &filter, &ALL_STATES, NEWEST, &[0, 1000]) {
+                let sql = &phase.statement.sql;
+                for table in [
+                    "ready_entries",
+                    "ready_tombstones",
+                    "done_entries",
+                    "receipt_completion_batches",
+                    "receipt_completion_tombstones",
+                ] {
+                    let named = sql.matches(table).count();
+                    let own = phase
+                        .slot
+                        .map_or(0, |slot| sql.matches(&format!("{table}_{slot} ")).count());
+                    assert_eq!(named, own, "{table} in {sql}");
+                }
+                for table in ["lease_claims", "lease_claim_batches"] {
+                    assert!(!sql.contains(table), "{sql}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1479,23 +1705,6 @@ mod tests {
             limit: 3,
         };
         assert_eq!(merge_window(phases, oldest), vec![2, 3, 7]);
-    }
-
-    #[test]
-    fn only_the_available_phase_reads_lane_cursors() {
-        let phases = queue_storage_phases(
-            "awa",
-            &JobFilter::new(),
-            &ALL_STATES,
-            Window::NewestFirst {
-                before_id: None,
-                limit: 10,
-            },
-        )
-        .unwrap();
-        let with_cursors: Vec<_> = phases.iter().filter(|phase| phase.reads_cursors).collect();
-        assert_eq!(with_cursors.len(), 1);
-        assert!(with_cursors[0].statement.sql.contains("pg_inherits"));
     }
 
     #[test]
@@ -1518,7 +1727,7 @@ mod tests {
             &[JobState::Available, JobState::Scheduled],
         )
         .unwrap();
-        assert!(!batch.contains("done_entries AS d LEFT"), "{batch}");
+        assert!(!batch.contains("AS d LEFT"), "{batch}");
         assert!(!batch.contains("dlq_entries AS q"), "{batch}");
         assert!(sql(
             &JobFilter::new().state(JobState::Running),
@@ -1547,12 +1756,15 @@ mod tests {
         )
         .unwrap();
         assert!(
-            tagged.contains("ready_entries AS r JOIN claim_cursors"),
+            tagged.contains("ready_entries_0 AS r JOIN claim_cursors"),
             "{tagged}"
         );
-        assert!(!tagged.contains("pg_inherits"), "{tagged}");
+        assert!(!tagged.contains("CROSS JOIN LATERAL"), "{tagged}");
         let untagged = sql(&JobFilter::new().state(JobState::Available), &ALL_STATES).unwrap();
-        assert!(untagged.contains("pg_inherits"), "{untagged}");
+        assert!(
+            untagged.contains("claim_cursors AS cc CROSS JOIN"),
+            "{untagged}"
+        );
     }
 
     #[test]
