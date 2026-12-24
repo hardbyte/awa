@@ -1180,20 +1180,21 @@ async fn failing_promotion_emits_error_type_and_due_lag(queue_storage: bool) {
 }
 
 /// `awa.queue.lag` falls back to 0 once a queue has no available job, instead
-/// of keeping the age it had before.
+/// of keeping the age it had before. Lag and depth do too once the runtime
+/// stops leading, or it would report them beside the next leader.
 #[tokio::test]
-async fn test_queue_lag_falls_back_to_zero_when_the_queue_drains() {
-    queue_lag_falls_back_to_zero_when_the_queue_drains(false).await;
+async fn test_queue_gauges_fall_back_to_zero() {
+    queue_gauges_fall_back_to_zero(false).await;
 }
 
-/// As [`test_queue_lag_falls_back_to_zero_when_the_queue_drains`], on queue
+/// As [`test_queue_gauges_fall_back_to_zero`], on queue
 /// storage.
 #[tokio::test]
-async fn test_queue_storage_queue_lag_falls_back_to_zero_when_the_queue_drains() {
-    queue_lag_falls_back_to_zero_when_the_queue_drains(true).await;
+async fn test_queue_storage_queue_gauges_fall_back_to_zero() {
+    queue_gauges_fall_back_to_zero(true).await;
 }
 
-async fn queue_lag_falls_back_to_zero_when_the_queue_drains(queue_storage: bool) {
+async fn queue_gauges_fall_back_to_zero(queue_storage: bool) {
     let _permit = test_gate()
         .acquire_owned()
         .await
@@ -1258,7 +1259,44 @@ async fn queue_lag_falls_back_to_zero_when_the_queue_drains(queue_storage: bool)
         .await
         .expect("Failed to cancel the job");
     let drained = lag_until(|lag| lag == 0.0).await;
+
+    // A runtime that stops leading while a job still waits.
+    insert_with(
+        &pool,
+        &ObservableJob {
+            value: "waits for the next leader".into(),
+        },
+        InsertOpts {
+            queue: queue.into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("Failed to insert job");
+    let waiting_again = lag_until(|lag| lag > 0.0).await;
     client.shutdown(Duration::from_secs(5)).await;
+    meter_provider
+        .force_flush()
+        .expect("Failed to flush metrics");
+    let resource_metrics = exporter
+        .get_finished_metrics()
+        .expect("Failed to get finished metrics");
+    let last_available = |name: &str| {
+        metric_points(&resource_metrics, name)
+            .into_iter()
+            .rev()
+            .find(|(attrs, _)| {
+                attrs.get("awa.job.queue").map(String::as_str) == Some(queue)
+                    && attrs
+                        .get("awa.job.state")
+                        .is_none_or(|state| state == "available")
+            })
+            .map(|(_, value)| value)
+    };
+    let after_leading = (
+        last_available("awa.queue.lag"),
+        last_available("awa.queue.depth"),
+    );
     let _ = meter_provider.shutdown();
 
     assert!(
@@ -1266,6 +1304,15 @@ async fn queue_lag_falls_back_to_zero_when_the_queue_drains(queue_storage: bool)
         "the waiting job has an age: {waiting:?}"
     );
     assert_eq!(drained, Some(0.0), "no job is available any more");
+    assert!(
+        waiting_again.is_some_and(|lag| lag > 0.0),
+        "the second job has an age: {waiting_again:?}"
+    );
+    assert_eq!(
+        after_leading,
+        (Some(0.0), Some(0.0)),
+        "a runtime that stops leading leaves the queue's lag and depth to the next leader"
+    );
 }
 
 /// The last cumulative value of the `u64` counter `name` for `queue`.

@@ -52,6 +52,8 @@ Notable changes between releases. Detailed migration notes for storage transitio
 ### Fixed
 
 - **The Prometheus alert rules load in Grafana again.** `awa-alerts-prometheus.yaml` had a duplicate key in the `awa_staged_follow_ups_discarded` rule, and Grafana refuses the whole file for that, so none of its rules were provisioned. Import the file again.
+- **Per-queue gauges no longer outlive a term of leadership.** A runtime that stopped leading but kept running went on exporting its last queue depth, lag and DLQ size, and the dashboards and alerts take the highest value of any runtime. It now sets them to 0, as it already did for due jobs, and so does the leader for a queue that is gone.
+- **The Postgres queue lag and error rate alerts read the live storage tables** instead of `awa.jobs`, once a minute each. With storage in another schema than `awa`, see the [alert guide](docs/grafana/alerts/README.md).
 - **`awa.queue.lag` falls back to 0 when a queue drains.** The maintenance leader recorded no value for a queue without available jobs, so the gauge kept exporting the last age it saw: the dashboards showed a waiting job that was gone, and the queue lag alert could keep firing.
 - **The Postgres dashboard shows the backlog on queue storage.** Its backlog and queue depth panels read `awa.queue_state_counts`, which only the canonical engine maintains, so they showed 0. The queue detail dashboard's *Running* count came from a gauge that misses most running jobs on queue storage; it now counts jobs in flight.
 
