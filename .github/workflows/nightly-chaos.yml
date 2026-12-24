@@ -370,6 +370,7 @@ jobs:
     name: Create issue on failure
     needs:
       - tla-storage
+      - tla-cron
       - postgres-failover-smoke
       - rolling-upgrade-rehearsal
       - rust-nightly
@@ -390,6 +391,7 @@ jobs:
 
           **Failed jobs:**
           - tla-storage: ${{ needs.tla-storage.result }}
+          - tla-cron: ${{ needs.tla-cron.result }}
           - postgres-failover-smoke: ${{ needs.postgres-failover-smoke.result }}
           - rolling-upgrade-rehearsal: ${{ needs.rolling-upgrade-rehearsal.result }}
           - rust-nightly: ${{ needs.rust-nightly.result }}
