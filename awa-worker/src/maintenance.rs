@@ -967,8 +967,9 @@ struct PruneBackoffState {
 /// snapshot is released.
 const MAX_PRUNE_BACKOFF_LEVEL: u8 = 5;
 
-/// The longest one backoff lasts. Ticks stretch to several seconds on a busy
-/// database, where 32 of them would keep a ring from turning for minutes.
+/// How long after a failed prune the next rotation tick tries again whatever
+/// `skip_remaining` says. Ticks stretch to several seconds on a busy database,
+/// where 32 of them would keep a ring from turning for minutes.
 const MAX_PRUNE_BACKOFF: Duration = Duration::from_secs(32);
 
 impl PruneBackoffTracker {
@@ -4651,7 +4652,7 @@ impl MaintenanceService {
                 _ = self.cancel.cancelled() => return,
                 gate = runtime.store.hold_long_reads(&self.pool, GATED_PRUNE_READ_WAIT) => gate,
             };
-            let gate = match gate {
+            let mut gate = match gate {
                 Ok(Some(gate)) => gate,
                 Ok(None) => {
                     warn!(
@@ -4685,7 +4686,7 @@ impl MaintenanceService {
                     .run(
                         runtime
                             .store
-                            .prune_oldest(&self.pool, self.failed_retention),
+                            .prune_oldest_holding_reads(&mut gate, self.failed_retention),
                     )
                     .await;
                 match outcome {

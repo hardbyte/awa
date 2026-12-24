@@ -21171,7 +21171,8 @@ impl QueueStorage {
 
     /// Hold back new long snapshot reads (the admin overviews and job lists)
     /// and wait up to `limit` for those in progress, so that
-    /// [`Self::prune_oldest`] can lock the slot they would keep locked.
+    /// [`Self::prune_oldest_holding_reads`] can lock the slot they would keep
+    /// locked.
     /// `None` when a read outlasts `limit`. Release the lock after pruning;
     /// reads wait until then. Claims, completions and heartbeats never wait
     /// for it.
@@ -21194,14 +21195,37 @@ impl QueueStorage {
     /// prunes every terminal row. Granularity is whole seconds,
     /// matching DLQ retention. The floor applies to `failed` only —
     /// `cancelled` is an explicit operator action and is always pruned.
-    #[tracing::instrument(skip(self, pool), name = "queue_storage.prune_oldest")]
     pub async fn prune_oldest(
         &self,
         pool: &PgPool,
         failed_retention: Duration,
     ) -> Result<PruneOutcome, AwaError> {
+        let tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        self.prune_oldest_tx(tx, failed_retention).await
+    }
+
+    /// [`Self::prune_oldest`] on the connection that holds
+    /// [`Self::hold_long_reads`]. The reads waiting for that lock can hold
+    /// every other connection of the pool, so a prune that needed one of them
+    /// would wait for reads that wait for it.
+    pub async fn prune_oldest_holding_reads(
+        &self,
+        reads: &mut crate::advisory::SessionAdvisoryLock,
+        failed_retention: Duration,
+    ) -> Result<PruneOutcome, AwaError> {
+        let tx = crate::isolation::begin_read_committed_on(reads.connection())
+            .await
+            .map_err(map_sqlx_error)?;
+        self.prune_oldest_tx(tx, failed_retention).await
+    }
+
+    #[tracing::instrument(skip(self, tx), name = "queue_storage.prune_oldest")]
+    async fn prune_oldest_tx(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        failed_retention: Duration,
+    ) -> Result<PruneOutcome, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
 
         let state: (i32,) = sqlx::query_as(&format!(
             r#"

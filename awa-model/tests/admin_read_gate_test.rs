@@ -10,7 +10,9 @@ use awa_model::admin::{self, ListJobsFilter};
 use awa_model::batch_operations::{
     preview_batch_operation, BatchOperationFilter, BatchOperationSpec,
 };
-use awa_model::{migrations, storage, AwaError, QueueStorage, QueueStorageConfig};
+use awa_model::{
+    migrations, storage, AwaError, PruneOutcome, QueueStorage, QueueStorageConfig, RotateOutcome,
+};
 use sqlx::PgPool;
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -230,6 +232,69 @@ async fn every_admin_scan_waits_for_queue_prune(pool: PgPool) {
         );
     }
     drop(held);
+}
+
+/// A pool on the same database that hands out at most `connections`.
+async fn small_pool(pool: &PgPool, connections: u32) -> PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(connections)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap()
+}
+
+/// A read that held the gate while it waited for a second connection could
+/// wait for reads that wait for the gate.
+#[sqlx::test(migrations = false)]
+async fn every_gated_read_needs_one_connection(pool: PgPool) {
+    let store = activate_queue_storage(&pool).await;
+    store.enqueue_batch(&pool, "q", 2, 3).await.unwrap();
+    let one = small_pool(&pool, 1).await;
+    for (name, read) in gated_reads(&one) {
+        read.await.unwrap_or_else(|err| panic!("{name}: {err}"));
+    }
+}
+
+/// The reads that wait for a gated prune can hold every connection it does not.
+#[sqlx::test(migrations = false)]
+async fn a_gated_prune_needs_no_second_connection(pool: PgPool) {
+    let store = activate_queue_storage(&pool).await;
+    store.enqueue_batch(&pool, "q", 2, 3).await.unwrap();
+    let claimed = store
+        .claim_runtime_batch(&pool, "q", 3, Duration::from_secs(60))
+        .await
+        .unwrap();
+    store.complete_runtime_batch(&pool, &claimed).await.unwrap();
+    assert!(matches!(
+        store.rotate(&pool).await.unwrap(),
+        RotateOutcome::Rotated { .. }
+    ));
+
+    let small = small_pool(&pool, 2).await;
+    let mut held = store
+        .hold_long_reads(&small, Duration::from_secs(5))
+        .await
+        .unwrap()
+        .expect("nothing else holds the gate");
+    let read = {
+        let small = small.clone();
+        tokio::spawn(async move { admin::state_counts(&small).await })
+    };
+    while small.num_idle() > 0 || small.size() < 2 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let outcome = store
+        .prune_oldest_holding_reads(&mut held, Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, PruneOutcome::Pruned { .. }),
+        "{outcome:?}"
+    );
+    assert!(!read.is_finished(), "the read waits until the release");
+    held.release().await.unwrap();
+    read.await.unwrap().unwrap();
 }
 
 /// A new public function in these modules has to be placed: behind the gate,

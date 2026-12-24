@@ -188,7 +188,8 @@ pub(crate) enum TruncationGuard {
 ///
 /// Call [`Self::before_begin`] on the read's connection before `BEGIN`,
 /// [`Self::after_begin`] after `BEGIN` and before any statement that takes the
-/// snapshot, and [`Self::untruncated`] after `COMMIT`.
+/// snapshot, [`Self::enter_gate`] after the statement that takes it, and
+/// [`Self::untruncated`] after `COMMIT`.
 pub(crate) struct GuardedSnapshot {
     fingerprint: Option<PartitionFingerprint>,
     gate: PruneGate,
@@ -214,6 +215,7 @@ impl GuardedSnapshot {
         Ok(Self { fingerprint, gate })
     }
 
+    /// Takes no snapshot, so the read's own first statement takes it.
     pub(crate) async fn after_begin(
         &self,
         connection: &mut PgConnection,
@@ -226,12 +228,28 @@ impl GuardedSnapshot {
                 .collect::<Vec<_>>()
                 .join(", ");
             sqlx::query(&format!("LOCK TABLE {parents} IN ACCESS SHARE MODE"))
-                .execute(&mut *connection)
+                .execute(connection)
                 .await?;
         }
-        // Without waiting. In the rare case that a prune took or queued for
-        // the gate since `before_begin`, the read goes on without it and that
-        // prune may find the partitions locked, as if by any other reader.
+        Ok(())
+    }
+
+    /// Holds the gate from here to the end of the transaction, for a read that
+    /// waits at it. Outside any savepoint, whose rollback would release it.
+    ///
+    /// This is a statement, so in a transaction without a snapshot it takes
+    /// one. A read of live lane sequences has to do that itself: a job claimed
+    /// between the snapshot and the sequence read would be neither available
+    /// nor running.
+    ///
+    /// It does not wait. In the rare case that a prune took or queued for the
+    /// gate since `before_begin`, the read goes on without it and that prune
+    /// may find the partitions locked, as if by any other reader.
+    pub(crate) async fn enter_gate(
+        &self,
+        connection: &mut PgConnection,
+        schema: &str,
+    ) -> Result<(), sqlx::Error> {
         if self.gate == PruneGate::Shared {
             enter_prune_gate(connection, schema).await?;
         }
@@ -480,6 +498,7 @@ mod tests {
                     .await
                     .unwrap();
                     snapshot.after_begin(tx.as_mut(), schema).await.unwrap();
+                    snapshot.enter_gate(tx.as_mut(), schema).await.unwrap();
                     sqlx::query(&format!(
                         "SELECT (SELECT count(*) FROM {schema}.ready_entries)
                               + (SELECT count(*) FROM {schema}.done_entries)
@@ -564,5 +583,49 @@ mod tests {
             .unwrap();
         assert_eq!(timeout, "0");
         gate.release().await.unwrap();
+    }
+
+    /// The read's first own statement must take the snapshot, because it reads
+    /// lane sequences, which do not follow snapshots.
+    #[sqlx::test(migrations = false)]
+    async fn entering_a_guarded_transaction_takes_no_snapshot(pool: sqlx::PgPool) {
+        crate::migrations::run(&pool).await.unwrap();
+        let store = QueueStorage::new(QueueStorageConfig {
+            schema: "awa_qs_guard_no_snapshot".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        store.install(&pool).await.unwrap();
+        let schema = store.schema();
+        sqlx::query("CREATE TABLE public.committed_later (id int)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        for (seen, guard) in [(1, TruncationGuard::Detect), (2, TruncationGuard::Lock)] {
+            let mut reader = pool.acquire().await.unwrap();
+            let snapshot =
+                GuardedSnapshot::before_begin(&mut reader, schema, guard, PruneGate::Shared)
+                    .await
+                    .unwrap();
+            let mut tx = sqlx::Connection::begin_with(
+                &mut *reader,
+                "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+            )
+            .await
+            .unwrap();
+            snapshot.after_begin(tx.as_mut(), schema).await.unwrap();
+            sqlx::query("INSERT INTO public.committed_later VALUES (1)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM public.committed_later")
+                .fetch_one(tx.as_mut())
+                .await
+                .unwrap();
+            assert_eq!(count, seen, "{guard:?}");
+            snapshot.enter_gate(tx.as_mut(), schema).await.unwrap();
+            tx.commit().await.unwrap();
+        }
     }
 }

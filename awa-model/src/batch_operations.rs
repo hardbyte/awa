@@ -1405,6 +1405,9 @@ async fn load_matching_queue_storage_jobs(
     .fetch_all(tx.as_mut())
     .await
     .map_err(map_sqlx_error)?;
+    // Each `load_job` below needs a connection from `pool`. Give this one back
+    // first, along with the gate it holds.
+    tx.commit().await.map_err(map_sqlx_error)?;
 
     let mut jobs = Vec::with_capacity(ids.len());
     for id in ids {

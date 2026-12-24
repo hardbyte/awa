@@ -1355,6 +1355,7 @@ fn queue_storage_job_id_candidates_sql(
     cursor: Option<i64>,
     limit: i64,
     source: JobCandidateSource,
+    heads: &LaneHeads,
 ) -> (String, Vec<CandidateBind>) {
     let mut binds = Vec::new();
     let mut bind = |value: CandidateBind| {
@@ -1417,25 +1418,13 @@ fn queue_storage_job_id_candidates_sql(
             ),
             None,
         );
-        let head_queue = queue
-            .as_ref()
-            .map(|param| format!("WHERE claims.queue = {param}"))
-            .unwrap_or_default();
+        let captured = CandidateBind::lane_heads(heads).map(&mut bind).join(", ");
         with = format!(
             r#"
             WITH heads AS MATERIALIZED (
-                SELECT
-                    claims.queue,
-                    claims.priority,
-                    claims.enqueue_shard,
-                    {schema}.sequence_next_value(claims.seq_name) AS claim_seq,
-                    {schema}.sequence_next_value(enqueues.seq_name) AS next_seq
-                FROM {schema}.queue_claim_heads AS claims
-                JOIN {schema}.queue_enqueue_heads AS enqueues
-                  ON enqueues.queue = claims.queue
-                 AND enqueues.priority = claims.priority
-                 AND enqueues.enqueue_shard = claims.enqueue_shard
-                {head_queue}
+                SELECT queue, priority, enqueue_shard, claim_seq, next_seq
+                FROM unnest({captured})
+                  AS captured(queue, priority, enqueue_shard, claim_seq, next_seq)
             )
             "#
         );
@@ -1643,6 +1632,23 @@ enum CandidateBind {
     State(JobState),
     Text(String),
     Int(i64),
+    Texts(Vec<String>),
+    SmallInts(Vec<i16>),
+    Ints(Vec<i64>),
+}
+
+impl CandidateBind {
+    /// The columns of `heads`, in the order of [`CAPTURED_LANE_HEADS_SQL`].
+    fn lane_heads(heads: &LaneHeads) -> [Self; 5] {
+        let heads = heads.clone();
+        [
+            Self::Texts(heads.queues),
+            Self::SmallInts(heads.priorities),
+            Self::SmallInts(heads.enqueue_shards),
+            Self::Ints(heads.claim_seqs),
+            Self::Ints(heads.next_seqs),
+        ]
+    }
 }
 
 async fn fetch_queue_storage_job_candidates(
@@ -1659,6 +1665,9 @@ async fn fetch_queue_storage_job_candidates(
             CandidateBind::State(state) => query.bind(state),
             CandidateBind::Text(text) => query.bind(text),
             CandidateBind::Int(int) => query.bind(int),
+            CandidateBind::Texts(texts) => query.bind(texts),
+            CandidateBind::SmallInts(ints) => query.bind(ints),
+            CandidateBind::Ints(ints) => query.bind(ints),
         };
     }
     let ids = query.fetch_all(tx.as_mut()).await?;
@@ -1703,6 +1712,18 @@ async fn queue_storage_job_candidate_ids(
     sqlx::query("SET LOCAL jit = off")
         .execute(tx.as_mut())
         .await?;
+    // Only available jobs are found from the lane heads.
+    let heads = if filter
+        .state
+        .is_none_or(|state| state == JobState::Available)
+    {
+        queue_storage_lane_heads(&mut tx, store, filter.queue.as_deref())
+            .await?
+            .into()
+    } else {
+        LaneHeads::default()
+    };
+    snapshot.enter_gate(tx.as_mut(), store.schema()).await?;
     let states = filter.state.map_or_else(
         || {
             vec![
@@ -1728,6 +1749,7 @@ async fn queue_storage_job_candidate_ids(
             cursor,
             candidate_limit,
             JobCandidateSource::States,
+            &heads,
         );
         ids.extend(fetch_queue_storage_job_candidates(&mut tx, &sql, binds).await?);
     }
@@ -1739,6 +1761,7 @@ async fn queue_storage_job_candidate_ids(
                 cursor,
                 candidate_limit,
                 JobCandidateSource::Receipts(slot),
+                &heads,
             );
             ids.extend(fetch_queue_storage_job_candidates(&mut tx, &sql, binds).await?);
         }
@@ -4474,11 +4497,13 @@ struct LaneHead {
     next_seq: i64,
 }
 
-/// Each lane's claim and enqueue head sequences, read as the first statement
-/// of a snapshot read; see [`CAPTURED_LANE_HEADS_SQL`].
+/// The claim and enqueue head sequences of each lane, or of each of `queue`'s
+/// lanes, read as the first statement of a snapshot read; see
+/// [`CAPTURED_LANE_HEADS_SQL`].
 async fn queue_storage_lane_heads(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     store: &QueueStorage,
+    queue: Option<&str>,
 ) -> Result<Vec<LaneHead>, sqlx::Error> {
     let schema = store.schema();
     sqlx::query("SAVEPOINT awa_kind_heads")
@@ -4497,8 +4522,10 @@ async fn queue_storage_lane_heads(
               ON enqueues.queue = claims.queue
              AND enqueues.priority = claims.priority
              AND enqueues.enqueue_shard = claims.enqueue_shard
+            WHERE $1::text IS NULL OR claims.queue = $1
     "#
     ))
+    .bind(queue)
     .fetch_all(tx.as_mut())
     .await?;
     sqlx::query("ROLLBACK TO SAVEPOINT awa_kind_heads")
@@ -4713,7 +4740,8 @@ where
         sqlx::query("SET LOCAL jit = off")
             .execute(tx.as_mut())
             .await?;
-        let heads = LaneHeads::from(queue_storage_lane_heads(&mut tx, store).await?);
+        let heads = LaneHeads::from(queue_storage_lane_heads(&mut tx, store, None).await?);
+        snapshot.enter_gate(tx.as_mut(), store.schema()).await?;
         let open = queue_storage_open_claims(&mut tx, store).await?;
         let value = read(tx.as_mut(), &heads, &open).await?;
         tx.commit().await?;
@@ -4805,7 +4833,8 @@ async fn queue_storage_job_kind_overviews(
     sqlx::query("SET LOCAL jit = off")
         .execute(tx.as_mut())
         .await?;
-    let heads = queue_storage_lane_heads(&mut tx, store).await?;
+    let heads = queue_storage_lane_heads(&mut tx, store, None).await?;
+    snapshot.enter_gate(tx.as_mut(), store.schema()).await?;
     let mut sources = queue_storage_base_kind_counts(&mut tx, store, heads.into()).await?;
     sources.extend(
         queue_storage_running_kind_counts(&mut tx, store)
