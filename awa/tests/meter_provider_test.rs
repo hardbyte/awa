@@ -95,7 +95,11 @@ async fn metrics_reach_the_provider_passed_to_the_builder() {
 
     provider.force_flush().expect("flush metrics");
     let exported = exporter.get_finished_metrics().expect("read metrics");
-    for name in ["awa.job.completed", "awa.heartbeat.pass.duration"] {
+    for name in [
+        "awa.job.completed",
+        "awa.heartbeat.pass.duration",
+        "awa.runtime.info",
+    ] {
         let exported = exported.iter().any(|resource| {
             resource.scope_metrics().any(|scope| {
                 scope.scope().name() == "awa" && scope.metrics().any(|metric| metric.name() == name)
