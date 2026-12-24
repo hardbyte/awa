@@ -286,3 +286,32 @@ pub async fn wait_for_counts(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+/// A pool on the new database `name`, migrated and running queue storage. A
+/// database of that name left by an earlier run is dropped first, so each test
+/// needs a name of its own.
+pub async fn fresh_queue_storage(name: &str) -> PgPool {
+    let url = database_url();
+    let admin = pool_with_url(&url, 1).await;
+    for statement in [
+        format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"),
+        format!("CREATE DATABASE {name}"),
+    ] {
+        sqlx::query(&statement)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|err| panic!("{statement}: {err}"));
+    }
+    let options: sqlx::postgres::PgConnectOptions =
+        url.parse().expect("Failed to parse the database URL");
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(options.database(name))
+        .await
+        .expect("Failed to connect to the new database");
+    awa_model::migrations::run(&pool)
+        .await
+        .expect("Failed to run migrations");
+    activate_queue_storage(&pool).await;
+    pool
+}

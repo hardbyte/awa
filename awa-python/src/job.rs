@@ -251,12 +251,9 @@ impl PyJob {
         })?;
 
         let mut guard = buffer.lock().expect("progress lock poisoned");
-        if !guard.merge_metadata(obj) {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "progress.metadata is not a JSON object; cannot merge",
-            ));
-        }
-        Ok(())
+        guard
+            .merge_metadata(obj)
+            .map_err(crate::errors::map_awa_error)
     }
 
     /// Force immediate flush of pending progress to DB.
@@ -432,7 +429,7 @@ impl PyJob {
             filter.is_some() || on_complete.is_some() || on_fail.is_some() || transform.is_some();
 
         crate::async_bridge::future_into_py(py, async move {
-            let timeout = std::time::Duration::from_secs_f64(timeout_seconds);
+            let timeout = crate::client::saturating_secs(timeout_seconds);
             let callback_id = if has_expressions {
                 let config = awa_model::admin::CallbackConfig {
                     filter,
