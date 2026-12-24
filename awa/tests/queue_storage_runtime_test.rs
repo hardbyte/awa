@@ -35809,3 +35809,101 @@ async fn test_retry_of_a_cancelled_moved_job_keeps_its_priority() {
         .expect("the cancelled job retries");
     assert_eq!(retried.priority, 3);
 }
+
+/// #802: a cancel by ID handles waiting jobs as a set. Every kind of ID in
+/// one call still gets its own outcome, in the order given, and the lane's
+/// claim cursor passes the cancelled run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_bulk_cancel_of_mixed_ids_reports_each_job_once_in_order() {
+    let (_db_guard, pool) = setup_pool(6).await;
+    let store = create_ring_pin_store(&pool, "awa_qs_cancel_mixed").await;
+    let queue = "qs_cancel_mixed";
+    let lane = enqueue_lane_in_batches(&pool, &store, queue, 2, 8).await;
+    let running = store
+        .claim_runtime_batch(&pool, queue, 1, Duration::from_secs(300))
+        .await
+        .expect("claim one job")[0]
+        .job
+        .id;
+    assert_eq!(running, lane[0]);
+    let finished = lane[1];
+    assert_eq!(
+        admin::bulk_cancel(&pool, &[finished])
+            .await
+            .expect("cancel one job")
+            .len(),
+        1
+    );
+    let mut scheduled = Vec::new();
+    for n in 0..2 {
+        let job = awa::insert_with(
+            &pool,
+            &CompleteJob { id: 100 + n },
+            InsertOpts {
+                queue: queue.to_string(),
+                priority: 2,
+                run_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("schedule a job");
+        scheduled.push(job.id);
+    }
+
+    let ids = [
+        scheduled[1],
+        lane[4],
+        i64::MAX,
+        running,
+        lane[2],
+        finished,
+        lane[3],
+        lane[4],
+        scheduled[0],
+    ];
+    let cancelled = admin::bulk_cancel(&pool, &ids).await.expect("bulk cancel");
+    assert_eq!(
+        cancelled.iter().map(|job| job.id).collect::<Vec<_>>(),
+        [
+            scheduled[1],
+            lane[4],
+            running,
+            lane[2],
+            lane[3],
+            scheduled[0]
+        ]
+    );
+    for job in &cancelled {
+        assert_eq!(job.state, JobState::Cancelled);
+        assert!(job.finalized_at.is_some());
+        let terminal: i64 = sqlx::query_scalar(audited_sql(format!(
+            "SELECT count(*) FROM {}.done_entries WHERE job_id = $1",
+            store.schema()
+        )))
+        .bind(job.id)
+        .fetch_one(&pool)
+        .await
+        .expect("count terminal rows");
+        assert_eq!(terminal, 1, "job {} has one terminal row", job.id);
+    }
+
+    let next = first_lane_seqs(&pool, &store, &[lane[5]]).await[0];
+    assert_eq!(
+        claim_cursor(&pool, &store, queue, 2).await,
+        next,
+        "the cursor passes the cancelled run"
+    );
+    assert!(admin::bulk_cancel(&pool, &ids)
+        .await
+        .expect("cancel the same jobs again")
+        .is_empty());
+    let left: Vec<i64> = store
+        .claim_runtime_batch(&pool, queue, 10, Duration::from_secs(300))
+        .await
+        .expect("claim the rest")
+        .into_iter()
+        .map(|entry| entry.job.id)
+        .collect();
+    assert_eq!(left, lane[5..]);
+}

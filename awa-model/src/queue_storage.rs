@@ -4048,7 +4048,7 @@ mod ring_ledger_derivation_tests {
 
 #[cfg(test)]
 mod claim_cursor_advance_tests {
-    use super::{ClaimCursorAdvance, QueueStorage};
+    use super::{join_adjacent_advances, ClaimCursorAdvance, QueueStorage};
 
     fn advance(next_seq: i64, only_if_current: Option<i64>) -> ClaimCursorAdvance {
         ClaimCursorAdvance {
@@ -4074,6 +4074,21 @@ mod claim_cursor_advance_tests {
             .map(|advance| (advance.only_if_current.unwrap(), advance.next_seq))
             .collect();
         assert_eq!(ordered, vec![(5, 6), (6, 7), (7, 8)]);
+    }
+
+    #[test]
+    fn adjacent_advances_join_and_gaps_do_not() {
+        let joined = join_adjacent_advances(vec![
+            advance(8, Some(7)),
+            advance(6, Some(5)),
+            advance(11, Some(10)),
+            advance(7, Some(6)),
+        ]);
+        let steps: Vec<(i64, i64)> = joined
+            .iter()
+            .map(|advance| (advance.only_if_current.unwrap(), advance.next_seq))
+            .collect();
+        assert_eq!(steps, vec![(5, 8), (10, 11)]);
     }
 
     #[test]
@@ -5106,6 +5121,43 @@ struct CancelJobTxResult {
     lane: Option<(String, i16)>,
 }
 
+/// The `ids` that `results` does not cover, each once.
+fn ids_left(ids: &[i64], results: &[CancelJobTxResult]) -> Vec<i64> {
+    let mut seen: HashSet<i64> = results.iter().map(|result| result.row.id).collect();
+    ids.iter().copied().filter(|id| seen.insert(*id)).collect()
+}
+
+/// Join the conditional advances of neighbouring lane positions, so a run of
+/// cancelled rows moves its claim cursor in one step.
+fn join_adjacent_advances(mut advances: Vec<ClaimCursorAdvance>) -> Vec<ClaimCursorAdvance> {
+    advances.sort_by(|a, b| {
+        (&a.queue, a.priority, a.enqueue_shard, a.next_seq).cmp(&(
+            &b.queue,
+            b.priority,
+            b.enqueue_shard,
+            b.next_seq,
+        ))
+    });
+    let mut joined: Vec<ClaimCursorAdvance> = Vec::new();
+    for advance in advances {
+        match joined.last_mut() {
+            Some(last)
+                if last.queue == advance.queue
+                    && last.priority == advance.priority
+                    && last.enqueue_shard == advance.enqueue_shard
+                    && last.evidence.is_none()
+                    && advance.evidence.is_none()
+                    && last.only_if_current.is_some()
+                    && advance.only_if_current == Some(last.next_seq) =>
+            {
+                last.next_seq = advance.next_seq;
+            }
+            _ => joined.push(advance),
+        }
+    }
+    joined
+}
+
 /// What a by-ids bulk action did inside its transaction: the jobs it acted
 /// on, and the wakeups and claim-cursor advances
 /// [`QueueStorage::finish_bulk_action`] applies once the transaction commits.
@@ -5118,6 +5170,42 @@ pub(crate) struct BulkActionOutcome {
 
 struct ReadyBatchMoveResult {
     moved: bool,
+}
+
+impl DeferredJobRow {
+    /// The terminal row of this job's cancellation. A deferred job was never
+    /// claimed, so it has no lane position to inherit: shard 0 and a negative
+    /// `lane_seq` keep the `done_entries` key unique.
+    fn into_cancelled_row(
+        self,
+        ready_slot: i32,
+        ready_generation: i64,
+        finalized_at: DateTime<Utc>,
+    ) -> DoneJobRow {
+        DoneJobRow {
+            ready_slot,
+            ready_generation,
+            job_id: self.job_id,
+            kind: self.kind,
+            queue: self.queue,
+            args: self.args,
+            state: JobState::Cancelled,
+            priority: self.priority,
+            attempt: self.attempt,
+            run_lease: self.run_lease,
+            max_attempts: self.max_attempts,
+            lane_seq: -self.job_id,
+            enqueue_shard: 0,
+            run_at: self.run_at,
+            attempted_at: self.attempted_at,
+            finalized_at,
+            created_at: self.created_at,
+            unique_key: self.unique_key,
+            unique_states: self.unique_states,
+            payload: self.payload,
+            output: None,
+        }
+    }
 }
 
 impl ReadyTransitionRow {
@@ -14447,40 +14535,14 @@ impl QueueStorage {
 
         if let Some(deferred) = deferred {
             let (ready_slot, ready_generation) = self.current_queue_ring(tx).await?;
-            // A deferred-cancel never observed a claim, so it has no
-            // shard assignment to inherit. The synthesized terminal row
-            // is parked on shard 0 with a synthetic negative `lane_seq`
-            // that keeps the `done_entries` PK
-            // `(ready_slot, queue, priority, enqueue_shard, lane_seq)`
-            // unique. The caller ensures shard 0 of the lane so the lane
-            // row exists regardless of producer activity, after the
-            // transaction's unique claims change.
+            // The caller ensures shard 0 of the lane, so the lane row exists
+            // regardless of producer activity, after the transaction's
+            // unique claims change.
             let lane = (deferred.queue.clone(), deferred.priority);
-            let done = DoneJobRow {
-                ready_slot,
-                ready_generation,
-                job_id: deferred.job_id,
-                kind: deferred.kind,
-                queue: deferred.queue.clone(),
-                args: deferred.args,
-                state: JobState::Cancelled,
-                priority: deferred.priority,
-                attempt: deferred.attempt,
-                run_lease: deferred.run_lease,
-                max_attempts: deferred.max_attempts,
-                lane_seq: -deferred.job_id,
-                enqueue_shard: 0,
-                run_at: deferred.run_at,
-                attempted_at: deferred.attempted_at,
-                finalized_at: Utc::now(),
-                created_at: deferred.created_at,
-                unique_key: deferred.unique_key,
-                unique_states: deferred.unique_states,
-                payload: deferred.payload,
-                output: None,
-            };
-            let claim_change = owned_done_claim_change(&done, Some(deferred.state));
-            self.write_done_rows_tx(tx, std::slice::from_ref(&done), Some(deferred.state))
+            let old_state = deferred.state;
+            let done = deferred.into_cancelled_row(ready_slot, ready_generation, Utc::now());
+            let claim_change = owned_done_claim_change(&done, Some(old_state));
+            self.write_done_rows_tx(tx, std::slice::from_ref(&done), Some(old_state))
                 .await?;
             return Ok(Some(CancelJobTxResult {
                 row: done.into_job_row()?,
@@ -14594,10 +14656,22 @@ impl QueueStorage {
         ids: &[i64],
     ) -> Result<(Vec<JobRow>, Vec<ClaimCursorAdvance>), AwaError> {
         self.lock_claim_heads_of_jobs_tx(tx, ids).await?;
-        let mut results = Vec::with_capacity(ids.len());
-        for job_id in ids {
-            results.extend(self.cancel_job_tx(tx, *job_id).await?);
+        let mut results = self.cancel_available_jobs_tx(tx, ids).await?;
+        let mut left = ids_left(ids, &results);
+        if !left.is_empty() {
+            results.extend(self.cancel_deferred_jobs_tx(tx, &left).await?);
+            left = ids_left(&left, &results);
         }
+        // Running, waiting and finished jobs, and rows that another
+        // transaction held.
+        for job_id in left {
+            results.extend(self.cancel_job_tx(tx, job_id).await?);
+        }
+        let mut position: HashMap<i64, usize> = HashMap::with_capacity(ids.len());
+        for (index, job_id) in ids.iter().enumerate() {
+            position.entry(*job_id).or_insert(index);
+        }
+        results.sort_by_key(|result| position.get(&result.row.id).copied());
         self.apply_cancel_claim_changes_tx(tx, &results).await?;
         let mut rows = Vec::with_capacity(results.len());
         let mut claim_cursor_advances = Vec::new();
@@ -14612,7 +14686,186 @@ impl QueueStorage {
         for (queue, priority) in &lanes {
             self.ensure_lane(tx, queue, *priority, 0).await?;
         }
-        Ok((rows, claim_cursor_advances))
+        Ok((rows, join_adjacent_advances(claim_cursor_advances)))
+    }
+
+    /// Cancel the jobs of `ids` that wait unclaimed on a ready lane. The
+    /// transaction holds the claim heads of their lanes. A row that another
+    /// transaction has locked is left out of the result.
+    async fn cancel_available_jobs_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        ids: &[i64],
+    ) -> Result<Vec<CancelJobTxResult>, AwaError> {
+        let schema = self.schema();
+        let claimed = self.ready_row_claimed_sql("ready");
+        // The tombstone check shares one NOT with the claim check for the
+        // reason given in `cancel_available_chunk_tx`.
+        let ready: Vec<ReadyTransitionRow> = sqlx::query_as(audited_sql(format!(
+            r#"
+            WITH target AS (
+                SELECT ready.*
+                FROM {schema}.ready_entries AS ready
+                JOIN {schema}.queue_claim_heads AS claims
+                  ON claims.queue = ready.queue
+                 AND claims.priority = ready.priority
+                 AND claims.enqueue_shard = ready.enqueue_shard
+                WHERE ready.job_id = ANY($1)
+                  AND ready.lane_seq >= {schema}.sequence_next_value(claims.seq_name)
+                  AND NOT (
+                      EXISTS (
+                          SELECT 1 FROM {schema}.ready_tombstones AS tomb
+                          WHERE tomb.ready_slot = ready.ready_slot
+                            AND tomb.ready_generation = ready.ready_generation
+                            AND tomb.queue = ready.queue
+                            AND tomb.priority = ready.priority
+                            AND tomb.enqueue_shard = ready.enqueue_shard
+                            AND tomb.lane_seq = ready.lane_seq
+                      )
+                      OR {claimed}
+                  )
+                FOR UPDATE OF ready SKIP LOCKED
+            ),
+            newest AS (
+                SELECT DISTINCT ON (job_id) *
+                FROM target
+                ORDER BY job_id, lane_seq DESC
+            ),
+            tombstone AS (
+                INSERT INTO {schema}.ready_tombstones (
+                    ready_slot, ready_generation, queue, priority, enqueue_shard, lane_seq, job_id
+                )
+                SELECT ready_slot, ready_generation, queue, priority, enqueue_shard, lane_seq, job_id
+                FROM newest
+                ON CONFLICT DO NOTHING
+                RETURNING job_id
+            )
+            SELECT
+                newest.ready_slot,
+                newest.ready_generation,
+                newest.job_id,
+                newest.kind,
+                newest.queue,
+                newest.args,
+                newest.priority,
+                newest.attempt,
+                newest.run_lease,
+                newest.max_attempts,
+                newest.lane_seq,
+                newest.enqueue_shard,
+                newest.run_at,
+                newest.attempted_at,
+                newest.created_at,
+                newest.unique_key,
+                newest.unique_states,
+                COALESCE(newest.payload, '{{}}'::jsonb) AS payload
+            FROM newest
+            JOIN tombstone USING (job_id)
+            "#
+        )))
+        .bind(ids)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+
+        let finalized_at = Utc::now();
+        let done_rows: Vec<DoneJobRow> = ready
+            .into_iter()
+            .map(|row| {
+                let payload = row.payload.clone();
+                row.into_done_row(JobState::Cancelled, finalized_at, payload)
+            })
+            .collect();
+        self.write_done_rows_tx(tx, &done_rows, Some(JobState::Available))
+            .await?;
+        done_rows
+            .into_iter()
+            .map(|done| {
+                Ok(CancelJobTxResult {
+                    claim_change: owned_done_claim_change(&done, Some(JobState::Available)),
+                    claim_cursor_advance: Some(ClaimCursorAdvance {
+                        queue: done.queue.clone(),
+                        priority: done.priority,
+                        enqueue_shard: done.enqueue_shard,
+                        next_seq: done.lane_seq + 1,
+                        only_if_current: Some(done.lane_seq),
+                        evidence: None,
+                    }),
+                    row: done.into_job_row()?,
+                    lane: None,
+                })
+            })
+            .collect()
+    }
+
+    /// Cancel the scheduled and retryable jobs of `ids`.
+    async fn cancel_deferred_jobs_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        ids: &[i64],
+    ) -> Result<Vec<CancelJobTxResult>, AwaError> {
+        let schema = self.schema();
+        let deferred: Vec<DeferredJobRow> = sqlx::query_as(audited_sql(format!(
+            r#"
+            DELETE FROM {schema}.deferred_jobs
+            WHERE job_id IN (
+                SELECT job_id
+                FROM {schema}.deferred_jobs
+                WHERE job_id = ANY($1)
+                  AND state IN ('scheduled', 'retryable')
+                ORDER BY job_id
+                FOR UPDATE
+            )
+            RETURNING
+                job_id,
+                kind,
+                queue,
+                args,
+                state,
+                priority,
+                attempt,
+                run_lease,
+                max_attempts,
+                run_at,
+                attempted_at,
+                finalized_at,
+                created_at,
+                unique_key,
+                unique_states,
+                COALESCE(payload, '{{}}'::jsonb) AS payload
+            "#
+        )))
+        .bind(ids)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        if deferred.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let (ready_slot, ready_generation) = self.current_queue_ring(tx).await?;
+        let finalized_at = Utc::now();
+        let mut by_state: HashMap<JobState, Vec<DoneJobRow>> = HashMap::new();
+        for job in deferred {
+            by_state
+                .entry(job.state)
+                .or_default()
+                .push(job.into_cancelled_row(ready_slot, ready_generation, finalized_at));
+        }
+        let mut results = Vec::new();
+        for (old_state, done_rows) in by_state {
+            self.write_done_rows_tx(tx, &done_rows, Some(old_state))
+                .await?;
+            for done in done_rows {
+                results.push(CancelJobTxResult {
+                    claim_change: owned_done_claim_change(&done, Some(old_state)),
+                    claim_cursor_advance: None,
+                    lane: Some((done.queue.clone(), done.priority)),
+                    row: done.into_job_row()?,
+                });
+            }
+        }
+        Ok(results)
     }
 
     /// Cancel every available, scheduled, retryable and waiting job in
@@ -14782,32 +15035,9 @@ impl QueueStorage {
         let finalized_at = Utc::now();
         let mut by_state: HashMap<JobState, Vec<DoneJobRow>> = HashMap::new();
         for deferred in deferred {
-            // Same shape as a single deferred cancel: shard 0 and a negative
-            // lane_seq keep the done_entries key unique.
-            let done = DoneJobRow {
-                ready_slot,
-                ready_generation,
-                job_id: deferred.job_id,
-                kind: deferred.kind,
-                queue: deferred.queue,
-                args: deferred.args,
-                state: JobState::Cancelled,
-                priority: deferred.priority,
-                attempt: deferred.attempt,
-                run_lease: deferred.run_lease,
-                max_attempts: deferred.max_attempts,
-                lane_seq: -deferred.job_id,
-                enqueue_shard: 0,
-                run_at: deferred.run_at,
-                attempted_at: deferred.attempted_at,
-                finalized_at,
-                created_at: deferred.created_at,
-                unique_key: deferred.unique_key,
-                unique_states: deferred.unique_states,
-                payload: deferred.payload,
-                output: None,
-            };
-            by_state.entry(deferred.state).or_default().push(done);
+            let old_state = deferred.state;
+            let done = deferred.into_cancelled_row(ready_slot, ready_generation, finalized_at);
+            by_state.entry(old_state).or_default().push(done);
         }
         let changes = by_state
             .iter()
