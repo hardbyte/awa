@@ -4,6 +4,17 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ## [Unreleased]
 
+## [0.6.22] — 2026-12-25
+
+Recommended for everyone on 0.6. It fixes three ways one job could stop its whole queue, and jobs that ran again or lost their outcome although their handler had finished.
+
+### Upgrading
+
+- **Run `awa migrate`.** The schema version does not change. It replaces the `awa.jobs` view's function with a faster one, and earlier 0.6 workers run the same before and after it. The other fixes are in the package.
+- **Upgrade workers in any order, with old and new ones running together.** A queue that one of these bugs stopped runs again as soon as an upgraded worker serves it. To go back, start the earlier workers again and leave the database as it is.
+- **Inserts from Rust and Python now refuse `args` and `metadata` nested more than 100 levels deep.** Workers cannot read a job back from about 128 levels, and the limit leaves a margin.
+- **A unique job can now end as cancelled with `claimed as duplicate`.** This happens only when its `states` name `running` but leave out `available`, and an identical job holds the key. Before, it stopped the queue.
+
 ### Fixed
 
 - **Reads of jobs no longer slow down sharply as finished jobs pile up.** A slow read also holds back storage cleanup until it ends. Run `awa migrate` for the first fix; the schema version does not change, and earlier 0.6 workers run the same before and after it.
