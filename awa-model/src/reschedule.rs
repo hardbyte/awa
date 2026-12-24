@@ -125,6 +125,7 @@ pub enum RescheduleOutcome {
 struct TakenJob {
     kind: String,
     queue: String,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     args: serde_json::Value,
     priority: i16,
     attempt: i16,
@@ -133,6 +134,7 @@ struct TakenJob {
     attempted_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     errors: Option<Vec<serde_json::Value>>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     metadata: serde_json::Value,
     tags: Vec<String>,
     unique_key: Option<Vec<u8>>,

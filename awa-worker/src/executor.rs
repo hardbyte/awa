@@ -490,6 +490,7 @@ impl JobExecutor {
             .with_attempt_guard(attempt_token, attempt_guard_budget);
 
             let mut started_event = None;
+            let unreadable = unreadable_field(&job);
             let result = match workers.get(&job.kind) {
                 Some(_) if cancelled_before_start => {
                     info!(
@@ -499,6 +500,13 @@ impl JobExecutor {
                         "Skipping a handler whose attempt was cancelled before it started"
                     );
                     None
+                }
+                Some(_) if unreadable.is_some() => {
+                    let (field, reason) = unreadable.unwrap_or_default();
+                    error!(kind = %job.kind, job_id, field, reason, "Job can't be read");
+                    Some(Err(JobError::Terminal(format!(
+                        "the job's {field} can't be read: {reason}"
+                    ))))
                 }
                 Some(worker) => {
                     if has_lifecycle_handlers {
@@ -1227,6 +1235,14 @@ fn log_applied_outcome(job: &JobRow, result: &Result<JobResult, JobError>, termi
             warn!(job_id = job.id, kind = %job.kind, attempt = job.attempt, error = %error, "Job failed; retry scheduled");
         }
     }
+}
+
+/// The first part of `job` that couldn't be read from the database, and why.
+fn unreadable_field(job: &JobRow) -> Option<(&'static str, &str)> {
+    use awa_model::readable::unreadable_reason;
+    [("args", &job.args), ("metadata", &job.metadata)]
+        .into_iter()
+        .find_map(|(field, value)| Some((field, unreadable_reason(value)?)))
 }
 
 /// `result` with any NUL character in its message replaced. PostgreSQL can't

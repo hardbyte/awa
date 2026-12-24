@@ -523,12 +523,14 @@ async fn overrides_changed(overrides: &mut Option<watch::Receiver<SharedOverride
     std::future::pending().await
 }
 
-/// Whether `err` is the database's `numeric_value_out_of_range`.
+/// Whether `err` is the database's `numeric_value_out_of_range`, or the
+/// `datetime_field_overflow` PostgreSQL 16 raises for the age of an infinite
+/// `run_at`.
 fn is_numeric_overflow(err: &awa_model::AwaError) -> bool {
     matches!(
         err,
         awa_model::AwaError::Database(sqlx::Error::Database(db_err))
-            if db_err.code().as_deref() == Some("22003")
+            if matches!(db_err.code().as_deref(), Some("22003" | "22008"))
     )
 }
 
@@ -1057,6 +1059,26 @@ impl Dispatcher {
                     }
                     aging_escalated = false;
                     claimed = claim_with(self.config.priority_aging_interval).await;
+                }
+                // A job that has waited longer than 32,767 intervals, 22 days
+                // at the default, overflows the same way without escalation.
+                // Age the lane in longer steps, and at last not at all, so
+                // that it can be claimed.
+                for longer in [100, 100_000, 0] {
+                    if !claimed.as_ref().is_err_and(is_numeric_overflow) {
+                        break;
+                    }
+                    debug!(
+                        queue = %self.queue,
+                        "The queue holds a job too old for the priority aging interval; claiming with a longer one"
+                    );
+                    claimed = claim_with(
+                        self.config
+                            .priority_aging_interval
+                            .saturating_mul(longer)
+                            .min(awa_model::reschedule::MAX_DELAY),
+                    )
+                    .await;
                 }
                 drop(claim_slot);
                 match claimed {

@@ -5,6 +5,7 @@ use crate::error::AwaError;
 use crate::insert::prepare_row_raw;
 use crate::isolation::BeginReadCommitted;
 use crate::output::AttemptError;
+use crate::readable::ReadableJson;
 use crate::reschedule::MAX_DELAY;
 use crate::storage_footprint_sql::brin_fsm_empty_pages_sql;
 use crate::sync::MutexExt;
@@ -3628,11 +3629,24 @@ impl RuntimePayload {
         if value.is_null() {
             return Ok(Self::default());
         }
-        let payload: Self = serde_json::from_value(value)?;
+        // SQL producers can store payloads of any shape. One that can't be
+        // read must not fail the statement its job came back in.
+        let mut value = value;
+        if let Some(serde_json::Value::Array(tags)) = value.get_mut("tags") {
+            tags.retain(serde_json::Value::is_string);
+        }
+        let mut payload = match crate::readable::unreadable_reason(&value) {
+            Some(_) => Self {
+                metadata: value,
+                ..Self::default()
+            },
+            None => serde_json::from_value(value).unwrap_or_else(|err| Self {
+                metadata: crate::readable::unreadable(err),
+                ..Self::default()
+            }),
+        };
         if !payload.metadata.is_object() {
-            return Err(AwaError::Validation(
-                "queue storage payload metadata must be a JSON object".to_string(),
-            ));
+            payload.metadata = crate::readable::unreadable("metadata is not a JSON object");
         }
         Ok(payload)
     }
@@ -4318,15 +4332,18 @@ struct ReadyJobRow {
     job_id: i64,
     kind: String,
     queue: String,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     args: serde_json::Value,
     priority: i16,
     attempt: i16,
     run_lease: i64,
     max_attempts: i16,
+    #[sqlx(try_from = "crate::readable::ReadableTime")]
     run_at: DateTime<Utc>,
     attempted_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     unique_key: Option<Vec<u8>>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     payload: serde_json::Value,
 }
 
@@ -4456,6 +4473,7 @@ struct ReadyTransitionRow {
     job_id: i64,
     kind: String,
     queue: String,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     args: serde_json::Value,
     priority: i16,
     attempt: i16,
@@ -4463,11 +4481,13 @@ struct ReadyTransitionRow {
     max_attempts: i16,
     lane_seq: i64,
     enqueue_shard: i16,
+    #[sqlx(try_from = "crate::readable::ReadableTime")]
     run_at: DateTime<Utc>,
     attempted_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     unique_key: Option<Vec<u8>>,
     unique_states: Option<String>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     payload: serde_json::Value,
 }
 
@@ -4661,12 +4681,14 @@ struct ReadyJobLeaseRow {
     job_id: i64,
     kind: String,
     queue: String,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     args: serde_json::Value,
     lane_priority: i16,
     priority: i16,
     attempt: i16,
     run_lease: i64,
     max_attempts: i16,
+    #[sqlx(try_from = "crate::readable::ReadableTime")]
     run_at: DateTime<Utc>,
     heartbeat_at: Option<DateTime<Utc>>,
     deadline_at: Option<DateTime<Utc>>,
@@ -4674,6 +4696,7 @@ struct ReadyJobLeaseRow {
     created_at: DateTime<Utc>,
     unique_key: Option<Vec<u8>>,
     unique_states: Option<String>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     payload: serde_json::Value,
 }
 
@@ -5119,6 +5142,7 @@ struct DoneJobRow {
     job_id: i64,
     kind: String,
     queue: String,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     args: serde_json::Value,
     state: JobState,
     priority: i16,
@@ -5131,12 +5155,14 @@ struct DoneJobRow {
     /// the same `(ready_slot, queue, priority, lane_seq)` do not
     /// collide.
     enqueue_shard: i16,
+    #[sqlx(try_from = "crate::readable::ReadableTime")]
     run_at: DateTime<Utc>,
     attempted_at: Option<DateTime<Utc>>,
     finalized_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
     unique_key: Option<Vec<u8>>,
     unique_states: Option<String>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     payload: serde_json::Value,
     /// The completed attempt's output (ADR-048). Absent from projections
     /// that do not load it.
@@ -5267,18 +5293,21 @@ struct DlqJobRow {
     job_id: i64,
     kind: String,
     queue: String,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     args: serde_json::Value,
     state: JobState,
     priority: i16,
     attempt: i16,
     run_lease: i64,
     max_attempts: i16,
+    #[sqlx(try_from = "crate::readable::ReadableTime")]
     run_at: DateTime<Utc>,
     attempted_at: Option<DateTime<Utc>>,
     finalized_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
     unique_key: Option<Vec<u8>>,
     unique_states: Option<String>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     payload: serde_json::Value,
     dlq_reason: String,
     dlq_at: DateTime<Utc>,
@@ -5430,14 +5459,17 @@ struct ReadySnapshotRow {
     job_id: i64,
     kind: String,
     queue: String,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     args: serde_json::Value,
     priority: i16,
     lane_seq: i64,
     enqueue_shard: i16,
+    #[sqlx(try_from = "crate::readable::ReadableTime")]
     run_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
     unique_key: Option<Vec<u8>>,
     unique_states: Option<String>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     payload: serde_json::Value,
     run_lease: i64,
     live_body: bool,
@@ -5655,12 +5687,14 @@ struct LeaseJobRow {
     job_id: i64,
     kind: String,
     queue: String,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     args: serde_json::Value,
     state: JobState,
     priority: i16,
     attempt: i16,
     run_lease: i64,
     max_attempts: i16,
+    #[sqlx(try_from = "crate::readable::ReadableTime")]
     run_at: DateTime<Utc>,
     heartbeat_at: Option<DateTime<Utc>>,
     deadline_at: Option<DateTime<Utc>>,
@@ -5674,6 +5708,7 @@ struct LeaseJobRow {
     callback_on_complete: Option<String>,
     callback_on_fail: Option<String>,
     callback_transform: Option<String>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     payload: serde_json::Value,
     progress: Option<serde_json::Value>,
     callback_result: Option<serde_json::Value>,
@@ -5724,18 +5759,21 @@ struct DeferredJobRow {
     job_id: i64,
     kind: String,
     queue: String,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     args: serde_json::Value,
     state: JobState,
     priority: i16,
     attempt: i16,
     run_lease: i64,
     max_attempts: i16,
+    #[sqlx(try_from = "crate::readable::ReadableTime")]
     run_at: DateTime<Utc>,
     attempted_at: Option<DateTime<Utc>>,
     finalized_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     unique_key: Option<Vec<u8>>,
     unique_states: Option<String>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     payload: serde_json::Value,
 }
 
@@ -9652,7 +9690,7 @@ impl QueueStorage {
         let enqueue_shards: Vec<i16> = rows.iter().map(|row| row.enqueue_shard).collect();
         let lane_seqs: Vec<i64> = rows.iter().map(|row| row.lane_seq).collect();
 
-        let payload_rows: Vec<(i32, i64, String, i16, i16, i64, serde_json::Value)> =
+        let payload_rows: Vec<(i32, i64, String, i16, i16, i64, ReadableJson)> =
             sqlx::query_as(audited_sql(format!(
                 r#"
                 WITH refs(ready_slot, ready_generation, queue, priority, enqueue_shard, lane_seq) AS (
@@ -9699,7 +9737,7 @@ impl QueueStorage {
                     enqueue_shard,
                     lane_seq,
                 ),
-                payload,
+                payload.into(),
             );
         }
 
