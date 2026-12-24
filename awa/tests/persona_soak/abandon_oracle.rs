@@ -118,6 +118,15 @@ pub struct Probe {
     pub open_since: i64,
 }
 
+impl Probe {
+    fn add(&mut self, other: &Probe) {
+        self.open += other.open;
+        self.expired += other.expired;
+        self.oldest_expired_s = self.oldest_expired_s.max(other.oldest_expired_s);
+        self.open_since += other.open_since;
+    }
+}
+
 /// The process that is alive, and how many handlers it had started before the probe.
 #[derive(Debug, Clone, Copy)]
 pub struct LiveCheck {
@@ -796,6 +805,10 @@ pub enum Scope<'a> {
 /// `staleness_secs`, or whose deadline has passed.
 ///
 /// `since_epoch_ms` splits out the open claims taken at or after that time.
+///
+/// Each claim slot is read by its own statement, so one read holds a single slot of the
+/// claim ring. The leases are read last: a claim that gets its lease row in between is
+/// counted twice for one probe, never missed.
 pub async fn probe_backlog(
     pool: &PgPool,
     schema: &str,
@@ -803,73 +816,179 @@ pub async fn probe_backlog(
     staleness_secs: f64,
     since_epoch_ms: i64,
 ) -> Result<Probe, sqlx::Error> {
-    let (batch_filter, row_filter, receipt_lease_filter, lease_leg) = match &scope {
-        Scope::Queues(_) => (
-            "b.queue = ANY($1)",
-            "c.queue = ANY($1)",
-            "l.job_id IS NULL",
-            format!(
-                "UNION ALL
-            SELECT COALESCE(a.heartbeat_at, l.heartbeat_at, l.attempted_at), l.deadline_at,
-                   COALESCE(l.attempted_at, l.heartbeat_at), NULL::timestamptz
-            FROM {schema}.leases l
-            LEFT JOIN {schema}.attempt_state a ON a.job_id = l.job_id AND a.run_lease = l.run_lease
-            WHERE l.queue = ANY($1) AND l.state = 'running'"
-            ),
-        ),
-        Scope::Slot(_) => (
-            "b.claim_slot = $4",
-            "c.claim_slot = $4",
-            "l.job_id IS NULL OR l.state IN ('running', 'waiting_external')",
-            String::new(),
+    let queues = match scope {
+        Scope::Slot(slot) => {
+            return probe_slot(pool, schema, slot, None, staleness_secs, since_epoch_ms).await;
+        }
+        Scope::Queues(queues) => queues,
+    };
+    let slot_count: i32 = sqlx::query_scalar(awa::audited_sql(format!(
+        "SELECT slot_count FROM {schema}.claim_ring_state WHERE singleton"
+    )))
+    .fetch_one(pool)
+    .await?;
+    let mut total = Probe {
+        open: 0,
+        expired: 0,
+        oldest_expired_s: 0.0,
+        open_since: 0,
+    };
+    for slot in 0..slot_count {
+        let probe = probe_slot(
+            pool,
+            schema,
+            slot,
+            Some(queues),
+            staleness_secs,
+            since_epoch_ms,
+        )
+        .await?;
+        total.add(&probe);
+    }
+    let holders = format!(
+        "SELECT COALESCE(a.heartbeat_at, l.heartbeat_at, l.attempted_at) AS beat_at, l.deadline_at,
+                COALESCE(l.attempted_at, l.heartbeat_at) AS claimed_at,
+                NULL::timestamptz AS callback_timeout_at
+         FROM {schema}.leases l
+         LEFT JOIN {schema}.attempt_state a ON a.job_id = l.job_id AND a.run_lease = l.run_lease
+         WHERE l.queue = ANY($1) AND l.state = 'running'"
+    );
+    total.add(&count_holders(pool, "", &holders, queues, staleness_secs, since_epoch_ms).await?);
+    Ok(total)
+}
+
+/// The open receipt claims of one claim slot. With `queues`, only claims of those queues that
+/// have no lease row; without, also the ones materialized into a running or waiting lease.
+///
+/// Reads the slot's own partitions: naming the parents would lock every slot of the claim
+/// ring.
+async fn probe_slot(
+    pool: &PgPool,
+    schema: &str,
+    slot: i32,
+    queues: Option<&[String]>,
+    staleness_secs: f64,
+    since_epoch_ms: i64,
+) -> Result<Probe, sqlx::Error> {
+    let (batch_filter, row_filter, lease_filter) = match queues {
+        Some(_) => ("b.queue = ANY($1)", "c.queue = ANY($1)", "l.job_id IS NULL"),
+        None => (
+            "TRUE",
+            "TRUE",
+            "(l.job_id IS NULL OR l.state IN ('running', 'waiting_external'))",
         ),
     };
-    let sql = format!(
+    let open_ranges = open_ranges_cte(schema, slot, batch_filter);
+    let ctes = format!(
         r#"
+        {open_ranges},
+        claims AS (
+            SELECT i.receipt_id, i.job_id, i.run_lease, b.ready_slot, b.queue, b.priority,
+                   b.enqueue_shard, i.lane_seq, b.claimed_at, b.deadline_at
+            FROM {schema}.lease_claim_batches_{slot} b
+            CROSS JOIN LATERAL unnest(b.receipt_ids, b.job_ids, b.run_leases, b.lane_seqs)
+                AS i(receipt_id, job_id, run_lease, lane_seq)
+            WHERE {batch_filter}
+              AND b.receipt_ranges && (SELECT ranges FROM open_ranges)
+              AND (SELECT ranges FROM open_ranges) @> i.receipt_id
+            UNION ALL
+            SELECT c.receipt_id, c.job_id, c.run_lease, c.ready_slot, c.queue, c.priority,
+                   c.enqueue_shard, c.lane_seq, c.claimed_at, c.deadline_at
+            FROM {schema}.lease_claims_{slot} c
+            WHERE {row_filter} AND c.closed_at IS NULL
+              AND NOT EXISTS (SELECT 1 FROM {schema}.lease_claim_closure_batches_{slot} cb
+                              WHERE cb.receipt_ranges @> c.receipt_id
+                              OFFSET 0)
+        ),
+        unclosed AS MATERIALIZED (
+            SELECT x.* FROM claims x
+            WHERE NOT EXISTS (SELECT 1 FROM {schema}.lease_claim_closures_{slot} cl
+                              WHERE cl.job_id = x.job_id AND cl.run_lease = x.run_lease)
+        ),
+        open_receipts AS (
+            SELECT x.* FROM unclosed x
+            WHERE NOT EXISTS (SELECT 1 FROM {schema}.done_entries d
+                              WHERE d.ready_slot = x.ready_slot AND d.queue = x.queue
+                                AND d.priority = x.priority AND d.enqueue_shard = x.enqueue_shard
+                                AND d.lane_seq = x.lane_seq
+                                AND d.job_id = x.job_id AND d.run_lease = x.run_lease
+                              -- Keeps this an index probe per open claim instead of a hash
+                              -- of every retained job.
+                              OFFSET 0)
+              AND NOT EXISTS (SELECT 1 FROM {schema}.deferred_jobs d WHERE d.job_id = x.job_id AND d.run_lease = x.run_lease)
+              AND NOT EXISTS (SELECT 1 FROM {schema}.dlq_entries d WHERE d.job_id = x.job_id AND d.run_lease = x.run_lease)
+        ),"#
+    );
+    let holders = format!(
+        "SELECT CASE WHEN l.state = 'waiting_external' THEN NULL
+                     ELSE COALESCE(a.heartbeat_at, l.heartbeat_at, l.attempted_at, x.claimed_at)
+                END AS beat_at,
+                CASE WHEN l.job_id IS NULL THEN x.deadline_at
+                     WHEN l.state = 'running' THEN l.deadline_at
+                END AS deadline_at,
+                x.claimed_at,
+                CASE WHEN l.state = 'waiting_external' THEN l.callback_timeout_at END
+                    AS callback_timeout_at
+         FROM open_receipts x
+         LEFT JOIN {schema}.leases l ON l.job_id = x.job_id AND l.run_lease = x.run_lease
+         LEFT JOIN {schema}.attempt_state a ON a.job_id = x.job_id AND a.run_lease = x.run_lease
+         WHERE {lease_filter}"
+    );
+    count_holders(
+        pool,
+        &ctes,
+        &holders,
+        queues.unwrap_or_default(),
+        staleness_secs,
+        since_epoch_ms,
+    )
+    .await
+}
+
+/// `open_ranges(ranges)`: the receipts of the claim batches of `slot` that match `batch_filter`
+/// (on `b`) and that no closure batch covers. Subtracting whole range sets lets a probe skip
+/// the closed batches; unnesting them to look up each receipt takes tens of seconds once a
+/// stalled ring retains hundreds of thousands of claims.
+pub fn open_ranges_cte(schema: &str, slot: i32, batch_filter: &str) -> String {
+    format!(
+        r#"claimed_ranges AS MATERIALIZED (
+            SELECT range_agg(b.receipt_ranges) AS ranges
+            FROM {schema}.lease_claim_batches_{slot} b
+            WHERE {batch_filter}
+        ),
+        open_ranges AS MATERIALIZED (
+            SELECT claimed_ranges.ranges - COALESCE(
+                       (SELECT range_agg(cb.receipt_ranges)
+                        FROM {schema}.lease_claim_closure_batches_{slot} cb
+                        WHERE cb.receipt_ranges && (SELECT range_merge(ranges) FROM claimed_ranges)),
+                       '{{}}'::int8multirange) AS ranges
+            FROM claimed_ranges
+        )"#
+    )
+}
+
+/// Counts the rows of `holders` (`beat_at`, `deadline_at`, `claimed_at`,
+/// `callback_timeout_at`) and the ones among them the rescue may take. `ctes` goes in front of
+/// it; `$1` is `queues`.
+async fn count_holders(
+    pool: &PgPool,
+    ctes: &str,
+    holders: &str,
+    queues: &[String],
+    staleness_secs: f64,
+    since_epoch_ms: i64,
+) -> Result<Probe, sqlx::Error> {
+    let (open, expired, oldest, open_since): (i64, i64, f64, i64) =
+        sqlx::query_as(awa::audited_sql(format!(
+            r#"
         WITH bounds AS (
             SELECT clock_timestamp() AS now_ts,
                    clock_timestamp() - make_interval(secs => $2) AS stale_before
+            -- Gives $1 a type in the statements that do not filter by queue.
+            WHERE $1::text[] IS NOT NULL
         ),
-        batch_claims AS (
-            SELECT b.claim_slot, i.receipt_id, i.job_id, i.run_lease, b.queue, b.claimed_at, b.deadline_at
-            FROM {schema}.lease_claim_batches b
-            CROSS JOIN LATERAL unnest(b.job_ids, b.run_leases, b.receipt_ids) AS i(job_id, run_lease, receipt_id)
-            WHERE {batch_filter}
-        ),
-        row_claims AS (
-            SELECT c.claim_slot, c.receipt_id, c.job_id, c.run_lease, c.queue, c.claimed_at, c.deadline_at
-            FROM {schema}.lease_claims c
-            WHERE {row_filter} AND c.closed_at IS NULL
-        ),
-        open_receipts AS (
-            SELECT x.* FROM (SELECT * FROM batch_claims UNION ALL SELECT * FROM row_claims) x
-            WHERE NOT EXISTS (SELECT 1 FROM {schema}.lease_claim_closures cl
-                              WHERE cl.claim_slot = x.claim_slot AND cl.job_id = x.job_id AND cl.run_lease = x.run_lease)
-              AND NOT EXISTS (SELECT 1 FROM {schema}.lease_claim_closure_batches cb
-                              WHERE cb.claim_slot = x.claim_slot AND cb.receipt_ranges @> x.receipt_id
-                              -- Keep membership correlated: joining by slot can multiply
-                              -- receipt members by retained closure batches.
-                              OFFSET 0)
-              AND NOT EXISTS (SELECT 1 FROM {schema}.done_entries d WHERE d.job_id = x.job_id AND d.run_lease = x.run_lease)
-              AND NOT EXISTS (SELECT 1 FROM {schema}.deferred_jobs d WHERE d.job_id = x.job_id AND d.run_lease = x.run_lease)
-              AND NOT EXISTS (SELECT 1 FROM {schema}.dlq_entries d WHERE d.job_id = x.job_id AND d.run_lease = x.run_lease)
-        ),
-        holders AS (
-            SELECT CASE WHEN l.state = 'waiting_external' THEN NULL
-                        ELSE COALESCE(a.heartbeat_at, l.heartbeat_at, l.attempted_at, x.claimed_at)
-                   END AS beat_at,
-                   CASE WHEN l.job_id IS NULL THEN x.deadline_at
-                        WHEN l.state = 'running' THEN l.deadline_at
-                   END AS deadline_at,
-                   x.claimed_at,
-                   CASE WHEN l.state = 'waiting_external' THEN l.callback_timeout_at END
-                       AS callback_timeout_at
-            FROM open_receipts x
-            LEFT JOIN {schema}.leases l ON l.job_id = x.job_id AND l.run_lease = x.run_lease
-            LEFT JOIN {schema}.attempt_state a ON a.job_id = x.job_id AND a.run_lease = x.run_lease
-            WHERE {receipt_lease_filter}
-            {lease_leg}
-        ),
+        {ctes}
+        holders AS ({holders}),
         eligible AS (
             SELECT LEAST(
                        CASE WHEN beat_at < stale_before THEN beat_at + make_interval(secs => $2) END,
@@ -885,21 +1004,12 @@ pub async fn probe_backlog(
                count(*) FILTER (WHERE since_start)::bigint
         FROM eligible
         "#
-    );
-    let query = sqlx::query_as::<_, (i64, i64, f64, i64)>(awa::audited_sql(&sql));
-    let query = match scope {
-        Scope::Queues(queues) => query
-            .bind(queues.to_vec())
-            .bind(staleness_secs)
-            .bind(since_epoch_ms as f64)
-            .bind(0_i32),
-        Scope::Slot(slot) => query
-            .bind(Vec::<String>::new())
-            .bind(staleness_secs)
-            .bind(since_epoch_ms as f64)
-            .bind(slot),
-    };
-    let (open, expired, oldest, open_since) = query.fetch_one(pool).await?;
+        )))
+        .bind(queues.to_vec())
+        .bind(staleness_secs)
+        .bind(since_epoch_ms as f64)
+        .fetch_one(pool)
+        .await?;
     Ok(Probe {
         open,
         expired,
@@ -1262,6 +1372,75 @@ mod tests {
                 .await
                 .expect("durably complete callback");
             run.assert_counts(slot, 0, 0).await;
+        }
+        run.drop().await;
+    }
+
+    /// Reading the parents would wait for every slot of the claim ring, and hold them all.
+    #[tokio::test]
+    async fn slot_probe_locks_only_its_own_claim_slot() {
+        let run = SlotProbe::create().await;
+        let claim = run.claim(Duration::ZERO, false).await;
+        let slot = claim.claim.claim_slot;
+        let mut others = run.pool.begin().await.expect("begin");
+        for other in (0..8).filter(|other| *other != slot) {
+            sqlx::query(awa::audited_sql(format!(
+                "LOCK TABLE awa.lease_claims_{other}, awa.lease_claim_batches_{other},
+                            awa.lease_claim_closures_{other}, awa.lease_claim_closure_batches_{other}
+                 IN ACCESS EXCLUSIVE MODE"
+            )))
+            .execute(&mut *others)
+            .await
+            .expect("lock another slot");
+        }
+        tokio::time::timeout(Duration::from_secs(20), run.assert_counts(slot, 1, 0))
+            .await
+            .expect("the probe waited for another claim slot");
+        others.rollback().await.expect("release the other slots");
+        run.drop().await;
+    }
+
+    #[tokio::test]
+    async fn queue_probe_counts_receipts_and_leases_of_its_queues_once() {
+        let run = SlotProbe::create().await;
+        let queues = vec!["slot_probe".to_string()];
+        let other = vec!["another_queue".to_string()];
+        let mut open = 0;
+        for (deadline, row_local) in CLAIM_SHAPES {
+            for materialize in [false, true] {
+                let claim = run.claim(deadline, row_local).await;
+                if materialize {
+                    run.store
+                        .register_callback(
+                            &run.pool,
+                            claim.job.id,
+                            claim.job.run_lease,
+                            Duration::from_secs(3600),
+                        )
+                        .await
+                        .expect("materialize the receipt");
+                }
+                open += 1;
+                let done = run.claim(deadline, row_local).await;
+                run.store
+                    .complete_runtime_batch(&run.pool, std::slice::from_ref(&done))
+                    .await
+                    .expect("complete");
+                let probe = |queues| {
+                    let pool = &run.pool;
+                    async move {
+                        probe_backlog(pool, "awa", Scope::Queues(queues), 30.0, 0)
+                            .await
+                            .expect("queue probe")
+                    }
+                };
+                let counted = probe(&queues).await;
+                assert_eq!(
+                    (counted.open, counted.expired, counted.open_since),
+                    (open, 0, open)
+                );
+                assert_eq!(probe(&other).await.open, 0);
+            }
         }
         run.drop().await;
     }
