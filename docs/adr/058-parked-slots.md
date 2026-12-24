@@ -44,6 +44,8 @@ One tick repeats that for up to 2 seconds, because the ring cannot turn before e
 
 `AwaParkedAttempts` models one attempt against the calls that end it, its heartbeat and prune. It ends once, is never reported lost while it runs, keeps its ready row until it ends, can always be heartbeaten, and leaves no state behind. Each of the four guards (the table lock, completion by identity, the heartbeat's second look and its row lock) breaks one of these when removed.
 
+`AwaBoundedLockWaits` runs both movers beside claims, completions, rescues and prune. They can meet in a cycle, but a mover's 100 ms `lock_timeout` always ends it.
+
 ### Opt-in, and mixed versions
 
 The migration installs functions only. A schema that does not enable parking keeps its partitions, claim functions and plans.

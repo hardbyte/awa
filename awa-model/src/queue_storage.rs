@@ -1277,7 +1277,9 @@ fn done_ready_join(schema: &str, done_alias: &str, ready_alias: &str) -> String 
 
 // Old writers could store effective priority in a narrow terminal row. Prefer
 // the live body of that exact claimed attempt, while retaining same-lease,
-// exact-lane bodies tombstoned by an available-job cancellation. Choose one
+// exact-lane bodies tombstoned by an available-job cancellation. Such a body
+// comes first: no terminal row of a claimed attempt has a body at its own
+// run_lease, and the job's earlier body can share the lane_seq. Choose one
 // body so moved source rows cannot multiply terminal mutations or counters.
 fn done_ready_join_from(
     done_alias: &str,
@@ -1316,7 +1318,9 @@ fn done_ready_join_from(
                 ) AS candidate
                 WHERE candidate.priority = {done_alias}.priority
                    OR candidate.live_attempt_body
-                ORDER BY candidate.live_attempt_body DESC,
+                ORDER BY (candidate.run_lease = {done_alias}.run_lease
+                          AND candidate.priority = {done_alias}.priority) DESC,
+                         candidate.live_attempt_body DESC,
                          (candidate.priority = {done_alias}.priority) DESC,
                          candidate.priority
                 LIMIT 1

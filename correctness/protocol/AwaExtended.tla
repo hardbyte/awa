@@ -10,6 +10,12 @@ Instances == {"i1", "i2"}
 Jobs == {"j1", "j2", "j3"}
 \* One job is enough to show a hung handler holding the queue's only slot.
 HungHandlerJobs == {"j1"}
+\* The full model is too large to finish. These bounds split it into
+\* configurations that do; see README.md for what each one covers.
+OneInstance == {"i1"}
+OneJob == {"j1"}
+OneQueueJobs == {"j1", "j2"}
+OneAttempt == 1
 Queues == {"q1", "q2"}
 QueueOf == [j \in Jobs |-> IF j = "j3" THEN "q2" ELSE "q1"]
 QueueSeq == <<"q1", "q2">>
