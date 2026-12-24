@@ -14,6 +14,7 @@ use awa_model::queue_storage::{
     DlqExpiry, PROMOTED_DUPLICATE_ERROR, RESCUED_EXPIRED_DUPLICATE_ERROR,
     RESCUED_STALE_DUPLICATE_ERROR, RESCUED_TIMED_OUT_DUPLICATE_ERROR,
 };
+use awa_model::LongReadHold;
 use awa_model::{
     AttemptParkOutcome, AwaError, JobRow, JobState, LaneParkOutcome, PeriodicJob, PromotionLane,
     PruneOutcome, QueueRingPin, QueueStorage, RescueBatch, RescueBatchOptions, RescueScanProgress,
@@ -933,8 +934,8 @@ impl MaintenanceBranchTracker {
 /// exclusive child lock and liveness checks.
 /// Under a pinned snapshot the child can't be reclaimed, so prune
 /// returns `SkippedActive` repeatedly. This tracker skips the next
-/// 2^level ticks (capped at 32) after `SkippedActive`, doubling on each
-/// repeat. `Blocked` is transient lock contention and retries next tick;
+/// 2^level ticks (capped at 32, and at [`MAX_PRUNE_BACKOFF`]) after
+/// `SkippedActive`, doubling on each repeat. `Blocked` is transient lock contention and retries next tick;
 /// it and a successful `Pruned` reset to no backoff. `Noop` (nothing to
 /// consider) leaves state unchanged — backoff is for "I tried and couldn't",
 /// not "there's nothing to do."
@@ -949,6 +950,10 @@ struct PruneBackoffState {
     /// Decremented on every `should_skip` poll; the tick where it
     /// reaches 0 actually runs prune again.
     skip_remaining: u32,
+    /// When prune runs again even with ticks left to skip.
+    retry_by: Option<Instant>,
+    /// Lock contention outcomes since the last other one.
+    blocked_in_a_row: u32,
     /// Last backoff exponent applied. Used to set `skip_remaining` to
     /// `1 << level` on the next failure. Reset to 0 on `Pruned`.
     backoff_level: u8,
@@ -965,6 +970,31 @@ struct PruneBackoffState {
 /// snapshot is released.
 const MAX_PRUNE_BACKOFF_LEVEL: u8 = 5;
 
+/// The longest one backoff lasts. Ticks stretch to several seconds on a busy
+/// database, where 32 of them would keep a ring from turning for minutes.
+const MAX_PRUNE_BACKOFF: Duration = Duration::from_secs(32);
+
+/// How many times in a row a prune is blocked before the leader holds back
+/// long reads for it. One blocked prune is routine and retries next tick.
+const BLOCKED_PRUNES_BEFORE_GATE: u32 = 2;
+
+/// How long a gated prune waits for the long reads in progress. New ones wait
+/// behind it, so this also bounds how long they are held back.
+const GATED_PRUNE_READ_WAIT: Duration = Duration::from_secs(30);
+
+/// How long one gated pass keeps pruning, and so keeps long reads waiting,
+/// before it lets them through. The prune in progress then still finishes.
+const GATED_PRUNE_BUDGET: Duration = Duration::from_secs(5);
+
+/// The pause before a gated pass tries again after some other statement
+/// blocked it.
+const GATED_PRUNE_RETRY_GAP: Duration = Duration::from_millis(50);
+
+/// The wait for the gate that holds back long reads, `None` when they outlast
+/// it.
+type GateWait<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<LongReadHold>> + Send + 'a>>;
+
 impl PruneBackoffTracker {
     fn new() -> Self {
         Self::default()
@@ -975,6 +1005,13 @@ impl PruneBackoffTracker {
     fn should_skip(&self, branch: &'static str) -> bool {
         let mut branches = self.branches.lock_unpoisoned();
         let state = branches.entry(branch).or_default();
+        if state
+            .retry_by
+            .is_some_and(|retry_by| Instant::now() >= retry_by)
+        {
+            state.skip_remaining = 0;
+            state.retry_by = None;
+        }
         if state.skip_remaining > 0 {
             state.skip_remaining -= 1;
             true
@@ -991,11 +1028,41 @@ impl PruneBackoffTracker {
         state.backoff_level = 0;
     }
 
+    /// Whether prune of some ring keeps losing its locks to other statements.
+    fn wants_gate(&self) -> bool {
+        self.branches
+            .lock_unpoisoned()
+            .values()
+            .any(|state| state.blocked_in_a_row >= BLOCKED_PRUNES_BEFORE_GATE)
+    }
+
+    /// Starts the count for [`Self::wants_gate`] again on every branch.
+    fn forget_blocked(&self) {
+        for state in self.branches.lock_unpoisoned().values_mut() {
+            state.blocked_in_a_row = 0;
+        }
+    }
+
+    /// What a repeat of `branch`'s prune would work from: whether the last one
+    /// was blocked, and the last slot and generation pruned.
+    fn progress(&self, branch: &'static str) -> (bool, Option<(i32, i64)>) {
+        self.branches
+            .lock_unpoisoned()
+            .get(branch)
+            .map_or((false, None), |state| {
+                (state.blocked_in_a_row > 0, state.last_pruned)
+            })
+    }
+
     /// Update backoff state: active data backs off, lock contention retries
     /// next tick, successful pruning resets, and no-work outcomes are neutral.
     fn record_outcome(&self, branch: &'static str, outcome: &PruneOutcome) {
         let mut branches = self.branches.lock_unpoisoned();
         let state = branches.entry(branch).or_default();
+        state.blocked_in_a_row = match outcome {
+            PruneOutcome::Blocked { .. } => state.blocked_in_a_row.saturating_add(1),
+            _ => 0,
+        };
         match outcome {
             PruneOutcome::Pruned {
                 slot, generation, ..
@@ -1014,6 +1081,7 @@ impl PruneBackoffTracker {
                     .saturating_add(1)
                     .min(MAX_PRUNE_BACKOFF_LEVEL);
                 state.skip_remaining = 1u32 << state.backoff_level;
+                state.retry_by = Some(Instant::now() + MAX_PRUNE_BACKOFF);
             }
             PruneOutcome::Noop => {}
         }
@@ -1287,6 +1355,7 @@ impl QueueRingPinReport {
 const PRUNE_BRANCH_LEASE: &str = "lease";
 const PRUNE_BRANCH_CLAIM: &str = "claim";
 const PRUNE_BRANCH_QUEUE: &str = "queue";
+const PRUNE_BRANCH_PARKED: &str = "parked";
 
 /// Claims checked per statement of the stale unique claim cleanup, how long
 /// one cleanup tick may spend on it, and the rest between whole passes.
@@ -2212,8 +2281,8 @@ impl MaintenanceService {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
-            // Per-branch overrun tracker (#242), shared by the recovery and
-            // hygiene loops below (#303, ADR-051).
+            // Per-branch overrun tracker (#242), shared by the recovery,
+            // hygiene and ring loops below (#303, ADR-051).
             let branch_tracker = MaintenanceBranchTracker::new();
             // Per-segment prune backoff (#169). Gates the prune step of
             // each rotate branch so a pinned MVCC snapshot doesn't make
@@ -2263,7 +2332,7 @@ impl MaintenanceService {
 
             // #303 (ADR-051): promotion and rescue run in their own loop, so
             // a hygiene branch waiting on a lock or scanning a large table
-            // cannot hold back the work users wait on. Both loops run on this
+            // cannot hold back the work users wait on. All loops run on this
             // task and end with the term: `term` is cancelled on shutdown or
             // when the observer loses the lock session, and each loop returns
             // at its next select. `run_leader_term` then waits for a branch
@@ -2328,12 +2397,6 @@ impl MaintenanceService {
             };
 
             let hygiene = async {
-                let mut queue_idle_backoff =
-                    IdleRotateBackoff::new(vacuum_queue_interval.unwrap_or(Duration::from_secs(1)));
-                let mut lease_idle_backoff =
-                    IdleRotateBackoff::new(vacuum_lease_interval.unwrap_or(Duration::from_secs(1)));
-                let mut claim_idle_backoff =
-                    IdleRotateBackoff::new(vacuum_claim_interval.unwrap_or(Duration::from_secs(1)));
                 // Do an initial sync immediately on becoming leader
                 self.sync_periodic_jobs_to_db().await;
                 loop {
@@ -2396,6 +2459,50 @@ impl MaintenanceService {
                                 self.admitted(MaintenanceBranch::TerminalRollup, timer, self.rollup_terminal_count_deltas()).await;
                             }
                         }
+                    }
+                }
+            };
+
+            // Rotation and prune run in their own loop: a batch operation scan,
+            // a cleanup or a cron sync can take a minute on a busy database,
+            // and rings that stop turning for that long make every statement
+            // over them slower. One loop for all the rings, the gated pass
+            // included, so they still take their locks one at a time.
+            let rings = async {
+                let mut queue_idle_backoff =
+                    IdleRotateBackoff::new(vacuum_queue_interval.unwrap_or(Duration::from_secs(1)));
+                let mut lease_idle_backoff =
+                    IdleRotateBackoff::new(vacuum_lease_interval.unwrap_or(Duration::from_secs(1)));
+                let mut claim_idle_backoff =
+                    IdleRotateBackoff::new(vacuum_claim_interval.unwrap_or(Duration::from_secs(1)));
+                // Runs beside the ring branches, so that waiting for long reads
+                // to end does not hold up the rings they do not block.
+                let mut gate_wait: Option<GateWait<'_>> = None;
+                let mut next_gate_wait = Instant::now();
+                loop {
+                    if gate_wait.is_none()
+                        && prune_tracker.wants_gate()
+                        && Instant::now() >= next_gate_wait
+                    {
+                        gate_wait = self.hold_long_reads();
+                    }
+                    tokio::select! {
+                        _ = term.cancelled() => return,
+                        gate = async {
+                            match &mut gate_wait {
+                                Some(wait) => wait.as_mut().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            if term_over() { return; }
+                            gate_wait = None;
+                            match gate {
+                                Some(gate) => self.run_gated_prune(gate, &prune_tracker).await,
+                                // The reads held back meanwhile get as long to
+                                // run before the next wait holds new ones back.
+                                None => next_gate_wait = Instant::now() + GATED_PRUNE_READ_WAIT,
+                            }
+                        }
                         _ = async {
                             if let Some(timer) = &mut vacuum_queue_timer {
                                 timer.tick().await;
@@ -2413,7 +2520,7 @@ impl MaintenanceService {
                             if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::RotateQueue.classification().0, interval, &self.metrics) {
                                 let idle = self.admitted(MaintenanceBranch::RotateQueue, timer, async {
                                     let idle = self.rotate_queue_storage_queue(&prune_tracker).await;
-                                    self.maintain_parked_slots().await;
+                                    self.maintain_parked_slots(&prune_tracker).await;
                                     idle
                                 }).await;
                                 queue_idle_backoff.record(idle);
@@ -2462,7 +2569,7 @@ impl MaintenanceService {
             };
 
             let work = async {
-                tokio::join!(recovery, hygiene);
+                tokio::join!(recovery, hygiene, rings);
             };
             // The leader and due gauges drop to 0 as soon as the term
             // relinquishes leadership, not after the branch in flight drains.
@@ -5222,10 +5329,83 @@ impl MaintenanceService {
         parked > 0
     }
 
+    /// Starts holding back new long reads for a prune that keeps being blocked,
+    /// and waits for those in progress. Overlapping admin reads can keep every
+    /// partition locked for as long as dashboards are open, and prune's own
+    /// bounded lock requests can't wait them out without stalling claims. A
+    /// ring that stays blocked stops rotating, and all work then lands in one
+    /// ever larger slot, which makes those reads, and claims, slower still.
+    fn hold_long_reads(&self) -> Option<GateWait<'_>> {
+        let runtime = self.storage.queue_storage()?;
+        if !self.control.allowed() {
+            return None;
+        }
+        Some(Box::pin(async move {
+            match runtime
+                .store
+                .hold_long_reads(&self.pool, GATED_PRUNE_READ_WAIT)
+                .await
+            {
+                Ok(Some(gate)) => Some(gate),
+                Ok(None) => {
+                    warn!(
+                        waited_secs = GATED_PRUNE_READ_WAIT.as_secs(),
+                        "Admin reads outlasted the wait for a gated ring prune"
+                    );
+                    None
+                }
+                Err(err) => {
+                    warn!(error = %err, "Failed to hold back admin reads for ring prune");
+                    None
+                }
+            }
+        }))
+    }
+
+    /// Turns the queue and claim rings, and empties the parked slots, while
+    /// `gate` holds back long reads, until neither ring has more to reclaim or
+    /// [`GATED_PRUNE_BUDGET`] is spent. Then lets the reads through.
+    async fn run_gated_prune(&self, gate: LongReadHold, prune_tracker: &PruneBackoffTracker) {
+        if let Some(admission) = self.control.admit(MaintenanceBranch::RotateQueue) {
+            let deadline = Instant::now() + GATED_PRUNE_BUDGET;
+            admission
+                .run(Box::pin(async {
+                    for branch in [PRUNE_BRANCH_QUEUE, PRUNE_BRANCH_CLAIM] {
+                        loop {
+                            let (_, pruned_before) = prune_tracker.progress(branch);
+                            if branch == PRUNE_BRANCH_QUEUE {
+                                self.rotate_queue_storage_queue(prune_tracker).await;
+                            } else {
+                                self.rotate_queue_storage_claims(prune_tracker).await;
+                            }
+                            let (blocked, pruned) = prune_tracker.progress(branch);
+                            if (!blocked && pruned == pruned_before) || Instant::now() >= deadline {
+                                break;
+                            }
+                            if blocked {
+                                tokio::time::sleep(GATED_PRUNE_RETRY_GAP).await;
+                            }
+                        }
+                    }
+                    *self
+                        .parked_slots_due
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    self.maintain_parked_slots(prune_tracker).await;
+                }))
+                .await;
+        }
+        // Another gated pass takes new evidence that prune is blocked.
+        prune_tracker.forget_blocked();
+        if let Err(err) = gate.release().await {
+            debug!(error = %err, "Failed to close the ring prune gate's connection");
+        }
+    }
+
     /// Reclaims what claims have left behind in the parked slots, at most once
     /// per [`PARKED_SLOTS_INTERVAL`] unless the last call ran out of time. A
     /// schema that never enabled parking has none.
-    async fn maintain_parked_slots(&self) {
+    async fn maintain_parked_slots(&self, prune_tracker: &PruneBackoffTracker) {
         let Some(runtime) = self.storage.queue_storage() else {
             return;
         };
@@ -5253,6 +5433,9 @@ impl MaintenanceService {
             .await
         {
             Ok(outcome) => {
+                if let Some(prune) = &outcome.prune {
+                    prune_tracker.record_outcome(PRUNE_BRANCH_PARKED, prune);
+                }
                 if outcome.more || outcome.switched {
                     *self
                         .parked_slots_due
@@ -6126,7 +6309,7 @@ impl MaintenanceService {
             return;
         }
 
-        let stats = match awa_model::admin::queue_overviews(&self.pool).await {
+        let stats = match awa_model::admin::queue_overviews_for_maintenance(&self.pool).await {
             Ok(stats) => stats,
             Err(err) => {
                 branch_failed(&err);
@@ -8902,7 +9085,7 @@ mod tests {
                 .await
                 .expect("complete");
             service.rotate_queue_storage_queue(&prune_tracker).await;
-            service.maintain_parked_slots().await;
+            service.maintain_parked_slots(&prune_tracker).await;
             generation = sqlx::query_scalar("SELECT max(ready_generation) FROM leader_parking.ready_entries WHERE ready_slot < 1000")
             .fetch_one(&pool)
             .await
@@ -8993,7 +9176,7 @@ mod tests {
                 .expect("complete");
             service.rotate_queue_storage_queue(&prune_tracker).await;
             service.rotate_queue_storage_claims(&prune_tracker).await;
-            service.maintain_parked_slots().await;
+            service.maintain_parked_slots(&prune_tracker).await;
             (ready_generation, claims) = sqlx::query_as(
                 "SELECT (SELECT max(ready_generation) FROM leader_attempts.ready_entries WHERE ready_slot < 1000),
                         (SELECT count(*) FROM leader_attempts.lease_claim_batches WHERE $1 = ANY(job_ids))",
@@ -9201,6 +9384,168 @@ mod tests {
             "released in {:?}, not on the refresh cadence",
             started.elapsed()
         );
+    }
+
+    /// Ring prunes that keep being blocked make the leader hold long reads back
+    /// and prune, although the reads overlap without a pause.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn blocked_ring_prunes_are_followed_by_a_gated_pass() {
+        // The key admin snapshot reads take, see `close_prune_gate` in awa-model.
+        const GATE: &str = "hashtextextended('awa.queue_prune_read_gate:awa', 0)";
+        let _guard = db_test_mutex().lock().await;
+        let pool = setup_pool(12).await;
+        reset_schema(&pool).await;
+        migrations::run(&pool).await.expect("migrations");
+        let config = QueueStorageConfig::default();
+        let store = QueueStorage::new(config.clone()).expect("queue storage");
+        store.install(&pool).await.expect("install");
+        store
+            .enqueue_batch(&pool, "gated_prune", 2, 4)
+            .await
+            .expect("enqueue");
+        let claimed = store
+            .claim_runtime_batch(&pool, "gated_prune", 4, Duration::from_secs(60))
+            .await
+            .expect("claim");
+        store
+            .complete_runtime_batch(&pool, &claimed)
+            .await
+            .expect("complete");
+        assert!(matches!(
+            store.rotate(&pool).await.expect("rotate"),
+            RotateOutcome::Rotated { .. }
+        ));
+        assert!(matches!(
+            store.rotate_claims(&pool).await.expect("rotate claims"),
+            RotateOutcome::Rotated { .. }
+        ));
+
+        let stop = CancellationToken::new();
+        let mut readers = Vec::new();
+        for reader in 0..3u32 {
+            let (pool, stop) = (pool.clone(), stop.clone());
+            readers.push(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500) * reader).await;
+                while !stop.is_cancelled() {
+                    sqlx::query(audited_sql(format!(
+                        "SELECT pg_advisory_xact_lock_shared({GATE})"
+                    )))
+                    .execute(&pool)
+                    .await
+                    .expect("wait at the gate");
+                    let mut tx = pool.begin().await.expect("begin");
+                    sqlx::query(audited_sql(format!(
+                        "SELECT pg_try_advisory_xact_lock_shared({GATE})"
+                    )))
+                    .execute(&mut *tx)
+                    .await
+                    .expect("enter the gate");
+                    sqlx::query(
+                        "SELECT (SELECT count(*) FROM awa.ready_entries)
+                              + (SELECT count(*) FROM awa.lease_claims)
+                              + (SELECT count(*) FROM awa.lease_claim_batches)
+                         FROM pg_sleep(1.5)",
+                    )
+                    .execute(&mut *tx)
+                    .await
+                    .expect("read");
+                    tx.commit().await.expect("commit");
+                }
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+
+        let service = ring_pin_leader(&pool, config, None);
+        service
+            .control
+            .observe_pool(&pool)
+            .await
+            .expect("observe the runtime control");
+        let prune_tracker = PruneBackoffTracker::new();
+        let sealed_rows = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT (SELECT count(*) FROM awa.ready_entries_0)
+                      + (SELECT count(*) FROM awa.lease_claims_0)
+                      + (SELECT count(*) FROM awa.lease_claim_batches_0)",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("count")
+        };
+        let before = sealed_rows().await;
+        assert!(
+            before > 4,
+            "both rings hold rows in their sealed slot: {before}"
+        );
+        service.rotate_queue_storage_queue(&prune_tracker).await;
+        assert!(!prune_tracker.wants_gate(), "one blocked prune is routine");
+        service.rotate_queue_storage_queue(&prune_tracker).await;
+        assert!(prune_tracker.wants_gate());
+        assert_eq!(
+            sealed_rows().await,
+            before,
+            "the ticks' prunes were blocked"
+        );
+
+        let gate = tokio::time::timeout(
+            Duration::from_secs(10),
+            service.hold_long_reads().expect("queue storage is active"),
+        )
+        .await
+        .expect("the reads in progress end")
+        .expect("the reads in progress end within the wait");
+        service
+            .control
+            .observe_pool(&pool)
+            .await
+            .expect("observe the runtime control");
+        service.run_gated_prune(gate, &prune_tracker).await;
+        assert_eq!(sealed_rows().await, 0, "the gated pass pruned both slots");
+        assert!(!prune_tracker.wants_gate());
+
+        stop.cancel();
+        for reader in readers {
+            reader.await.expect("reader");
+        }
+    }
+
+    #[test]
+    fn prune_backoff_ends_by_the_clock_when_ticks_are_slow() {
+        let tracker = PruneBackoffTracker::new();
+        for _ in 0..=MAX_PRUNE_BACKOFF_LEVEL {
+            tracker.record_outcome(
+                PRUNE_BRANCH_QUEUE,
+                &PruneOutcome::SkippedActive {
+                    slot: 0,
+                    reason: SkipReason::QueueActiveLeases,
+                    count: 1,
+                },
+            );
+        }
+        assert!(tracker.should_skip(PRUNE_BRANCH_QUEUE));
+        tracker
+            .branches
+            .lock()
+            .unwrap()
+            .get_mut(PRUNE_BRANCH_QUEUE)
+            .unwrap()
+            .retry_by = Some(Instant::now());
+        assert!(!tracker.should_skip(PRUNE_BRANCH_QUEUE));
+    }
+
+    #[test]
+    fn only_repeated_lock_contention_asks_to_hold_reads_back() {
+        let tracker = PruneBackoffTracker::new();
+        let blocked = PruneOutcome::Blocked { slot: 0 };
+        tracker.record_outcome(PRUNE_BRANCH_CLAIM, &blocked);
+        assert!(!tracker.wants_gate());
+        tracker.record_outcome(PRUNE_BRANCH_CLAIM, &PruneOutcome::Noop);
+        tracker.record_outcome(PRUNE_BRANCH_CLAIM, &blocked);
+        assert!(!tracker.wants_gate());
+        tracker.record_outcome(PRUNE_BRANCH_CLAIM, &blocked);
+        assert!(tracker.wants_gate());
+        tracker.forget_blocked();
+        assert!(!tracker.wants_gate());
     }
 
     #[test]

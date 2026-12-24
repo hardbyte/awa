@@ -15,7 +15,9 @@ use crate::error::{map_sqlx_error, AwaError};
 use crate::filter::{JobCount, JobFilter};
 use crate::job::{JobRow, JobState};
 use crate::queue_storage::QueueStorage;
-use crate::read_transaction::{read_until_untruncated, GuardedSnapshot, TruncationGuard};
+use crate::read_transaction::{
+    read_until_untruncated, GuardedSnapshot, PruneGate, TruncationGuard,
+};
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
@@ -939,7 +941,9 @@ async fn fetch_phases(
     let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool)
         .await
         .map_err(map_sqlx_error)?;
-    let snapshot = GuardedSnapshot::before_begin(&mut begin_guard.connection, schema, guard)
+    let started = std::time::Instant::now();
+    let gate = PruneGate::for_timeout(timeout);
+    let snapshot = GuardedSnapshot::before_begin(&mut begin_guard.connection, schema, guard, gate)
         .await
         .map_err(map_sqlx_error)?;
     let mut tx = sqlx::Connection::begin_with(
@@ -951,7 +955,7 @@ async fn fetch_phases(
     begin_guard.begin_pending = false;
     plan_reads(&mut tx, false).await?;
     if let Some(timeout) = timeout {
-        set_statement_timeout(&mut tx, timeout).await?;
+        set_statement_timeout(&mut tx, timeout.saturating_sub(started.elapsed())).await?;
     }
     snapshot
         .after_begin(tx.as_mut(), schema)
@@ -993,10 +997,16 @@ async fn fetch_phases(
 /// [`ReadBudget`]; a batch operation's preview count passes `None`.
 async fn fetch_scalars(
     pool: &PgPool,
+    schema: &str,
     statement: Statement,
     timeout: Option<std::time::Duration>,
 ) -> Result<Vec<i64>, AwaError> {
     let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool)
+        .await
+        .map_err(map_sqlx_error)?;
+    let started = std::time::Instant::now();
+    let gate = PruneGate::for_timeout(timeout);
+    gate.wait(&mut begin_guard.connection, schema)
         .await
         .map_err(map_sqlx_error)?;
     // The statement locks its partitions before it takes a READ COMMITTED
@@ -1010,8 +1020,11 @@ async fn fetch_scalars(
     begin_guard.begin_pending = false;
     plan_reads(&mut tx, false).await?;
     if let Some(timeout) = timeout {
-        set_statement_timeout(&mut tx, timeout).await?;
+        set_statement_timeout(&mut tx, timeout.saturating_sub(started.elapsed())).await?;
     }
+    gate.enter(tx.as_mut(), schema)
+        .await
+        .map_err(map_sqlx_error)?;
     let rows = statement
         .query_scalar()
         .fetch_all(tx.as_mut())
@@ -1278,11 +1291,12 @@ async fn count_within(
     cap: Option<i64>,
     budget: &ReadBudget,
 ) -> Result<JobCount, AwaError> {
-    let Some((_, statement)) = statement(pool, filter, eligible, Window::Unbounded { cap }).await?
+    let Some((store, statement)) =
+        statement(pool, filter, eligible, Window::Unbounded { cap }).await?
     else {
         return Ok(JobCount::Exact(0));
     };
-    let n = fetch_scalars(pool, statement, Some(budget.remaining()?))
+    let n = fetch_scalars(pool, store.schema(), statement, Some(budget.remaining()?))
         .await?
         .first()
         .copied()

@@ -2,7 +2,7 @@
 //! Handler returns are not commits; lifecycle hooks are best-effort notifications.
 
 use super::config::Persona;
-use super::ledger::{expect, flag, JobRecord, TERMINAL_PROOF_STRIDE};
+use super::ledger::{expect, flag, samples_terminal_proof, JobRecord, TERMINAL_PROOF_STRIDE};
 use super::shared::Shared;
 use super::stop::Stop;
 use sqlx::PgPool;
@@ -22,9 +22,12 @@ pub async fn run(shared: Arc<Shared>, pool: PgPool, stop: Stop) {
     }
 }
 
-/// One statement gives one snapshot. Explicit eventful attempts have bounded
-/// input/result counts and a two-second statement timeout. NO_EVENTS keeps its
-/// immutable sample; neither a returned handler nor a missed query proves a commit.
+/// One statement gives one snapshot. Explicit attempts have bounded input/result
+/// counts and a two-second statement timeout. They are the returned eventful jobs
+/// and the returned part of the NO_EVENTS sample: a query that times out for more
+/// than the 30-second window would otherwise miss a sampled job for good, and its
+/// rows can be pruned before the final check. Neither a returned handler nor a
+/// missed query proves a commit.
 pub async fn observe(shared: &Shared, pool: &PgPool) {
     if shared.gate_proof.get().is_some() {
         super::gate_proof::observe(shared).await;
@@ -34,7 +37,7 @@ pub async fn observe(shared: &Shared, pool: &PgPool) {
     let mut pending = Vec::new();
     shared.ledger.for_each(|id, record| {
         if record.has(flag::RETURNED_COMPLETED)
-            && !record.has(flag::NO_EVENTS)
+            && (!record.has(flag::NO_EVENTS) || samples_terminal_proof(id))
             && !record.has_durable_terminal()
             && !record.has(flag::OPERATOR_REMOVED)
             && !record.has(flag::DLQ_PURGED)
