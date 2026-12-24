@@ -127,6 +127,24 @@ fn released_python() -> PathBuf {
     }
 }
 
+/// Whether the released artifact is `minimum` or later.
+fn released_version_at_least(minimum: [u32; 3]) -> bool {
+    let output = std::process::Command::new(released_python())
+        .args([
+            "-c",
+            "import importlib.metadata as m; print(m.version('awa-pg'))",
+        ])
+        .output()
+        .expect("read the released awa-pg version");
+    let version = String::from_utf8(output.stdout).expect("version is UTF-8");
+    let parts: Vec<u32> = version
+        .trim()
+        .split('.')
+        .map(|part| part.parse().expect("a final release such as 0.6.21"))
+        .collect();
+    parts.as_slice() >= minimum.as_slice()
+}
+
 fn mixed_fleet_helper() -> PathBuf {
     workspace_root().join("awa-python/tests/mixed_fleet_helper.py")
 }
@@ -476,7 +494,11 @@ async fn wait_for_expired_compact_claim(pool: &sqlx::PgPool, job_id: i64, timeou
     }
 }
 
-async fn assert_released_worker_is_fenced(queue: &str) {
+/// A released worker that migrates at startup, as the helper does, is refused
+/// by the newer schema and exits. This says nothing about a released worker
+/// that does not migrate: it starts and runs jobs after the flip, but cannot
+/// rotate the rings.
+async fn assert_released_worker_cannot_migrate(queue: &str) {
     let output = tokio::time::timeout(Duration::from_secs(20), async {
         Command::new(released_python())
             .arg(mixed_fleet_helper())
@@ -505,7 +527,7 @@ async fn assert_released_worker_is_fenced(queue: &str) {
     );
     assert!(
         refusal.contains("schema") || refusal.contains("partition"),
-        "released worker must fail loudly after flip; output:\n{refusal}"
+        "released worker must fail loudly when it migrates; output:\n{refusal}"
     );
 }
 
@@ -1037,8 +1059,8 @@ async fn test_migrate_first_mixed_fleet_flip_and_fence() {
         );
     }
 
-    assert_released_worker_is_fenced(&queue).await;
-    report.phase("returning_released_artifact_fenced");
+    assert_released_worker_cannot_migrate(&queue).await;
+    report.phase("returning_released_artifact_refused_at_migrate");
 
     let current_after_flip = current_client(pool.clone(), &queue, current_completed.clone());
     current_after_flip
@@ -1829,8 +1851,8 @@ async fn test_binary_first_current_refuses_v040_then_rolls_after_migration() {
     flip_after_released_heartbeats_stale(&pool).await;
     report.phase("authority_flipped_with_stamped_fleet_live");
 
-    assert_released_worker_is_fenced(&queue).await;
-    report.phase("returning_released_artifact_fenced");
+    assert_released_worker_cannot_migrate(&queue).await;
+    report.phase("returning_released_artifact_refused_at_migrate");
 
     // The same current runtime keeps operating across the flip, with no
     // restart, and drains post-flip traffic in ledger authority.
@@ -2012,8 +2034,8 @@ async fn test_migrate_first_full_workload_reconciles_designed_outcomes() {
 
     report.phase("pre_flip_workload_drained");
     flip_after_released_heartbeats_stale(&pool).await;
-    assert_released_worker_is_fenced(&queue).await;
-    report.phase("flipped_and_fenced");
+    assert_released_worker_cannot_migrate(&queue).await;
+    report.phase("flipped_and_old_migrate_refused");
 
     // The same designed workload must reconcile identically in ledger
     // authority, including a post-flip cron fire.
@@ -2202,8 +2224,8 @@ async fn test_overlap_current_roll_races_live_migration() {
     // fleet still live, and fence the returning released artifact.
     old_worker.shutdown().await;
     flip_after_released_heartbeats_stale(&pool).await;
-    assert_released_worker_is_fenced(&queue).await;
-    report.phase("flipped_and_fenced");
+    assert_released_worker_cannot_migrate(&queue).await;
+    report.phase("flipped_and_old_migrate_refused");
 
     let mut all_accepted = accepted;
     let first_post_flip = all_accepted.iter().max().copied().unwrap_or(0) + 1;
@@ -2649,8 +2671,10 @@ async fn test_released_producer_across_claim_route_activation() {
 
 /// A released worker beside parked slots (v071, ADR-058). It works off rows
 /// that were parked before it joined. Its attempts stay put while its runtime
-/// is reported. If one moves because the report has lapsed, the released
-/// completion cannot end it, and the job is rescued and runs again.
+/// is reported. One can still move once the report has lapsed. A completion
+/// from 0.6.21 or later finds it by job and attempt and ends it. An earlier
+/// one looks for it under its old slot, cannot end it, and the job is rescued
+/// and runs again.
 #[tokio::test]
 #[ignore = "requires a released awa-pg environment"]
 async fn test_released_worker_beside_parked_slots() {
@@ -2762,16 +2786,39 @@ async fn test_released_worker_beside_parked_slots() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
-    wait_for(ids[3], JobState::Running, 1).await;
+    let released_ends_moved_attempts = released_version_at_least([0, 6, 21]);
+    let (state, phase) = if released_ends_moved_attempts {
+        (
+            JobState::Completed,
+            "unreported_attempt_moved_and_completed",
+        )
+    } else {
+        (
+            JobState::Running,
+            "unreported_attempt_moved_and_not_completed",
+        )
+    };
+    wait_for(ids[3], state, 1).await;
     released.shutdown().await;
-    report.phase("unreported_attempt_moved_and_not_completed");
+    report.phase(phase);
 
     let completed = Arc::new(Mutex::new(HashSet::new()));
     let current = current_client(pool.clone(), &queue, completed.clone());
     current.start().await.unwrap();
-    wait_for(ids[3], JobState::Completed, 2).await;
+    if released_ends_moved_attempts {
+        // Long enough for a rescue to hand the job out again, if one would.
+        // The finished job may be pruned in that time.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    } else {
+        wait_for(ids[3], JobState::Completed, 2).await;
+    }
     current.shutdown(Duration::from_secs(5)).await;
-    assert_eq!(*completed.lock().unwrap(), HashSet::from([3]));
+    let rerun = if released_ends_moved_attempts {
+        HashSet::new()
+    } else {
+        HashSet::from([3])
+    };
+    assert_eq!(*completed.lock().unwrap(), rerun);
     let open: i64 = sqlx::query_scalar("SELECT count(*) FROM awa.leases")
         .fetch_one(&pool)
         .await

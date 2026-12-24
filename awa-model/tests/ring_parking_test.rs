@@ -1247,6 +1247,12 @@ async fn an_attempt_waits_for_the_cursor_to_pass_it(pool: PgPool) -> TestResult 
         let refused = store.park_attempts(&pool, Duration::ZERO).await?;
         // The refused call moved the cursor, so the next one parks them.
         let parked = store.park_attempts(&pool, Duration::ZERO).await?;
+        // A lease that was only ever parked leaves the lease ring nothing to
+        // reclaim.
+        assert!(matches!(
+            store.rotate_leases(&pool).await?,
+            RotateOutcome::SkippedIdle { .. }
+        ));
         for _ in 1..SLOTS {
             store.rotate(&pool).await?;
         }
@@ -1363,6 +1369,42 @@ async fn an_aged_attempt_with_a_lease_completes(pool: PgPool) -> TestResult {
             "{schema}"
         );
     }
+    Ok(())
+}
+
+/// A job claimed from the parked slots has its ready row where parking would
+/// put it. Its claim must still be closed, or the claim ring waits for it.
+#[sqlx::test(migrations = false)]
+async fn a_long_attempt_claimed_from_a_parked_slot_is_parked(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_again").await?;
+    enqueue(&pool, &store, LANE, 0..3).await?;
+    wrap_ring(&pool, &store).await?;
+    assert_eq!(park_all(&pool, &store, LANE, 0).await?, 3);
+    let claimed = store
+        .claim_runtime_batch(&pool, LANE, 3, Duration::from_secs(600))
+        .await?;
+    assert_eq!(claimed.len(), 3);
+    assert_eq!(
+        store.park_attempts(&pool, Duration::ZERO).await?,
+        AttemptParkOutcome::Parked {
+            attempts: 3,
+            more: false
+        }
+    );
+    assert_eq!(
+        store.park_attempts(&pool, Duration::ZERO).await?,
+        AttemptParkOutcome::Nothing
+    );
+    store.rotate_claims(&pool).await?;
+    let pruned = store.prune_oldest_claims(&pool).await?;
+    assert!(
+        matches!(pruned, PruneOutcome::Pruned { slot: 0, .. }),
+        "{pruned:?}"
+    );
+    assert_eq!(
+        store.complete_runtime_batch(&pool, &claimed).await?.len(),
+        claimed.len()
+    );
     Ok(())
 }
 

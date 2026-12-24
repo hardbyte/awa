@@ -137,6 +137,12 @@ async fn job_reads_stay_quick_over_a_large_retained_history(pool: PgPool) {
     let states = quick("state counts", admin::state_counts(&pool)).await;
     assert_eq!(states.counts.get(&JobState::Running), Some(&RUNNING));
     quick("queue overviews", admin::queue_overviews(&pool)).await;
+    let kinds = quick("job kinds", admin::distinct_kinds(&pool)).await;
+    assert_eq!(kinds, ["history"]);
+    let queues = quick("queue names", admin::distinct_queues(&pool)).await;
+    assert_eq!(queues, ["history"]);
+    let overviews = quick("job kind overviews", admin::job_kind_overviews(&pool)).await;
+    assert_eq!(overviews[0].job_count, JOBS);
     quick(
         "attention counts",
         admin::attention_counts(&pool, &Default::default()),

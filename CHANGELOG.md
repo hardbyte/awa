@@ -12,7 +12,8 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   install. It now inserts the batch through `awa.insert_jobs_compat_batch`
   instead of one row at a time, so a large batch is much faster and no longer
   holds a ring slot for a minute or more. On an older schema it returns an
-  error that asks for `awa migrate`.
+  error that asks for `awa migrate`. A batch with more than 1 GB of payload is
+  refused with a validation error: split it.
 - **A new database starts on queue storage as soon as `awa migrate` finishes**
   (v075). Before, an application that enqueued before its first worker started
   left the database on the deprecated canonical engine (#935). A worker
@@ -47,6 +48,7 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 - **Attempt guard: migration v078, `<schema>.assert_attempt` and `JobContext::assert_attempt_in_tx`** ([ADR-042](docs/adr/042-caller-owned-finalization-transactions.md), #920). A handler that writes rows which must only land while its attempt is still current calls `ctx.assert_attempt_in_tx(&mut tx)` (Python: `await job.assert_attempt(tx)` or `job.assert_attempt_sync(tx)`) before writing them in `tx`. The guard raises `AwaError::StaleAttempt` (SQLSTATE `WA001`, Python `awa.StaleAttempt`) if the attempt was rescued, completed or superseded, and otherwise holds the attempt so rescue and completion wait or skip until `tx` ends. Given a `callback_id`, the SQL function also requires it to be the attempt's current callback and holds off resuming or cancelling that callback until the transaction ends. It never waits on a row lock: if a closer holds the attempt's row it fails with `55P03` and the caller runs the transaction again. It bounds `tx` with `transaction_timeout` set to `heartbeat_staleness` less twice `heartbeat_interval` and a margin, at most the 120 s finalization deadline, and requires READ COMMITTED (`0A000` otherwise); an earlier `transaction_timeout` the transaction already runs under is kept when it expires first. PostgreSQL 15 and 16 have no `transaction_timeout`, so there the same limit applies to each later statement and each idle gap of `tx`, not to their total. `ctx.attempt_token()` / `job.attempt_token` give the attempt's identity for a process that guards it outside the handler. Batch completion now skips an attempt whose guard is held, for row and compact claims alike, and retries it. v078 installs the function in every queue-storage schema and grants `EXECUTE` to the roles that hold `UPDATE` on `leases`; see [database roles](docs/security/database-roles.md#attempt-guard).
 
 - **Fleet rate limits, set live (ADR-056, #718, migration v069).** `QueueConfig::fleet_rate_limit` caps the rate at which every live runtime serving a queue starts jobs. Each runtime enforces its share, its worker capacity for the queue over the live total, recomputed on the override refresh, so the fleet holds the limit as it scales; `rate_limit` keeps its per-runtime meaning. `awa queue overrides set` gains `--fleet-rate-limit`, `--fleet-rate-burst`, `--rate-burst`, `--reason` and `--by`. A rate override now enables a limit on a queue built without one, and clearing it removes the limit again; before, it could only retune an existing limit. Every override write records who made it and why and advances an override revision, and each runtime publishes the revision, share and rate it applied in its snapshot, which `awa queue overrides show` reports as "applied by N of M live runtimes". The HTTP API, admin UI and Python bindings follow. See [v069](docs/migration-notes-0.7.md#v069-fleet-rate-limit-overrides).
+- **`ClientBuilder::ring_authority_auto_flip(false)`** (Python: `client.start(ring_authority_auto_flip=False)`) keeps a rollback to 0.6 possible after every worker runs 0.7. Otherwise the maintenance leader moves the ring cursors to their ledger after 10 minutes, and 0.6 workers can then run jobs but no longer turn the rings, so storage grows. Set it on every runtime that may lead, and finish later with `awa storage flip-ring-authority`.
 
 ### Forward-ported from 0.6.17
 
@@ -69,9 +71,14 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   - Overlapping admin reads could keep a partition locked for as long as a dashboard was open. When prune is blocked twice in a row, new admin scans and bulk-operation scans wait while those in progress finish and prune runs. Claims, completions, heartbeats and single-job reads never wait for this.
   - The admin read of running receipt claims looked each claim up in the closure ledger. It now collects a slot's closed receipts once.
   - Listing jobs, counting a queue's jobs and looking one job up took time that grew much faster than the finished jobs still retained, and held the rings meanwhile. With 400,000 retained, the five newest jobs took 18 s and one job 1.2 s. They now take about 0.5 s and 20 ms.
+  - The lists of job kinds and queue names (`admin::distinct_kinds`, `admin::distinct_queues`, `/api/stats/kinds`, `/api/stats/queues`) expanded every retained job in one statement. They now read one queue slot at a time: with 400,000 finished jobs, 1.6 s became about 0.1 s and 0.03 s. A kind or queue whose last job was deleted stays listed until prune empties the slot the job ran from. `admin::job_kind_overviews` also counts finished jobs one slot at a time, and holds a blocked prune back for one slot's count, not for all of them. It counts completed jobs just after the others, so a job that completes meanwhile can count twice, in its earlier state and as completed.
   - Queue prune's release of unique keys (#577) could compare every key with every finished job when the partition's statistics were from an earlier lap: about 20 s for 50,000 jobs, with writes to the partition held. It now makes one index probe per job, about 0.2 s in the same case.
-  - The search for abandoned and overdue receipt claims locked every queue partition until its transaction ended, seconds on a loaded database, although it almost always finds nothing. It now looks without those partitions first.
+  - The search for abandoned and overdue receipt claims locked every queue partition until its transaction ended, seconds on a loaded database, although it almost always finds nothing. It now looks without those partitions first, in every claim slot, and locks them only to close the claims it found. In a test with abandoned claims in three slots the partitions were held for 0.3 s instead of 1.3 s.
+  - Closing the abandoned claims it found, and claims past their deadline, then held those partitions through another walk of the claim slot, 5.6 s on average and up to 12 s in a loaded soak. The terminal rows are now read in short lookups that release the partitions at once.
+  - Heartbeats checked for a terminal row in every queue partition. They now check only the partitions their own claims came from, which prune cannot reclaim yet anyway. `ClaimHeartbeatRef` has a new `ready_slot` field for this.
+  - The same check, made as jobs with tags, metadata or other general completions finish, also reads only the partitions of the jobs' own claims.
   - Prune's backoff counted maintenance ticks, which stretch on a busy database, so a ring could go minutes between tries. One backoff now lasts at most 32 seconds.
+- **Completions no longer slow down as their claim slot fills** ([#721](https://github.com/hardbyte/awa/issues/721)). The check that an attempt had not been closed already could read every closed batch in the claim slot, once per job. It applied to completions that don't take the compact path, such as jobs with tags, and to retries, snoozes, failures and heartbeats. In a local test with 3,200 tagged jobs, a batch of 32 took 36 ms instead of 434 ms.
 - **The Prometheus alert rules load in Grafana again.** `awa-alerts-prometheus.yaml` had a duplicate key in the `awa_staged_follow_ups_discarded` rule, and Grafana refuses the whole file for that, so none of its rules were provisioned. Import the file again.
 - **Per-queue gauges no longer outlive a term of leadership.** A runtime that stopped leading but kept running went on exporting its last queue depth, lag and DLQ size, and the dashboards and alerts take the highest value of any runtime. It now sets them to 0, as it already did for due jobs, and so does the leader for a queue that is gone.
 - **The Postgres queue lag and error rate alerts read the live storage tables** instead of `awa.jobs`, once a minute each. With storage in another schema than `awa`, see the [alert guide](docs/grafana/alerts/README.md).
@@ -93,6 +100,21 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   hundred attempts per tick, and could wait 32 seconds before it looked at the
   ring again. It now moves them for up to 2 seconds per tick and looks every 5
   seconds.
+- **A parked attempt no longer keeps an unused lease ring turning** (#779).
+  The lease ring rotated and pruned empty slots for as long as any attempt was
+  parked, and under load those prunes were reported as blocked. The idle check
+  now leaves out the partition of parked attempts, and an attempt without a
+  lease gets one there directly. That partition is number 1,000, so a worker
+  configured with more than 1,000 lease slots (the default is 8) now refuses to
+  start.
+- **Parking a running attempt rarely costs it a heartbeat now** (#779). A
+  heartbeat skipped the attempts that were being moved and came back to them
+  only in the next pass. With a staleness limit of a few heartbeats and a slow
+  database, some were rescued and ran twice. The same pass now tries them
+  again, up to five times.
+- **Parking keeps its pace when looking for attempts is slow** (#779). The
+  search counted towards the 2 seconds a tick may spend moving attempts, so once
+  it took longer than that, a tick moved only 200.
 - **Long-running attempts are parked on a busy database too** (#779). With parked
   slots enabled, every move took a lock on the whole `leases` table and gave up
   after 100 ms, so under load most moves failed and the rings stayed full. Only

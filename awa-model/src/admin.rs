@@ -6,7 +6,7 @@ use crate::job::{JobRow, JobState};
 pub use crate::queue_storage::AVAILABLE_LANE_EXACT_COUNT_CAP;
 use crate::queue_storage::{LaneWalk, LaneWalkDirection, QueueStorage, CAPTURED_LANE_HEADS_SQL};
 use crate::read_transaction::{
-    read_until_untruncated, GuardedSnapshot, PruneGate, TruncationGuard,
+    read_until_untruncated, GuardedSnapshot, PartitionFingerprint, PruneGate, TruncationGuard,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ use sqlx::PgExecutor;
 use sqlx::PgPool;
 use sqlx::Postgres;
 use std::cmp::max;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::str::FromStr;
 use uuid::Uuid;
@@ -335,20 +335,7 @@ async fn callback_job_queue_storage_in_tx(
 /// forms of their own; this is the definition they must agree with.
 #[doc(hidden)]
 pub fn queue_storage_current_jobs_cte(schema: &str) -> String {
-    current_jobs_cte(
-        schema,
-        &format!("{schema}.queue_claim_heads AS claims"),
-        &format!("{schema}.sequence_next_value(claims.seq_name)"),
-        &queue_storage_current_open_claims_sql(schema),
-    )
-}
-
-/// `current_jobs` with `open_claims` spliced in after the lease rows: either
-/// the receipt-claim branches that read the claim ring, or a source of
-/// running rows read some other way. Available rows are those at or past
-/// `claim_seq` in their lane, for each lane of `claim_heads`, a relation
-/// aliased `claims` with `queue`, `priority` and `enqueue_shard`.
-fn current_jobs_cte(schema: &str, claim_heads: &str, claim_seq: &str, open_claims: &str) -> String {
+    let open_claims = queue_storage_current_open_claims_sql(schema);
     format!(
         r#"
         WITH current_available AS (
@@ -361,11 +348,11 @@ fn current_jobs_cte(schema: &str, claim_heads: &str, claim_seq: &str, open_claim
                 ready.run_at,
                 NULL::timestamptz AS finalized_at
             FROM {schema}.ready_entries AS ready
-            JOIN {claim_heads}
+            JOIN {schema}.queue_claim_heads AS claims
               ON claims.queue = ready.queue
              AND claims.priority = ready.priority
              AND claims.enqueue_shard = ready.enqueue_shard
-            WHERE ready.lane_seq >= {claim_seq}
+            WHERE ready.lane_seq >= {schema}.sequence_next_value(claims.seq_name)
               AND NOT EXISTS (
                   SELECT 1 FROM {schema}.ready_tombstones AS tomb
                   WHERE tomb.ready_slot = ready.ready_slot
@@ -736,8 +723,10 @@ enum KindCountSource {
     Available,
     Leased,
     Deferred,
-    Done,
-    Receipts,
+    /// The done rows of one queue slot.
+    Done(usize),
+    /// The compact completions of one queue slot.
+    Receipts(usize),
     Dlq,
 }
 
@@ -809,7 +798,7 @@ fn queue_storage_kind_count_source_sql(schema: &str, source: KindCountSource) ->
             GROUP BY kind, queue
             "#
         ),
-        KindCountSource::Done => format!(
+        KindCountSource::Done(slot) => format!(
             r#"
             SELECT
                 kind,
@@ -822,11 +811,12 @@ fn queue_storage_kind_count_source_sql(schema: &str, source: KindCountSource) ->
                 0::bigint AS available, 0::bigint AS retryable, 0::bigint AS running,
                 count(*) FILTER (WHERE state = 'failed')::bigint AS failed,
                 0::bigint AS dead_lettered
-            FROM {schema}.done_entries
+            FROM {done}
             GROUP BY kind, queue
-            "#
+            "#,
+            done = crate::queue_storage::done_child_name(schema, slot),
         ),
-        KindCountSource::Receipts => format!(
+        KindCountSource::Receipts(slot) => format!(
             r#"
             SELECT
                 ready.kind,
@@ -837,7 +827,7 @@ fn queue_storage_kind_count_source_sql(schema: &str, source: KindCountSource) ->
                 )::bigint AS n_recent,
                 0::bigint AS available, 0::bigint AS retryable, 0::bigint AS running,
                 0::bigint AS failed, 0::bigint AS dead_lettered
-            FROM {schema}.receipt_completion_batches AS batch
+            FROM {batches} AS batch
             CROSS JOIN LATERAL unnest(
                 batch.job_ids,
                 batch.run_leases,
@@ -845,7 +835,7 @@ fn queue_storage_kind_count_source_sql(schema: &str, source: KindCountSource) ->
             ) AS item(job_id, run_lease, lane_seq)
             CROSS JOIN LATERAL (
                 SELECT ready.kind
-                FROM {schema}.ready_entries AS ready
+                FROM {ready} AS ready
                 WHERE ready.ready_slot = batch.ready_slot
                   AND ready.ready_generation = batch.ready_generation
                   AND ready.queue = batch.queue
@@ -858,7 +848,7 @@ fn queue_storage_kind_count_source_sql(schema: &str, source: KindCountSource) ->
                 OFFSET 0
             ) AS ready
             WHERE NOT EXISTS (
-                SELECT 1 FROM {schema}.receipt_completion_tombstones AS tomb
+                SELECT 1 FROM {tombstones} AS tomb
                 WHERE tomb.ready_slot = batch.ready_slot
                   AND tomb.ready_generation = batch.ready_generation
                   AND tomb.job_id = item.job_id
@@ -866,7 +856,11 @@ fn queue_storage_kind_count_source_sql(schema: &str, source: KindCountSource) ->
                   OFFSET 0
             )
             GROUP BY ready.kind, batch.queue
-            "#
+            "#,
+            batches = crate::queue_storage::receipt_completion_batch_child_name(schema, slot),
+            ready = crate::queue_storage::ready_child_name(schema, slot),
+            tombstones =
+                crate::queue_storage::receipt_completion_tombstone_child_name(schema, slot),
         ),
         KindCountSource::Dlq => format!(
             r#"
@@ -4474,21 +4468,28 @@ async fn queue_storage_base_kind_counts(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     store: &QueueStorage,
     heads: LaneHeads,
-) -> Result<Vec<KindQueueCounts>, sqlx::Error> {
-    let mut counts = Vec::new();
-    for source in [
+) -> Result<Vec<KindQueueCounts>, AwaError> {
+    // Done rows are counted one queue slot at a time: one statement over all
+    // slots would hold back prune of every one of them until it ends.
+    let finished = queue_storage_ready_slots(tx.as_mut(), store.schema())
+        .await?
+        .into_iter()
+        .map(KindCountSource::Done);
+    let sources = [
         KindCountSource::Available,
         KindCountSource::Leased,
         KindCountSource::Deferred,
-        KindCountSource::Done,
-        KindCountSource::Receipts,
         KindCountSource::Dlq,
-    ] {
+    ]
+    .into_iter()
+    .chain(finished);
+    let mut counts = Vec::new();
+    for source in sources {
         let sql = queue_storage_kind_count_source_sql(store.schema(), source);
         sqlx::query("SAVEPOINT awa_kind_source")
             .execute(tx.as_mut())
             .await?;
-        let mut query = sqlx::query_as::<_, KindQueueCounts>(audited_sql(sql));
+        let mut query = sqlx::query_as::<_, KindQueueCounts>(audited_sql(sql)).persistent(false);
         if source == KindCountSource::Available {
             query = bind_lane_heads!(query, heads.clone());
         }
@@ -4745,14 +4746,15 @@ async fn queue_storage_running_kind_counts(
     Ok(counts)
 }
 
-/// Kind overviews read from one snapshot, and whether no ring partition was
-/// truncated while that snapshot was in use.
-async fn queue_storage_job_kind_overviews(
+/// Counts by kind and queue of the jobs in every state but completed, and of
+/// the completed jobs with a done row, read from one snapshot, and whether no
+/// ring partition was truncated while that snapshot was in use. The other
+/// completed jobs are [`queue_storage_completed_kind_counts`].
+async fn queue_storage_snapshot_kind_counts(
     store: &QueueStorage,
     pool: &PgPool,
-    sql: &str,
     guard: TruncationGuard,
-) -> Result<(Vec<JobKindOverview>, bool), AwaError> {
+) -> Result<(Vec<KindQueueCounts>, bool), AwaError> {
     let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool).await?;
     let snapshot = GuardedSnapshot::before_begin(
         &mut begin_guard.connection,
@@ -4774,8 +4776,8 @@ async fn queue_storage_job_kind_overviews(
         .await?;
     let heads = queue_storage_lane_heads(&mut tx, store).await?;
     snapshot.enter_gate(tx.as_mut(), store.schema()).await?;
-    let mut sources = queue_storage_base_kind_counts(&mut tx, store, heads.into()).await?;
-    sources.extend(
+    let mut counts = queue_storage_base_kind_counts(&mut tx, store, heads.into()).await?;
+    counts.extend(
         queue_storage_running_kind_counts(&mut tx, store)
             .await?
             .into_iter()
@@ -4791,40 +4793,64 @@ async fn queue_storage_job_kind_overviews(
                 dead_lettered: 0,
             }),
     );
-    let mut columns: [Vec<i64>; 7] = Default::default();
-    let mut kinds = Vec::with_capacity(sources.len());
-    let mut queues = Vec::with_capacity(sources.len());
-    for source in sources {
-        kinds.push(source.kind);
-        queues.push(source.queue);
-        for (column, value) in columns.iter_mut().zip([
-            source.n,
-            source.n_recent,
-            source.available,
-            source.retryable,
-            source.running,
-            source.failed,
-            source.dead_lettered,
-        ]) {
-            column.push(value);
-        }
-    }
-    let mut query = sqlx::query_as::<_, JobKindOverview>(audited_sql(sql.to_owned()))
-        .bind(kinds)
-        .bind(queues);
-    for column in columns {
-        query = query.bind(column);
-    }
-    let rows = query.fetch_all(tx.as_mut()).await?;
     tx.commit().await?;
     let untruncated = snapshot
         .untruncated(&mut begin_guard.connection, store.schema())
         .await?;
     drop(begin_guard);
-    Ok((rows, untruncated))
+    Ok((counts, untruncated))
+}
+
+/// Counts by kind and queue of the jobs the compact completions hold, which
+/// are nearly all completed jobs.
+///
+/// A completion names no kind, so this looks up the ready row of every
+/// retained completed job and is by far the longest part of a kind overview.
+/// Each queue slot is therefore read in a transaction of its own, which holds
+/// only that slot's partitions and prune's gate: a blocked prune waits for one
+/// slot's read, not for all of them, and the next slot's read then waits for
+/// the prune. A slot's completions and ready rows are truncated together, so
+/// each statement counts a slot either before or after its prune.
+async fn queue_storage_completed_kind_counts(
+    store: &QueueStorage,
+    pool: &PgPool,
+) -> Result<Vec<KindQueueCounts>, AwaError> {
+    let schema = store.schema();
+    let slots = queue_storage_ready_slots(&mut *pool.acquire().await?, schema).await?;
+    let mut counts = Vec::new();
+    for slot in slots {
+        let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool).await?;
+        let mut tx = sqlx::Connection::begin_with(
+            &mut *begin_guard.connection,
+            "BEGIN ISOLATION LEVEL READ COMMITTED, READ ONLY",
+        )
+        .await?;
+        begin_guard.begin_pending = false;
+        sqlx::query("SET LOCAL jit = off")
+            .execute(tx.as_mut())
+            .await?;
+        // At READ COMMITTED the count takes its snapshot after this wait, so a
+        // prune that held the gate has committed by then.
+        PruneGate::Shared.wait(tx.as_mut(), schema).await?;
+        counts.extend(
+            sqlx::query_as::<_, KindQueueCounts>(audited_sql(queue_storage_kind_count_source_sql(
+                schema,
+                KindCountSource::Receipts(slot),
+            )))
+            .persistent(false)
+            .fetch_all(tx.as_mut())
+            .await?,
+        );
+        tx.commit().await?;
+    }
+    Ok(counts)
 }
 
 /// Get job-kind overviews for all known kinds.
+///
+/// On queue storage the completed jobs are counted just after the others, one
+/// queue slot at a time, so a job that completes meanwhile can count both in
+/// its earlier state and as completed.
 pub async fn job_kind_overviews(pool: &PgPool) -> Result<Vec<JobKindOverview>, AwaError> {
     if let Some(store) = active_queue_storage(pool).await? {
         let sql = format!(
@@ -4885,10 +4911,35 @@ pub async fn job_kind_overviews(pool: &PgPool) -> Result<Vec<JobKindOverview>, A
             kind_counts_cte = queue_storage_kind_counts_cte()
         );
 
-        return read_until_untruncated(|guard| {
-            queue_storage_job_kind_overviews(&store, pool, &sql, guard)
-        })
-        .await;
+        let mut sources =
+            read_until_untruncated(|guard| queue_storage_snapshot_kind_counts(&store, pool, guard))
+                .await?;
+        sources.extend(queue_storage_completed_kind_counts(&store, pool).await?);
+        let mut columns: [Vec<i64>; 7] = Default::default();
+        let mut kinds = Vec::with_capacity(sources.len());
+        let mut queues = Vec::with_capacity(sources.len());
+        for source in sources {
+            kinds.push(source.kind);
+            queues.push(source.queue);
+            for (column, value) in columns.iter_mut().zip([
+                source.n,
+                source.n_recent,
+                source.available,
+                source.retryable,
+                source.running,
+                source.failed,
+                source.dead_lettered,
+            ]) {
+                column.push(value);
+            }
+        }
+        let mut query = sqlx::query_as::<_, JobKindOverview>(audited_sql(sql))
+            .bind(kinds)
+            .bind(queues);
+        for column in columns {
+            query = query.bind(column);
+        }
+        return Ok(query.fetch_all(pool).await?);
     }
 
     let rows = sqlx::query_as::<_, JobKindOverview>(
@@ -5006,45 +5057,12 @@ pub async fn job_kind_overview(
 
 /// Return all distinct job kinds.
 ///
-/// Reads from the `job_kind_catalog` cache table.
+/// Reads from the `job_kind_catalog` cache table. On queue storage, a kind
+/// whose last job was deleted stays listed until prune empties the queue slot
+/// the job ran from.
 pub async fn distinct_kinds(pool: &PgPool) -> Result<Vec<String>, AwaError> {
     if let Some(store) = active_queue_storage(pool).await? {
-        // Open receipt claims are read slot by slot and their kinds added
-        // here, rather than through `current_jobs`' claim legs; see
-        // `queue_storage_open_claims`.
-        let sql = format!(
-            "{} \
-             SELECT kind FROM current_jobs \
-             UNION \
-             SELECT created.kind \
-             FROM {} \
-             ORDER BY kind",
-            current_jobs_cte(
-                store.schema(),
-                &format!("({CAPTURED_LANE_HEADS_SQL}) AS claims"),
-                "claims.claim_seq",
-                "",
-            ),
-            open_claims_with_kind_sql(store.schema()),
-        );
-        return queue_storage_read_with_open_claims(&store, pool, |conn, heads, open| {
-            let sql = sql.clone();
-            let heads = heads.clone();
-            let job_ids = open.job_ids.clone();
-            let run_leases = open.run_leases.clone();
-            let queues = open.queues.clone();
-            Box::pin(async move {
-                Ok(
-                    bind_lane_heads!(sqlx::query_scalar(audited_sql(sql)), heads)
-                        .bind(job_ids)
-                        .bind(run_leases)
-                        .bind(queues)
-                        .fetch_all(conn)
-                        .await?,
-                )
-            })
-        })
-        .await;
+        return queue_storage_distinct_names(pool, store.schema(), DistinctName::Kind).await;
     }
 
     let rows = sqlx::query_scalar::<_, String>(
@@ -5056,75 +5074,14 @@ pub async fn distinct_kinds(pool: &PgPool) -> Result<Vec<String>, AwaError> {
     Ok(rows)
 }
 
-/// The open receipt claims bound as `$6` (`job_id`), `$7` (`run_lease`) and
-/// `$8` (`queue`), each with the `kind` of its current ready attempt, as
-/// `open_claims` and `created`. A claim whose ready attempt is gone or
-/// tombstoned is left out, as `current_jobs` leaves it out.
-fn open_claims_with_kind_sql(schema: &str) -> String {
-    format!(
-        r#"unnest($6::bigint[], $7::bigint[], $8::text[]) AS open_claims(job_id, run_lease, queue)
-        CROSS JOIN LATERAL (
-            SELECT ready.kind
-            FROM {schema}.ready_entries AS ready
-            WHERE ready.job_id = open_claims.job_id
-              AND ready.run_lease + 1 = open_claims.run_lease
-              AND ready.queue = open_claims.queue
-              AND NOT EXISTS (
-                  SELECT 1 FROM {schema}.ready_tombstones AS tomb
-                  WHERE tomb.ready_slot = ready.ready_slot
-                    AND tomb.ready_generation = ready.ready_generation
-                    AND tomb.queue = ready.queue
-                    AND tomb.priority = ready.priority
-                    AND tomb.enqueue_shard = ready.enqueue_shard
-                    AND tomb.lane_seq = ready.lane_seq
-                    OFFSET 0
-              )
-            LIMIT 1
-        ) AS created"#
-    )
-}
-
 /// Return all distinct queue names.
 ///
-/// Reads from the `job_queue_catalog` cache table.
+/// Reads from the `job_queue_catalog` cache table. On queue storage, a queue
+/// whose last job was deleted stays listed until prune empties the queue slot
+/// the job ran from.
 pub async fn distinct_queues(pool: &PgPool) -> Result<Vec<String>, AwaError> {
     if let Some(store) = active_queue_storage(pool).await? {
-        // Open receipt claims are read slot by slot and their queues added
-        // here, rather than through `current_jobs`' claim legs; see
-        // `queue_storage_open_claims`.
-        let sql = format!(
-            "{} \
-             SELECT queue FROM current_jobs \
-             UNION \
-             SELECT open_claims.queue \
-             FROM {} \
-             ORDER BY queue",
-            current_jobs_cte(
-                store.schema(),
-                &format!("({CAPTURED_LANE_HEADS_SQL}) AS claims"),
-                "claims.claim_seq",
-                "",
-            ),
-            open_claims_with_kind_sql(store.schema()),
-        );
-        return queue_storage_read_with_open_claims(&store, pool, |conn, heads, open| {
-            let sql = sql.clone();
-            let heads = heads.clone();
-            let job_ids = open.job_ids.clone();
-            let run_leases = open.run_leases.clone();
-            let queues = open.queues.clone();
-            Box::pin(async move {
-                Ok(
-                    bind_lane_heads!(sqlx::query_scalar(audited_sql(sql)), heads)
-                        .bind(job_ids)
-                        .bind(run_leases)
-                        .bind(queues)
-                        .fetch_all(conn)
-                        .await?,
-                )
-            })
-        })
-        .await;
+        return queue_storage_distinct_names(pool, store.schema(), DistinctName::Queue).await;
     }
 
     let rows = sqlx::query_scalar::<_, String>(
@@ -5134,6 +5091,91 @@ pub async fn distinct_queues(pool: &PgPool) -> Result<Vec<String>, AwaError> {
     .await?;
 
     Ok(rows)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DistinctName {
+    Kind,
+    Queue,
+}
+
+/// The kinds or queues of the jobs in a queue-storage schema, sorted.
+///
+/// A ready row stays in its slot while its job is claimed, running and
+/// finished, so ready and done rows name every job that is not deferred or
+/// dead-lettered. One statement reads one slot, outside a transaction: it
+/// locks that slot's partitions alone and only for as long as it runs, so
+/// prune can take any other slot meanwhile. Deferred and dead-lettered jobs
+/// are read first. A job that leaves those tables while this runs goes into a
+/// ready slot, which is read after them, and one that enters them leaves its
+/// ready row behind. A prune during the read can carry a failed job from a slot
+/// not read yet into one already read; reading once more then finds it.
+/// Compacting the parked slots deletes the rows it moves, from either one to
+/// the other, so the first parked slot is read again after the second.
+async fn queue_storage_distinct_names(
+    pool: &PgPool,
+    schema: &str,
+    name: DistinctName,
+) -> Result<Vec<String>, AwaError> {
+    let mut connection = pool.acquire().await?;
+    let column = match name {
+        DistinctName::Kind => "kind",
+        DistinctName::Queue => "queue",
+    };
+    let mut names = BTreeSet::new();
+    for _ in 0..2 {
+        let before = PartitionFingerprint::read(&mut connection, schema).await?;
+        names.extend(
+            sqlx::query_scalar::<_, String>(audited_sql(format!(
+                "SELECT {column} FROM {schema}.deferred_jobs \
+                 UNION \
+                 SELECT {column} FROM {schema}.dlq_entries"
+            )))
+            .fetch_all(&mut *connection)
+            .await?,
+        );
+        let mut slots = queue_storage_ready_slots(&mut connection, schema).await?;
+        let first_parked = slots
+            .iter()
+            .copied()
+            .find(|slot| *slot == crate::queue_storage::PARKED_QUEUE_SLOTS[0] as usize);
+        slots.extend(first_parked);
+        for slot in slots {
+            let sql = match name {
+                DistinctName::Kind => crate::queue_storage::ready_slot_kinds_sql(schema, slot),
+                DistinctName::Queue => crate::queue_storage::ready_slot_queues_sql(schema, slot),
+            };
+            // Each statement names one slot's partitions, so it runs unprepared
+            // rather than staying in a pooled connection's statement cache.
+            names.extend(
+                sqlx::query_scalar::<_, String>(audited_sql(sql))
+                    .persistent(false)
+                    .fetch_all(&mut *connection)
+                    .await?,
+            );
+        }
+        if before.unchanged(&mut connection, schema).await? {
+            break;
+        }
+    }
+    Ok(names.into_iter().collect())
+}
+
+/// Every slot that can hold ready rows, parked ones included.
+async fn queue_storage_ready_slots(
+    connection: &mut sqlx::PgConnection,
+    schema: &str,
+) -> Result<Vec<usize>, AwaError> {
+    let slots: Vec<i32> = sqlx::query_scalar(audited_sql(format!(
+        "SELECT slots.slot FROM {} AS slots ORDER BY slots.slot",
+        crate::queue_storage::queue_slots_sql(schema)
+    )))
+    .fetch_all(connection)
+    .await?;
+    slots
+        .into_iter()
+        .map(|slot| crate::queue_storage::ring_slot_number(slot, "queue"))
+        .collect()
 }
 
 /// Drain one batch of dirty keys and recompute exact cached rows.

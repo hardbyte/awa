@@ -114,7 +114,10 @@ From 0.7, `insert_many` (Rust, and Python on a transaction) and
 `insert_many_skip_unique_conflicts` need migration v055 (0.6.15 and later). On
 an older schema they return an error that asks for `awa migrate`, and PostgreSQL
 aborts the caller's transaction, so migrate first or use `insert_many_copy`,
-which falls back to inserting row by row.
+which falls back to inserting row by row. Keep a
+batch to tens of megabytes: PostgreSQL needs 10 to 20 times its payload in
+memory while it runs, and awa refuses more than 1 GB. `insert_many_copy` needs
+far less for thousands of rows.
 
 ```rust
 awa::insert_with(&mut *tx, &SendEmail { to, subject },

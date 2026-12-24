@@ -34,9 +34,11 @@ One tick looks for such attempts once and moves them batch by batch for up to 2 
 
 - A completion, cancel or rescue that waited on a lease row would find it gone after the move and report a running attempt as lost. The table lock makes it wait before its statement takes a snapshot, so it finds the row in its new partition.
 - A heartbeat normally finds an attempt by its claim. One that finds no open claim looks in `leases_1000` and locks the row before it writes, so it cannot bring back the state of an attempt that has just ended.
+- A heartbeat does not wait for an attempt that is being moved. It skips it, and the same pass tries it again up to five times, 200 ms apart, or less when heartbeats are frequent.
 - An attempt that had no lease gets one whose heartbeat is its start time, unless `attempt_state` holds a newer one, so moving it cannot make a dead worker look alive.
+- That lease is made in `leases_1000` directly. Made in the lease ring first, each move would leave a dead row there for the ring to rotate and prune.
 
-`leases_1000` is never truncated. It holds one row per long attempt and relies on autovacuum.
+`leases_1000` is never truncated. It holds one row per long attempt and relies on autovacuum. The lease ring's idle check leaves it out; otherwise one parked attempt would keep an unused lease ring rotating and pruning.
 
 **The parked slots take turns.** Moved rows go to the active slot. When nothing in it is pending or running, it is truncated in place. When at least 1,000 of its positions, and at least half of them, are spent, the two swap roles, what is still pending or running moves to the new active slot, and the old one is truncated. Each swap copies at most as many rows as were spent, so parked storage stays within a constant factor of the parked backlog. Emptying a parked slot uses the same checks, retention of failed jobs and counter folding as pruning a ring slot.
 
@@ -50,7 +52,7 @@ One tick looks for such attempts once and moves them batch by batch for up to 2 
 
 The migration installs functions only. A schema that does not enable parking keeps its partitions, claim functions and plans.
 
-A binary before 0.7.0 claims, completes and cancels parked rows correctly, but as maintenance leader it never empties a parked slot, so enabling is refused while one is live, by the fleet check v066 uses. That check covers only the moment of enabling. Its completion also cannot end an attempt whose row has moved, so attempts stay where they are while an older runtime that joined later is live, and move again once it is gone. The check reads runtime snapshots, so it misses an older runtime that has not reported for 90 seconds but still works. If an attempt of such a runtime moves, its completion and heartbeats no longer find it, and the job is rescued and runs again. `test_released_worker_beside_parked_slots` runs a released 0.6 worker through these cases. Turning parking off stops new moves; rows already parked are still claimed and their slots still emptied.
+A binary before 0.7.0 claims, completes and cancels parked rows correctly, but as maintenance leader it never empties a parked slot, so enabling is refused while one is live, by the fleet check v066 uses. That check covers only the moment of enabling. Before 0.6.21 its completion also cannot end an attempt whose row has moved, so attempts stay where they are while an older runtime that joined later is live, and move again once it is gone. The check reads runtime snapshots, so it misses an older runtime that has not reported for 90 seconds but still works. If an attempt of such a runtime moves, its heartbeats no longer find it, and the job is rescued and runs again. A completion that comes before the rescue ends the job from 0.6.21 on, and is lost before that. `test_released_worker_beside_parked_slots` runs a released 0.6 worker through these cases. Turning parking off stops new moves; rows already parked are still claimed and their slots still emptied.
 
 Parking needs receipt mode.
 

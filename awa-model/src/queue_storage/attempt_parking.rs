@@ -37,6 +37,15 @@ pub enum AttemptParkOutcome {
     Blocked,
 }
 
+/// An attempt that may move once the claim cursor of its lane has `passed` it.
+struct MovableAttempt {
+    attempt: (i64, i64),
+    lane: LaneKey,
+    passed: bool,
+    /// It had no lease before the move began.
+    unleased: bool,
+}
+
 impl QueueStorage {
     /// Move up to [`PARK_ATTEMPT_BATCH`] attempts that started at least
     /// `min_age` ago out of the queue, claim and lease rings.
@@ -184,7 +193,6 @@ impl QueueStorage {
         attempts: &[(i64, i64)],
         from_ring: bool,
     ) -> Result<(AttemptParkOutcome, BTreeSet<LaneKey>), AwaError> {
-        let schema = self.schema();
         let mut lagging = BTreeSet::new();
         set_lock_timeout_tx(tx, CLAIM_CURSOR_ADVANCE_LOCK_TIMEOUT).await?;
         // Keeps prune out of the slots the ready rows leave and enter.
@@ -210,31 +218,95 @@ impl QueueStorage {
             return Ok((AttemptParkOutcome::Blocked, lagging));
         }
         let locked = self.try_lock_receipt_attempt_keys_tx(tx, attempts).await?;
-        let locked = self.lock_leases_to_move_tx(tx, locked).await?;
-        if locked.is_empty() {
+        let (leased, unleased) = self.lock_leases_to_move_tx(tx, locked).await?;
+        if leased.is_empty() && unleased.is_empty() {
             return Ok((AttemptParkOutcome::Blocked, lagging));
         }
-        self.ensure_running_leases_from_receipts_tx(tx, &locked)
+        // A lease made here must not outlive a refused move: the search looks
+        // for neither parked leases nor the claim of an attempt with a lease.
+        let mut savepoint = tx.begin().await.map_err(map_sqlx_error)?;
+        self.ensure_running_leases_from_receipts_tx(&mut savepoint, &unleased, LeaseTarget::Parked)
             .await?;
+        let mut candidates = self
+            .movable_attempts_tx(&mut savepoint, &leased, &unleased, parked.active_slot)
+            .await?;
+        for candidate in &candidates {
+            if !candidate.passed {
+                lagging.insert(candidate.lane.clone());
+            }
+        }
+        candidates.retain(|candidate| candidate.passed);
+        let made: Vec<_> = candidates
+            .iter()
+            .filter(|candidate| candidate.unleased)
+            .map(|candidate| candidate.attempt)
+            .collect();
+        if made.len() == unleased.len() {
+            savepoint.commit().await.map_err(map_sqlx_error)?;
+        } else {
+            savepoint.rollback().await.map_err(map_sqlx_error)?;
+            self.ensure_running_leases_from_receipts_tx(tx, &made, LeaseTarget::Parked)
+                .await?;
+        }
+        if candidates.is_empty() {
+            let outcome = if lagging.is_empty() {
+                AttemptParkOutcome::Nothing
+            } else {
+                AttemptParkOutcome::Blocked
+            };
+            return Ok((outcome, lagging));
+        }
+        let (movable, priorities): (Vec<_>, Vec<_>) = candidates
+            .iter()
+            .map(|candidate| (candidate.attempt, candidate.lane.1))
+            .unzip();
+        self.move_attempts_tx(tx, &movable, &priorities, parked.active_slot)
+            .await?;
+        self.close_receipt_pairs_tx(tx, &movable, PARKED_CLAIM_OUTCOME)
+            .await?;
+        let outcome = AttemptParkOutcome::Parked {
+            attempts: movable.len(),
+            more: movable.len() < attempts.len() || attempts.len() == PARK_ATTEMPT_BATCH,
+        };
+        Ok((outcome, lagging))
+    }
 
-        let job_ids: Vec<i64> = locked.iter().map(|(job_id, _)| *job_id).collect();
-        let run_leases: Vec<i64> = locked.iter().map(|(_, run_lease)| *run_lease).collect();
-        // The attempt's own body is the one that is not tombstoned: a change of
-        // priority leaves a tombstoned one, which may be at the same position
-        // of its lane. A lease does not name its lane, because an aged claim
-        // records the priority it was claimed at.
-        //
-        // The evidence that a body was claimed stays behind, so a claim must
-        // not look at its position again. Cursors only move forward, and only
-        // under the claim head's lock, which a claim holds from before it reads
-        // the cursor. A claim that starts later reads one past the body.
-        let candidates: Vec<(i64, i64, String, i16, i16, bool)> =
+    /// The attempts that are not parked yet, given the ones that had a lease
+    /// before this transaction and the ones it made a parked lease for. One
+    /// claimed from the active parked slot has its ready row in place already,
+    /// but its claim is still open.
+    ///
+    /// The attempt's own body is the one that is not tombstoned: a change of
+    /// priority leaves a tombstoned one, which may be at the same position
+    /// of its lane. A lease does not name its lane, because an aged claim
+    /// records the priority it was claimed at.
+    ///
+    /// The evidence that a body was claimed stays behind, so a claim must
+    /// not look at its position again. Cursors only move forward, and only
+    /// under the claim head's lock, which a claim holds from before it reads
+    /// the cursor. A claim that starts later reads one past the body.
+    async fn movable_attempts_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        leased: &[(i64, i64)],
+        unleased: &[(i64, i64)],
+        active_slot: i32,
+    ) -> Result<Vec<MovableAttempt>, AwaError> {
+        let schema = self.schema();
+        let (job_ids, run_leases): (Vec<i64>, Vec<i64>) =
+            leased.iter().chain(unleased).copied().unzip();
+        let had_none: Vec<bool> = std::iter::repeat_n(false, leased.len())
+            .chain(std::iter::repeat_n(true, unleased.len()))
+            .collect();
+        let rows: Vec<(i64, i64, String, i16, i16, bool, bool)> =
             sqlx::query_as(audited_sql(format!(
                 r#"
             SELECT lease.job_id, lease.run_lease, ready.queue, ready.priority,
                    ready.enqueue_shard,
-                   ready.lane_seq < {schema}.sequence_next_value(claims.seq_name)
-            FROM unnest($1::bigint[], $2::bigint[]) AS input(job_id, run_lease)
+                   ready.lane_seq < {schema}.sequence_next_value(claims.seq_name),
+                   input.unleased
+            FROM unnest($1::bigint[], $2::bigint[], $4::boolean[])
+                AS input(job_id, run_lease, unleased)
             JOIN {schema}.leases AS lease
               ON lease.job_id = input.job_id AND lease.run_lease = input.run_lease
             JOIN {schema}.ready_entries AS ready
@@ -249,7 +321,9 @@ impl QueueStorage {
               ON claims.queue = ready.queue
              AND claims.priority = ready.priority
              AND claims.enqueue_shard = ready.enqueue_shard
-            WHERE (lease.lease_slot <> {PARKED_LEASE_SLOT} OR lease.ready_slot <> $3)
+            WHERE (input.unleased
+                   OR lease.lease_slot <> {PARKED_LEASE_SLOT}
+                   OR lease.ready_slot <> $3)
               AND NOT EXISTS (
                   SELECT 1 FROM {schema}.ready_tombstones AS tomb
                   WHERE tomb.ready_slot = ready.ready_slot
@@ -263,42 +337,28 @@ impl QueueStorage {
             )))
             .bind(&job_ids)
             .bind(&run_leases)
-            .bind(parked.active_slot)
+            .bind(active_slot)
+            .bind(&had_none)
             .fetch_all(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
-        let mut movable = Vec::with_capacity(candidates.len());
-        let mut priorities = Vec::with_capacity(candidates.len());
-        for (job_id, run_lease, queue, priority, enqueue_shard, passed) in candidates {
-            if passed {
-                movable.push((job_id, run_lease));
-                priorities.push(priority);
-            } else {
-                lagging.insert((queue, priority, enqueue_shard));
-            }
-        }
-        if movable.is_empty() {
-            let outcome = if lagging.is_empty() {
-                AttemptParkOutcome::Nothing
-            } else {
-                AttemptParkOutcome::Blocked
-            };
-            return Ok((outcome, lagging));
-        }
-        self.move_attempts_tx(tx, &movable, &priorities, parked.active_slot)
-            .await?;
-        self.close_receipt_pairs_tx(tx, &movable, PARKED_CLAIM_OUTCOME)
-            .await?;
-        let outcome = AttemptParkOutcome::Parked {
-            attempts: movable.len(),
-            more: movable.len() < attempts.len() || attempts.len() == PARK_ATTEMPT_BATCH,
-        };
-        Ok((outcome, lagging))
+        Ok(rows
+            .into_iter()
+            .map(
+                |(job_id, run_lease, queue, priority, shard, passed, unleased)| MovableAttempt {
+                    attempt: (job_id, run_lease),
+                    lane: (queue, priority, shard),
+                    passed,
+                    unleased,
+                },
+            )
+            .collect())
     }
 
     /// Keep every call that ends one of `attempts`, whose locks the caller
     /// holds, away from its lease until this transaction commits. Returns the
-    /// attempts for which that worked.
+    /// attempts for which that worked, those with a lease apart from those
+    /// without.
     ///
     /// Most have no lease yet, and none can get one without the attempt's
     /// lock. A call that ends such an attempt takes that lock before it looks
@@ -314,7 +374,7 @@ impl QueueStorage {
         &self,
         tx: &mut sqlx::Transaction<'_, Postgres>,
         attempts: Vec<(i64, i64)>,
-    ) -> Result<Vec<(i64, i64)>, AwaError> {
+    ) -> Result<(Vec<(i64, i64)>, Vec<(i64, i64)>), AwaError> {
         let schema = self.schema();
         let (job_ids, run_leases): (Vec<i64>, Vec<i64>) = attempts.iter().copied().unzip();
         let leased: Vec<(i64, i64)> = sqlx::query_as(audited_sql(format!(
@@ -327,8 +387,11 @@ impl QueueStorage {
         .fetch_all(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
+        let with_lease: BTreeSet<_> = leased.iter().copied().collect();
+        let mut unleased = attempts;
+        unleased.retain(|attempt| !with_lease.contains(attempt));
         if leased.is_empty() {
-            return Ok(attempts);
+            return Ok((leased, unleased));
         }
         let mut savepoint = tx.begin().await.map_err(map_sqlx_error)?;
         match sqlx::query(audited_sql(format!(
@@ -339,15 +402,11 @@ impl QueueStorage {
         {
             Ok(_) => {
                 savepoint.commit().await.map_err(map_sqlx_error)?;
-                Ok(attempts)
+                Ok((leased, unleased))
             }
             Err(err) if is_prune_contention(&err) => {
                 savepoint.rollback().await.map_err(map_sqlx_error)?;
-                let leased: BTreeSet<_> = leased.into_iter().collect();
-                Ok(attempts
-                    .into_iter()
-                    .filter(|attempt| !leased.contains(attempt))
-                    .collect())
+                Ok((Vec::new(), unleased))
             }
             Err(err) => Err(map_sqlx_error(err)),
         }

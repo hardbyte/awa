@@ -703,6 +703,7 @@ class Client:
         rescue_pass_budget_ms: int | None = None,
         rescue_pass_max_rows: int | None = None,
         terminal_count_rollup_interval_ms: int | None = None,
+        ring_authority_auto_flip: bool = True,
         queue_storage_schema: str | None = None,
         queue_storage_queue_slot_count: int = 16,
         queue_storage_lease_slot_count: int = 8,

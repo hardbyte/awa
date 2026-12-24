@@ -47,6 +47,7 @@ const POLLED_ENDPOINTS: &[&str] = &[
     "/api/dlq/depth",
     "/api/dlq/reasons",
     "/api/cron",
+    "/api/stats/queues",
 ];
 
 /// Polled endpoints that read only live work, with the most tuples one
@@ -66,11 +67,8 @@ const KNOWN_HISTORY_READS: &[(&str, &str)] = &[
     ),
     (
         "/api/stats/kinds",
-        "distinct kinds are read from current_jobs, including terminal_jobs",
-    ),
-    (
-        "/api/stats/queues",
-        "distinct queues are read from current_jobs, including terminal_jobs",
+        "a kind lives on each job's ready row, so finding the distinct kinds \
+         passes over every retained ready row",
     ),
 ];
 
