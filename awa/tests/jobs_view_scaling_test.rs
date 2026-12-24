@@ -1,8 +1,8 @@
 //! `awa.jobs`, and every query in the Postgres dashboard and alert rules that
 //! awa ships, stay quick while the rings retain many finished jobs (v077).
 //!
-//! Grafana repeats those queries every 30 to 60 seconds, and a read of the
-//! view holds back ring prune until it ends.
+//! Grafana repeats those queries every minute, and a long read holds back ring
+//! prune until it ends.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use awa::model::queue_storage::{QueueStorage, QueueStorageConfig};
@@ -19,8 +19,8 @@ const BATCH: i64 = 20;
 const RUNNING: i64 = 7;
 const RETRYING: i64 = 3;
 const WAITING: i64 = 5;
-/// Each read takes well under a second. Before v077 those of the view ran past
-/// this limit.
+/// Each read takes well under a second. Before v077 the view's ran past this
+/// limit.
 const READ_TIMEOUT: &str = "SET statement_timeout = '30s'";
 
 const DASHBOARD: &str = include_str!("../../docs/grafana/awa-dashboard-postgres.json");
@@ -82,7 +82,11 @@ fn shipped_queries() -> Vec<String> {
     let alerts = alert_queries(ALERTS);
     assert_eq!(alerts.len(), ALERTS.matches("rawSql:").count());
     queries.extend(alerts);
-    assert!(queries.iter().any(|sql| sql.contains("awa.jobs")));
+    // The view visits every retained job, so what Grafana repeats every minute
+    // reads the live tables instead.
+    assert!(!queries.iter().any(|sql| sql
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        .any(|word| word == "awa.jobs")));
     queries
 }
 
