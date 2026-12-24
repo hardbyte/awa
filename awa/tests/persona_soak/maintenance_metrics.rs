@@ -1,5 +1,5 @@
-//! Captures the maintenance leader's OpenTelemetry metrics of every in-process runtime
-//! and the ring generation gauge, and writes them to `maintenance-metrics.jsonl`, one
+//! Captures the maintenance leader's OpenTelemetry metrics, the due-work gauges it
+//! publishes and the ring generation gauge of every in-process runtime, and writes them to `maintenance-metrics.jsonl`, one
 //! cumulative data point per line. Runtimes in their own process (the python and
 //! claim-and-abandon personas) are not covered; when one of those leads, its maintenance
 //! activity is missing from the file.
@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const PREFIX: &str = "awa.maintenance.";
+const PREFIXES: [&str; 2] = ["awa.maintenance.", "awa.queue.due."];
 const RING_GENERATION: &str = "awa.ring.generation";
 const PRUNE_ATTEMPTS: &str = "awa.maintenance.prune.attempts";
 const ROTATE_ATTEMPTS: &str = "awa.maintenance.rotate.attempts";
@@ -177,7 +177,7 @@ fn selected_rows(metrics: &ResourceMetrics) -> Vec<Value> {
     for scope in metrics.scope_metrics() {
         for metric in scope.metrics() {
             let name = metric.name();
-            if !name.starts_with(PREFIX) && name != RING_GENERATION {
+            if !PREFIXES.iter().any(|prefix| name.starts_with(prefix)) && name != RING_GENERATION {
                 continue;
             }
             match metric.data() {

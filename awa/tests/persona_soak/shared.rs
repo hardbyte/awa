@@ -301,14 +301,31 @@ impl Shared {
             self.load_started_ms(),
             self.evidence_limit_ms(),
         ) {
-            self.incomplete(
-                format!(
-                    "the last {check} samples were all skipped, for {} s",
-                    gap_ms / 1000
-                ),
-                vec![],
-            );
+            self.report_open_gap(&check, gap_ms);
         }
+    }
+
+    /// Ends one periodic check whose sampling stopped before the others', making the oracle
+    /// incomplete when it was still unanswered.
+    pub fn close_check(&self, check: &str) {
+        if let Some(gap_ms) = self.evidence.close(
+            check,
+            self.now_ms(),
+            self.load_started_ms(),
+            self.evidence_limit_ms(),
+        ) {
+            self.report_open_gap(check, gap_ms);
+        }
+    }
+
+    fn report_open_gap(&self, check: &str, gap_ms: i64) {
+        self.incomplete(
+            format!(
+                "the last {check} samples were all skipped, for {} s",
+                gap_ms / 1000
+            ),
+            vec![],
+        );
     }
 
     pub fn now_ms(&self) -> i64 {

@@ -1386,6 +1386,53 @@ struct UniqueClaimPass {
     rest_until: Option<Instant>,
 }
 
+/// One queue's depth, lag and DLQ gauges, as the maintenance leader reads them.
+struct QueueHealth {
+    queue: String,
+    available: i64,
+    running: i64,
+    failed: i64,
+    scheduled: i64,
+    retryable: i64,
+    waiting_external: i64,
+    /// `None` on the canonical engine, which has no dead-letter queue.
+    dlq: Option<i64>,
+    lag_seconds: f64,
+}
+
+impl QueueHealth {
+    fn empty(queue: String) -> Self {
+        Self {
+            queue,
+            available: 0,
+            running: 0,
+            failed: 0,
+            scheduled: 0,
+            retryable: 0,
+            waiting_external: 0,
+            dlq: Some(0),
+            lag_seconds: 0.0,
+        }
+    }
+
+    fn record(&self, metrics: &crate::metrics::AwaMetrics) {
+        for (state, depth) in [
+            ("available", self.available),
+            ("running", self.running),
+            ("failed", self.failed),
+            ("scheduled", self.scheduled),
+            ("retryable", self.retryable),
+            ("waiting_external", self.waiting_external),
+        ] {
+            metrics.record_queue_depth(&self.queue, state, depth);
+        }
+        if let Some(dlq) = self.dlq {
+            metrics.record_dlq_depth(&self.queue, dlq);
+        }
+        metrics.record_queue_lag(&self.queue, self.lag_seconds);
+    }
+}
+
 /// Maintenance service: runs leader-elected background tasks.
 ///
 /// Tasks: heartbeat rescue, deadline rescue, scheduled promotion, cleanup,
@@ -1399,6 +1446,9 @@ pub struct MaintenanceService {
     /// The `(queue, state)` keys the last queue-health pass recorded due
     /// gauges for; see [`DueWork::points`].
     due_recorded: std::sync::Mutex<HashSet<(String, String)>>,
+    /// The queues the last queue-health pass recorded depth and lag for; see
+    /// [`Self::record_queue_health`].
+    health_recorded: std::sync::Mutex<HashSet<String>>,
     pool: PgPool,
     metrics: crate::metrics::AwaMetrics,
     cancel: CancellationToken,
@@ -1882,6 +1932,7 @@ impl MaintenanceService {
             unique_claim_pass: tokio::sync::Mutex::default(),
             instance_id: None,
             due_recorded: std::sync::Mutex::new(HashSet::new()),
+            health_recorded: std::sync::Mutex::new(HashSet::new()),
             pool,
             metrics,
             cancel,
@@ -2584,18 +2635,18 @@ impl MaintenanceService {
             let work = async {
                 tokio::join!(recovery, hygiene, rings);
             };
-            // The leader and due gauges drop to 0 as soon as the term
+            // The leader and queue gauges drop to 0 as soon as the term
             // relinquishes leadership, not after the branch in flight drains.
-            // The due gauges are cleared again below, in case the draining
+            // The queue gauges are cleared again below, in case the draining
             // branch recorded them once more.
             run_leader_term(observer, &self.cancel, work, || {
                 self.record_leader_metric(false);
-                self.clear_due_work();
+                self.clear_queue_gauges();
                 cron_eval_cancel.cancel();
             })
             .await;
             self.record_leader_metric(false);
-            self.clear_due_work();
+            self.clear_queue_gauges();
             self.clear_queue_ring_pin(Instant::now());
             self.release_idle_check_conn().await;
             Self::stop_cron_evaluator(&cron_eval_cancel, &cron_eval_task);
@@ -6356,28 +6407,22 @@ impl MaintenanceService {
             }
         };
 
-        for queue_stat in &stats {
-            let queue = &queue_stat.queue;
-
-            // Depth per state
-            self.metrics
-                .record_queue_depth(queue, "available", queue_stat.available);
-            self.metrics
-                .record_queue_depth(queue, "running", queue_stat.running);
-            self.metrics
-                .record_queue_depth(queue, "failed", queue_stat.failed);
-            self.metrics
-                .record_queue_depth(queue, "scheduled", queue_stat.scheduled);
-            self.metrics
-                .record_queue_depth(queue, "retryable", queue_stat.retryable);
-            self.metrics
-                .record_queue_depth(queue, "waiting_external", queue_stat.waiting_external);
-
-            // Lag
-            if let Some(lag_seconds) = queue_stat.lag_seconds {
-                self.metrics.record_queue_lag(queue, lag_seconds);
-            }
-        }
+        self.record_queue_health(
+            stats
+                .iter()
+                .map(|stat| QueueHealth {
+                    queue: stat.queue.clone(),
+                    available: stat.available,
+                    running: stat.running,
+                    failed: stat.failed,
+                    scheduled: stat.scheduled,
+                    retryable: stat.retryable,
+                    waiting_external: stat.waiting_external,
+                    dlq: None,
+                    lag_seconds: stat.lag_seconds.unwrap_or(0.0),
+                })
+                .collect(),
+        );
 
         // A canonical leader also promotes the active standby queue-storage
         // plane's backlog (#456), so its due work counts here too.
@@ -6453,7 +6498,7 @@ impl MaintenanceService {
     /// a gauge falls back to 0 once its backlog is promoted or its queue is
     /// gone. See [`DueWork::points`]. Records nothing once this runtime has
     /// relinquished leadership, so a health pass that drains afterwards cannot
-    /// undo [`Self::clear_due_work`]; both hold the lock while they record.
+    /// undo [`Self::clear_queue_gauges`]; both hold the lock while they record.
     fn record_due_work(&self, queues: impl Iterator<Item = String>, due: DueWork) {
         let mut recorded = self
             .due_recorded
@@ -6468,9 +6513,41 @@ impl MaintenanceService {
         }
     }
 
-    /// Record 0 for every due gauge this runtime recorded, when it stops
-    /// leading and so stops updating them.
-    fn clear_due_work(&self) {
+    /// Record the depth, lag and DLQ gauges of every queue in `queues`, and
+    /// zeroes for each queue the previous pass recorded that is gone. Like
+    /// [`Self::record_due_work`], records nothing once this runtime has
+    /// relinquished leadership.
+    fn record_queue_health(&self, queues: Vec<QueueHealth>) {
+        let mut recorded = self
+            .health_recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.leader.load(Ordering::SeqCst) {
+            return;
+        }
+        let current: HashSet<String> = queues.iter().map(|health| health.queue.clone()).collect();
+        for queue in recorded.difference(&current) {
+            QueueHealth::empty(queue.clone()).record(&self.metrics);
+        }
+        for health in &queues {
+            health.record(&self.metrics);
+        }
+        *recorded = current;
+    }
+
+    /// Record 0 for every per-queue gauge this runtime recorded as leader,
+    /// when it stops leading and so stops updating them. Otherwise it would
+    /// export its last values beside the new leader's for as long as it runs.
+    fn clear_queue_gauges(&self) {
+        {
+            let mut recorded = self
+                .health_recorded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for queue in std::mem::take(&mut *recorded) {
+                QueueHealth::empty(queue).record(&self.metrics);
+            }
+        }
         let mut recorded = self
             .due_recorded
             .lock()
@@ -6521,6 +6598,7 @@ impl MaintenanceService {
 
         let mut due = DueWork::default();
         let mut queues = Vec::with_capacity(rows.len());
+        let mut health = Vec::with_capacity(rows.len());
 
         for (
             queue,
@@ -6538,18 +6616,17 @@ impl MaintenanceService {
             due_retryable_lag,
         ) in rows
         {
-            self.metrics
-                .record_queue_depth(&queue, "available", available);
-            self.metrics.record_queue_depth(&queue, "running", running);
-            self.metrics
-                .record_queue_depth(&queue, "failed", failed_done + failed_dlq);
-            self.metrics
-                .record_queue_depth(&queue, "scheduled", scheduled);
-            self.metrics
-                .record_queue_depth(&queue, "retryable", retryable);
-            self.metrics
-                .record_queue_depth(&queue, "waiting_external", waiting_external);
-            self.metrics.record_dlq_depth(&queue, failed_dlq);
+            health.push(QueueHealth {
+                queue: queue.clone(),
+                available,
+                running,
+                failed: failed_done + failed_dlq,
+                scheduled,
+                retryable,
+                waiting_external,
+                dlq: Some(failed_dlq),
+                lag_seconds: lag_seconds.unwrap_or(0.0),
+            });
             if due_scheduled > 0 {
                 due.add(
                     queue.clone(),
@@ -6566,12 +6643,9 @@ impl MaintenanceService {
                     due_retryable_lag.unwrap_or(0.0),
                 );
             }
-            queues.push(queue.clone());
-
-            if let Some(lag_seconds) = lag_seconds {
-                self.metrics.record_queue_lag(&queue, lag_seconds);
-            }
+            queues.push(queue);
         }
+        self.record_queue_health(health);
 
         // A queue-storage leader also promotes the canonical plane while a
         // storage transition drains it (#456), so its due work counts here

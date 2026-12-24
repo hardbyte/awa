@@ -76,6 +76,10 @@ async fn connect_pool_with_timeouts(
     }
     if let Some(timeout) = lock_timeout {
         settings.push(("lock_timeout", timeout.as_millis().to_string()));
+        // Sampler pools only. The planner overestimates reads across a ring's partitions far
+        // enough to JIT-compile lookups that take milliseconds, and the compile time is spent
+        // holding every partition's lock.
+        settings.push(("jit", "off".to_string()));
     }
     if !settings.is_empty() {
         options = options.options(settings);
