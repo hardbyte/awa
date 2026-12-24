@@ -10,6 +10,8 @@ Per-queue policy controls DLQ behaviour. When `dlq_enabled = true` on a queue, a
 
 A queue with `dlq_enabled = false` (the default before 0.6) leaves terminal failures as `failed` rows in the canonical / queue-storage tables. They can still be inspected and re-queued manually, but they do not flow through the DLQ-specific commands and dashboards.
 
+The setting belongs to the workers that serve the queue: `dlq_enabled_by_default` and `queue_dlq_enabled` in Rust, `dlq_enabled_by_default` and a queue dict's `dlq_enabled` in Python. Give every worker of a queue the same one. An attempt that its worker finishes follows that worker. When a worker dies or an attempt times out, the maintenance leader ends the attempt with the setting that the queue's live workers report, whatever the leader's own is. If they differ, as during a rolling deploy, the job goes to the DLQ when any of them has it on. If none is live, the last worker's report from the past 24 hours counts, and after that the leader's own setting.
+
 The DLQ is **not** a job state — it is a separate physical surface (`awa.dlq_entries` in the queue-storage schema). A job in the DLQ does not sit on the dispatchable path and cannot be claimed by a worker until it is retried out of the DLQ. See [ADR-020](../adr/020-dead-letter-queue/index.md) for the design rationale.
 
 ## Inspecting
