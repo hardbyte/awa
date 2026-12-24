@@ -141,6 +141,10 @@ pub struct SoakConfig {
     /// operator provisions every lane before the shard count is raised, as the
     /// restricted-runtime procedure in `docs/security/database-roles.md` requires.
     pub shardops_schema_create: bool,
+    /// Whether to turn on parked slots and compact claim routing before the first
+    /// runtime starts. Both are off by default in the library.
+    pub ring_parking: bool,
+    pub claim_routes: bool,
     /// Claim-and-abandon persona: claims held by each killed process, seconds between
     /// kills, how many kills, and the bound within which the rescue backlog has to clear
     /// and the claim ring has to resume after a kill. Independent of `scale`.
@@ -474,6 +478,8 @@ impl SoakConfig {
             shardops_schema_create: env_parse::<u8>("AWA_SOAK_SHARDOPS_SCHEMA_CREATE")
                 .map(|value| value != 0)
                 .unwrap_or(true),
+            ring_parking: env_parse::<u8>("AWA_SOAK_RING_PARKING").is_some_and(|value| value != 0),
+            claim_routes: env_parse::<u8>("AWA_SOAK_CLAIM_ROUTES").is_some_and(|value| value != 0),
             abandon_claims: env_parse("AWA_SOAK_ABANDON_CLAIMS").unwrap_or(4_000),
             abandon_kill_every: Duration::from_secs(
                 env_parse("AWA_SOAK_ABANDON_KILL_SECONDS").unwrap_or(180),

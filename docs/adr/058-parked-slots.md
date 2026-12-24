@@ -30,6 +30,8 @@ Cancelled rows are dropped rather than moved. Their terminal rows stay in the so
 
 One transaction moves at most 200 attempts. It holds the ring serializer, each attempt's advisory lock and `EXCLUSIVE` on the `leases` parent. It never queues for an attempt lock and waits at most 100 ms for the table; whatever it cannot have, it leaves for the next tick.
 
+One tick repeats that for up to 2 seconds, because the ring cannot turn before every such attempt in its oldest slot has moved. While none of them is old enough, prune looks at the ring again every 5 seconds instead of backing off for up to 32.
+
 - A completion, cancel or rescue that waited on a lease row would find it gone after the move and report a running attempt as lost. The table lock makes it wait before its statement takes a snapshot, so it finds the row in its new partition.
 - A heartbeat normally finds an attempt by its claim. One that finds no open claim looks in `leases_1000` and locks the row before it writes, so it cannot bring back the state of an attempt that has just ended.
 - An attempt that had no lease gets one whose heartbeat is its start time, unless `attempt_state` holds a newer one, so moving it cannot make a dead worker look alive.

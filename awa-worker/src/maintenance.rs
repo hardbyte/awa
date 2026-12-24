@@ -1041,6 +1041,14 @@ impl PruneBackoffTracker {
         state.backoff_level = 0;
     }
 
+    /// Ends `branch`'s backoff after `wait` if it would last longer.
+    fn retry_within(&self, branch: &'static str, wait: Duration) {
+        let mut branches = self.branches.lock_unpoisoned();
+        let state = branches.entry(branch).or_default();
+        let latest = Instant::now() + wait;
+        state.retry_by = Some(state.retry_by.map_or(latest, |at| at.min(latest)));
+    }
+
     /// Whether prune of some ring keeps losing its locks to other statements.
     fn wants_gate(&self) -> bool {
         self.branches
@@ -1209,6 +1217,15 @@ fn queue_ring_pin_advance_budget(runtime: &QueueStorageRuntime) -> Duration {
 /// How long a full queue ring waits for a lane whose claim cursor stands
 /// still, or for the last few rows of the slot, before the lane is parked.
 const QUEUE_RING_PARK_AFTER: Duration = Duration::from_secs(60);
+
+/// How long one tick goes on parking long-running attempts. A full ring cannot
+/// turn before all of those in its oldest slot have moved, so this is longer
+/// than a pin read's budget. Each batch commits on its own.
+const PARK_ATTEMPTS_BUDGET: Duration = Duration::from_secs(2);
+
+/// How soon prune looks again at a full ring held by attempts that are not old
+/// enough to park yet. Its own backoff grows to [`MAX_PRUNE_BACKOFF`].
+const PARK_ATTEMPTS_RETRY: Duration = Duration::from_secs(5);
 
 /// A lane that is being claimed is parked only while at least this many times
 /// as many positions of the slot are spent as are pending. Copying a slot that
@@ -5078,9 +5095,9 @@ impl MaintenanceService {
                             ..
                         }
                     )
-                    && self.park_long_attempts(pool, runtime).await
                 {
-                    prune_tracker.reset(PRUNE_BRANCH_QUEUE);
+                    self.park_long_attempts(pool, runtime, prune_tracker, PRUNE_BRANCH_QUEUE)
+                        .await;
                 }
                 match outcome {
                     // Active leases are checked before pending ready rows, so
@@ -5372,19 +5389,34 @@ impl MaintenanceService {
     }
 
     /// Moves attempts that have run or waited for at least
-    /// [`QUEUE_RING_PARK_AFTER`] out of the rings, for one pin read's budget.
-    /// Called when an open attempt keeps a full ring from reclaiming its oldest
-    /// slot. Returns whether any moved.
-    async fn park_long_attempts(&self, pool: &PgPool, runtime: &QueueStorageRuntime) -> bool {
+    /// [`QUEUE_RING_PARK_AFTER`] out of the rings, for [`PARK_ATTEMPTS_BUDGET`].
+    /// Called when an open attempt keeps the full ring of `branch` from
+    /// reclaiming its oldest slot. Prune then tries again on the next tick if
+    /// any moved, and otherwise soon enough to move them once they are old
+    /// enough.
+    async fn park_long_attempts(
+        &self,
+        pool: &PgPool,
+        runtime: &QueueStorageRuntime,
+        prune_tracker: &PruneBackoffTracker,
+        branch: &'static str,
+    ) {
+        match runtime.store.parked_slots(pool).await {
+            Ok(Some(parked)) if parked.enabled => {}
+            Ok(_) => return,
+            Err(err) => {
+                debug!(error = %err, "Failed to read the queue ring's parked slots");
+                return;
+            }
+        }
         let started = Instant::now();
-        let budget = queue_ring_pin_advance_budget(runtime);
         let min_age = queue_ring_park_after(runtime);
         let mut parked = 0;
         while self.control.allowed() {
             match runtime.store.park_attempts(pool, min_age).await {
                 Ok(AttemptParkOutcome::Parked { attempts, more }) => {
                     parked += attempts;
-                    if !more || started.elapsed() >= budget {
+                    if !more || started.elapsed() >= PARK_ATTEMPTS_BUDGET {
                         break;
                     }
                 }
@@ -5397,14 +5429,16 @@ impl MaintenanceService {
                 }
             }
         }
-        if parked > 0 {
-            self.metrics.record_parked_attempts(parked as u64);
-            info!(
-                attempts = parked,
-                "Parked long-running attempts so that the storage rings can reclaim their slots; the attempts go on running",
-            );
+        if parked == 0 {
+            prune_tracker.retry_within(branch, PARK_ATTEMPTS_RETRY);
+            return;
         }
-        parked > 0
+        prune_tracker.reset(branch);
+        self.metrics.record_parked_attempts(parked as u64);
+        info!(
+            attempts = parked,
+            "Parked long-running attempts so that the storage rings can reclaim their slots; the attempts go on running",
+        );
     }
 
     /// Starts holding back new long reads for a prune that keeps being blocked,
@@ -5764,9 +5798,9 @@ impl MaintenanceService {
                             ..
                         }
                     )
-                    && self.park_long_attempts(pool, runtime).await
                 {
-                    prune_tracker.reset(PRUNE_BRANCH_LEASE);
+                    self.park_long_attempts(pool, runtime, prune_tracker, PRUNE_BRANCH_LEASE)
+                        .await;
                 }
                 match outcome {
                     PruneOutcome::Noop => {}
@@ -5895,9 +5929,9 @@ impl MaintenanceService {
                             ..
                         }
                     )
-                    && self.park_long_attempts(pool, runtime).await
                 {
-                    prune_tracker.reset(PRUNE_BRANCH_CLAIM);
+                    self.park_long_attempts(pool, runtime, prune_tracker, PRUNE_BRANCH_CLAIM)
+                        .await;
                 }
                 match outcome {
                     PruneOutcome::Noop => {}
@@ -9691,6 +9725,23 @@ mod tests {
             .unwrap()
             .retry_by = Some(Instant::now());
         assert!(!tracker.should_skip(PRUNE_BRANCH_QUEUE));
+    }
+
+    #[test]
+    fn retry_within_shortens_a_backoff_and_never_extends_it() {
+        let tracker = PruneBackoffTracker::new();
+        let backoff = Duration::from_secs(3600);
+        for _ in 0..=MAX_PRUNE_BACKOFF_LEVEL {
+            tracker.record_outcome(PRUNE_BRANCH_CLAIM, &skip_active(0));
+        }
+        tracker.retry_within(PRUNE_BRANCH_CLAIM, backoff);
+        let until = |tracker: &PruneBackoffTracker| {
+            tracker.branches.lock().unwrap()[PRUNE_BRANCH_CLAIM].retry_by
+        };
+        assert!(until(&tracker).unwrap() <= Instant::now() + MAX_PRUNE_BACKOFF);
+        assert!(tracker.should_skip(PRUNE_BRANCH_CLAIM));
+        tracker.retry_within(PRUNE_BRANCH_CLAIM, Duration::ZERO);
+        assert!(!tracker.should_skip(PRUNE_BRANCH_CLAIM));
     }
 
     #[test]

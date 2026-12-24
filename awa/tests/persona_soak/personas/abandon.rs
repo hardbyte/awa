@@ -23,6 +23,7 @@ use super::super::ledger::{expect, flag, JobRecord};
 use super::super::rng::Rng;
 use super::super::shared::Shared;
 use super::{backoff, queue, register_rows, timings, tune};
+use awa::model::queue_storage::PARKED_LEASE_SLOT;
 use awa::model::{insert_many, insert_many_copy_from_pool};
 use awa::{
     Client, InsertOpts, InsertParams, JobArgs, JobContext, JobError, JobResult, QueueConfig, Worker,
@@ -643,7 +644,8 @@ async fn sample_heartbeats(
 }
 
 /// The open claims of the abandon queues taken at or after `since_epoch_ms`: how many, their
-/// oldest and newest heartbeat, and the server's clock. Reads each claim slot's own partitions
+/// oldest and newest heartbeat, and the server's clock. Includes the attempts that maintenance
+/// has parked, which have a lease instead of an open claim. Reads each claim slot's own partitions
 /// in turn, so that it holds one slot of the claim ring at a time.
 async fn read_heartbeats(
     pool: &sqlx::PgPool,
@@ -687,6 +689,26 @@ async fn read_heartbeats(
         sample.2 = [sample.2, newest].into_iter().flatten().reduce(f64::max);
         sample.3 = now;
     }
+    // Parking an attempt closes its claim and moves its lease out of the lease ring.
+    let (rows, oldest, newest): (i64, Option<f64>, Option<f64>) =
+        sqlx::query_as(awa::audited_sql(format!(
+            "SELECT count(*)::bigint,
+                EXTRACT(EPOCH FROM min(a.heartbeat_at))::float8,
+                EXTRACT(EPOCH FROM max(a.heartbeat_at))::float8
+            FROM {schema}.leases l
+            LEFT JOIN {schema}.attempt_state a
+              ON a.job_id = l.job_id AND a.run_lease = l.run_lease
+            WHERE l.lease_slot = {PARKED_LEASE_SLOT}
+              AND l.queue = ANY($1)
+              AND l.attempted_at >= to_timestamp($2::float8 / 1000.0)"
+        )))
+        .bind(vec![QUEUE_PLAIN, QUEUE_DEADLINE])
+        .bind(since_epoch_ms as f64)
+        .fetch_one(pool)
+        .await?;
+    sample.0 += rows;
+    sample.1 = [sample.1, oldest].into_iter().flatten().reduce(f64::min);
+    sample.2 = [sample.2, newest].into_iter().flatten().reduce(f64::max);
     Ok(sample)
 }
 
