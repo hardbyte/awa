@@ -1263,6 +1263,14 @@ fn receipt_closed_evidence_sql(
     )
 }
 
+/// The claim slot of a closure batch, in a form that only filters rows.
+///
+/// A lookup of one receipt must use the index on `receipt_ranges`. Given a plain
+/// `claim_slot` condition the planner can prefer the primary key, which reads
+/// every closure batch of the slot for each receipt. This also gives up
+/// partition pruning: the lookup probes the range index of every claim slot.
+const CLOSURE_BATCH_SLOT: &str = "closure_batches.claim_slot + 0";
+
 fn receipt_evidence_sql(
     schema: &str,
     closure_rel: &str,
@@ -1289,7 +1297,7 @@ fn receipt_evidence_sql(
             "{exists} (
                 SELECT 1
                 FROM {closure_batch_rel} AS closure_batches
-                WHERE closure_batches.claim_slot = {claims_alias}.claim_slot
+                WHERE {CLOSURE_BATCH_SLOT} = {claims_alias}.claim_slot
                   AND closure_batches.receipt_ranges @> {claims_alias}.receipt_id{range_fence}
             )"
         ),
@@ -1449,14 +1457,14 @@ fn open_receipt_running_claims_sql_from(
                       SELECT range_agg(closed)
                       FROM {closure_batch_rel} AS closure_batches
                       CROSS JOIN LATERAL unnest(closure_batches.receipt_ranges) AS closed
-                      WHERE closure_batches.claim_slot = batches.claim_slot
+                      WHERE {CLOSURE_BATCH_SLOT} = batches.claim_slot
                         AND closure_batches.receipt_ranges && batches.receipt_ranges
                   ), '{{}}'::int8multirange)"
             ),
             format!(
                 "NOT EXISTS (
                   SELECT 1 FROM {closure_batch_rel} AS closure_batches
-                  WHERE closure_batches.claim_slot = batches.claim_slot
+                  WHERE {CLOSURE_BATCH_SLOT} = batches.claim_slot
                     AND closure_batches.receipt_ranges @> items.receipt_id
                   -- Keep the range lookup correlated: joining on claim_slot can
                   -- multiply receipt members by retained closure batches.
@@ -8751,7 +8759,7 @@ impl QueueStorage {
                           AND NOT EXISTS (
                               SELECT 1
                               FROM {schema}.lease_claim_closure_batches AS closure_batches
-                              WHERE closure_batches.claim_slot = claim_batches.claim_slot
+                              WHERE {CLOSURE_BATCH_SLOT} = claim_batches.claim_slot
                                 AND closure_batches.receipt_ranges @> items.receipt_id
                           )
                           AND NOT EXISTS (
@@ -9818,7 +9826,7 @@ impl QueueStorage {
                   AND NOT EXISTS (
                       SELECT 1
                       FROM {schema}.lease_claim_closure_batches AS closure_batches
-                      WHERE closure_batches.claim_slot = claim_batches.claim_slot
+                      WHERE {CLOSURE_BATCH_SLOT} = claim_batches.claim_slot
                         AND closure_batches.receipt_ranges @> items.receipt_id
                   )
                   AND NOT EXISTS (
@@ -10073,7 +10081,7 @@ impl QueueStorage {
               AND NOT EXISTS (
                   SELECT 1
                   FROM {schema}.lease_claim_closure_batches AS closure_batches
-                  WHERE closure_batches.claim_slot = claim_batches.claim_slot
+                  WHERE {CLOSURE_BATCH_SLOT} = claim_batches.claim_slot
                     AND closure_batches.receipt_ranges @> items.receipt_id
               )
               AND NOT EXISTS (
@@ -12794,7 +12802,7 @@ impl QueueStorage {
                   AND NOT EXISTS (
                       SELECT 1
                       FROM {schema}.lease_claim_closure_batches AS closure_batches
-                      WHERE closure_batches.claim_slot = claim_batches.claim_slot
+                      WHERE {CLOSURE_BATCH_SLOT} = claim_batches.claim_slot
                         AND closure_batches.receipt_ranges @> items.receipt_id
                   )
                   AND NOT EXISTS (
@@ -12981,7 +12989,7 @@ impl QueueStorage {
                   AND NOT EXISTS (
                       SELECT 1
                       FROM {schema}.lease_claim_closure_batches AS closure_batches
-                      WHERE closure_batches.claim_slot = claim_batches.claim_slot
+                      WHERE {CLOSURE_BATCH_SLOT} = claim_batches.claim_slot
                         AND closure_batches.receipt_ranges @> items.receipt_id
                   )
                   AND NOT EXISTS (
@@ -13124,7 +13132,7 @@ impl QueueStorage {
                   AND NOT EXISTS (
                       SELECT 1
                       FROM {schema}.lease_claim_closure_batches AS closure_batches
-                      WHERE closure_batches.claim_slot = claim_batches.claim_slot
+                      WHERE {CLOSURE_BATCH_SLOT} = claim_batches.claim_slot
                         AND closure_batches.receipt_ranges @> items.receipt_id
                   )
                   AND NOT EXISTS (
@@ -13538,7 +13546,7 @@ impl QueueStorage {
                   AND NOT EXISTS (
                       SELECT 1
                       FROM {schema}.lease_claim_closure_batches AS closure_batches
-                      WHERE closure_batches.claim_slot = claim_batches.claim_slot
+                      WHERE {CLOSURE_BATCH_SLOT} = claim_batches.claim_slot
                         AND closure_batches.receipt_ranges @> items.receipt_id
                   )
             ),
@@ -13982,7 +13990,7 @@ impl QueueStorage {
                   AND NOT EXISTS (
                       SELECT 1
                       FROM {schema}.lease_claim_closure_batches AS closure_batches
-                      WHERE closure_batches.claim_slot = claim_batches.claim_slot
+                      WHERE {CLOSURE_BATCH_SLOT} = claim_batches.claim_slot
                         AND closure_batches.receipt_ranges @> items.receipt_id
                   )
                   AND NOT EXISTS (
@@ -15887,7 +15895,7 @@ impl QueueStorage {
               AND NOT EXISTS (
                   SELECT 1
                   FROM {schema}.lease_claim_closure_batches AS closure_batches
-                  WHERE closure_batches.claim_slot = claim_batches.claim_slot
+                  WHERE {CLOSURE_BATCH_SLOT} = claim_batches.claim_slot
                     AND closure_batches.receipt_ranges @> items.receipt_id
               )
               AND NOT EXISTS (
@@ -17171,7 +17179,7 @@ impl QueueStorage {
                   )
                   AND NOT EXISTS (
                       SELECT 1 FROM {schema}.lease_claim_closure_batches AS closure_batches
-                      WHERE closure_batches.claim_slot = inflight.claim_slot
+                      WHERE {CLOSURE_BATCH_SLOT} = inflight.claim_slot
                         AND closure_batches.receipt_ranges @> inflight.receipt_id
                   )
                   AND NOT EXISTS (
