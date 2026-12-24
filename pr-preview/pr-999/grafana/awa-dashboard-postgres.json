@@ -1,0 +1,2287 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "graphTooltip": 1,
+  "links": [
+    {
+      "type": "dashboards",
+      "tags": [
+        "awa"
+      ],
+      "title": "Awa dashboards",
+      "asDropdown": true,
+      "includeVars": true,
+      "keepTime": true
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "label": "Datasource",
+        "type": "datasource",
+        "query": "grafana-postgresql-datasource",
+        "description": "Postgres datasource that can read the awa schema.",
+        "current": {},
+        "hide": 0,
+        "refresh": 1,
+        "regex": "",
+        "multi": false,
+        "includeAll": false
+      },
+      {
+        "name": "awa_schema",
+        "label": "Storage schema",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "${datasource}"
+        },
+        "query": "SELECT COALESCE(awa.active_queue_storage_schema(), 'awa')",
+        "definition": "SELECT COALESCE(awa.active_queue_storage_schema(), 'awa')",
+        "description": "Schema of the active queue storage, looked up from the database.",
+        "current": {},
+        "hide": 2,
+        "refresh": 1,
+        "regex": "",
+        "multi": false,
+        "includeAll": false
+      },
+      {
+        "name": "awa_ui_url",
+        "label": "awa-ui base URL",
+        "description": "Base URL of the awa-ui admin site. Queue/kind panel cells link here for drill-down (awa-ui is richer for transactional admin than this dashboard).",
+        "type": "textbox",
+        "query": "http://localhost:3000",
+        "current": {
+          "value": "http://localhost:3000",
+          "text": "http://localhost:3000"
+        },
+        "hide": 0
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 114,
+      "type": "stat",
+      "title": "Oldest job",
+      "description": "Age of the oldest available job in the worst queue.",
+      "datasource": {
+        "type": "datasource",
+        "uid": "-- Dashboard --"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "0 s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 30
+              },
+              {
+                "color": "red",
+                "value": 120
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "max"
+          ],
+          "fields": "/^oldest_s$/",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "datasource",
+            "uid": "-- Dashboard --"
+          },
+          "panelId": 110,
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 0,
+        "y": 0
+      }
+    },
+    {
+      "id": 115,
+      "type": "stat",
+      "title": "Overdue",
+      "description": "How late the oldest scheduled or retryable job is: its run time has passed and it has not been promoted.",
+      "datasource": {
+        "type": "datasource",
+        "uid": "-- Dashboard --"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "0 s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 30
+              },
+              {
+                "color": "red",
+                "value": 120
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "max"
+          ],
+          "fields": "/^overdue_s$/",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "datasource",
+            "uid": "-- Dashboard --"
+          },
+          "panelId": 110,
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 3,
+        "y": 0
+      }
+    },
+    {
+      "id": 100,
+      "type": "stat",
+      "title": "Waiting",
+      "description": "Available jobs that no worker has claimed yet. An upper bound: enqueued minus claimed.",
+      "datasource": {
+        "type": "datasource",
+        "uid": "-- Dashboard --"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "sum"
+          ],
+          "fields": "/^available$/",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "datasource",
+            "uid": "-- Dashboard --"
+          },
+          "panelId": 110,
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 6,
+        "y": 0
+      }
+    },
+    {
+      "id": 116,
+      "type": "stat",
+      "title": "Running",
+      "description": "Jobs executing, from each runtime's last snapshot.",
+      "datasource": {
+        "type": "datasource",
+        "uid": "-- Dashboard --"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "sum"
+          ],
+          "fields": "/^running$/",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "datasource",
+            "uid": "-- Dashboard --"
+          },
+          "panelId": 110,
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 9,
+        "y": 0
+      }
+    },
+    {
+      "id": 101,
+      "type": "stat",
+      "title": "Done 1m",
+      "description": "Jobs completed in the last minute.",
+      "datasource": {
+        "type": "datasource",
+        "uid": "-- Dashboard --"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "sum"
+          ],
+          "fields": "/^completed_1m$/",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "datasource",
+            "uid": "-- Dashboard --"
+          },
+          "panelId": 110,
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 12,
+        "y": 0
+      }
+    },
+    {
+      "id": 102,
+      "type": "stat",
+      "title": "Failed 1h",
+      "description": "Jobs that failed for good in the last hour and are still in storage, including the dead-letter queue.",
+      "datasource": {
+        "type": "datasource",
+        "uid": "-- Dashboard --"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 20
+              }
+            ]
+          },
+          "links": [
+            {
+              "title": "Open failed jobs in awa-ui",
+              "url": "${awa_ui_url}/jobs?state=failed",
+              "targetBlank": true
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "sum"
+          ],
+          "fields": "/^failed_1h$/",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "datasource",
+            "uid": "-- Dashboard --"
+          },
+          "panelId": 110,
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 15,
+        "y": 0
+      }
+    },
+    {
+      "id": 117,
+      "type": "stat",
+      "title": "Leaders",
+      "description": "Live runtimes that lead maintenance. Healthy is exactly 1.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 2
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "None",
+                  "color": "red",
+                  "index": 0
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${datasource}"
+          },
+          "rawSql": "SELECT count(*)::bigint AS value FROM awa.runtime_instances WHERE leader AND last_seen_at + make_interval(secs => GREATEST(((GREATEST(snapshot_interval_ms, 1000) / 1000) * 3)::int, 30)) >= now()",
+          "rawQuery": true,
+          "editorMode": "code",
+          "format": "table",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 18,
+        "y": 0
+      }
+    },
+    {
+      "id": 118,
+      "type": "stat",
+      "title": "Oldest txn",
+      "description": "Age of the oldest open transaction on this database. Long ones keep storage from being cleaned up.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 60
+              },
+              {
+                "color": "red",
+                "value": 300
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${datasource}"
+          },
+          "rawSql": "SELECT GREATEST(EXTRACT(EPOCH FROM now() - min(xact_start)), 0)::float8 AS value FROM pg_stat_activity WHERE backend_type = 'client backend' AND datname = current_database() AND xact_start IS NOT NULL AND pid <> pg_backend_pid()",
+          "rawQuery": true,
+          "editorMode": "code",
+          "format": "table",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 21,
+        "y": 0
+      }
+    },
+    {
+      "id": 110,
+      "type": "table",
+      "title": "Queues",
+      "description": "Every queue, longest waiting time first. The tiles above reuse its result. Waiting is an upper bound, enqueued minus claimed, and Running comes from the runtimes' last snapshot. Overdue is how late the oldest due scheduled or retryable job is. Completed jobs leave storage as the ring rotates, so only the last minute is counted.",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "align": "auto",
+            "filterable": true,
+            "minWidth": 90
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "queue"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Queue"
+              },
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open queue in awa-ui",
+                    "url": "${awa_ui_url}/queues/${__value.raw}",
+                    "targetBlank": true
+                  }
+                ]
+              },
+              {
+                "id": "custom.width",
+                "value": 230
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "display_name"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Name"
+              },
+              {
+                "id": "custom.width",
+                "value": 160
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "paused"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Paused"
+              },
+              {
+                "id": "custom.width",
+                "value": 90
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "paused": {
+                        "text": "Paused",
+                        "color": "orange",
+                        "index": 0
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "oldest_s"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Oldest waiting"
+              },
+              {
+                "id": "custom.width",
+                "value": 145
+              },
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "yellow",
+                      "value": 30
+                    },
+                    {
+                      "color": "red",
+                      "value": 120
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "overdue_s"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Overdue"
+              },
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "yellow",
+                      "value": 30
+                    },
+                    {
+                      "color": "red",
+                      "value": 120
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "available"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Waiting"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "running"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Running"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "waiting_external"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Callback"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "scheduled"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Scheduled"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "retryable"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Retryable"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "completed_1m"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Done 1m"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "failed_1h"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Failed 1h"
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 1
+                    },
+                    {
+                      "color": "red",
+                      "value": 20
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "owner"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Owner"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "cellHeight": "sm",
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "Oldest waiting",
+            "desc": true
+          }
+        ]
+      },
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${datasource}"
+          },
+          "rawSql": "WITH heads AS ( SELECT e.queue, e.priority, e.enqueue_shard, ${awa_schema}.sequence_next_value(e.seq_name) AS next_seq, ${awa_schema}.sequence_next_value(c.seq_name) AS claim_seq FROM ${awa_schema}.queue_enqueue_heads e JOIN ${awa_schema}.queue_claim_heads c USING (queue, priority, enqueue_shard) ), part (queue, available, waiting_external, scheduled, retryable, running, completed_1m, failed_1h, oldest, due) AS ( SELECT h.queue, GREATEST(h.next_seq - h.claim_seq, 0), 0::bigint, 0::bigint, 0::bigint, 0::bigint, 0::bigint, 0::bigint, n.run_at, NULL::timestamptz FROM heads h LEFT JOIN LATERAL ( SELECT r.run_at FROM ${awa_schema}.ready_segments s CROSS JOIN LATERAL ( SELECT e.run_at FROM ${awa_schema}.ready_entries e WHERE e.ready_slot = s.ready_slot AND e.ready_generation = s.ready_generation AND e.queue = s.queue AND e.priority = s.priority AND e.enqueue_shard = s.enqueue_shard AND e.lane_seq >= GREATEST(s.first_lane_seq, h.claim_seq) AND e.lane_seq < s.next_lane_seq AND NOT EXISTS (SELECT 1 FROM ${awa_schema}.ready_tombstones t WHERE t.ready_slot = e.ready_slot AND t.ready_generation = e.ready_generation AND t.queue = e.queue AND t.priority = e.priority AND t.enqueue_shard = e.enqueue_shard AND t.lane_seq = e.lane_seq) ORDER BY e.lane_seq LIMIT 1) r WHERE h.next_seq > h.claim_seq AND s.queue = h.queue AND s.priority = h.priority AND s.enqueue_shard = h.enqueue_shard AND s.next_lane_seq > h.claim_seq ORDER BY s.next_lane_seq LIMIT 1) n ON true UNION ALL SELECT queue, 0, 0, count(*) FILTER (WHERE state = 'scheduled'), count(*) FILTER (WHERE state = 'retryable'), 0, 0, 0, NULL, min(run_at) FILTER (WHERE run_at <= now()) FROM (SELECT queue, state, run_at FROM ${awa_schema}.deferred_jobs UNION ALL SELECT queue, state, run_at FROM awa.scheduled_jobs) d GROUP BY queue UNION ALL SELECT queue, 0, count(*), 0, 0, 0, 0, 0, NULL, NULL FROM ${awa_schema}.leases WHERE state = 'waiting_external' GROUP BY queue UNION ALL SELECT q ->> 'queue', 0, 0, 0, 0, (q ->> 'in_flight')::bigint, 0, 0, NULL, NULL FROM awa.runtime_instances CROSS JOIN LATERAL jsonb_array_elements(queues) q WHERE last_seen_at + make_interval(secs => GREATEST(((GREATEST(snapshot_interval_ms, 1000) / 1000) * 3)::int, 30)) >= now() UNION ALL SELECT queue, 0, 0, 0, 0, 0, completed_count, 0, NULL, NULL FROM ${awa_schema}.receipt_completion_batches WHERE finalized_at > now() - interval '1 minute' UNION ALL SELECT queue, 0, 0, 0, 0, 0, count(*) FILTER (WHERE state = 'completed' AND finalized_at > now() - interval '1 minute'), count(*) FILTER (WHERE state = 'failed'), NULL, NULL FROM ${awa_schema}.done_entries WHERE state IN ('completed', 'failed') AND finalized_at > now() - interval '1 hour' GROUP BY queue UNION ALL SELECT queue, 0, 0, 0, 0, 0, 0, count(*), NULL, NULL FROM ${awa_schema}.dlq_entries WHERE finalized_at > now() - interval '1 hour' GROUP BY queue UNION ALL SELECT queue, count(*) FILTER (WHERE state = 'available'), count(*) FILTER (WHERE state = 'waiting_external'), 0, 0, 0, count(*) FILTER (WHERE state = 'completed'), count(*) FILTER (WHERE state = 'failed'), min(run_at) FILTER (WHERE state = 'available'), NULL FROM awa.jobs_hot WHERE state IN ('available', 'waiting_external') OR (state = 'completed' AND finalized_at > now() - interval '1 minute') OR (state = 'failed' AND finalized_at > now() - interval '1 hour') GROUP BY queue UNION ALL SELECT queue, 0, 0, 0, 0, 0, 0, 0, NULL, NULL FROM awa.queue_descriptors UNION ALL SELECT queue, 0, 0, 0, 0, 0, 0, 0, NULL, NULL FROM awa.queue_meta ), work AS ( SELECT queue, sum(available)::bigint AS available, sum(running)::bigint AS running, sum(waiting_external)::bigint AS waiting_external, sum(scheduled)::bigint AS scheduled, sum(retryable)::bigint AS retryable, sum(completed_1m)::bigint AS completed_1m, sum(failed_1h)::bigint AS failed_1h, CASE WHEN min(oldest) IS NOT NULL THEN GREATEST(EXTRACT(EPOCH FROM now() - min(oldest)), 0) END::float8 AS oldest_s, EXTRACT(EPOCH FROM now() - min(due))::float8 AS overdue_s FROM part GROUP BY queue ) SELECT w.queue, qd.display_name, CASE WHEN qm.paused THEN 'paused' END AS paused, w.oldest_s, w.overdue_s, w.available, w.running, w.waiting_external, w.scheduled, w.retryable, w.completed_1m, w.failed_1h, qd.owner FROM work w LEFT JOIN awa.queue_descriptors qd ON qd.queue = w.queue LEFT JOIN awa.queue_meta qm ON qm.queue = w.queue ORDER BY w.oldest_s DESC NULLS LAST, w.queue",
+          "rawQuery": true,
+          "editorMode": "code",
+          "format": "table",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 13,
+        "w": 24,
+        "x": 0,
+        "y": 4
+      }
+    },
+    {
+      "id": 111,
+      "type": "table",
+      "title": "Runtimes",
+      "description": "Runtimes that reported within three snapshot intervals. Exactly one should be the maintenance leader.",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "align": "auto",
+            "filterable": false,
+            "minWidth": 90
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "role"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Role"
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "leader": {
+                        "text": "Leader",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "follower": {
+                        "text": "Follower",
+                        "color": "text",
+                        "index": 1
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "custom.width",
+                "value": 80
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "hostname"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Host"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "pid"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "PID"
+              },
+              {
+                "id": "custom.width",
+                "value": 80
+              },
+              {
+                "id": "unit",
+                "value": "none"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "version"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Version"
+              },
+              {
+                "id": "custom.width",
+                "value": 120
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "status"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Status"
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "healthy": {
+                        "text": "Healthy",
+                        "color": "green",
+                        "index": 0
+                      }
+                    }
+                  },
+                  {
+                    "type": "regex",
+                    "options": {
+                      "pattern": "(.+)",
+                      "result": {
+                        "text": "$1",
+                        "color": "red",
+                        "index": 1
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "queues"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Queues"
+              },
+              {
+                "id": "custom.width",
+                "value": 80
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "seen_s"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Last seen"
+              },
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "up_s"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Uptime"
+              },
+              {
+                "id": "unit",
+                "value": "dtdurations"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "cellHeight": "sm",
+        "showHeader": true
+      },
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${datasource}"
+          },
+          "rawSql": "SELECT CASE WHEN leader THEN 'leader' ELSE 'follower' END AS role, COALESCE(hostname, 'unknown') AS hostname, pid, COALESCE(binary_version, version) AS version, CASE WHEN shutting_down THEN 'shutting down' WHEN NOT postgres_connected THEN 'no database' WHEN NOT poll_loop_alive THEN 'not polling' WHEN NOT heartbeat_alive THEN 'no heartbeat' WHEN NOT maintenance_alive THEN 'maintenance stopped' WHEN NOT healthy THEN 'unhealthy' ELSE 'healthy' END AS status, jsonb_array_length(queues) AS queues, EXTRACT(EPOCH FROM now() - last_seen_at)::float8 AS seen_s, EXTRACT(EPOCH FROM now() - started_at)::float8 AS up_s FROM awa.runtime_instances WHERE last_seen_at + make_interval(secs => GREATEST(((GREATEST(snapshot_interval_ms, 1000) / 1000) * 3)::int, 30)) >= now() ORDER BY leader DESC, hostname, pid",
+          "rawQuery": true,
+          "editorMode": "code",
+          "format": "table",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 17
+      }
+    },
+    {
+      "id": 112,
+      "type": "table",
+      "title": "Storage rings",
+      "description": "Each ring moves to a fresh slot at least every minute or so while jobs flow, then cleans up old slots. Stalled means the ring still holds rows and has not moved for 5 minutes: look for a long transaction below, or a queue that no worker serves. Idle means the ring is empty.",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "align": "auto",
+            "filterable": false,
+            "minWidth": 90
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "ring"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Ring"
+              },
+              {
+                "id": "custom.width",
+                "value": 80
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "status"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "State"
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "rotating": {
+                        "text": "Rotating",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "idle": {
+                        "text": "Idle",
+                        "color": "#8e8e8e",
+                        "index": 1
+                      },
+                      "stalled": {
+                        "text": "Stalled",
+                        "color": "red",
+                        "index": 2
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "rotated_s"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Last rotation"
+              },
+              {
+                "id": "unit",
+                "value": "dtdurations"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "slots"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Slots"
+              },
+              {
+                "id": "custom.width",
+                "value": 70
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "bytes"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Size"
+              },
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "largest"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Biggest partition"
+              },
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "cellHeight": "sm",
+        "showHeader": true
+      },
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${datasource}"
+          },
+          "rawSql": "SELECT ring, CASE WHEN rotated_at > now() - interval '5 minutes' THEN 'rotating' WHEN holds_rows THEN 'stalled' ELSE 'idle' END AS status, EXTRACT(EPOCH FROM now() - rotated_at)::float8 AS rotated_s, slots, bytes::bigint AS bytes, largest::bigint AS largest FROM (SELECT 'queue' AS ring, last.rotated_at, (EXISTS (SELECT 1 FROM ${awa_schema}.ready_entries) OR EXISTS (SELECT 1 FROM ${awa_schema}.ready_segments) OR EXISTS (SELECT 1 FROM ${awa_schema}.ready_tombstones) OR EXISTS (SELECT 1 FROM ${awa_schema}.ready_claim_attempt_batches) OR EXISTS (SELECT 1 FROM ${awa_schema}.done_entries) OR EXISTS (SELECT 1 FROM ${awa_schema}.receipt_completion_batches) OR EXISTS (SELECT 1 FROM ${awa_schema}.receipt_completion_tombstones) OR EXISTS (SELECT 1 FROM ${awa_schema}.queue_terminal_count_deltas)) AS holds_rows, (SELECT slot_count FROM ${awa_schema}.queue_ring_state WHERE singleton) AS slots, (SELECT sum(pg_total_relation_size(inhrelid)) FROM pg_inherits WHERE inhparent IN ('${awa_schema}.ready_entries'::regclass, '${awa_schema}.ready_segments'::regclass, '${awa_schema}.ready_tombstones'::regclass, '${awa_schema}.ready_claim_attempt_batches'::regclass, '${awa_schema}.done_entries'::regclass, '${awa_schema}.receipt_completion_batches'::regclass, '${awa_schema}.receipt_completion_tombstones'::regclass, '${awa_schema}.queue_terminal_count_deltas'::regclass)) AS bytes, (SELECT max(pg_total_relation_size(inhrelid)) FROM pg_inherits WHERE inhparent IN ('${awa_schema}.ready_entries'::regclass, '${awa_schema}.ready_segments'::regclass, '${awa_schema}.ready_tombstones'::regclass, '${awa_schema}.ready_claim_attempt_batches'::regclass, '${awa_schema}.done_entries'::regclass, '${awa_schema}.receipt_completion_batches'::regclass, '${awa_schema}.receipt_completion_tombstones'::regclass, '${awa_schema}.queue_terminal_count_deltas'::regclass)) AS largest FROM (SELECT rotated_at FROM ${awa_schema}.queue_ring_rotations ORDER BY generation DESC LIMIT 1) AS last UNION ALL SELECT 'claim' AS ring, last.rotated_at, (EXISTS (SELECT 1 FROM ${awa_schema}.lease_claims) OR EXISTS (SELECT 1 FROM ${awa_schema}.lease_claim_batches) OR EXISTS (SELECT 1 FROM ${awa_schema}.lease_claim_closures) OR EXISTS (SELECT 1 FROM ${awa_schema}.lease_claim_closure_batches)) AS holds_rows, (SELECT slot_count FROM ${awa_schema}.claim_ring_state WHERE singleton) AS slots, (SELECT sum(pg_total_relation_size(inhrelid)) FROM pg_inherits WHERE inhparent IN ('${awa_schema}.lease_claims'::regclass, '${awa_schema}.lease_claim_batches'::regclass, '${awa_schema}.lease_claim_closures'::regclass, '${awa_schema}.lease_claim_closure_batches'::regclass)) AS bytes, (SELECT max(pg_total_relation_size(inhrelid)) FROM pg_inherits WHERE inhparent IN ('${awa_schema}.lease_claims'::regclass, '${awa_schema}.lease_claim_batches'::regclass, '${awa_schema}.lease_claim_closures'::regclass, '${awa_schema}.lease_claim_closure_batches'::regclass)) AS largest FROM (SELECT rotated_at FROM ${awa_schema}.claim_ring_rotations ORDER BY generation DESC LIMIT 1) AS last UNION ALL SELECT 'lease' AS ring, last.rotated_at, (EXISTS (SELECT 1 FROM ${awa_schema}.leases)) AS holds_rows, (SELECT slot_count FROM ${awa_schema}.lease_ring_state WHERE singleton) AS slots, (SELECT sum(pg_total_relation_size(inhrelid)) FROM pg_inherits WHERE inhparent IN ('${awa_schema}.leases'::regclass)) AS bytes, (SELECT max(pg_total_relation_size(inhrelid)) FROM pg_inherits WHERE inhparent IN ('${awa_schema}.leases'::regclass)) AS largest FROM (SELECT rotated_at FROM ${awa_schema}.lease_ring_rotations ORDER BY generation DESC LIMIT 1) AS last) AS rings",
+          "rawQuery": true,
+          "editorMode": "code",
+          "format": "table",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 17
+      }
+    },
+    {
+      "id": 200,
+      "type": "row",
+      "title": "Recent work",
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 25
+      },
+      "panels": [
+        {
+          "id": 201,
+          "type": "timeseries",
+          "title": "Finished jobs per minute",
+          "description": "Completed, failed and cancelled jobs by the minute they finished. Completed jobs leave storage as the ring rotates, often within minutes, so older minutes read low. For history, use the Prometheus dashboard. Jobs in the dead-letter queue count as failed.",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${datasource}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "min": 0,
+              "custom": {
+                "drawStyle": "bars",
+                "lineWidth": 1,
+                "fillOpacity": 60,
+                "showPoints": "auto",
+                "pointSize": 4,
+                "stacking": {
+                  "mode": "normal",
+                  "group": "A"
+                },
+                "axisSoftMax": 5
+              },
+              "displayName": "${__field.labels.metric}"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "completed"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "mode": "fixed",
+                      "fixedColor": "green"
+                    }
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "failed"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "mode": "fixed",
+                      "fixedColor": "red"
+                    }
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "cancelled"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "mode": "fixed",
+                      "fixedColor": "#8e8e8e"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true,
+              "calcs": []
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${datasource}"
+              },
+              "rawSql": "SELECT date_trunc('minute', finalized_at) AS time, state AS metric, sum(n)::bigint AS value FROM ( SELECT finalized_at, 'completed' AS state, completed_count::bigint AS n FROM ${awa_schema}.receipt_completion_batches UNION ALL SELECT finalized_at, state::text, 1 FROM ${awa_schema}.done_entries UNION ALL SELECT finalized_at, 'failed', 1 FROM ${awa_schema}.dlq_entries UNION ALL SELECT finalized_at, state::text, 1 FROM awa.jobs_hot WHERE state IN ('completed', 'failed', 'cancelled')) f WHERE finalized_at > now() - interval '1 hour' GROUP BY 1, 2 ORDER BY 1",
+              "rawQuery": true,
+              "editorMode": "code",
+              "format": "time_series",
+              "refId": "A"
+            }
+          ],
+          "gridPos": {
+            "h": 9,
+            "w": 10,
+            "x": 0,
+            "y": 26
+          }
+        },
+        {
+          "id": 119,
+          "type": "table",
+          "title": "Failures in the last hour",
+          "description": "Failed jobs by queue and kind, with the latest error. Includes jobs in the dead-letter queue, by the time they failed. Error text comes from the jobs unredacted.",
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "None in the last hour",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "text",
+                    "value": null
+                  }
+                ]
+              },
+              "custom": {
+                "align": "auto",
+                "filterable": false,
+                "minWidth": 90
+              }
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "queue"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Queue"
+                  },
+                  {
+                    "id": "links",
+                    "value": [
+                      {
+                        "title": "Open queue in awa-ui",
+                        "url": "${awa_ui_url}/queues/${__value.raw}",
+                        "targetBlank": true
+                      }
+                    ]
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 190
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "kind"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Kind"
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 140
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "failed"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Failed"
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 80
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "last_s"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Last"
+                  },
+                  {
+                    "id": "unit",
+                    "value": "s"
+                  },
+                  {
+                    "id": "decimals",
+                    "value": 0
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 90
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "error"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Latest error"
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "cellHeight": "sm",
+            "showHeader": true
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${datasource}"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${datasource}"
+              },
+              "rawSql": "SELECT queue, kind, count(*)::bigint AS failed, GREATEST(EXTRACT(EPOCH FROM now() - max(at)), 0)::float8 AS last_s, left((array_agg(error ORDER BY at DESC))[1], 200) AS error FROM ( SELECT queue, kind, finalized_at AS at, payload -> 'errors' -> -1 ->> 'error' AS error FROM ${awa_schema}.done_entries WHERE state = 'failed' UNION ALL SELECT queue, kind, finalized_at, payload -> 'errors' -> -1 ->> 'error' FROM ${awa_schema}.dlq_entries UNION ALL SELECT queue, kind, finalized_at, errors[array_upper(errors, 1)] ->> 'error' FROM awa.jobs_hot WHERE state = 'failed') f WHERE at > now() - interval '1 hour' GROUP BY queue, kind ORDER BY failed DESC LIMIT 50",
+              "rawQuery": true,
+              "editorMode": "code",
+              "format": "table",
+              "refId": "A"
+            }
+          ],
+          "gridPos": {
+            "h": 9,
+            "w": 14,
+            "x": 10,
+            "y": 26
+          }
+        }
+      ]
+    },
+    {
+      "id": 300,
+      "type": "row",
+      "title": "Transactions, schedules and descriptors",
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 26
+      },
+      "panels": [
+        {
+          "id": 113,
+          "type": "table",
+          "title": "Oldest open transactions",
+          "description": "The ten oldest transactions on this database. A long one can keep the rings from being cleaned up. Grafana's role sees other roles' sessions only with pg_read_all_stats.",
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "-",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "text",
+                    "value": null
+                  }
+                ]
+              },
+              "custom": {
+                "align": "auto",
+                "filterable": false,
+                "minWidth": 90
+              }
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "age_s"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Age"
+                  },
+                  {
+                    "id": "unit",
+                    "value": "s"
+                  },
+                  {
+                    "id": "thresholds",
+                    "value": {
+                      "mode": "absolute",
+                      "steps": [
+                        {
+                          "color": "text",
+                          "value": null
+                        },
+                        {
+                          "color": "orange",
+                          "value": 60
+                        },
+                        {
+                          "color": "red",
+                          "value": 300
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "custom.cellOptions",
+                    "value": {
+                      "type": "color-text"
+                    }
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "usename"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Role"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "application_name"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Application"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "state"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "State"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "waiting_on"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Waiting on"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "pid"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "PID"
+                  },
+                  {
+                    "id": "unit",
+                    "value": "none"
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 80
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "cellHeight": "sm",
+            "showHeader": true
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${datasource}"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${datasource}"
+              },
+              "rawSql": "SELECT GREATEST(EXTRACT(EPOCH FROM now() - xact_start), 0)::float8 AS age_s, usename, application_name, state, COALESCE(wait_event_type || ': ' || wait_event, '') AS waiting_on, pid FROM pg_stat_activity WHERE backend_type = 'client backend' AND datname = current_database() AND xact_start IS NOT NULL AND pid <> pg_backend_pid() ORDER BY xact_start LIMIT 10",
+              "rawQuery": true,
+              "editorMode": "code",
+              "format": "table",
+              "refId": "A"
+            }
+          ],
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 27
+          }
+        },
+        {
+          "id": 120,
+          "type": "table",
+          "title": "Cron schedules",
+          "description": "Declared schedules and when each last enqueued a job.",
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "No schedules",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "text",
+                    "value": null
+                  }
+                ]
+              },
+              "custom": {
+                "align": "auto",
+                "filterable": false,
+                "minWidth": 90
+              }
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "name"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Schedule"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "cron_expr"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Cron"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "timezone"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Time zone"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "queue"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Queue"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "kind"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Kind"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "last_s"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Last enqueued"
+                  },
+                  {
+                    "id": "unit",
+                    "value": "dtdurations"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "status"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Status"
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "cellHeight": "sm",
+            "showHeader": true
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${datasource}"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${datasource}"
+              },
+              "rawSql": "SELECT name, cron_expr, timezone, queue, kind, EXTRACT(EPOCH FROM now() - last_enqueued_at)::float8 AS last_s, CASE WHEN retired_at IS NOT NULL THEN 'retired' WHEN paused_at IS NOT NULL THEN 'paused' ELSE 'active' END AS status FROM awa.cron_jobs ORDER BY name",
+              "rawQuery": true,
+              "editorMode": "code",
+              "format": "table",
+              "refId": "A"
+            }
+          ],
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 27
+          }
+        },
+        {
+          "id": 202,
+          "type": "table",
+          "title": "Descriptor health",
+          "description": "Only shown when non-empty — stale = no live runtime refreshing, drift = live runtimes disagreeing on descriptor hash. Click target → awa-ui for /queues/<queue> or /kinds.",
+          "gridPos": {
+            "h": 8,
+            "w": 16,
+            "x": 0,
+            "y": 35
+          },
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "align": "left"
+              },
+              "noValue": "No stale or drifted descriptors"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "status"
+                },
+                "properties": [
+                  {
+                    "id": "custom.cellOptions",
+                    "value": {
+                      "type": "color-text"
+                    }
+                  },
+                  {
+                    "id": "mappings",
+                    "value": [
+                      {
+                        "type": "value",
+                        "options": {
+                          "stale": {
+                            "text": "stale",
+                            "color": "orange"
+                          },
+                          "drift": {
+                            "text": "drift",
+                            "color": "red"
+                          },
+                          "stale+drift": {
+                            "text": "stale+drift",
+                            "color": "red"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "last_seen_at"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "dateTimeAsIso"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "target"
+                },
+                "properties": [
+                  {
+                    "id": "links",
+                    "value": [
+                      {
+                        "title": "Drill into awa-ui",
+                        "url": "${awa_ui_url}/queues/${__data.fields.target}",
+                        "targetBlank": true
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "sortBy": [
+              {
+                "displayName": "status",
+                "desc": true
+              }
+            ]
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${datasource}"
+              },
+              "rawSql": "WITH live AS (SELECT * FROM awa.runtime_instances WHERE last_seen_at + make_interval(secs => GREATEST(((GREATEST(snapshot_interval_ms, 1000) / 1000) * 3)::int, 30)) >= now()), qv AS (SELECT d.key AS q, count(DISTINCT d.value) n FROM live r CROSS JOIN LATERAL jsonb_each_text(r.queue_descriptor_hashes) AS d(key, value) GROUP BY d.key), kv AS (SELECT d.key AS k, count(DISTINCT d.value) n FROM live r CROSS JOIN LATERAL jsonb_each_text(r.job_kind_descriptor_hashes) AS d(key, value) GROUP BY d.key) SELECT 'queue' AS target_type, qd.queue AS target, qd.owner, qd.last_seen_at, (CASE WHEN qd.last_seen_at + make_interval(secs => GREATEST(((COALESCE(qd.sync_interval_ms, 10000) / 1000) * 3)::int, 30)) < now() THEN 'stale' ELSE '' END || CASE WHEN COALESCE(qv.n, 0) > 1 THEN CASE WHEN qd.last_seen_at + make_interval(secs => GREATEST(((COALESCE(qd.sync_interval_ms, 10000) / 1000) * 3)::int, 30)) < now() THEN '+drift' ELSE 'drift' END ELSE '' END) AS status FROM awa.queue_descriptors qd LEFT JOIN qv ON qv.q = qd.queue WHERE qd.last_seen_at + make_interval(secs => GREATEST(((COALESCE(qd.sync_interval_ms, 10000) / 1000) * 3)::int, 30)) < now() OR COALESCE(qv.n, 0) > 1 UNION ALL SELECT 'kind' AS target_type, kd.kind AS target, kd.owner, kd.last_seen_at, (CASE WHEN kd.last_seen_at + make_interval(secs => GREATEST(((COALESCE(kd.sync_interval_ms, 10000) / 1000) * 3)::int, 30)) < now() THEN 'stale' ELSE '' END || CASE WHEN COALESCE(kv.n, 0) > 1 THEN CASE WHEN kd.last_seen_at + make_interval(secs => GREATEST(((COALESCE(kd.sync_interval_ms, 10000) / 1000) * 3)::int, 30)) < now() THEN '+drift' ELSE 'drift' END ELSE '' END) AS status FROM awa.job_kind_descriptors kd LEFT JOIN kv ON kv.k = kd.kind WHERE kd.last_seen_at + make_interval(secs => GREATEST(((COALESCE(kd.sync_interval_ms, 10000) / 1000) * 3)::int, 30)) < now() OR COALESCE(kv.n, 0) > 1 ORDER BY status DESC, target_type, target",
+              "rawQuery": true,
+              "editorMode": "code",
+              "format": "table",
+              "refId": "A"
+            }
+          ],
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${datasource}"
+          }
+        },
+        {
+          "id": 103,
+          "type": "stat",
+          "title": "Paused queues",
+          "description": "Queues paused by an operator.",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${datasource}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "noValue": "0",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 1
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${datasource}"
+              },
+              "rawSql": "SELECT count(*)::bigint AS value FROM awa.queue_meta WHERE paused = true",
+              "rawQuery": true,
+              "editorMode": "code",
+              "format": "table",
+              "refId": "A"
+            }
+          ],
+          "gridPos": {
+            "h": 4,
+            "w": 4,
+            "x": 16,
+            "y": 35
+          }
+        },
+        {
+          "id": 301,
+          "type": "stat",
+          "title": "Declared queues",
+          "description": "Count of queues in awa.queue_descriptors. Click through to awa-ui's /queues page for the full table, with pause/resume/drain actions this dashboard intentionally doesn't duplicate.",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${datasource}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "noValue": "0",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "blue",
+                    "value": null
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${datasource}"
+              },
+              "rawSql": "SELECT count(*)::bigint AS value FROM awa.queue_descriptors",
+              "rawQuery": true,
+              "editorMode": "code",
+              "format": "table",
+              "refId": "A"
+            }
+          ],
+          "gridPos": {
+            "h": 4,
+            "w": 4,
+            "x": 20,
+            "y": 35
+          }
+        },
+        {
+          "id": 104,
+          "type": "stat",
+          "title": "Stale or drifted descriptors",
+          "description": "Count of queue + kind descriptors currently flagged as stale (no live runtime refreshing) or drifted (live runtimes reporting different hashes). Non-zero for long periods suggests a rollout is stuck or a retired queue needs its row deleted.",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${datasource}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "noValue": "0",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 1
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${datasource}"
+              },
+              "rawSql": "WITH live AS (SELECT * FROM awa.runtime_instances WHERE last_seen_at + make_interval(secs => GREATEST(((GREATEST(snapshot_interval_ms, 1000) / 1000) * 3)::int, 30)) >= now()), qv AS (SELECT d.key AS q, count(DISTINCT d.value) n FROM live r CROSS JOIN LATERAL jsonb_each_text(r.queue_descriptor_hashes) AS d(key, value) GROUP BY d.key), kv AS (SELECT d.key AS k, count(DISTINCT d.value) n FROM live r CROSS JOIN LATERAL jsonb_each_text(r.job_kind_descriptor_hashes) AS d(key, value) GROUP BY d.key) SELECT (SELECT count(*) FROM awa.queue_descriptors qd LEFT JOIN qv ON qv.q = qd.queue WHERE qd.last_seen_at + make_interval(secs => GREATEST(((COALESCE(qd.sync_interval_ms, 10000) / 1000) * 3)::int, 30)) < now() OR COALESCE(qv.n, 0) > 1) + (SELECT count(*) FROM awa.job_kind_descriptors kd LEFT JOIN kv ON kv.k = kd.kind WHERE kd.last_seen_at + make_interval(secs => GREATEST(((COALESCE(kd.sync_interval_ms, 10000) / 1000) * 3)::int, 30)) < now() OR COALESCE(kv.n, 0) > 1) AS value",
+              "rawQuery": true,
+              "editorMode": "code",
+              "format": "table",
+              "refId": "A"
+            }
+          ],
+          "gridPos": {
+            "h": 4,
+            "w": 4,
+            "x": 16,
+            "y": 39
+          }
+        },
+        {
+          "id": 302,
+          "type": "stat",
+          "title": "Declared job kinds",
+          "description": "",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${datasource}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "noValue": "0",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "blue",
+                    "value": null
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${datasource}"
+              },
+              "rawSql": "SELECT count(*)::bigint AS value FROM awa.job_kind_descriptors",
+              "rawQuery": true,
+              "editorMode": "code",
+              "format": "table",
+              "refId": "A"
+            }
+          ],
+          "gridPos": {
+            "h": 4,
+            "w": 4,
+            "x": 20,
+            "y": 39
+          }
+        }
+      ]
+    }
+  ],
+  "schemaVersion": 39,
+  "tags": [
+    "awa",
+    "job-queue",
+    "postgres"
+  ],
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "",
+  "title": "Awa Job Queue (Postgres)",
+  "uid": "awa-postgres",
+  "version": 4,
+  "refresh": "1m",
+  "description": "Awa read straight from Postgres, for deployments without a metrics pipeline. It shows the present, not history."
+}
