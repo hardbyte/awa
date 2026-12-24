@@ -299,6 +299,14 @@ pub struct ClaimedEntry {
     pub enqueue_shard: i16,
 }
 
+impl ClaimedEntry {
+    /// The claim slot that holds this attempt's receipt, or `None` for an
+    /// attempt claimed straight into a lease.
+    pub fn receipt_claim_slot(&self) -> Option<i32> {
+        self.lease_claim_receipt.then_some(self.claim_slot)
+    }
+}
+
 /// Whether a batch completion waits for each attempt's completion lock or
 /// leaves out attempts whose lock another transaction holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1391,6 +1399,53 @@ fn closure_child_name(schema: &str, slot: usize) -> String {
 
 fn claim_closure_batch_child_name(schema: &str, slot: usize) -> String {
     format!("{schema}.lease_claim_closure_batches_{slot}")
+}
+
+/// The claim-ring relations a statement reads and writes.
+///
+/// A statement that names the partitioned parents locks every slot's
+/// partitions, also when it joins or compares `claim_slot`: PostgreSQL prunes
+/// before it locks only for values known when it plans, which a join never
+/// gives and a cached generic plan does not have. Claim prune needs
+/// `ACCESS EXCLUSIVE` on its slot, so such a statement holds up the reclaim of
+/// slots it has no interest in. One that names a slot's own partitions locks
+/// only those.
+struct ClaimRels {
+    claims: String,
+    batches: String,
+    closures: String,
+    closure_batches: String,
+}
+
+impl ClaimRels {
+    /// `slot` is the slot the attempts were claimed in, or `None` when the
+    /// caller does not know it and every slot has to be searched.
+    fn new(schema: &str, slot: Option<usize>) -> Self {
+        match slot {
+            Some(slot) => Self {
+                claims: claim_child_name(schema, slot),
+                batches: claim_batch_child_name(schema, slot),
+                closures: closure_child_name(schema, slot),
+                closure_batches: claim_closure_batch_child_name(schema, slot),
+            },
+            None => Self {
+                claims: format!("{schema}.lease_claims"),
+                batches: format!("{schema}.lease_claim_batches"),
+                closures: format!("{schema}.lease_claim_closures"),
+                closure_batches: format!("{schema}.lease_claim_closure_batches"),
+            },
+        }
+    }
+}
+
+/// How hydrating deleted leases leaves the receipts of their attempts.
+#[derive(Clone, Copy)]
+enum HydrateReceipts {
+    /// The caller has closed them in this transaction.
+    Closed,
+    /// Close any still open, in the claim slot given or, without one, in
+    /// whichever slot holds them.
+    Close(Option<i32>),
 }
 
 /// The number of receipt claims a claim slot holds, row-local and compact.
@@ -10331,7 +10386,7 @@ impl QueueStorage {
             .await?;
 
         let moved = self
-            .hydrate_deleted_leases_tx(&mut tx, deleted, true)
+            .hydrate_deleted_leases_tx(&mut tx, deleted, HydrateReceipts::Close(None))
             .await?;
 
         let finalized_at = Utc::now();
@@ -10901,6 +10956,237 @@ impl QueueStorage {
         ))
     }
 
+    /// Close the receipts of completed attempts, all claimed in `claim_slot`,
+    /// and return those it closed. The others have a lease or have ended.
+    async fn close_completed_receipts_in_slot_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        claim_slot: i32,
+        group: &[&ClaimedRuntimeJob],
+    ) -> Result<Vec<(i64, i64)>, AwaError> {
+        let schema = self.schema();
+        let group_pairs: Vec<(i64, i64)> = group
+            .iter()
+            .map(|entry| (entry.job.id, entry.job.run_lease))
+            .collect();
+        self.lock_receipt_claim_rows_tx(tx, &group_pairs, Some(claim_slot))
+            .await?;
+
+        // claim_slot rides along on `ClaimedEntry`, so receipt
+        // completion can validate exact claim evidence and route the
+        // explicit completed closure without an extra lookup.
+        let receipt_claim_slots: Vec<i32> =
+            group.iter().map(|entry| entry.claim.claim_slot).collect();
+        let receipt_job_ids: Vec<i64> = group.iter().map(|entry| entry.job.id).collect();
+        let receipt_run_leases: Vec<i64> = group.iter().map(|entry| entry.job.run_lease).collect();
+        let receipt_receipt_ids: Vec<i64> = group
+            .iter()
+            .map(|entry| {
+                entry.claim.receipt_id.ok_or_else(|| {
+                    AwaError::Validation(format!(
+                        "receipt-backed claim of job {} run lease {} has no receipt_id",
+                        entry.job.id, entry.job.run_lease
+                    ))
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let receipt_claim_batch_ids: Vec<Option<i64>> = group
+            .iter()
+            .map(|entry| entry.claim.claim_batch_id)
+            .collect();
+        let receipt_claim_batch_indices: Vec<Option<i32>> = group
+            .iter()
+            .map(|entry| entry.claim.claim_batch_index)
+            .collect();
+        let ClaimRels {
+            claims: claim_rel,
+            batches: claim_batch_rel,
+            closures: closure_rel,
+            closure_batches: closure_batch_rel,
+        } = self.claim_rels(Some(claim_slot))?;
+        let closed_evidence =
+            receipt_closed_evidence_sql(schema, &closure_rel, &closure_batch_rel, "claims");
+        sqlx::query_as(audited_sql(format!(
+            r#"
+            WITH completed(claim_slot, job_id, run_lease, receipt_id, claim_batch_id, claim_batch_index) AS (
+                SELECT * FROM unnest($1::int[], $2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[], $6::int[])
+            ),
+            locked_row_claims AS (
+                SELECT claims.claim_slot, claims.job_id, claims.run_lease
+                FROM {claim_rel} AS claims
+                JOIN completed
+                  ON completed.claim_slot = claims.claim_slot
+                 AND completed.job_id = claims.job_id
+                 AND completed.run_lease = claims.run_lease
+                 AND completed.receipt_id = claims.receipt_id
+                WHERE NOT {closed_evidence}
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM {schema}.leases AS lease
+                      WHERE lease.job_id = claims.job_id
+                        AND lease.run_lease = claims.run_lease
+                      )
+                FOR UPDATE OF claims
+            ),
+            locked_batch_claims AS (
+                SELECT
+                    claim_batches.claim_slot,
+                    claim_batches.ready_slot,
+                    claim_batches.ready_generation,
+                    items.job_id,
+                    items.run_lease,
+                    items.receipt_id
+                FROM completed
+                JOIN {claim_batch_rel} AS claim_batches
+                  ON claim_batches.claim_slot = completed.claim_slot
+                 AND claim_batches.batch_id = completed.claim_batch_id
+                CROSS JOIN LATERAL (
+                    SELECT
+                        claim_batches.job_ids[completed.claim_batch_index] AS job_id,
+                        claim_batches.run_leases[completed.claim_batch_index] AS run_lease,
+                        claim_batches.receipt_ids[completed.claim_batch_index] AS receipt_id
+                ) AS items
+                WHERE completed.claim_batch_id IS NOT NULL
+                  AND completed.claim_batch_index IS NOT NULL
+                  AND completed.claim_batch_index BETWEEN 1 AND claim_batches.claimed_count
+                  AND completed.job_id = items.job_id
+                  AND completed.run_lease = items.run_lease
+                  AND completed.receipt_id = items.receipt_id
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM {closure_rel} AS closures
+                      WHERE closures.claim_slot = claim_batches.claim_slot
+                        AND closures.job_id = items.job_id
+                        AND closures.run_lease = items.run_lease
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM {closure_batch_rel} AS closure_batches
+                      WHERE closure_batches.claim_slot = claim_batches.claim_slot
+                        AND closure_batches.receipt_ranges @> items.receipt_id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM {schema}.leases AS lease
+                      WHERE lease.job_id = items.job_id
+                        AND lease.run_lease = items.run_lease
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM {schema}.done_entries AS done
+                      WHERE done.job_id = items.job_id
+                        AND done.run_lease = items.run_lease
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM {schema}.deferred_jobs AS deferred
+                      WHERE deferred.job_id = items.job_id
+                        AND deferred.run_lease = items.run_lease
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM {schema}.dlq_entries AS dlq
+                      WHERE dlq.job_id = items.job_id
+                        AND dlq.run_lease = items.run_lease
+                  )
+            ),
+            locked_claims AS (
+                SELECT claim_slot, job_id, run_lease FROM locked_row_claims
+                UNION ALL
+                SELECT claim_slot, job_id, run_lease FROM locked_batch_claims
+            ),
+            deleted_attempts AS (
+                DELETE FROM {schema}.attempt_state AS attempt
+                USING locked_claims
+                WHERE attempt.job_id = locked_claims.job_id
+                  AND attempt.run_lease = locked_claims.run_lease
+                RETURNING attempt.job_id
+            ),
+            -- Row-sourced (deadline lease) claims close into the
+            -- explicit ledger so the prune gates balance them
+            -- against the lease_claims row via the closure JOIN.
+            closed_claims AS (
+                INSERT INTO {closure_rel} (
+                    claim_slot,
+                    job_id,
+                    run_lease,
+                    outcome,
+                    closed_at
+                )
+                SELECT
+                    locked_row_claims.claim_slot,
+                    locked_row_claims.job_id,
+                    locked_row_claims.run_lease,
+                    'completed',
+                    clock_timestamp()
+                FROM locked_row_claims
+                ON CONFLICT (claim_slot, job_id, run_lease) DO NOTHING
+                RETURNING claim_slot, job_id, run_lease, closed_at
+            ),
+            -- Compact batch-sourced claims have no lease_claims row
+            -- to JOIN, so close them into the batch ledger that the
+            -- queue prune gate counts via compact_count.
+            closed_batches AS (
+                INSERT INTO {closure_batch_rel} (
+                    claim_slot,
+                    ready_slot,
+                    ready_generation,
+                    outcome,
+                    closed_count,
+                    receipt_ids,
+                    receipt_ranges,
+                    closed_at
+                )
+                SELECT
+                    locked_batch_claims.claim_slot,
+                    locked_batch_claims.ready_slot,
+                    locked_batch_claims.ready_generation,
+                    'completed',
+                    count(*)::int,
+                    array_agg(locked_batch_claims.receipt_id ORDER BY locked_batch_claims.receipt_id),
+                    range_agg(int8range(locked_batch_claims.receipt_id, locked_batch_claims.receipt_id + 1, '[)') ORDER BY locked_batch_claims.receipt_id),
+                    clock_timestamp()
+                FROM locked_batch_claims
+                GROUP BY
+                    locked_batch_claims.claim_slot,
+                    locked_batch_claims.ready_slot,
+                    locked_batch_claims.ready_generation
+                RETURNING claim_slot
+            ),
+            marked_claims AS (
+                UPDATE {claim_rel} AS claims
+                SET closed_at = COALESCE(claims.closed_at, closed_claims.closed_at)
+                FROM closed_claims
+                WHERE claims.claim_slot = closed_claims.claim_slot
+                  AND claims.job_id = closed_claims.job_id
+                  AND claims.run_lease = closed_claims.run_lease
+                RETURNING claims.job_id
+            ),
+            -- Force the batch insert to run and report the compact
+            -- claims it closed so the caller finalizes them too.
+            closed_batch_pairs AS (
+                SELECT locked_batch_claims.job_id, locked_batch_claims.run_lease
+                FROM locked_batch_claims
+                WHERE EXISTS (SELECT 1 FROM closed_batches)
+            )
+            SELECT job_id, run_lease
+            FROM closed_claims
+            UNION ALL
+            SELECT job_id, run_lease
+            FROM closed_batch_pairs
+            "#
+        )))
+        .bind(&receipt_claim_slots)
+        .bind(&receipt_job_ids)
+        .bind(&receipt_run_leases)
+        .bind(&receipt_receipt_ids)
+        .bind(&receipt_claim_batch_ids)
+        .bind(&receipt_claim_batch_indices)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)
+    }
+
     /// Same as [`Self::complete_runtime_batch_slow`] but runs on the caller's
     /// transaction so additional writes — for example ADR-029 follow-up job
     /// inserts — can join the same commit. The caller is responsible for
@@ -10938,233 +11224,31 @@ impl QueueStorage {
                     .iter()
                     .map(|entry| (entry.job.id, entry.job.run_lease))
                     .collect();
-                self.lock_receipt_attempts_tx(tx, &receipt_pairs).await?;
+                self.lock_receipt_attempt_keys_tx(tx, &receipt_pairs)
+                    .await?;
 
-                // claim_slot rides along on `ClaimedEntry`, so receipt
-                // completion can validate exact claim evidence and route the
-                // explicit completed closure without an extra lookup.
-                let receipt_claim_slots: Vec<i32> = receipt_claimed
-                    .iter()
-                    .map(|entry| entry.claim.claim_slot)
-                    .collect();
-                let receipt_job_ids: Vec<i64> =
-                    receipt_claimed.iter().map(|entry| entry.job.id).collect();
-                let receipt_run_leases: Vec<i64> = receipt_claimed
-                    .iter()
-                    .map(|entry| entry.job.run_lease)
-                    .collect();
-                let receipt_receipt_ids: Vec<i64> = receipt_claimed
-                    .iter()
-                    .map(|entry| {
-                        entry.claim.receipt_id.ok_or_else(|| {
-                            AwaError::Validation(format!(
-                                "receipt-backed claim of job {} run lease {} has no receipt_id",
-                                entry.job.id, entry.job.run_lease
-                            ))
-                        })
-                    })
-                    .collect::<Result<_, _>>()?;
-                let receipt_claim_batch_ids: Vec<Option<i64>> = receipt_claimed
-                    .iter()
-                    .map(|entry| entry.claim.claim_batch_id)
-                    .collect();
-                let receipt_claim_batch_indices: Vec<Option<i32>> = receipt_claimed
-                    .iter()
-                    .map(|entry| entry.claim.claim_batch_index)
-                    .collect();
-                let closure_rel = format!("{schema}.lease_claim_closures");
-                let closure_batch_rel = format!("{schema}.lease_claim_closure_batches");
-                let closed_evidence =
-                    receipt_closed_evidence_sql(schema, &closure_rel, &closure_batch_rel, "claims");
-                let updated: Vec<(i64, i64)> = sqlx::query_as(audited_sql(format!(
-                    r#"
-                    WITH completed(claim_slot, job_id, run_lease, receipt_id, claim_batch_id, claim_batch_index) AS (
-                        SELECT * FROM unnest($1::int[], $2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[], $6::int[])
-                    ),
-                    locked_row_claims AS (
-                        SELECT claims.claim_slot, claims.job_id, claims.run_lease
-                        FROM {schema}.lease_claims AS claims
-                        JOIN completed
-                          ON completed.claim_slot = claims.claim_slot
-                         AND completed.job_id = claims.job_id
-                         AND completed.run_lease = claims.run_lease
-                         AND completed.receipt_id = claims.receipt_id
-                        WHERE NOT {closed_evidence}
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM {schema}.leases AS lease
-                              WHERE lease.job_id = claims.job_id
-                                AND lease.run_lease = claims.run_lease
-                              )
-                        FOR UPDATE OF claims
-                    ),
-                    locked_batch_claims AS (
-                        SELECT
-                            claim_batches.claim_slot,
-                            claim_batches.ready_slot,
-                            claim_batches.ready_generation,
-                            items.job_id,
-                            items.run_lease,
-                            items.receipt_id
-                        FROM completed
-                        JOIN {schema}.lease_claim_batches AS claim_batches
-                          ON claim_batches.claim_slot = completed.claim_slot
-                         AND claim_batches.batch_id = completed.claim_batch_id
-                        CROSS JOIN LATERAL (
-                            SELECT
-                                claim_batches.job_ids[completed.claim_batch_index] AS job_id,
-                                claim_batches.run_leases[completed.claim_batch_index] AS run_lease,
-                                claim_batches.receipt_ids[completed.claim_batch_index] AS receipt_id
-                        ) AS items
-                        WHERE completed.claim_batch_id IS NOT NULL
-                          AND completed.claim_batch_index IS NOT NULL
-                          AND completed.claim_batch_index BETWEEN 1 AND claim_batches.claimed_count
-                          AND completed.job_id = items.job_id
-                          AND completed.run_lease = items.run_lease
-                          AND completed.receipt_id = items.receipt_id
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM {schema}.lease_claim_closures AS closures
-                              WHERE closures.claim_slot = claim_batches.claim_slot
-                                AND closures.job_id = items.job_id
-                                AND closures.run_lease = items.run_lease
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM {schema}.lease_claim_closure_batches AS closure_batches
-                              WHERE closure_batches.claim_slot = claim_batches.claim_slot
-                                AND closure_batches.receipt_ranges @> items.receipt_id
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM {schema}.leases AS lease
-                              WHERE lease.job_id = items.job_id
-                                AND lease.run_lease = items.run_lease
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM {schema}.done_entries AS done
-                              WHERE done.job_id = items.job_id
-                                AND done.run_lease = items.run_lease
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM {schema}.deferred_jobs AS deferred
-                              WHERE deferred.job_id = items.job_id
-                                AND deferred.run_lease = items.run_lease
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM {schema}.dlq_entries AS dlq
-                              WHERE dlq.job_id = items.job_id
-                                AND dlq.run_lease = items.run_lease
-                          )
-                    ),
-                    locked_claims AS (
-                        SELECT claim_slot, job_id, run_lease FROM locked_row_claims
-                        UNION ALL
-                        SELECT claim_slot, job_id, run_lease FROM locked_batch_claims
-                    ),
-                    deleted_attempts AS (
-                        DELETE FROM {schema}.attempt_state AS attempt
-                        USING locked_claims
-                        WHERE attempt.job_id = locked_claims.job_id
-                          AND attempt.run_lease = locked_claims.run_lease
-                        RETURNING attempt.job_id
-                    ),
-                    -- Row-sourced (deadline lease) claims close into the
-                    -- explicit ledger so the prune gates balance them
-                    -- against the lease_claims row via the closure JOIN.
-                    closed_claims AS (
-                        INSERT INTO {schema}.lease_claim_closures (
-                            claim_slot,
-                            job_id,
-                            run_lease,
-                            outcome,
-                            closed_at
-                        )
-                        SELECT
-                            locked_row_claims.claim_slot,
-                            locked_row_claims.job_id,
-                            locked_row_claims.run_lease,
-                            'completed',
-                            clock_timestamp()
-                        FROM locked_row_claims
-                        ON CONFLICT (claim_slot, job_id, run_lease) DO NOTHING
-                        RETURNING claim_slot, job_id, run_lease, closed_at
-                    ),
-                    -- Compact batch-sourced claims have no lease_claims row
-                    -- to JOIN, so close them into the batch ledger that the
-                    -- queue prune gate counts via compact_count.
-                    closed_batches AS (
-                        INSERT INTO {schema}.lease_claim_closure_batches (
-                            claim_slot,
-                            ready_slot,
-                            ready_generation,
-                            outcome,
-                            closed_count,
-                            receipt_ids,
-                            receipt_ranges,
-                            closed_at
-                        )
-                        SELECT
-                            locked_batch_claims.claim_slot,
-                            locked_batch_claims.ready_slot,
-                            locked_batch_claims.ready_generation,
-                            'completed',
-                            count(*)::int,
-                            array_agg(locked_batch_claims.receipt_id ORDER BY locked_batch_claims.receipt_id),
-                            range_agg(int8range(locked_batch_claims.receipt_id, locked_batch_claims.receipt_id + 1, '[)') ORDER BY locked_batch_claims.receipt_id),
-                            clock_timestamp()
-                        FROM locked_batch_claims
-                        GROUP BY
-                            locked_batch_claims.claim_slot,
-                            locked_batch_claims.ready_slot,
-                            locked_batch_claims.ready_generation
-                        RETURNING claim_slot
-                    ),
-                    marked_claims AS (
-                        UPDATE {schema}.lease_claims AS claims
-                        SET closed_at = COALESCE(claims.closed_at, closed_claims.closed_at)
-                        FROM closed_claims
-                        WHERE claims.claim_slot = closed_claims.claim_slot
-                          AND claims.job_id = closed_claims.job_id
-                          AND claims.run_lease = closed_claims.run_lease
-                        RETURNING claims.job_id
-                    ),
-                    -- Force the batch insert to run and report the compact
-                    -- claims it closed so the caller finalizes them too.
-                    closed_batch_pairs AS (
-                        SELECT locked_batch_claims.job_id, locked_batch_claims.run_lease
-                        FROM locked_batch_claims
-                        WHERE EXISTS (SELECT 1 FROM closed_batches)
-                    )
-                    SELECT job_id, run_lease
-                    FROM closed_claims
-                    UNION ALL
-                    SELECT job_id, run_lease
-                    FROM closed_batch_pairs
-                    "#
-                )))
-                .bind(&receipt_claim_slots)
-                .bind(&receipt_job_ids)
-                .bind(&receipt_run_leases)
-                .bind(&receipt_receipt_ids)
-                .bind(&receipt_claim_batch_ids)
-                .bind(&receipt_claim_batch_indices)
-                .fetch_all(tx.as_mut())
-                .await
-                .map_err(map_sqlx_error)?;
-
-                if !updated.is_empty() {
-                    let finalized_at = Utc::now();
-                    for (job_id, run_lease) in &updated {
-                        if let Some(runtime_job) = claimed_map.get(&(*job_id, *run_lease)).cloned()
-                        {
-                            done_rows.push(runtime_job.into_done_row(finalized_at)?);
+                let mut by_slot: BTreeMap<i32, Vec<&ClaimedRuntimeJob>> = BTreeMap::new();
+                for entry in &receipt_claimed {
+                    by_slot
+                        .entry(entry.claim.claim_slot)
+                        .or_default()
+                        .push(entry);
+                }
+                for (claim_slot, group) in by_slot {
+                    let updated = self
+                        .close_completed_receipts_in_slot_tx(tx, claim_slot, &group)
+                        .await?;
+                    if !updated.is_empty() {
+                        let finalized_at = Utc::now();
+                        for (job_id, run_lease) in &updated {
+                            if let Some(runtime_job) =
+                                claimed_map.get(&(*job_id, *run_lease)).cloned()
+                            {
+                                done_rows.push(runtime_job.into_done_row(finalized_at)?);
+                            }
                         }
+                        updated_all.extend(updated);
                     }
-                    updated_all.extend(updated);
                 }
 
                 let updated_pairs: BTreeSet<(i64, i64)> = updated_all.iter().copied().collect();
@@ -11257,12 +11341,19 @@ impl QueueStorage {
                 .map_err(map_sqlx_error)?;
 
                 if !deleted.is_empty() {
-                    let completed_pairs: Vec<(i64, i64)> = deleted
-                        .iter()
-                        .map(|row| (row.job_id, row.run_lease))
-                        .collect();
-                    self.close_receipt_pairs_tx(tx, &completed_pairs, "completed")
-                        .await?;
+                    let mut completed_by_slot: BTreeMap<Option<i32>, Vec<(i64, i64)>> =
+                        BTreeMap::new();
+                    for row in &deleted {
+                        let pair = (row.job_id, row.run_lease);
+                        let claim_slot = claimed_map
+                            .get(&pair)
+                            .and_then(|entry| entry.claim.receipt_claim_slot());
+                        completed_by_slot.entry(claim_slot).or_default().push(pair);
+                    }
+                    for (claim_slot, pairs) in &completed_by_slot {
+                        self.close_receipt_pairs_in_slot_tx(tx, pairs, "completed", *claim_slot)
+                            .await?;
+                    }
 
                     let finalized_at = Utc::now();
                     for deleted_row in deleted {
@@ -11474,7 +11565,9 @@ impl QueueStorage {
         self.close_receipt_pairs_tx(tx, &completed_pairs, "completed")
             .await?;
 
-        let moved = self.hydrate_deleted_leases_tx(tx, deleted, true).await?;
+        let moved = self
+            .hydrate_deleted_leases_tx(tx, deleted, HydrateReceipts::Close(None))
+            .await?;
 
         let finalized_at = Utc::now();
         let mut done_rows = Vec::with_capacity(moved.len());
@@ -11934,7 +12027,7 @@ impl QueueStorage {
                 reason = "hydration returns one row per deleted lease and the deleted set is nonempty"
             )]
             let waiting = self
-                .hydrate_deleted_leases_tx(tx, deleted_waiting, true)
+                .hydrate_deleted_leases_tx(tx, deleted_waiting, HydrateReceipts::Close(None))
                 .await?
                 .into_iter()
                 .next()
@@ -12145,13 +12238,27 @@ impl QueueStorage {
         pairs: &[(i64, i64)],
         outcome: &str,
     ) -> Result<(), AwaError> {
+        self.close_receipt_pairs_in_slot_tx(tx, pairs, outcome, None)
+            .await
+    }
+
+    /// [`Self::close_receipt_pairs_tx`] for attempts claimed in `claim_slot`.
+    async fn close_receipt_pairs_in_slot_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        pairs: &[(i64, i64)],
+        outcome: &str,
+        claim_slot: Option<i32>,
+    ) -> Result<(), AwaError> {
         if pairs.is_empty() || !self.lease_claim_receipts() {
             return Ok(());
         }
 
         let unique_pairs: BTreeSet<(i64, i64)> = pairs.iter().copied().collect();
         let unique_jobs: Vec<(i64, i64)> = unique_pairs.iter().copied().collect();
-        self.lock_receipt_attempts_tx(tx, &unique_jobs).await?;
+        self.lock_receipt_attempt_keys_tx(tx, &unique_jobs).await?;
+        self.lock_receipt_claim_rows_tx(tx, &unique_jobs, claim_slot)
+            .await?;
 
         let job_ids: Vec<i64> = unique_pairs.iter().map(|(job_id, _)| *job_id).collect();
         let run_leases: Vec<i64> = unique_pairs
@@ -12159,8 +12266,12 @@ impl QueueStorage {
             .map(|(_, run_lease)| *run_lease)
             .collect();
         let schema = self.schema();
-        let closure_rel = format!("{schema}.lease_claim_closures");
-        let closure_batch_rel = format!("{schema}.lease_claim_closure_batches");
+        let ClaimRels {
+            claims: claim_rel,
+            batches: claim_batch_rel,
+            closures: closure_rel,
+            closure_batches: closure_batch_rel,
+        } = self.claim_rels(claim_slot)?;
         let closed_evidence =
             receipt_closed_evidence_sql(schema, &closure_rel, &closure_batch_rel, "claims");
 
@@ -12171,7 +12282,7 @@ impl QueueStorage {
             ),
             locked_claims AS (
                 SELECT claims.claim_slot, claims.job_id, claims.run_lease
-                FROM {schema}.lease_claims AS claims
+                FROM {claim_rel} AS claims
                 JOIN refs
                   ON refs.job_id = claims.job_id
                  AND refs.run_lease = claims.run_lease
@@ -12186,7 +12297,7 @@ impl QueueStorage {
                     items.job_id,
                     items.run_lease,
                     items.receipt_id
-                FROM {schema}.lease_claim_batches AS claim_batches
+                FROM {claim_batch_rel} AS claim_batches
                 CROSS JOIN LATERAL unnest(
                     claim_batches.job_ids,
                     claim_batches.run_leases,
@@ -12198,14 +12309,14 @@ impl QueueStorage {
                 WHERE claim_batches.job_ids && $1::bigint[]
                   AND NOT EXISTS (
                       SELECT 1
-                      FROM {schema}.lease_claim_closures AS closures
+                      FROM {closure_rel} AS closures
                       WHERE closures.claim_slot = claim_batches.claim_slot
                         AND closures.job_id = items.job_id
                         AND closures.run_lease = items.run_lease
                   )
                   AND NOT EXISTS (
                       SELECT 1
-                      FROM {schema}.lease_claim_closure_batches AS closure_batches
+                      FROM {closure_batch_rel} AS closure_batches
                       WHERE closure_batches.claim_slot = claim_batches.claim_slot
                         AND closure_batches.receipt_ranges @> items.receipt_id
                   )
@@ -12244,7 +12355,7 @@ impl QueueStorage {
                 FROM locked_claims
             ),
             inserted AS (
-                INSERT INTO {schema}.lease_claim_closures (
+                INSERT INTO {closure_rel} (
                     claim_slot,
                     job_id,
                     run_lease,
@@ -12262,7 +12373,7 @@ impl QueueStorage {
                 RETURNING claim_slot, job_id, run_lease, closed_at
             ),
             inserted_batches AS (
-                INSERT INTO {schema}.lease_claim_closure_batches (
+                INSERT INTO {closure_batch_rel} (
                     claim_slot,
                     ready_slot,
                     ready_generation,
@@ -12289,7 +12400,7 @@ impl QueueStorage {
                 RETURNING claim_slot
             ),
             marked AS (
-                UPDATE {schema}.lease_claims AS claims
+                UPDATE {claim_rel} AS claims
                 SET closed_at = COALESCE(claims.closed_at, inserted.closed_at)
                 FROM inserted
                 WHERE claims.claim_slot = inserted.claim_slot
@@ -12379,7 +12490,7 @@ impl QueueStorage {
             reason = "hydration returns one row per deleted lease and the deleted set is nonempty"
         )]
         let lease = self
-            .hydrate_deleted_leases_tx(tx, deleted_lease, true)
+            .hydrate_deleted_leases_tx(tx, deleted_lease, HydrateReceipts::Close(None))
             .await?
             .into_iter()
             .next()
@@ -14942,6 +15053,13 @@ impl QueueStorage {
         Ok(())
     }
 
+    fn claim_rels(&self, claim_slot: Option<i32>) -> Result<ClaimRels, AwaError> {
+        let slot = claim_slot
+            .map(|slot| ring_slot_index(slot, self.claim_slot_count(), "claim"))
+            .transpose()?;
+        Ok(ClaimRels::new(self.schema(), slot))
+    }
+
     /// Take the attempts' completion locks, then lock their row-local claims.
     ///
     /// The statements that follow lock these claims again. A statement that
@@ -14960,6 +15078,21 @@ impl QueueStorage {
         }
 
         self.lock_receipt_attempt_keys_tx(tx, jobs).await?;
+        self.lock_receipt_claim_rows_tx(tx, jobs, None).await
+    }
+
+    /// The second half of [`Self::lock_receipt_attempts_tx`]. Naming the
+    /// partition also takes its lock before those of the slot's other
+    /// partitions, which is the order claim prune takes them in.
+    async fn lock_receipt_claim_rows_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        jobs: &[(i64, i64)],
+        claim_slot: Option<i32>,
+    ) -> Result<(), AwaError> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
 
         let unique_jobs: BTreeSet<(i64, i64)> = jobs.iter().copied().collect();
         let job_ids: Vec<i64> = unique_jobs.iter().map(|(job_id, _)| *job_id).collect();
@@ -14967,11 +15100,11 @@ impl QueueStorage {
             .iter()
             .map(|(_, run_lease)| *run_lease)
             .collect();
-        let schema = self.schema();
+        let claim_rel = self.claim_rels(claim_slot)?.claims;
         sqlx::query(audited_sql(format!(
             r#"
             SELECT 1
-            FROM {schema}.lease_claims AS claims
+            FROM {claim_rel} AS claims
             JOIN unnest($1::bigint[], $2::bigint[]) AS input(job_id, run_lease)
               ON input.job_id = claims.job_id
              AND input.run_lease = claims.run_lease
@@ -15428,6 +15561,7 @@ impl QueueStorage {
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         jobs: &[(i64, i64, serde_json::Value)],
         skip_locked: bool,
+        claim_slot: Option<i32>,
     ) -> Result<usize, AwaError> {
         if jobs.is_empty() {
             return Ok(0);
@@ -15459,12 +15593,20 @@ impl QueueStorage {
             return Ok(0);
         }
         let receipt_jobs: Vec<_> = jobs.iter().map(|(id, lease, _)| (*id, *lease)).collect();
-        self.lock_receipt_attempts_tx(tx, &receipt_jobs).await?;
+        if !skip_locked {
+            self.lock_receipt_attempt_keys_tx(tx, &receipt_jobs).await?;
+        }
+        self.lock_receipt_claim_rows_tx(tx, &receipt_jobs, claim_slot)
+            .await?;
 
         let schema = self.schema();
         let leases = self.leases_table();
-        let closure_rel = format!("{schema}.lease_claim_closures");
-        let closure_batch_rel = format!("{schema}.lease_claim_closure_batches");
+        let ClaimRels {
+            claims: claim_rel,
+            batches: claim_batch_rel,
+            closures: closure_rel,
+            closure_batches: closure_batch_rel,
+        } = self.claim_rels(claim_slot)?;
         let closed_evidence =
             receipt_closed_evidence_sql(schema, &closure_rel, &closure_batch_rel, "claims");
         let job_ids: Vec<i64> = jobs.iter().map(|(job_id, _, _)| *job_id).collect();
@@ -15482,7 +15624,7 @@ impl QueueStorage {
                 -- Same anti-join pattern as the heartbeat-only path
                 -- above.
                 SELECT claims.job_id, claims.run_lease, inflight.progress
-                FROM {schema}.lease_claims AS claims
+                FROM {claim_rel} AS claims
                 JOIN inflight
                   ON inflight.job_id = claims.job_id
                  AND inflight.run_lease = claims.run_lease
@@ -15491,7 +15633,7 @@ impl QueueStorage {
             ),
             batch_claim_refs AS (
                 SELECT items.job_id, items.run_lease, inflight.progress
-                FROM {schema}.lease_claim_batches AS claim_batches
+                FROM {claim_batch_rel} AS claim_batches
                 CROSS JOIN LATERAL unnest(
                     claim_batches.job_ids,
                     claim_batches.run_leases,
@@ -15503,14 +15645,14 @@ impl QueueStorage {
                 WHERE claim_batches.job_ids && $1::bigint[]
                   AND NOT EXISTS (
                       SELECT 1
-                      FROM {schema}.lease_claim_closures AS closures
+                      FROM {closure_rel} AS closures
                       WHERE closures.claim_slot = claim_batches.claim_slot
                         AND closures.job_id = items.job_id
                         AND closures.run_lease = items.run_lease
                   )
                   AND NOT EXISTS (
                       SELECT 1
-                      FROM {schema}.lease_claim_closure_batches AS closure_batches
+                      FROM {closure_batch_rel} AS closure_batches
                       WHERE closure_batches.claim_slot = claim_batches.claim_slot
                         AND closure_batches.receipt_ranges @> items.receipt_id
                   )
@@ -15565,7 +15707,7 @@ impl QueueStorage {
                 RETURNING job_id, run_lease
             ),
             marked AS (
-                UPDATE {schema}.lease_claims AS claims
+                UPDATE {claim_rel} AS claims
                 SET materialized_at = COALESCE(claims.materialized_at, clock_timestamp())
                 FROM row_claim_refs
                 WHERE claims.job_id = row_claim_refs.job_id
@@ -15578,6 +15720,7 @@ impl QueueStorage {
         .bind(&job_ids)
         .bind(&run_leases)
         .bind(&progress)
+        .persistent(claim_slot.is_none())
         .fetch_one(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
@@ -15788,16 +15931,14 @@ impl QueueStorage {
         Ok((ready_map, claimed_lanes))
     }
 
-    /// `write_receipt_closures` is false when the caller has already closed
-    /// the receipt for every row in `deleted` in this transaction.
     async fn hydrate_deleted_leases_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         deleted: Vec<DeletedLeaseRow>,
-        write_receipt_closures: bool,
+        receipts: HydrateReceipts,
     ) -> Result<Vec<LeaseTransitionRow>, AwaError> {
         let (hydrated, sources) = self
-            .hydrate_deleted_leases_with_sources_tx(tx, deleted, write_receipt_closures)
+            .hydrate_deleted_leases_with_sources_tx(tx, deleted, receipts)
             .await?;
         if !sources.is_empty() {
             self.retire_retained_attempt_copies_tx(tx, &sources, false)
@@ -15810,11 +15951,11 @@ impl QueueStorage {
         &self,
         tx: &mut sqlx::Transaction<'_, Postgres>,
         deleted: Vec<DeletedLeaseRow>,
-        write_receipt_closures: bool,
+        receipts: HydrateReceipts,
     ) -> Result<Result<Vec<LeaseTransitionRow>, BusyRetained>, AwaError> {
         let hydrated = async {
             let (hydrated, sources) = self
-                .hydrate_deleted_leases_with_sources_tx(tx, deleted, write_receipt_closures)
+                .hydrate_deleted_leases_with_sources_tx(tx, deleted, receipts)
                 .await?;
             if sources.is_empty() {
                 return Ok(Ok(hydrated));
@@ -15853,7 +15994,7 @@ impl QueueStorage {
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         deleted: Vec<DeletedLeaseRow>,
-        write_receipt_closures: bool,
+        receipts: HydrateReceipts,
     ) -> Result<(Vec<LeaseTransitionRow>, Vec<ReadyRowIdentity>), HydrateError> {
         if deleted.is_empty() {
             return Ok((Vec::new(), Vec::new()));
@@ -15932,7 +16073,13 @@ impl QueueStorage {
         // retryable / failed / completed. Write the closure here so
         // the receipt plane mirrors the lease plane: when the lease
         // is gone, the receipt is gone too.
-        if write_receipt_closures {
+        if let HydrateReceipts::Close(claim_slot) = receipts {
+            let ClaimRels {
+                claims: claim_rel,
+                batches: claim_batch_rel,
+                closures: closure_rel,
+                closure_batches: closure_batch_rel,
+            } = self.claim_rels(claim_slot)?;
             sqlx::query(audited_sql(format!(
             r#"
             WITH refs(job_id, run_lease) AS (
@@ -15941,7 +16088,7 @@ impl QueueStorage {
             row_claims AS (
                 SELECT claims.claim_slot, claims.job_id, claims.run_lease,
                        'rescue', clock_timestamp()
-                FROM {schema}.lease_claims AS claims
+                FROM {claim_rel} AS claims
                 JOIN refs
                   ON refs.job_id = claims.job_id
                  AND refs.run_lease = claims.run_lease
@@ -15960,7 +16107,7 @@ impl QueueStorage {
                     items.job_id,
                     items.run_lease,
                     items.receipt_id
-                FROM {schema}.lease_claim_batches AS claim_batches
+                FROM {claim_batch_rel} AS claim_batches
                 CROSS JOIN LATERAL unnest(
                     claim_batches.job_ids,
                     claim_batches.run_leases,
@@ -15972,27 +16119,27 @@ impl QueueStorage {
                 WHERE claim_batches.job_ids && $1::bigint[]
                   AND NOT EXISTS (
                       SELECT 1
-                      FROM {schema}.lease_claim_closures AS closures
+                      FROM {closure_rel} AS closures
                       WHERE closures.claim_slot = claim_batches.claim_slot
                         AND closures.job_id = items.job_id
                         AND closures.run_lease = items.run_lease
                   )
                   AND NOT EXISTS (
                       SELECT 1
-                      FROM {schema}.lease_claim_closure_batches AS closure_batches
+                      FROM {closure_batch_rel} AS closure_batches
                       WHERE closure_batches.claim_slot = claim_batches.claim_slot
                         AND closure_batches.receipt_ranges @> items.receipt_id
                   )
             ),
             inserted AS (
-                INSERT INTO {schema}.lease_claim_closures
+                INSERT INTO {closure_rel}
                     (claim_slot, job_id, run_lease, outcome, closed_at)
                 SELECT * FROM row_claims
                 ON CONFLICT (claim_slot, job_id, run_lease) DO NOTHING
                 RETURNING claim_slot, job_id, run_lease, closed_at
             ),
             inserted_batches AS (
-                INSERT INTO {schema}.lease_claim_closure_batches (
+                INSERT INTO {closure_batch_rel} (
                     claim_slot,
                     ready_slot,
                     ready_generation,
@@ -16019,7 +16166,7 @@ impl QueueStorage {
                 RETURNING claim_slot
             ),
             marked AS (
-                UPDATE {schema}.lease_claims AS claims
+                UPDATE {claim_rel} AS claims
                 SET closed_at = COALESCE(claims.closed_at, inserted.closed_at)
                 FROM inserted
                 WHERE claims.claim_slot = inserted.claim_slot
@@ -16390,7 +16537,7 @@ impl QueueStorage {
                   )
             ),
             inserted_batches AS (
-                INSERT INTO {schema}.lease_claim_closure_batches (
+                INSERT INTO {closure_batch_rel} (
                     claim_slot,
                     ready_slot,
                     ready_generation,
@@ -16453,7 +16600,10 @@ impl QueueStorage {
             return Ok(None);
         }
 
-        self.lock_receipt_attempts_tx(tx, &[(job_id, run_lease)])
+        let claim_slot = claim.and_then(ClaimedEntry::receipt_claim_slot);
+        self.lock_receipt_attempt_keys_tx(tx, &[(job_id, run_lease)])
+            .await?;
+        self.lock_receipt_claim_rows_tx(tx, &[(job_id, run_lease)], claim_slot)
             .await?;
 
         if let Some(claim) = claim.filter(|claim| claim.lease_claim_receipt) {
@@ -16477,12 +16627,20 @@ impl QueueStorage {
                 if deleted.is_empty() {
                     return Ok(None);
                 }
-                let moved = self.hydrate_deleted_leases_tx(tx, deleted, false).await?;
+                let moved = self
+                    .hydrate_deleted_leases_tx(tx, deleted, HydrateReceipts::Closed)
+                    .await?;
                 return Ok(moved.into_iter().next());
             }
         }
 
         let schema = self.schema();
+        let ClaimRels {
+            claims: claim_rel,
+            batches: claim_batch_rel,
+            closures: closure_rel,
+            closure_batches: closure_batch_rel,
+        } = self.claim_rels(claim_slot)?;
         let deleted: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
             r#"
             WITH row_target AS (
@@ -16505,19 +16663,19 @@ impl QueueStorage {
                     claims.lane_seq,
                     claims.enqueue_shard,
                     claims.claimed_at AS attempted_at
-                FROM {schema}.lease_claims AS claims
+                FROM {claim_rel} AS claims
                 WHERE claims.job_id = $1
                   AND claims.run_lease = $2
                   AND claims.closed_at IS NULL
                   AND NOT EXISTS (
-                      SELECT 1 FROM {schema}.lease_claim_closures AS closures
+                      SELECT 1 FROM {closure_rel} AS closures
                       WHERE closures.claim_slot = claims.claim_slot
                         AND closures.job_id = claims.job_id
                         AND closures.run_lease = claims.run_lease
                   )
                   AND NOT EXISTS (
                       SELECT 1
-                      FROM {schema}.lease_claim_closure_batches AS closure_batches
+                      FROM {closure_batch_rel} AS closure_batches
                       WHERE closure_batches.receipt_ranges @> claims.receipt_id
                   )
                   AND NOT EXISTS (
@@ -16559,7 +16717,7 @@ impl QueueStorage {
                     items.lane_seq,
                     claim_batches.enqueue_shard,
                     claim_batches.claimed_at AS attempted_at
-                FROM {schema}.lease_claim_batches AS claim_batches
+                FROM {claim_batch_rel} AS claim_batches
                 CROSS JOIN LATERAL unnest(
                     claim_batches.job_ids,
                     claim_batches.run_leases,
@@ -16572,14 +16730,14 @@ impl QueueStorage {
                   AND items.job_id = $1
                   AND items.run_lease = $2
                   AND NOT EXISTS (
-                      SELECT 1 FROM {schema}.lease_claim_closures AS closures
+                      SELECT 1 FROM {closure_rel} AS closures
                       WHERE closures.claim_slot = claim_batches.claim_slot
                         AND closures.job_id = items.job_id
                         AND closures.run_lease = items.run_lease
                   )
                   AND NOT EXISTS (
                       SELECT 1
-                      FROM {schema}.lease_claim_closure_batches AS closure_batches
+                      FROM {closure_batch_rel} AS closure_batches
                       WHERE closure_batches.claim_slot = claim_batches.claim_slot
                         AND closure_batches.receipt_ranges @> items.receipt_id
                   )
@@ -16616,7 +16774,7 @@ impl QueueStorage {
             -- the lease_claims row. A batch target has no lease_claims
             -- row to JOIN, so it closes into the batch ledger below.
             inserted AS (
-                INSERT INTO {schema}.lease_claim_closures (claim_slot, job_id, run_lease, outcome, closed_at)
+                INSERT INTO {closure_rel} (claim_slot, job_id, run_lease, outcome, closed_at)
                 SELECT target.claim_slot, target.job_id, target.run_lease, $3, clock_timestamp()
                 FROM target
                 WHERE target.batch_id IS NULL
@@ -16624,7 +16782,7 @@ impl QueueStorage {
                 RETURNING claim_slot, job_id, run_lease, closed_at
             ),
             inserted_batches AS (
-                INSERT INTO {schema}.lease_claim_closure_batches (
+                INSERT INTO {closure_batch_rel} (
                     claim_slot,
                     ready_slot,
                     ready_generation,
@@ -16649,7 +16807,7 @@ impl QueueStorage {
                 RETURNING claim_slot
             ),
             marked AS (
-                UPDATE {schema}.lease_claims AS claims
+                UPDATE {claim_rel} AS claims
                 SET closed_at = COALESCE(claims.closed_at, inserted.closed_at)
                 FROM inserted
                 WHERE claims.claim_slot = inserted.claim_slot
@@ -16703,7 +16861,9 @@ impl QueueStorage {
             return Ok(None);
         }
 
-        let moved = self.hydrate_deleted_leases_tx(tx, deleted, true).await?;
+        let moved = self
+            .hydrate_deleted_leases_tx(tx, deleted, HydrateReceipts::Close(claim_slot))
+            .await?;
         Ok(moved.into_iter().next())
     }
 
@@ -16758,7 +16918,10 @@ impl QueueStorage {
             return Ok(None);
         }
 
-        let moved = self.hydrate_deleted_leases_tx(tx, deleted, true).await?;
+        let claim_slot = claim.and_then(ClaimedEntry::receipt_claim_slot);
+        let moved = self
+            .hydrate_deleted_leases_tx(tx, deleted, HydrateReceipts::Close(claim_slot))
+            .await?;
         Ok(moved.into_iter().next())
     }
 
@@ -19962,7 +20125,9 @@ impl QueueStorage {
         self.close_receipt_pairs_tx(tx, &completed_pairs, "completed")
             .await?;
 
-        let moved = self.hydrate_deleted_leases_tx(tx, deleted, true).await?;
+        let moved = self
+            .hydrate_deleted_leases_tx(tx, deleted, HydrateReceipts::Close(None))
+            .await?;
         #[expect(
             clippy::expect_used,
             reason = "hydration returns one row per deleted lease and the deleted set is nonempty"
@@ -20071,7 +20236,9 @@ impl QueueStorage {
         self.close_receipt_pairs_tx(tx, &failed_pairs, "failed")
             .await?;
 
-        let moved = self.hydrate_deleted_leases_tx(tx, deleted, true).await?;
+        let moved = self
+            .hydrate_deleted_leases_tx(tx, deleted, HydrateReceipts::Close(None))
+            .await?;
         #[expect(
             clippy::expect_used,
             reason = "hydration returns one row per deleted lease and the deleted set is nonempty"
@@ -20160,7 +20327,9 @@ impl QueueStorage {
         self.close_receipt_pairs_tx(tx, &retryable_pairs, "retryable")
             .await?;
 
-        let moved = self.hydrate_deleted_leases_tx(tx, deleted, true).await?;
+        let moved = self
+            .hydrate_deleted_leases_tx(tx, deleted, HydrateReceipts::Close(None))
+            .await?;
         #[expect(
             clippy::expect_used,
             reason = "hydration returns one row per deleted lease and the deleted set is nonempty"
@@ -20239,12 +20408,27 @@ impl QueueStorage {
         run_lease: i64,
         progress: serde_json::Value,
     ) -> Result<(), AwaError> {
+        self.flush_progress_in_slot(pool, job_id, run_lease, progress, None)
+            .await
+    }
+
+    /// [`Self::flush_progress`] for an attempt whose claim slot
+    /// ([`ClaimedEntry::receipt_claim_slot`]) the caller knows.
+    pub async fn flush_progress_in_slot(
+        &self,
+        pool: &PgPool,
+        job_id: i64,
+        run_lease: i64,
+        progress: serde_json::Value,
+        claim_slot: Option<i32>,
+    ) -> Result<(), AwaError> {
         let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         if self.lease_claim_receipts() {
             self.upsert_attempt_state_progress_from_receipts_tx(
                 &mut tx,
                 &[(job_id, run_lease, progress.clone())],
                 false,
+                claim_slot,
             )
             .await?;
         }
@@ -20286,74 +20470,91 @@ impl QueueStorage {
             tx.commit().await.map_err(map_sqlx_error)?;
             return Ok(0);
         }
-        let job_ids: Vec<i64> = claims.iter().map(|claim| claim.job_id).collect();
-        let run_leases: Vec<i64> = claims.iter().map(|claim| claim.run_lease).collect();
-        let claim_slots: Vec<i32> = claims.iter().map(|claim| claim.claim_slot).collect();
-        let batch_ids: Vec<i64> = claims.iter().map(|claim| claim.claim_batch_id).collect();
-        let batch_indices: Vec<i32> = claims.iter().map(|claim| claim.claim_batch_index).collect();
-        let receipt_ids: Vec<i64> = claims.iter().map(|claim| claim.receipt_id).collect();
-        let updated: i64 = sqlx::query_scalar(audited_sql(format!(
-            r#"
-            WITH inflight(job_id, run_lease, claim_slot, batch_id, batch_index, receipt_id) AS (
-                SELECT * FROM unnest($1::bigint[], $2::bigint[], $3::int[], $4::bigint[], $5::int[], $6::bigint[])
-            ),
-            open_claims AS (
-                SELECT inflight.job_id, inflight.run_lease
-                FROM inflight
-                JOIN {schema}.lease_claim_batches AS claim_batches
-                  ON claim_batches.claim_slot = inflight.claim_slot
-                 AND claim_batches.batch_id = inflight.batch_id
-                WHERE inflight.batch_index BETWEEN 1 AND claim_batches.claimed_count
-                  AND claim_batches.job_ids[inflight.batch_index] = inflight.job_id
-                  AND claim_batches.run_leases[inflight.batch_index] = inflight.run_lease
-                  AND claim_batches.receipt_ids[inflight.batch_index] = inflight.receipt_id
-                  AND NOT EXISTS (
-                      SELECT 1 FROM {schema}.lease_claim_closures AS closures
-                      WHERE closures.claim_slot = inflight.claim_slot
-                        AND closures.job_id = inflight.job_id
-                        AND closures.run_lease = inflight.run_lease
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM {schema}.lease_claim_closure_batches AS closure_batches
-                      WHERE closure_batches.claim_slot = inflight.claim_slot
-                        AND closure_batches.receipt_ranges @> inflight.receipt_id
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM {schema}.done_entries AS done
-                      WHERE done.job_id = inflight.job_id AND done.run_lease = inflight.run_lease
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM {schema}.deferred_jobs AS deferred
-                      WHERE deferred.job_id = inflight.job_id AND deferred.run_lease = inflight.run_lease
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM {schema}.dlq_entries AS dlq
-                      WHERE dlq.job_id = inflight.job_id AND dlq.run_lease = inflight.run_lease
-                  )
-            ),
-            upserted AS (
-                INSERT INTO {schema}.attempt_state (job_id, run_lease, heartbeat_at, updated_at)
-                SELECT open_claims.job_id, open_claims.run_lease, clock_timestamp(), clock_timestamp()
-                FROM open_claims
-                ON CONFLICT (job_id, run_lease)
-                DO UPDATE SET
-                    heartbeat_at = clock_timestamp(),
-                    updated_at = clock_timestamp()
-                RETURNING job_id
-            )
-            SELECT count(*)::bigint FROM upserted
-            "#
-        )))
-        .bind(&job_ids)
-        .bind(&run_leases)
-        .bind(&claim_slots)
-        .bind(&batch_ids)
-        .bind(&batch_indices)
-        .bind(&receipt_ids)
-        .fetch_one(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?;
-        let mut updated = updated as usize;
+        let mut by_slot: BTreeMap<i32, Vec<&ClaimHeartbeatRef>> = BTreeMap::new();
+        for claim in &claims {
+            by_slot.entry(claim.claim_slot).or_default().push(claim);
+        }
+        let mut updated = 0_usize;
+        for (claim_slot, group) in by_slot {
+            let ClaimRels {
+                batches: claim_batch_rel,
+                closures: closure_rel,
+                closure_batches: closure_batch_rel,
+                ..
+            } = self.claim_rels(Some(claim_slot))?;
+            let job_ids: Vec<i64> = group.iter().map(|claim| claim.job_id).collect();
+            let run_leases: Vec<i64> = group.iter().map(|claim| claim.run_lease).collect();
+            let claim_slots: Vec<i32> = group.iter().map(|claim| claim.claim_slot).collect();
+            let batch_ids: Vec<i64> = group.iter().map(|claim| claim.claim_batch_id).collect();
+            let batch_indices: Vec<i32> =
+                group.iter().map(|claim| claim.claim_batch_index).collect();
+            let receipt_ids: Vec<i64> = group.iter().map(|claim| claim.receipt_id).collect();
+            // Every pass sends one text per slot, too rarely to earn a place in
+            // the connection's statement cache.
+            let refreshed: i64 = sqlx::query_scalar(audited_sql(format!(
+                r#"
+                WITH inflight(job_id, run_lease, claim_slot, batch_id, batch_index, receipt_id) AS (
+                    SELECT * FROM unnest($1::bigint[], $2::bigint[], $3::int[], $4::bigint[], $5::int[], $6::bigint[])
+                ),
+                open_claims AS (
+                    SELECT inflight.job_id, inflight.run_lease
+                    FROM inflight
+                    JOIN {claim_batch_rel} AS claim_batches
+                      ON claim_batches.claim_slot = inflight.claim_slot
+                     AND claim_batches.batch_id = inflight.batch_id
+                    WHERE inflight.batch_index BETWEEN 1 AND claim_batches.claimed_count
+                      AND claim_batches.job_ids[inflight.batch_index] = inflight.job_id
+                      AND claim_batches.run_leases[inflight.batch_index] = inflight.run_lease
+                      AND claim_batches.receipt_ids[inflight.batch_index] = inflight.receipt_id
+                      AND NOT EXISTS (
+                          SELECT 1 FROM {closure_rel} AS closures
+                          WHERE closures.claim_slot = inflight.claim_slot
+                            AND closures.job_id = inflight.job_id
+                            AND closures.run_lease = inflight.run_lease
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM {closure_batch_rel} AS closure_batches
+                          WHERE closure_batches.claim_slot = inflight.claim_slot
+                            AND closure_batches.receipt_ranges @> inflight.receipt_id
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM {schema}.done_entries AS done
+                          WHERE done.job_id = inflight.job_id AND done.run_lease = inflight.run_lease
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM {schema}.deferred_jobs AS deferred
+                          WHERE deferred.job_id = inflight.job_id AND deferred.run_lease = inflight.run_lease
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM {schema}.dlq_entries AS dlq
+                          WHERE dlq.job_id = inflight.job_id AND dlq.run_lease = inflight.run_lease
+                      )
+                ),
+                upserted AS (
+                    INSERT INTO {schema}.attempt_state (job_id, run_lease, heartbeat_at, updated_at)
+                    SELECT open_claims.job_id, open_claims.run_lease, clock_timestamp(), clock_timestamp()
+                    FROM open_claims
+                    ON CONFLICT (job_id, run_lease)
+                    DO UPDATE SET
+                        heartbeat_at = clock_timestamp(),
+                        updated_at = clock_timestamp()
+                    RETURNING job_id
+                )
+                SELECT count(*)::bigint FROM upserted
+                "#
+            )))
+            .bind(&job_ids)
+            .bind(&run_leases)
+            .bind(&claim_slots)
+            .bind(&batch_ids)
+            .bind(&batch_indices)
+            .bind(&receipt_ids)
+            .persistent(false)
+            .fetch_one(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+            updated += refreshed as usize;
+        }
         if updated < claims.len() {
             let pairs: Vec<(i64, i64)> = locked.into_iter().collect();
             updated += self
@@ -20465,6 +20666,20 @@ impl QueueStorage {
         pool: &PgPool,
         jobs: &[(i64, i64, serde_json::Value)],
     ) -> Result<usize, AwaError> {
+        self.heartbeat_progress_batch_in_slots(pool, jobs, &HashMap::new())
+            .await
+    }
+
+    /// [`Self::heartbeat_progress_batch`], given the claim slot of each
+    /// attempt the caller knows it for
+    /// ([`ClaimedEntry::receipt_claim_slot`]). Attempts not in `claim_slots`
+    /// are looked for in every slot, which holds up claim prune.
+    pub async fn heartbeat_progress_batch_in_slots(
+        &self,
+        pool: &PgPool,
+        jobs: &[(i64, i64, serde_json::Value)],
+        claim_slots: &HashMap<(i64, i64), i32>,
+    ) -> Result<usize, AwaError> {
         if jobs.is_empty() {
             return Ok(0);
         }
@@ -20480,8 +20695,24 @@ impl QueueStorage {
             // anti-joined against durable closure evidence so it picks
             // up every open claim regardless of whether
             // `materialize_claims` has fanned it out to `leases` yet.
-            self.upsert_attempt_state_progress_from_receipts_tx(&mut tx, jobs, true)
-                .await?
+            let mut by_slot: BTreeMap<Option<i32>, Vec<(i64, i64, serde_json::Value)>> =
+                BTreeMap::new();
+            for job in jobs {
+                let claim_slot = claim_slots.get(&(job.0, job.1)).copied();
+                by_slot.entry(claim_slot).or_default().push(job.clone());
+            }
+            let mut updated = 0;
+            for (claim_slot, jobs) in &by_slot {
+                updated += self
+                    .upsert_attempt_state_progress_from_receipts_tx(
+                        &mut tx,
+                        jobs,
+                        true,
+                        *claim_slot,
+                    )
+                    .await?;
+            }
+            updated
         } else {
             // Prelock independently so a finalizer cannot stall the entire
             // heartbeat pass. Skipped progress snapshots remain unacknowledged
@@ -22525,7 +22756,7 @@ impl QueueStorage {
             }
 
             let moved_leases = match self
-                .try_hydrate_deleted_leases_tx(&mut attempt, deleted, true)
+                .try_hydrate_deleted_leases_tx(&mut attempt, deleted, HydrateReceipts::Close(None))
                 .await?
             {
                 Ok(moved) => moved,
@@ -22536,7 +22767,11 @@ impl QueueStorage {
                 }
             };
             let moved_receipts = match self
-                .try_hydrate_deleted_leases_tx(&mut attempt, rescued_receipts, true)
+                .try_hydrate_deleted_leases_tx(
+                    &mut attempt,
+                    rescued_receipts,
+                    HydrateReceipts::Close(None),
+                )
                 .await?
             {
                 Ok(moved) => moved,
@@ -22737,7 +22972,7 @@ impl QueueStorage {
             }
 
             let mut moved = match self
-                .try_hydrate_deleted_leases_tx(&mut attempt, deleted, true)
+                .try_hydrate_deleted_leases_tx(&mut attempt, deleted, HydrateReceipts::Close(None))
                 .await?
             {
                 Ok(moved) => moved,
@@ -22748,7 +22983,11 @@ impl QueueStorage {
                 }
             };
             match self
-                .try_hydrate_deleted_leases_tx(&mut attempt, receipt_deleted, true)
+                .try_hydrate_deleted_leases_tx(
+                    &mut attempt,
+                    receipt_deleted,
+                    HydrateReceipts::Close(None),
+                )
                 .await?
             {
                 Ok(receipts_moved) => moved.extend(receipts_moved),
@@ -22900,7 +23139,7 @@ impl QueueStorage {
             }
 
             let moved = match self
-                .try_hydrate_deleted_leases_tx(&mut attempt, deleted, true)
+                .try_hydrate_deleted_leases_tx(&mut attempt, deleted, HydrateReceipts::Close(None))
                 .await?
             {
                 Ok(moved) => moved,
