@@ -133,8 +133,10 @@ current worked example and its shape generalizes:
    step first.
 5. **Promote ring authority only after the fleet is fully 0.7.** Use
    `awa storage flip-ring-authority`, or let maintenance auto-flip once every
-   worker has been 0.7 for 10 minutes. No setting turns the auto-flip off, but
-   a live 0.6 worker holds it back.
+   worker has been 0.7 for 10 minutes. A live 0.6 worker holds the auto-flip
+   back. To keep a rollback to 0.6 possible for longer, build every 0.7 worker
+   with `ring_authority_auto_flip(false)` (Python:
+   `client.start(ring_authority_auto_flip=False)`) and flip by hand later.
 
 Crash-safety facts to respect:
 

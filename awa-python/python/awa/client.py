@@ -1127,6 +1127,7 @@ class AsyncClient:
         rescue_pass_budget_ms: int | None = None,
         rescue_pass_max_rows: int | None = None,
         terminal_count_rollup_interval_ms: int | None = None,
+        ring_authority_auto_flip: bool = True,
         queue_storage_schema: str | None = None,
         queue_storage_queue_slot_count: int = DEFAULT_QUEUE_STORAGE_QUEUE_SLOT_COUNT,
         queue_storage_lease_slot_count: int = DEFAULT_QUEUE_STORAGE_LEASE_SLOT_COUNT,
@@ -1191,6 +1192,13 @@ class AsyncClient:
         ``deadlock_timeout`` or the statement's lock waits can reach
         ``statement_timeout``. Neither limit bounds the entire prune.
 
+        ``ring_authority_auto_flip=False`` keeps a rollback to 0.6 possible.
+        By default, once every live runtime has been on 0.7 for 10 minutes, the
+        maintenance leader moves the ring cursors to a form that 0.6 workers
+        cannot advance. Set it on every runtime that may lead, and run
+        ``awa storage flip-ring-authority`` when you no longer need to roll
+        back.
+
         ``maintenance_leader=False`` keeps this runtime from ever contending
         for maintenance leadership. It still claims and runs jobs, heartbeats,
         publishes runtime snapshots and keeps its own periodic job
@@ -1234,6 +1242,7 @@ class AsyncClient:
             rescue_pass_budget_ms=rescue_pass_budget_ms,
             rescue_pass_max_rows=rescue_pass_max_rows,
             terminal_count_rollup_interval_ms=terminal_count_rollup_interval_ms,
+            ring_authority_auto_flip=ring_authority_auto_flip,
             queue_storage_schema=queue_storage_schema,
             queue_storage_queue_slot_count=queue_storage_queue_slot_count,
             queue_storage_lease_slot_count=queue_storage_lease_slot_count,

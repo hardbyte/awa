@@ -476,7 +476,11 @@ async fn wait_for_expired_compact_claim(pool: &sqlx::PgPool, job_id: i64, timeou
     }
 }
 
-async fn assert_released_worker_is_fenced(queue: &str) {
+/// A released worker that migrates at startup, as the helper does, is refused
+/// by the newer schema and exits. This says nothing about a released worker
+/// that does not migrate: it starts and runs jobs after the flip, but cannot
+/// rotate the rings.
+async fn assert_released_worker_cannot_migrate(queue: &str) {
     let output = tokio::time::timeout(Duration::from_secs(20), async {
         Command::new(released_python())
             .arg(mixed_fleet_helper())
@@ -505,7 +509,7 @@ async fn assert_released_worker_is_fenced(queue: &str) {
     );
     assert!(
         refusal.contains("schema") || refusal.contains("partition"),
-        "released worker must fail loudly after flip; output:\n{refusal}"
+        "released worker must fail loudly when it migrates; output:\n{refusal}"
     );
 }
 
@@ -1037,8 +1041,8 @@ async fn test_migrate_first_mixed_fleet_flip_and_fence() {
         );
     }
 
-    assert_released_worker_is_fenced(&queue).await;
-    report.phase("returning_released_artifact_fenced");
+    assert_released_worker_cannot_migrate(&queue).await;
+    report.phase("returning_released_artifact_refused_at_migrate");
 
     let current_after_flip = current_client(pool.clone(), &queue, current_completed.clone());
     current_after_flip
@@ -1829,8 +1833,8 @@ async fn test_binary_first_current_refuses_v040_then_rolls_after_migration() {
     flip_after_released_heartbeats_stale(&pool).await;
     report.phase("authority_flipped_with_stamped_fleet_live");
 
-    assert_released_worker_is_fenced(&queue).await;
-    report.phase("returning_released_artifact_fenced");
+    assert_released_worker_cannot_migrate(&queue).await;
+    report.phase("returning_released_artifact_refused_at_migrate");
 
     // The same current runtime keeps operating across the flip, with no
     // restart, and drains post-flip traffic in ledger authority.
@@ -2012,8 +2016,8 @@ async fn test_migrate_first_full_workload_reconciles_designed_outcomes() {
 
     report.phase("pre_flip_workload_drained");
     flip_after_released_heartbeats_stale(&pool).await;
-    assert_released_worker_is_fenced(&queue).await;
-    report.phase("flipped_and_fenced");
+    assert_released_worker_cannot_migrate(&queue).await;
+    report.phase("flipped_and_old_migrate_refused");
 
     // The same designed workload must reconcile identically in ledger
     // authority, including a post-flip cron fire.
@@ -2202,8 +2206,8 @@ async fn test_overlap_current_roll_races_live_migration() {
     // fleet still live, and fence the returning released artifact.
     old_worker.shutdown().await;
     flip_after_released_heartbeats_stale(&pool).await;
-    assert_released_worker_is_fenced(&queue).await;
-    report.phase("flipped_and_fenced");
+    assert_released_worker_cannot_migrate(&queue).await;
+    report.phase("flipped_and_old_migrate_refused");
 
     let mut all_accepted = accepted;
     let first_post_flip = all_accepted.iter().max().copied().unwrap_or(0) + 1;
