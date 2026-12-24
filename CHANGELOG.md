@@ -76,6 +76,12 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 - **A completion that meets a heartbeat is no longer lost on the canonical engine.** If a heartbeat was updating a job when its completion arrived, the completion found no row to update and was taken for a stale one. The finished job stayed `running` until rescue, about 90 seconds later by default, and ran again. Queue storage was not affected. No migration.
 - **A deadline of zero means no deadline on the canonical engine too.** With `deadline_duration` set to zero, its claims set the deadline to the time of the claim. Deadline rescue then took every job still running at its next scan, and the job ran again until its attempts ran out. Queue storage was not affected, but a worker that drains canonical jobs during a storage transition was. No migration.
 - **Resolving a callback, or retrying a job that waits on one, waits out a short lock conflict** (#678, queue storage). These calls lock some lanes without waiting, to avoid deadlocks, and failed with a plain database error (`55P03`) when a claim, cancel or drain held one. This affected jobs whose priority an older version had aged. They now try again for up to a second, and `AwaError::is_lock_contention()` tells the caller when that was not enough. The HTTP API then answers `503` with `Retry-After` instead of `500`. The `_in_tx` variants still fail at once, because the transaction is the caller's. No migration.
+- **Queue prune releases unique keys faster** (#721). On a slot with unique
+  jobs, prune looked up a ready row for every finished job, and PostgreSQL
+  compiled the statement first, while the slot's writers waited. A busy server
+  took up to 12 s, and prune started over whenever a reader then blocked it.
+  A slot of 100,000 finished jobs, 5% of them unique, now takes 0.1 s instead
+  of 0.8 s on an idle server. No migration.
 - **Rescue follows the dead-letter setting of the queue's own workers** (#1031).
   When a worker died or ran out of time on a job's last attempt, the
   maintenance leader applied its own `dlq_enabled_by_default` and
