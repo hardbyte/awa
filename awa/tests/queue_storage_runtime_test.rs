@@ -23504,6 +23504,15 @@ async fn prune_with_overlapping_claims(hold: Duration) {
             let mut first = true;
             loop {
                 let mut tx = pool.begin().await.unwrap();
+                // Take the lock that prune waits for first, so that `hold`
+                // covers the claim itself however slow the server is.
+                sqlx::query(
+                    "LOCK TABLE awa_qs_prune_overlap.ready_segments_0 IN ACCESS SHARE MODE",
+                )
+                .execute(tx.as_mut())
+                .await
+                .unwrap();
+                let release_at = tokio::time::Instant::now() + hold;
                 let count: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM awa_qs_prune_overlap.claim_ready_runtime($1, 1, 0, 0)",
                 )
@@ -23516,7 +23525,7 @@ async fn prune_with_overlapping_claims(hold: Duration) {
                     started.send(()).await.unwrap();
                     first = false;
                 }
-                tokio::time::sleep(hold).await;
+                tokio::time::sleep_until(release_at).await;
                 tx.rollback().await.unwrap();
             }
         });
