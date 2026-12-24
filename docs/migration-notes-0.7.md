@@ -181,7 +181,7 @@ v054 adds a function that indexes compact claims by job id. The migration builds
 
 ## v055: batch compatibility insert
 
-v055 adds `awa.insert_jobs_compat_batch`, which inserts a batch and holds each lane's lock only from the point where it reaches that lane. `insert_many_copy` uses it when the role may execute it, and checks on every call. `insert_many` and `insert_many_skip_unique_conflicts` (Rust) need it.
+v055 adds `awa.insert_jobs_compat_batch`, which inserts a batch and holds each lane's lock only from the point where it reaches that lane. `insert_many_copy` uses it when the role may execute it, and checks on every call. `insert_many` (Rust, and Python in a transaction) and `insert_many_skip_unique_conflicts` (Rust) need it.
 
 New functions are executable by `PUBLIC` unless you revoked that. If you did, and have no default privileges for functions:
 

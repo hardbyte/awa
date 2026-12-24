@@ -8,7 +8,7 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 - **The [0.6 to 0.7 guide](docs/upgrade-0.6-to-0.7.md) is now a short path from 0.6.20.** Notes on each schema version moved to [0.7 migration notes](docs/migration-notes-0.7.md), and optional features to [their own page](docs/parked-slots-and-claim-routing.md). It adds steps that were missing: set default privileges before you migrate, and don't call `migrate()` when the application starts. It also corrects what happens to a 0.6.19 or later 0.6 worker after the ring switch: it starts and processes jobs, but can't rotate storage.
 - **Removed since 0.6.20, and not listed before:** the CLI options `--batch-size` and `--limit` on bulk job and DLQ commands, `batch_size=` on the Python bulk methods, `awa.schema_patches()`, and the Rust module `awa::bulk`. [What to use instead](docs/upgrade-0.6-to-0.7.md#what-changes-for-your-code).
-- **Rust `insert_many` needs migration v055**, which 0.6.15 and later also
+- **`insert_many` (Rust, and Python in a transaction) needs migration v055**, which 0.6.15 and later also
   install. It now inserts the batch through `awa.insert_jobs_compat_batch`
   instead of one row at a time, so a large batch is much faster and no longer
   holds a ring slot for a minute or more. On an older schema it returns an
