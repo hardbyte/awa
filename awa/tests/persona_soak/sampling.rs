@@ -17,6 +17,13 @@ struct CheckEvidence {
     skips_since: u64,
 }
 
+impl CheckEvidence {
+    fn open_gap(&self, now_ms: i64, started_ms: i64, limit_ms: i64) -> Option<i64> {
+        let gap = now_ms - self.last_ok_ms.unwrap_or(started_ms);
+        (self.skips_since > 0 && (self.last_ok_ms.is_none() || gap > limit_ms)).then_some(gap)
+    }
+}
+
 impl Evidence {
     /// Records an answered sample. Returns the length of the gap it closed when samples
     /// were skipped for longer than `limit_ms`.
@@ -54,6 +61,16 @@ impl Evidence {
         }
     }
 
+    /// Ends `check`, whose sampling stopped, and forgets it. Returns the length of the gap it
+    /// leaves open, judged as [`Self::open_gaps`] does.
+    pub fn close(&self, check: &str, now_ms: i64, started_ms: i64, limit_ms: i64) -> Option<i64> {
+        self.checks
+            .lock()
+            .expect("evidence")
+            .remove(check)
+            .and_then(|entry| entry.open_gap(now_ms, started_ms, limit_ms))
+    }
+
     /// When sampling ends, or part of it does: the checks that were never answered, or whose last skipped
     /// samples left more than `limit_ms` unwatched, with the length of that gap. A later
     /// call only reports checks that skipped samples again.
@@ -63,10 +80,9 @@ impl Evidence {
             .expect("evidence")
             .iter_mut()
             .filter_map(|(check, entry)| {
-                let gap = now_ms - entry.last_ok_ms.unwrap_or(started_ms);
-                let skips = std::mem::take(&mut entry.skips_since);
-                (skips > 0 && (entry.last_ok_ms.is_none() || gap > limit_ms))
-                    .then(|| (check.clone(), gap))
+                let gap = entry.open_gap(now_ms, started_ms, limit_ms);
+                entry.skips_since = 0;
+                gap.map(|gap| (check.clone(), gap))
             })
             .collect()
     }
@@ -169,6 +185,25 @@ mod tests {
         evidence.skipped("stall");
         evidence.not_due("stall", 500_000);
         assert!(evidence.open_gaps(700_000, 0, 60_000).is_empty());
+    }
+
+    #[test]
+    fn closing_a_check_reports_its_open_gap_once() {
+        let evidence = Evidence::default();
+        evidence.answered("lanes", 5_000, 0, 60_000);
+        evidence.skipped("lanes");
+        evidence.skipped("stall");
+        assert_eq!(evidence.close("lanes", 200_000, 0, 60_000), Some(195_000));
+        assert_eq!(evidence.close("lanes", 400_000, 0, 60_000), None);
+        assert_eq!(
+            evidence.open_gaps(400_000, 0, 60_000),
+            vec![("stall".to_string(), 400_000)],
+            "closing one check leaves the others"
+        );
+        evidence.answered("placement", 5_000, 0, 60_000);
+        evidence.skipped("placement");
+        assert_eq!(evidence.close("placement", 20_000, 0, 60_000), None);
+        assert!(evidence.open_gaps(400_000, 0, 60_000).is_empty());
     }
 
     #[test]
