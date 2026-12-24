@@ -698,7 +698,7 @@ impl Dispatcher {
                     run_lease = run_lease + 1,
                     attempted_at = now(),
                     heartbeat_at = now(),
-                    deadline_at = now() + make_interval(secs => $3)
+                    deadline_at = now() + make_interval(secs => NULLIF($3, 0))
                 FROM claimed
                 WHERE awa.jobs_hot.id = claimed.id
                   AND awa.jobs_hot.state = 'available'
