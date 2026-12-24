@@ -454,7 +454,9 @@ The guard holds the attempt until the caller's transaction ends. It always takes
 | Receipt claim | The advisory key | `pg_try_advisory_xact_lock` on the same key | Rescue skips the attempt and retries next pass |
 | Materialized `leases` row, `running` or `waiting_external` | The advisory key, then `FOR KEY SHARE NOWAIT` on the row, or `FOR SHARE NOWAIT` when `callback_id` is given | `FOR UPDATE OF lease SKIP LOCKED` | Rescue skips the attempt and retries next pass |
 
-Advisory locks and row locks do not conflict, so the advisory key is what lets every runtime path detect a guard with one non-blocking check, and the row lock is what row-locking rescue sees.
+Advisory locks and row locks do not conflict, so the advisory key is what lets every runtime path detect a guard with one non-blocking check, and the row lock is what row-locking rescue sees. The heartbeat, deadline and callback rescues of `leases` rows never take the key, so any path that turns a receipt into a `leases` row must take it first. Without that, rescue could end an attempt whose guard holds only the key.
+
+Rolling back to a savepoint set before the guard releases both locks, so the guard no longer holds. Call it again before writing more rows.
 
 Without a `callback_id` the guard takes `FOR KEY SHARE`, so that non-key updates of the `leases` row are not blocked. With one it takes `FOR SHARE`, which also blocks the non-key update that `resume_external` and `cancel_callback` make when they clear `callback_id`, so the callback the guard checked stays current until the guard's transaction ends. The guard takes nothing that blocks enqueue, claim or the hot-path triggers.
 
@@ -494,6 +496,6 @@ The budget is per guard and assumes a heartbeat lands between guards. Guards ope
 - A deferred completion that waits on one guard opened before it began is retried and acknowledged within the finalization deadline, including on the attempt's final try: a helper guard that overruns its budget is rolled back before the deadline, and the completion then succeeds rather than the job failing; a completion batch containing a guarded attempt completes the others and defers that attempt, tested separately for a receipt-backed and a materialized attempt.
 - Callback resolution waits for the guard and then commits; `resume_external` waits for a guard given that callback, and a guard that finds a resume in flight fails with `55P03` and then raises the stale-token error; a guard and a resolution in the same transaction do not wait.
 - Consecutive guards with no heartbeat between them, and a guard during which the attempt's deadline passes, are rescued after the guards end; a guard opened after a completion began can exhaust the finalization deadline.
-- The search-path and definer-call coverage that `complete_job` has, and a TLA+ extension of the attempt lock order with the guard as a reader that never waits on a row.
+- The search-path and definer-call coverage that `complete_job` has, and the TLA+ model [`AwaAttemptGuard`](https://github.com/hardbyte/awa/blob/main/correctness/storage/AwaAttemptGuard.tla) of the guard beside completion, rescue, parking, materialization and prune.
 - `docs/stability.md` lists the function, its signature and its SQLSTATE.
 

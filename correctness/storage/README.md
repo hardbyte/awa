@@ -304,7 +304,22 @@ It assumes that every admin read ends within the gate's 30-second wait and that 
 
 ## Bounded lock waits companion spec
 
-[`AwaBoundedLockWaits.tla`](./AwaBoundedLockWaits.tla) runs any three of ten transactions at once: `park_lane`, `park_attempts`, the unique-key sweep, prune, a settings change, claim, completion, rescue, cancel and retry. `NoUnboundedCycle` says that a waits-for cycle always contains a wait with a `lock_timeout`, and `WorkersNeverTimeOut` that only maintenance pays for it. `NoTimeout` shows `park_attempts` and a rescue in a deadlock.
+[`AwaBoundedLockWaits.tla`](./AwaBoundedLockWaits.tla) runs any three of twelve transactions at once: `park_lane`, `park_attempts`, the unique-key sweep, prune of the queue and lease rings, a settings change, claim, completion, rescue, cancel, retry and the attempt guard. `NoUnboundedCycle` says that a waits-for cycle always contains a wait with a `lock_timeout`, and `WorkersNeverTimeOut` that only maintenance pays for it. `NoTimeout` shows `park_attempts` and a rescue in a deadlock.
+
+## Attempt guard companion spec
+
+[`AwaAttemptGuard.tla`](./AwaAttemptGuard.tla) models `assert_attempt` (ADR-042). An application calls it in its own transaction and may never commit. `HeldIsCurrent` says that the attempt of a held guard is open and the newest, so no newer attempt has started when the application commits. `RefusalIsTrue` says that `WA001` is only raised for an attempt that has ended. `OthersEnd`, `OthersPrune`, `ParkingRuns` and `GuardAnswers` say that a held guard stops only its own attempt and the prune of that attempt's partition.
+
+| Configuration | Changed | Result |
+| --- | --- | --- |
+| `NoKey` | the guard takes no advisory key | its receipt is closed |
+| `NoRow` | it takes no row lock | a rescue, which takes no key, ends its lease |
+| `MaterializeNoKey` | a receipt becomes a lease without the key | that lease is rescued |
+| `ParkNoKey` | parking takes no key | the guard refuses a current attempt |
+| `WaitForRow` | no `NOWAIT` on the row | a deadlock with a closer that deletes the lease first |
+| `KeepAll` | the lookup's table locks are kept | prune of every partition stops |
+| `KeepParent` | the row is locked through the `leases` parent | parking stops |
+| `RescueWaits` | rescue has no `SKIP LOCKED` | the rest of its batch waits |
 
 ## Ready body joins companion spec
 

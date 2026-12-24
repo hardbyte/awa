@@ -342,6 +342,7 @@ next to the retry's. For rows that must only land while the attempt is current
   `WA001`) means the attempt was rescued, completed or superseded: write
   nothing. `55P03` means a closer held the attempt's row: run the transaction
   again.
+- Rolling back to a savepoint set before the guard ends the guard.
 - Keep provider calls outside the guarded transaction; it is bounded by
   `transaction_timeout` set to `min(staleness - 2 × heartbeat_interval - 2s,
   118s)`, 28 s with the defaults. When that is not positive the guard is

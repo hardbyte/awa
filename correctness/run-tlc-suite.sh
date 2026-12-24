@@ -194,6 +194,20 @@ AwaRingMaintenance.tla         ;; AwaRingMaintenanceSecondConn.cfg       ;; Temp
 AwaRingMaintenance.tla         ;; AwaRingMaintenanceOrphan.cfg           ;; Temporal property ReadsResume was violated ;; the request of a gone leader holds reads back
 AwaBoundedLockWaits.tla        ;; -                                      ;; pass ;; the bounded lock waits of parking and the unique-key sweep beside workers
 AwaBoundedLockWaits.tla        ;; AwaBoundedLockWaitsNoTimeout.cfg       ;; NoUnboundedCycle is violated ;; without a lock_timeout parking deadlocks with a rescue
+AwaAttemptGuard.tla            ;; -                                      ;; pass ;; the attempt guard holds its attempt beside closers, rescue, parking and prune
+AwaAttemptGuard.tla            ;; AwaAttemptGuardNoReceipts.cfg          ;; pass ;; the same where attempts start as leases and closers take no key
+AwaAttemptGuard.tla            ;; AwaAttemptGuardOthersEnd.cfg           ;; pass ;; a guard answers, and held for ever holds up no other attempt
+AwaAttemptGuard.tla            ;; AwaAttemptGuardNoReceiptsOthersEnd.cfg ;; pass ;; the same without receipts
+AwaAttemptGuard.tla            ;; AwaAttemptGuardLiveness.cfg            ;; pass ;; prune and parking get through beside a held guard
+AwaAttemptGuard.tla            ;; AwaAttemptGuardNoReceiptsLiveness.cfg  ;; pass ;; the same without receipts
+AwaAttemptGuard.tla            ;; AwaAttemptGuardNoKey.cfg               ;; HeldIsCurrent is violated ;; without the key a receipt closes under the guard
+AwaAttemptGuard.tla            ;; AwaAttemptGuardNoRow.cfg               ;; HeldIsCurrent is violated ;; without the row lock a rescue ends a guarded lease
+AwaAttemptGuard.tla            ;; AwaAttemptGuardMaterializeNoKey.cfg    ;; HeldIsCurrent is violated ;; a receipt materialized without the key is rescued under the guard
+AwaAttemptGuard.tla            ;; AwaAttemptGuardParkNoKey.cfg           ;; Action property RefusalIsTrue is violated ;; the guard refuses a current attempt that parking moved
+AwaAttemptGuard.tla            ;; AwaAttemptGuardWaitForRow.cfg          ;; Temporal property GuardAnswers was violated ;; waiting for the row deadlocks with a closer that deletes the lease first
+AwaAttemptGuard.tla            ;; AwaAttemptGuardKeepAll.cfg             ;; Temporal property OthersPrune was violated ;; the lookup keeps its table locks and prune stops
+AwaAttemptGuard.tla            ;; AwaAttemptGuardKeepParent.cfg          ;; Temporal property ParkingRuns was violated ;; a row lock taken through the leases parent stops parking
+AwaAttemptGuard.tla            ;; AwaAttemptGuardRescueWaits.cfg         ;; Temporal property OthersEnd was violated ;; a rescue that waits for guarded rows holds up its batch
 AwaReadyBodyJoins.tla          ;; -                                      ;; pass ;; leases and terminal rows find their own ready row after aging, moves, retries and cancels
 AwaReadyBodyJoins.tla          ;; AwaReadyBodyJoinsByPriority.cfg        ;; LeaseFindsItsBody is violated ;; matching a lease on its claimed priority (#969)
 AwaReadyBodyJoins.tla          ;; AwaReadyBodyJoinsBySeq.cfg             ;; LeaseFindsItsBody is violated ;; two lanes share a lane_seq
