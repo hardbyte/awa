@@ -101,7 +101,9 @@ const CLAIM_PRUNE_PARTITIONS: u32 = 4;
 // and three FSM pages (four below 4 KiB block size) when empty. Unknown
 // access methods conservatively count any allocation as reclaimable. Include
 // heap/TOAST/index forks: VACUUM can leave an empty heap with expanded indexes.
-// Accept one child or a partitioned parent (the lease-ring idle probe).
+// Accept one child or a partitioned parent (the lease-ring idle probe). For the
+// parent, leave out the partition of parked attempts (`PARKED_LEASE_SLOT`),
+// which is outside the ring: rotating and pruning would never empty it.
 const RECLAIMABLE_CHILD_STORAGE_SQL: &str = concat!(
     r#"
 WITH heaps AS (
@@ -111,6 +113,7 @@ WITH heaps AS (
     SELECT c.oid, c.reltoastrelid FROM pg_inherits i
     JOIN pg_class c ON c.oid = i.inhrelid
     WHERE i.inhparent = $1::regclass AND c.relkind = 'r'
+      AND c.oid IS DISTINCT FROM to_regclass($1::text || '_1000')
 ), heap_relations AS (
     SELECT oid FROM heaps
     UNION ALL
@@ -1503,6 +1506,17 @@ impl ClaimRels {
             },
         }
     }
+}
+
+/// The partition a lease made from an open claim goes to.
+#[derive(Debug, Clone, Copy)]
+enum LeaseTarget {
+    /// The lease ring's current slot.
+    Ring,
+    /// The parked partition. A lease that left the ring in the same
+    /// transaction would still make the ring rotate and prune, only to
+    /// reclaim its dead row.
+    Parked,
 }
 
 /// How hydrating deleted leases leaves the receipts of their attempts.
@@ -5713,6 +5727,11 @@ impl QueueStorage {
             return Err(AwaError::Validation(
                 "queue storage requires at least 2 lease slots".into(),
             ));
+        }
+        if config.lease_slot_count > PARKED_LEASE_SLOT as usize {
+            return Err(AwaError::Validation(format!(
+                "queue storage allows at most {PARKED_LEASE_SLOT} lease slots"
+            )));
         }
         if config.claim_slot_count < 2 {
             return Err(AwaError::Validation(
@@ -15673,6 +15692,7 @@ impl QueueStorage {
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         jobs: &[(i64, i64)],
+        to: LeaseTarget,
     ) -> Result<usize, AwaError> {
         if jobs.is_empty() {
             return Ok(0);
@@ -15687,20 +15707,26 @@ impl QueueStorage {
             receipt_closed_evidence_sql(schema, &closure_rel, &closure_batch_rel, "claims");
         let job_ids: Vec<i64> = jobs.iter().map(|(job_id, _)| *job_id).collect();
         let run_leases: Vec<i64> = jobs.iter().map(|(_, run_lease)| *run_lease).collect();
-        // The lease cursor the schema's authority names: the ledger's
-        // max-generation row, or under compat authority the singleton
-        // columns a 0.6 rotator advances without touching the ledger. The
-        // authority and the cursor are read in one statement, so a flip that
-        // commits mid-transaction cannot pair compat authority with the
-        // fenced columns. The read takes no row or advisory lock, so this
-        // path never waits on a rotator or prune holding the lease-ring
-        // serializer.
-        let (lease_slot, lease_generation, _) = sqlx::query_as::<_, (i32, i64, i32)>(audited_sql(
-            ring_cursor_with_slot_count_sql(schema, RingFamily::Lease),
-        ))
-        .fetch_one(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?;
+        let (lease_slot, lease_generation) = match to {
+            LeaseTarget::Parked => (PARKED_LEASE_SLOT, 0),
+            LeaseTarget::Ring => {
+                // The lease cursor the schema's authority names: the ledger's
+                // max-generation row, or under compat authority the singleton
+                // columns a 0.6 rotator advances without touching the ledger. The
+                // authority and the cursor are read in one statement, so a flip that
+                // commits mid-transaction cannot pair compat authority with the
+                // fenced columns. The read takes no row or advisory lock, so this
+                // path never waits on a rotator or prune holding the lease-ring
+                // serializer.
+                let (slot, generation, _) = sqlx::query_as::<_, (i32, i64, i32)>(audited_sql(
+                    ring_cursor_with_slot_count_sql(schema, RingFamily::Lease),
+                ))
+                .fetch_one(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
+                (slot, generation)
+            }
+        };
         let inserted: i64 = sqlx::query_scalar(audited_sql(format!(
             r#"
             WITH inflight(job_id, run_lease) AS (
@@ -15898,8 +15924,12 @@ impl QueueStorage {
         run_lease: i64,
     ) -> Result<(), AwaError> {
         if self.lease_claim_receipts() {
-            self.ensure_running_leases_from_receipts_tx(tx, &[(job_id, run_lease)])
-                .await?;
+            self.ensure_running_leases_from_receipts_tx(
+                tx,
+                &[(job_id, run_lease)],
+                LeaseTarget::Ring,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -21062,8 +21092,21 @@ impl QueueStorage {
         pool: &PgPool,
         claims: &[ClaimHeartbeatRef],
     ) -> Result<usize, AwaError> {
+        let (updated, _) = self.heartbeat_free_claims(pool, claims).await?;
+        Ok(updated)
+    }
+
+    /// [`Self::heartbeat_claims_batch`], which also returns the claims it
+    /// skipped because another transaction held their attempts. Most are
+    /// ending. An attempt that is being parked goes on running, and needs its
+    /// heartbeat once the move has committed.
+    pub async fn heartbeat_free_claims(
+        &self,
+        pool: &PgPool,
+        claims: &[ClaimHeartbeatRef],
+    ) -> Result<(usize, Vec<ClaimHeartbeatRef>), AwaError> {
         if claims.is_empty() {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         }
         let schema = self.schema();
         let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
@@ -21076,13 +21119,12 @@ impl QueueStorage {
             .await?
             .into_iter()
             .collect();
-        let claims: Vec<&ClaimHeartbeatRef> = claims
+        let (claims, held): (Vec<ClaimHeartbeatRef>, Vec<ClaimHeartbeatRef>) = claims
             .iter()
-            .filter(|claim| locked.contains(&(claim.job_id, claim.run_lease)))
-            .collect();
+            .partition(|claim| locked.contains(&(claim.job_id, claim.run_lease)));
         if claims.is_empty() {
             tx.commit().await.map_err(map_sqlx_error)?;
-            return Ok(0);
+            return Ok((0, held));
         }
         let mut by_slot: BTreeMap<i32, Vec<&ClaimHeartbeatRef>> = BTreeMap::new();
         for claim in &claims {
@@ -21176,7 +21218,7 @@ impl QueueStorage {
                 .await?;
         }
         tx.commit().await.map_err(map_sqlx_error)?;
-        Ok(updated)
+        Ok((updated, held))
     }
 
     /// Lock legacy lease rows without waiting behind a finalizer. Keep this

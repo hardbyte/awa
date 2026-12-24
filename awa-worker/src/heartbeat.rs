@@ -8,6 +8,18 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+/// How often a pass tries again to heartbeat the claims whose attempts another
+/// transaction held, such as a move to the parked slots. Moves take a fraction
+/// of a second, more on an overloaded database.
+const HELD_CLAIM_RETRIES: u32 = 5;
+const HELD_CLAIM_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+/// The wait before each retry. The other attempts wait for the pass to end, so
+/// the waits add up to at most half an interval.
+fn held_claim_retry_delay(interval: Duration) -> Duration {
+    HELD_CLAIM_RETRY_DELAY.min(interval / (2 * HELD_CLAIM_RETRIES))
+}
+
 /// Run `pass` every `interval` on a fixed grid until `cancel` fires. A pass
 /// that outlasts the interval is followed by one full interval of rest, as
 /// a sleep after each pass would give, rather than by an immediate pass.
@@ -284,21 +296,7 @@ impl HeartbeatService {
         pending_progress: &[(i64, i64, u64, serde_json::Value)],
         progress_slots: &HashMap<(i64, i64), i32>,
     ) {
-        for chunk in claimed.chunks(self.batch_size) {
-            match runtime
-                .store
-                .heartbeat_claims_batch(&self.pool, chunk)
-                .await
-            {
-                Ok(updated) => {
-                    self.metrics.heartbeat_batches.add(1, &[]);
-                    debug!(count = chunk.len(), updated, "Heartbeat claim batch sent");
-                }
-                Err(err) => {
-                    warn!(error = %err, "Failed to send heartbeat claim batch");
-                }
-            }
-        }
+        let mut held = self.heartbeat_claims(runtime, claimed).await;
 
         for chunk in heartbeat_only.chunks(self.batch_size) {
             match runtime.store.heartbeat_batch(&self.pool, chunk).await {
@@ -350,6 +348,47 @@ impl HeartbeatService {
                 }
             }
         }
+
+        // Left until the next pass, an attempt would go two intervals and two
+        // passes without a heartbeat.
+        for _ in 0..HELD_CLAIM_RETRIES {
+            held.retain(|claim| {
+                self.in_flight
+                    .get_cancel((claim.job_id, claim.run_lease))
+                    .is_some()
+            });
+            if held.is_empty() {
+                break;
+            }
+            tokio::select! {
+                _ = self.cancel.cancelled() => break,
+                _ = tokio::time::sleep(held_claim_retry_delay(self.interval)) => {}
+            }
+            held = self.heartbeat_claims(runtime, &held).await;
+        }
+    }
+
+    /// Returns the claims that were skipped because another transaction held
+    /// their attempts.
+    async fn heartbeat_claims(
+        &self,
+        runtime: &QueueStorageRuntime,
+        claims: &[awa_model::queue_storage::ClaimHeartbeatRef],
+    ) -> Vec<awa_model::queue_storage::ClaimHeartbeatRef> {
+        let mut held = Vec::new();
+        for chunk in claims.chunks(self.batch_size) {
+            match runtime.store.heartbeat_free_claims(&self.pool, chunk).await {
+                Ok((updated, skipped)) => {
+                    self.metrics.heartbeat_batches.add(1, &[]);
+                    debug!(count = chunk.len(), updated, "Heartbeat claim batch sent");
+                    held.extend(skipped);
+                }
+                Err(err) => {
+                    warn!(error = %err, "Failed to send heartbeat claim batch");
+                }
+            }
+        }
+        held
     }
 }
 
@@ -358,6 +397,16 @@ mod tests {
     use std::time::Duration;
 
     const SECOND: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn retries_of_held_claims_leave_room_for_the_next_pass() {
+        for (interval, delay) in [(30_000, 200), (2_000, 200), (100, 10)] {
+            assert_eq!(
+                super::held_claim_retry_delay(Duration::from_millis(interval)),
+                Duration::from_millis(delay)
+            );
+        }
+    }
 
     async fn pass_starts(pass_duration: Duration, passes: usize) -> Vec<u64> {
         use std::sync::{Arc, Mutex};
