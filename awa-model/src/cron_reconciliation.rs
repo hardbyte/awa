@@ -229,8 +229,8 @@ pub async fn check_registration(
 fn definition(row: &CronJobRow) -> Result<PeriodicJob, AwaError> {
     Ok(PeriodicJob {
         name: row.name.clone(),
-        cron_expr: row.cron_expr.clone(),
-        timezone: row.timezone.clone(),
+        cron_expr: row.cron_expr.parse()?,
+        timezone: row.timezone.parse()?,
         kind: row.kind.clone(),
         queue: row.queue.clone(),
         args: row.args.clone(),
@@ -407,7 +407,12 @@ async fn describe_changes(
                 p.conflicts.push(conflict_description(row, owner))
             }
             Some(row) => {
-                if serde_json::to_value(definition(row)?)? != serde_json::to_value(job)? {
+                // A stored definition that can't be read is replaced.
+                let unchanged = match definition(row) {
+                    Ok(stored) => serde_json::to_value(stored)? == serde_json::to_value(job)?,
+                    Err(_) => false,
+                };
+                if !unchanged {
                     p.updates.push(job.name.clone());
                 }
             }
