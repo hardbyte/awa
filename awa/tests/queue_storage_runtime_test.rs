@@ -30898,15 +30898,21 @@ async fn test_queue_storage_heartbeat_skips_closers_and_never_revives_closed_cla
     .execute(closer.as_mut())
     .await
     .expect("hold one attempt's closer lock");
-    let refreshed = tokio::time::timeout(
+    let (refreshed, held) = tokio::time::timeout(
         ci_timing::scaled_timeout(Duration::from_secs(2)),
-        store.heartbeat_claims_batch(&pool, &claims),
+        store.heartbeat_free_claims(&pool, &claims),
     )
     .await
     .expect("a closer cannot stall the heartbeat pass")
     .expect("heartbeat the unlocked claim");
     assert_eq!(refreshed, 1);
+    assert_eq!(held, claims[..1], "the caller can try the held claim again");
     closer.rollback().await.expect("release closer");
+    let (refreshed, held) = store
+        .heartbeat_free_claims(&pool, &held)
+        .await
+        .expect("heartbeat the released claim");
+    assert_eq!((refreshed, held.len()), (1, 0));
 
     let completed = store
         .complete_runtime_batch(&pool, &jobs)

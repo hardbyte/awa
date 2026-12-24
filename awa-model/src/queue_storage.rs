@@ -21004,8 +21004,21 @@ impl QueueStorage {
         pool: &PgPool,
         claims: &[ClaimHeartbeatRef],
     ) -> Result<usize, AwaError> {
+        let (updated, _) = self.heartbeat_free_claims(pool, claims).await?;
+        Ok(updated)
+    }
+
+    /// [`Self::heartbeat_claims_batch`], which also returns the claims it
+    /// skipped because another transaction held their attempts. Most are
+    /// ending. An attempt that is being parked goes on running, and needs its
+    /// heartbeat once the move has committed.
+    pub async fn heartbeat_free_claims(
+        &self,
+        pool: &PgPool,
+        claims: &[ClaimHeartbeatRef],
+    ) -> Result<(usize, Vec<ClaimHeartbeatRef>), AwaError> {
         if claims.is_empty() {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         }
         let schema = self.schema();
         let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
@@ -21018,13 +21031,12 @@ impl QueueStorage {
             .await?
             .into_iter()
             .collect();
-        let claims: Vec<&ClaimHeartbeatRef> = claims
+        let (claims, held): (Vec<ClaimHeartbeatRef>, Vec<ClaimHeartbeatRef>) = claims
             .iter()
-            .filter(|claim| locked.contains(&(claim.job_id, claim.run_lease)))
-            .collect();
+            .partition(|claim| locked.contains(&(claim.job_id, claim.run_lease)));
         if claims.is_empty() {
             tx.commit().await.map_err(map_sqlx_error)?;
-            return Ok(0);
+            return Ok((0, held));
         }
         let mut by_slot: BTreeMap<i32, Vec<&ClaimHeartbeatRef>> = BTreeMap::new();
         for claim in &claims {
@@ -21118,7 +21130,7 @@ impl QueueStorage {
                 .await?;
         }
         tx.commit().await.map_err(map_sqlx_error)?;
-        Ok(updated)
+        Ok((updated, held))
     }
 
     /// Lock legacy lease rows without waiting behind a finalizer. Keep this

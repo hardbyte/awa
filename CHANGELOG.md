@@ -89,6 +89,13 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   parked, and under load those prunes were reported as blocked. The idle check
   now leaves out the partition of parked attempts, and an attempt without a
   lease gets one there directly.
+- **Parking a running attempt no longer costs it a heartbeat** (#779). A
+  heartbeat skipped the attempts that were being moved and came back to them
+  only in the next pass. With a staleness limit of a few heartbeats and a slow
+  database, some were rescued and ran twice. The same pass now tries them again.
+- **Parking keeps its pace when looking for attempts is slow** (#779). The
+  search counted towards the 2 seconds a tick may spend moving attempts, so once
+  it took longer than that, a tick moved only 200.
 - **Long-running attempts are parked on a busy database too** (#779). With parked
   slots enabled, every move took a lock on the whole `leases` table and gave up
   after 100 ms, so under load most moves failed and the rings stayed full. Only

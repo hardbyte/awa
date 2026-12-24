@@ -1223,7 +1223,8 @@ const QUEUE_RING_PARK_AFTER: Duration = Duration::from_secs(60);
 
 /// How long one tick goes on parking long-running attempts. A full ring cannot
 /// turn before all of those in its oldest slot have moved, so this is longer
-/// than a pin read's budget. Each batch commits on its own.
+/// than a pin read's budget. Each batch commits on its own. The search for them
+/// is not included.
 const PARK_ATTEMPTS_BUDGET: Duration = Duration::from_secs(2);
 
 /// Attempts one tick looks for. The search costs the same however many it
@@ -5416,7 +5417,6 @@ impl MaintenanceService {
                 return;
             }
         }
-        let started = Instant::now();
         let attempts = match runtime
             .store
             .long_attempts_in_rings(pool, queue_ring_park_after(runtime), PARK_ATTEMPTS_SEARCH)
@@ -5430,6 +5430,9 @@ impl MaintenanceService {
                 Vec::new()
             }
         };
+        // Counted from here: on a busy database the search alone can outlast the
+        // budget, and only one batch would move.
+        let started = Instant::now();
         let mut parked = 0;
         for (index, batch) in attempts.chunks(PARK_ATTEMPT_BATCH).enumerate() {
             if !self.control.allowed() || (index > 0 && started.elapsed() >= PARK_ATTEMPTS_BUDGET) {
