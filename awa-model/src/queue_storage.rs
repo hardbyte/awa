@@ -22732,7 +22732,8 @@ impl QueueStorage {
                 .try_hydrate_deleted_leases_tx(
                     &mut attempt,
                     rescued_receipts,
-                    HydrateReceipts::Close(None),
+                    // The walk returns only attempts it closed.
+                    HydrateReceipts::Closed,
                 )
                 .await?
             {
@@ -22948,7 +22949,8 @@ impl QueueStorage {
                 .try_hydrate_deleted_leases_tx(
                     &mut attempt,
                     receipt_deleted,
-                    HydrateReceipts::Close(None),
+                    // The walks return only attempts they closed.
+                    HydrateReceipts::Closed,
                 )
                 .await?
             {
