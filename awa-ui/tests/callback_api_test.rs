@@ -136,3 +136,17 @@ async fn callback_heartbeat_rejects_invalid_timeout() {
         "validation error: timeout_seconds must be a finite, non-negative number"
     );
 }
+
+#[tokio::test]
+async fn a_lock_conflict_asks_the_client_to_retry() {
+    use axum::response::IntoResponse;
+
+    let pool = setup_pool().await;
+    let error = sqlx::raw_sql("DO $$ BEGIN RAISE EXCEPTION 'busy' USING ERRCODE = '55P03'; END $$")
+        .execute(&pool)
+        .await
+        .expect_err("the block raises");
+    let response = awa_ui::error::ApiError::from(error).into_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "1");
+}

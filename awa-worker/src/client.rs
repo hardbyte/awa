@@ -14,6 +14,7 @@ use awa_model::admin::{
     RuntimeSnapshotInput, StorageCapability, TransitionRole,
 };
 use awa_model::audited_sql;
+use awa_model::begin_with_step;
 use awa_model::isolation::BeginReadCommitted;
 use awa_model::{
     storage as transition, JobArgs, PartitionedQueue, PeriodicJob, QueueStorageConfig,
@@ -2681,10 +2682,16 @@ impl Client {
         default_action: awa_model::DefaultAction,
         run_lease: Option<i64>,
     ) -> Result<awa_model::ResolveOutcome, awa_model::AwaError> {
-        let mut tx = self.pool.begin_read_committed().await?;
-        let outcome =
-            admin::resolve_callback_in_tx(&mut tx, callback_id, payload, default_action, run_lease)
-                .await?;
+        let (mut tx, outcome) = begin_with_step!(&self.pool, |tx| {
+            admin::resolve_callback_in_tx(
+                tx,
+                callback_id,
+                payload.clone(),
+                default_action,
+                run_lease,
+            )
+            .await
+        });
         // ADR-029: dispatch follow-up specs in the same transaction. A
         // spec failure rolls the transition back together with the
         // follow-up, so callers can retry the external callback rather
@@ -2741,8 +2748,9 @@ impl Client {
         payload: Option<serde_json::Value>,
         run_lease: Option<i64>,
     ) -> Result<awa_model::JobRow, awa_model::AwaError> {
-        let mut tx = self.pool.begin_read_committed().await?;
-        let job = admin::complete_external_in_tx(&mut tx, callback_id, payload, run_lease).await?;
+        let (mut tx, job) = begin_with_step!(&self.pool, |tx| {
+            admin::complete_external_in_tx(tx, callback_id, payload.clone(), run_lease).await
+        });
         self.dispatch_callback_followups_in_tx(
             &mut tx,
             &job,
@@ -2769,9 +2777,9 @@ impl Client {
         callback_id: Uuid,
         opts: awa_model::ExternalCompletion,
     ) -> Result<awa_model::JobRow, awa_model::AwaError> {
-        let mut tx = self.pool.begin_read_committed().await?;
-        let (job, dropped) =
-            admin::complete_external_reporting_output_in_tx(&mut tx, callback_id, opts).await?;
+        let (mut tx, (job, dropped)) = begin_with_step!(&self.pool, |tx| {
+            admin::complete_external_reporting_output_in_tx(tx, callback_id, opts.clone()).await
+        });
         self.dispatch_callback_followups_in_tx(
             &mut tx,
             &job,
@@ -2803,8 +2811,9 @@ impl Client {
         error: &str,
         run_lease: Option<i64>,
     ) -> Result<awa_model::JobRow, awa_model::AwaError> {
-        let mut tx = self.pool.begin_read_committed().await?;
-        let job = admin::fail_external_in_tx(&mut tx, callback_id, error, run_lease).await?;
+        let (mut tx, job) = begin_with_step!(&self.pool, |tx| {
+            admin::fail_external_in_tx(tx, callback_id, error, run_lease).await
+        });
         let outcome_ctx = crate::enqueue_specs::OutcomeContext::Exhausted {
             error: error.to_string(),
             attempt: job.attempt,
@@ -2845,18 +2854,19 @@ impl Client {
         callback_id: Uuid,
         run_lease: Option<i64>,
     ) -> Result<awa_model::JobRow, awa_model::AwaError> {
-        let mut tx = self.pool.begin_read_committed().await?;
-        let parked_attempt: Option<i16> = sqlx::query_scalar(
-            "SELECT attempt FROM awa.jobs \
-             WHERE callback_id = $1 AND state = 'waiting_external' \
-               AND ($2::bigint IS NULL OR run_lease = $2)",
-        )
-        .bind(callback_id)
-        .bind(run_lease)
-        .fetch_optional(&mut *tx)
-        .await?;
-
-        let job = admin::retry_external_in_tx(&mut tx, callback_id, run_lease).await?;
+        let (mut tx, (parked_attempt, job)) = begin_with_step!(&self.pool, |tx| {
+            let parked_attempt: Option<i16> = sqlx::query_scalar(
+                "SELECT attempt FROM awa.jobs \
+                 WHERE callback_id = $1 AND state = 'waiting_external' \
+                   AND ($2::bigint IS NULL OR run_lease = $2)",
+            )
+            .bind(callback_id)
+            .bind(run_lease)
+            .fetch_optional(tx.as_mut())
+            .await?;
+            let job = admin::retry_external_in_tx(tx, callback_id, run_lease).await?;
+            Ok((parked_attempt, job))
+        });
         let attempt = parked_attempt.unwrap_or(job.attempt);
         let error_msg = latest_error_message(&job);
         let outcome_ctx = crate::enqueue_specs::OutcomeContext::Retried {

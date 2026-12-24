@@ -33881,6 +33881,110 @@ async fn test_busy_retained_head_cancel_preserves_lock_not_available() {
     blocker.rollback().await.unwrap();
 }
 
+/// Locks the lane that holds the retained copy of the fixture's job, which a
+/// call that ends the attempt locks without waiting.
+async fn hold_retained_head(
+    pool: &sqlx::PgPool,
+    store: &QueueStorage,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut blocker = pool.begin().await.expect("begin lane holder");
+    sqlx::query(audited_sql(format!(
+        "SELECT 1 FROM {}.queue_claim_heads
+         WHERE queue='qs_claimed_aging_body' AND priority=3 AND enqueue_shard=0 FOR UPDATE",
+        store.schema()
+    )))
+    .fetch_one(blocker.as_mut())
+    .await
+    .expect("hold the retained copy's lane");
+    blocker
+}
+
+/// Runs `call` while the lane is held, and releases the lane 200 ms later.
+async fn release_head_during<T>(
+    blocker: sqlx::Transaction<'static, sqlx::Postgres>,
+    call: impl std::future::Future<Output = T>,
+) -> T {
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        blocker.rollback().await.expect("release the lane");
+    };
+    tokio::join!(call, release).0
+}
+
+/// The fixture's job, waiting on the returned callback.
+async fn retained_claim_waiting_on_callback() -> (
+    TestDbGuard,
+    sqlx::PgPool,
+    QueueStorage,
+    RawReceiptClaimRow,
+    uuid::Uuid,
+) {
+    let (guard, pool, store, claim) =
+        historical_tombstoned_claim_fixture(true, Duration::ZERO, false).await;
+    let callback_id = store
+        .register_callback(
+            &pool,
+            claim.job_id,
+            claim.run_lease,
+            Duration::from_secs(300),
+        )
+        .await
+        .expect("register callback for retained claim");
+    assert!(store
+        .enter_callback_wait(&pool, claim.job_id, claim.run_lease, callback_id)
+        .await
+        .expect("wait on the callback"));
+    (guard, pool, store, claim, callback_id)
+}
+
+#[tokio::test]
+async fn test_complete_external_waits_out_a_briefly_busy_retained_head() {
+    let (_guard, pool, store, _claim, callback_id) = retained_claim_waiting_on_callback().await;
+    let blocker = hold_retained_head(&pool, &store).await;
+    let completed = release_head_during(
+        blocker,
+        awa::model::admin::complete_external(&pool, callback_id, None, None),
+    )
+    .await
+    .expect("completion succeeds once the lane is free");
+    assert_eq!(completed.state, JobState::Completed);
+}
+
+#[tokio::test]
+async fn test_retry_waits_out_a_briefly_busy_retained_head() {
+    let (_guard, pool, store, claim, _callback_id) = retained_claim_waiting_on_callback().await;
+    let blocker = hold_retained_head(&pool, &store).await;
+    let retried = release_head_during(blocker, store.retry_job(&pool, claim.job_id))
+        .await
+        .expect("retry succeeds once the lane is free")
+        .expect("the waiting job is retried");
+    assert_eq!(retried.state, JobState::Available);
+}
+
+#[tokio::test]
+async fn test_complete_external_reports_contention_with_a_long_busy_retained_head() {
+    let (_guard, pool, store, claim, callback_id) = retained_claim_waiting_on_callback().await;
+    let blocker = hold_retained_head(&pool, &store).await;
+    let error = tokio::time::timeout(
+        ci_timing::scaled_timeout(Duration::from_secs(5)),
+        awa::model::admin::complete_external(&pool, callback_id, None, None),
+    )
+    .await
+    .expect("completion gives up")
+    .expect_err("the lane stays held");
+    assert!(error.is_lock_contention(), "{error:?}");
+    assert_eq!(
+        store
+            .load_job(&pool, claim.job_id)
+            .await
+            .expect("load the job")
+            .expect("the job exists")
+            .state,
+        JobState::WaitingExternal
+    );
+    blocker.rollback().await.expect("release the lane");
+}
+
 #[tokio::test]
 async fn test_busy_retained_head_does_not_block_materialized_heartbeat_rescue() {
     historical_busy_attempt_does_not_block_batch(RetainedBatchTransition::Heartbeat, true).await;
