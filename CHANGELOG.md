@@ -2,6 +2,12 @@
 
 Notable changes between releases. Detailed migration notes for storage transitions live in [`docs/upgrade-0.5-to-0.6.md`](docs/upgrade-0.5-to-0.6.md).
 
+## [Unreleased]
+
+### Fixed
+
+- **Retrying a cancelled job no longer brings back an old priority.** This could happen to a job that had run, was waiting to run again, got a new priority and was then cancelled. The retry could take the priority of its first run. No schema change.
+
 ## [0.6.21] — 2026-12-24
 
 Recommended for everyone on 0.6.19 or 0.6.20 using queue storage, and most of all on PostgreSQL 15 or 16, or if you insert jobs in long transactions, run bulk operations or keep the admin UI open. Those could stop storage cleanup for minutes at a time.
