@@ -123,3 +123,58 @@ async fn auto_role_resolved_to_canonical_heartbeats_running_jobs() {
 
     client.shutdown(Duration::from_secs(5)).await;
 }
+
+/// `deadline_duration: Duration::ZERO` turns the deadline off. A canonical
+/// claim used to stamp `deadline_at = now()` instead, so deadline rescue took
+/// every attempt still running at its next scan, and the job ran again until
+/// its attempts were used up.
+#[tokio::test]
+async fn a_zero_deadline_never_expires_on_the_canonical_engine() {
+    let db = TestDatabase::canonical().await;
+    let pool = db.pool().clone();
+    let opts = |queue: &str| InsertOpts {
+        queue: queue.into(),
+        ..Default::default()
+    };
+    insert_with(&pool, &ParkedJob { n: 0 }, opts(PIN_QUEUE))
+        .await
+        .expect("pin insert should succeed");
+    let id = insert_with(&pool, &ParkedJob { n: 1 }, opts(QUEUE))
+        .await
+        .expect("insert should succeed")
+        .id;
+
+    let client = Client::builder(pool.clone())
+        .queue(
+            QUEUE,
+            QueueConfig {
+                max_workers: 1,
+                poll_interval: Duration::from_millis(50),
+                deadline_duration: Duration::ZERO,
+                ..QueueConfig::default()
+            },
+        )
+        .heartbeat_interval(HEARTBEAT_INTERVAL)
+        .leader_election_interval(Duration::from_millis(100))
+        .deadline_rescue_interval(Duration::from_millis(100))
+        .register::<ParkedJob, _, _>(|_args: ParkedJob, _ctx| async move {
+            std::future::pending::<()>().await;
+            Ok(JobResult::Completed)
+        })
+        .build()
+        .expect("client should build");
+    client.start().await.expect("client should start");
+
+    wait_for_running(&pool, id).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (state, attempt, deadline_at): (String, i16, Option<DateTime<Utc>>) =
+        sqlx::query_as("SELECT state::text, attempt, deadline_at FROM awa.jobs WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the job");
+    assert_eq!((state.as_str(), attempt), ("running", 1));
+    assert_eq!(deadline_at, None);
+
+    client.shutdown(Duration::from_secs(5)).await;
+}
