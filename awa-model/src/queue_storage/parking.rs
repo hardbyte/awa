@@ -902,7 +902,10 @@ impl QueueStorage {
         failed_retention: Duration,
     ) -> Result<PruneOutcome, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let mut tx = pool
+            .begin_with(PRUNE_TRANSACTION_BEGIN)
+            .await
+            .map_err(map_sqlx_error)?;
         // The serializer also keeps a move into this slot out.
         let (authority, acquired) = self
             .acquire_ring_serializer_tx(&mut tx, RingFamily::Queue)

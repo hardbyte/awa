@@ -199,6 +199,57 @@ async fn pruning_a_completed_job_releases_its_key() {
     }
 }
 
+/// Releasing keys reads the slot's jobs together. A probe per finished job
+/// would keep the slot's writers waiting for seconds on a large slot.
+#[tokio::test]
+async fn releasing_keys_does_not_probe_every_finished_job() {
+    let ring = Ring::new(true).await;
+    let plain = InsertOpts {
+        unique: None,
+        ..unique()
+    };
+    for id in 0..300 {
+        ring.insert_ok(id, plain.clone()).await;
+    }
+    ring.insert_ok(300, unique()).await;
+    ring.complete_all().await;
+    assert!(matches!(
+        ring.store.rotate(ring.pool()).await.expect("rotate"),
+        RotateOutcome::Rotated { .. }
+    ));
+
+    // One connection, so that the statistics it flushes are the prune's.
+    let pool = awa_testing::setup::pool_with_url(&ring.db.url(), 1).await;
+    let scans = || async {
+        sqlx::query("SELECT pg_stat_force_next_flush()")
+            .execute(&pool)
+            .await
+            .expect("flush statistics");
+        sqlx::query_scalar::<_, i64>(
+            "SELECT sum(seq_scan + COALESCE(idx_scan, 0))::bigint \
+             FROM pg_stat_all_tables \
+             WHERE schemaname = $1 AND relname LIKE 'ready_entries_%'",
+        )
+        .bind(SCHEMA)
+        .fetch_one(&pool)
+        .await
+        .expect("read statistics")
+    };
+    let before = scans().await;
+    let outcome = ring
+        .store
+        .prune_oldest(&pool, NO_RETENTION)
+        .await
+        .expect("prune");
+    assert!(
+        matches!(outcome, PruneOutcome::Pruned { .. }),
+        "{outcome:?}"
+    );
+    let used = scans().await - before;
+    assert!(used < 100, "prune scanned the ready rows {used} times");
+    assert!(ring.owners().await.is_empty());
+}
+
 #[tokio::test]
 async fn a_period_outlives_the_pruned_job() {
     for receipts in [false, true] {

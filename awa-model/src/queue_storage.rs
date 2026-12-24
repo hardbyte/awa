@@ -94,6 +94,10 @@ const SPENT_CLAIM_ADVANCE_FIRST_ROUND_LIMIT: Duration = Duration::from_secs(2);
 // JIT-compile them, which takes seconds against about 100 ms of execution.
 const RESCUE_TRANSACTION_BEGIN: &str =
     crate::isolation::begin_read_committed_with!("SET LOCAL jit = off");
+// Prune reads whole partitions while their writers wait. Compiling those
+// statements takes longer than running them, and a busy server multiplies it.
+const PRUNE_TRANSACTION_BEGIN: &str =
+    crate::isolation::begin_read_committed_with!("SET LOCAL jit = off");
 const RECEIPT_RESCUE_CURSOR_SCAN_LIMIT: i64 = 10_000;
 const RECEIPT_DEADLINE_RESCUE_CURSOR_SCAN_LIMIT: i64 = 10_000;
 const DEFAULT_PRUNE_LOCK_TIMEOUT: Duration = Duration::from_millis(10);
@@ -26483,7 +26487,10 @@ impl QueueStorage {
         failed_retention: Duration,
     ) -> Result<PruneOutcome, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let mut tx = pool
+            .begin_with(PRUNE_TRANSACTION_BEGIN)
+            .await
+            .map_err(map_sqlx_error)?;
 
         // Ring rotation serialization keeps the cursor stable for the whole
         // prune so rotate cannot hand the slot being truncated out to fresh
@@ -27294,7 +27301,10 @@ impl QueueStorage {
     )]
     pub async fn prune_oldest_leases(&self, pool: &PgPool) -> Result<PruneOutcome, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let mut tx = pool
+            .begin_with(PRUNE_TRANSACTION_BEGIN)
+            .await
+            .map_err(map_sqlx_error)?;
 
         // `PruneLeasesPlan` in
         // `correctness/storage/AwaStorageLockOrder.tla` requires the
@@ -27657,7 +27667,10 @@ impl QueueStorage {
     )]
     pub async fn prune_oldest_claims(&self, pool: &PgPool) -> Result<PruneOutcome, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let mut tx = pool
+            .begin_with(PRUNE_TRANSACTION_BEGIN)
+            .await
+            .map_err(map_sqlx_error)?;
 
         // Claim-ring rotation serialization: first resource in
         // `PruneClaimsPlan` (`correctness/storage/AwaStorageLockOrder.tla`);
