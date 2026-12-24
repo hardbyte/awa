@@ -2877,7 +2877,7 @@
 <tr>
 <td style="text-align: right;">051</td>
 <td><a href="051-maintenance-recovery-loop/">Run promotion and rescue in their own maintenance loop</a></td>
-<td>Promotion and the three rescues run in their own loop within the leader term, beside the hygiene loop and the leader check, so a hygiene branch waiting on a lock or scanning cannot delay them (#303).</td>
+<td>Promotion and the three rescues run in their own loop within the leader term, beside a ring loop, a hygiene loop and the leader check, so a hygiene branch waiting on a lock or scanning cannot delay them (#303). Long admin reads wait while the ring loop runs a prune they kept blocking.</td>
 <td><span class="awa-status awa-status--accepted">Accepted</span></td>
 </tr>
 <tr>

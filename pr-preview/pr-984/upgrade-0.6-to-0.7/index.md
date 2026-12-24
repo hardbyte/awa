@@ -602,6 +602,12 @@ v077 replaces the function behind the `awa.jobs` view again. The rows are the sa
 
 Every read of the view still visits every retained job, whatever its `WHERE` clause, and holds back storage reclamation while it runs. If you use the [Postgres-only dashboard or alert rules](../grafana/index.md), apply this migration, and prefer the Prometheus ones on a busy database.
 
+The function now reads two tables that it used to reach through `terminal_jobs`. A role with `SELECT` on every table in the schema needs nothing. A read-only role with grants on chosen tables needs these before the migration, or its reads of `awa.jobs` fail with `permission denied`. Use your storage schema in place of `awa`:
+
+```sql
+GRANT SELECT ON awa.receipt_completion_batches, awa.receipt_completion_tombstones TO awa_readonly;
+```
+
 ## Queue stripes are deprecated
 
 `queue_stripe_count` (Python `queue_storage_queue_stripe_count`) is deprecated and will be removed in 0.8 ([#752](https://github.com/hardbyte/awa/issues/752)). A value above 1 logs a warning, and Python also raises a `DeprecationWarning`. Use `enqueue_shards` for more throughput on one queue, or `PartitionedQueue` where partitions need their own policies; see [Scaling a hot queue](../concepts/scaling-a-hot-queue/index.md).

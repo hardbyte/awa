@@ -5,7 +5,7 @@
 Two rule sets, pick whichever matches your observability stack:
 
 - **`awa-alerts-prometheus.yaml`** — reads OTLP metrics exported by awa workers (`awa_queue_lag_seconds`, `awa_job_completed_total`, …). Richer and cheaper to evaluate. Use this if you're already running a Prometheus-compatible datasource.
-- **`awa-alerts-postgres.yaml`** — reads directly from the awa Postgres schema. Use this when you can't (or don't want to) stand up an OTel collector. Queries are slightly heavier than their Prometheus equivalents; the "throughput collapsed" rule is omitted because a 1-hour trailing baseline in raw SQL every minute is too expensive — "queue lag high" + "error rate elevated" together cover the same ground at steady state.
+- **`awa-alerts-postgres.yaml`** — reads directly from the awa Postgres schema. Use this when you can't (or don't want to) stand up an OTel collector. The queue lag and error rate rules read the live storage tables, not the `awa.jobs` view, which takes many seconds on a busy fleet; the "throughput collapsed" rule is omitted because a 1-hour trailing baseline in raw SQL every minute is too expensive — "queue lag high" + "error rate elevated" together cover the same ground at steady state.
 
 ## What fires, and when
 
@@ -50,6 +50,8 @@ sed 's/DS_POSTGRES/awa-pg/' docs/grafana/alerts/awa-alerts-postgres.yaml \
 # Restart Grafana so it picks up the new provisioning file:
 systemctl reload grafana-server
 ```
+
+If your queue storage uses another schema than the default `awa` (`SELECT awa.active_queue_storage_schema()` names it), put it in the Postgres rules too: add `-e 's/"awa"\./"my_schema"./g'` to the `sed` command. Without that, the two rules that read the storage tables fail, and Grafana alerts on the error. The datasource's role needs the [read access the Postgres dashboard needs](../index.md#postgres-dashboard), sequences included.
 
 ### Option B — Grafana HTTP API
 
