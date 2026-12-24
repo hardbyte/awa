@@ -352,3 +352,86 @@ async fn finished_jobs_are_read_one_queue_slot_at_a_time(pool: PgPool) {
         reading.await.unwrap().unwrap();
     }
 }
+
+/// The lists of kinds and queues read slot after slot without a snapshot. A
+/// job that moves from a slot they have yet to read into one they have read
+/// must still be listed.
+#[sqlx::test(migrations = false)]
+async fn distinct_names_include_a_job_that_moves_during_the_read(pool: PgPool) {
+    migrations::run(&pool).await.unwrap();
+    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
+    store.configure_ring_parking(&pool, true).await.unwrap();
+    for (what, table, from, to, removal) in [
+        (
+            "prune carries a failed job into the live slot",
+            "done_entries",
+            1,
+            0,
+            "TRUNCATE awa.ready_entries_1, awa.done_entries_1",
+        ),
+        (
+            "compaction moves a parked job",
+            "ready_entries",
+            1001,
+            1000,
+            "DELETE FROM awa.ready_entries_1001",
+        ),
+    ] {
+        for kinds in [true, false] {
+            let insert = |slot: i32| {
+                let (state, value) = match table {
+                    "done_entries" => (", state", ", 'failed'"),
+                    _ => ("", ""),
+                };
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "INSERT INTO awa.{table}
+                         (ready_slot, ready_generation, job_id, kind, queue, priority,
+                          lane_seq, run_lease{state})
+                     VALUES ({slot}, 0, 1, 'moving', 'moving', 2, 1, 1{value})"
+                )))
+            };
+            insert(from).execute(&pool).await.unwrap();
+            let mut mover = pool.begin().await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "LOCK TABLE awa.ready_entries_{from}, awa.done_entries_{from}
+                 IN ACCESS EXCLUSIVE MODE"
+            )))
+            .execute(&mut *mover)
+            .await
+            .unwrap();
+            let reading = tokio::spawn({
+                let pool = pool.clone();
+                async move {
+                    if kinds {
+                        admin::distinct_kinds(&pool).await
+                    } else {
+                        admin::distinct_queues(&pool).await
+                    }
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                     WHERE NOT granted AND relation = to_regclass($1))",
+                )
+                .bind(format!("awa.ready_entries_{from}"))
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the read waits for the slot");
+            insert(to).execute(&mut *mover).await.unwrap();
+            sqlx::query(removal).execute(&mut *mover).await.unwrap();
+            mover.commit().await.unwrap();
+            assert_eq!(reading.await.unwrap().unwrap(), ["moving"], "{what}");
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM awa.{table}")))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+}

@@ -5061,6 +5061,8 @@ enum DistinctName {
 /// ready slot, which is read after them, and one that enters them leaves its
 /// ready row behind. A prune during the read can carry a failed job from a slot
 /// not read yet into one already read; reading once more then finds it.
+/// Compacting the parked slots deletes the rows it moves, from either one to
+/// the other, so the first parked slot is read again after the second.
 async fn queue_storage_distinct_names(
     pool: &PgPool,
     schema: &str,
@@ -5083,7 +5085,13 @@ async fn queue_storage_distinct_names(
             .fetch_all(&mut *connection)
             .await?,
         );
-        for slot in queue_storage_ready_slots(&mut connection, schema).await? {
+        let mut slots = queue_storage_ready_slots(&mut connection, schema).await?;
+        let first_parked = slots
+            .iter()
+            .copied()
+            .find(|slot| *slot == crate::queue_storage::PARKED_QUEUE_SLOTS[0] as usize);
+        slots.extend(first_parked);
+        for slot in slots {
             let sql = match name {
                 DistinctName::Kind => crate::queue_storage::ready_slot_kinds_sql(schema, slot),
                 DistinctName::Queue => crate::queue_storage::ready_slot_queues_sql(schema, slot),
