@@ -73,6 +73,7 @@ pub mod names {
     pub const COMPLETION_FLUSH_BATCH_SIZE: &str = "awa.completion.flush_batch_size";
     pub const COMPLETION_FLUSH_DURATION: &str = "awa.completion.flush_duration";
     pub const HEARTBEAT_BATCHES: &str = "awa.heartbeat.batches";
+    pub const HEARTBEAT_PASS_DURATION: &str = "awa.heartbeat.pass.duration";
     pub const MAINTENANCE_RESCUES: &str = "awa.maintenance.rescues";
     pub const MAINTENANCE_RESCUE_PASS_SIZE: &str = "awa.maintenance.rescue.pass_size";
     pub const MAINTENANCE_RESCUE_OLDEST_AGE: &str = "awa.maintenance.rescue.oldest_attempt_age";
@@ -227,6 +228,11 @@ pub struct AwaMetrics {
     pub jobs_in_flight: UpDownCounter<i64>,
     /// Total heartbeat batches sent.
     pub heartbeat_batches: Counter<u64>,
+    /// Time one pass takes to refresh every attempt the runtime holds; not
+    /// recorded when it holds none. An attempt can go without a heartbeat
+    /// for about the interval plus this, so rescue takes live attempts once
+    /// that passes the staleness.
+    pub heartbeat_pass_duration_seconds: Histogram<f64>,
     /// Total maintenance rescue operations.
     pub maintenance_rescues: Counter<u64>,
     /// Attempts rescued per queue-storage rescue pass, attributed by
@@ -597,6 +603,12 @@ impl AwaMetrics {
                 .u64_counter(names::HEARTBEAT_BATCHES)
                 .with_description("Number of heartbeat batch updates sent")
                 .with_unit("{batch}")
+                .build(),
+            heartbeat_pass_duration_seconds: meter
+                .f64_histogram(names::HEARTBEAT_PASS_DURATION)
+                .with_description("Time to refresh the heartbeat of every in-flight attempt")
+                .with_unit("s")
+                .with_boundaries(WAIT_DURATION_BUCKETS_SECONDS.to_vec())
                 .build(),
             maintenance_rescues: meter
                 .u64_counter(names::MAINTENANCE_RESCUES)
