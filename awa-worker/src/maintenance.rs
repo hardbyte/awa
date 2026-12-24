@@ -3248,11 +3248,18 @@ impl MaintenanceService {
             for fire_time in fire_times {
                 let enqueued =
                     atomic_enqueue_evaluated(pool, row, fire_time, previous_enqueued_at).await;
-                // Another leader's fire is that leader's to record.
-                if !matches!(enqueued, Ok(None)) {
+                // The schedule may have moved to another queue or kind since
+                // `row` was read. Another leader's fire is that leader's to
+                // record.
+                let target = match &enqueued {
+                    Ok(Some(job)) => Some((&job.queue, &job.kind)),
+                    Ok(None) => None,
+                    Err(_) => Some((&row.queue, &row.kind)),
+                };
+                if let Some((queue, kind)) = target {
                     metrics.record_cron_fire_delay(
-                        &row.queue,
-                        &row.kind,
+                        queue,
+                        kind,
                         (Utc::now() - fire_time).to_std().unwrap_or_default(),
                         enqueued.as_ref().err().map(BranchError::branch_error_type),
                     );
