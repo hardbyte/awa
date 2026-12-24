@@ -1,0 +1,211 @@
+> For the complete AWA documentation index, see [`llms.txt`](../llms.txt).
+
+# Upgrading from 0.6 to 0.7
+
+This guide takes a running 0.6.20 fleet to 0.7 without downtime for your application. You migrate the database first, then roll the workers and producers. Jobs keep running throughout, apart from a pause of a few seconds while the migration holds its locks.
+
+If you run something other than 0.6.20 or later with queue storage active, start with [Other starting points](#other-starting-points).
+
+!!! note "0.7 is in pre-release"
+    Rehearse this on a copy of your database first. If 0.6.21 or later is available when you upgrade, go through it: its workers don't have the [cron problem](#2-migrate) below.
+
+## 1. Check before you migrate
+
+**Storage is on the current engine.** This must report `state` as `active` and `current_engine` as `queue_storage`. Otherwise `awa migrate` refuses; see [Other starting points](#other-starting-points).
+
+```bash
+awa --database-url "$DATABASE_URL" storage status
+```
+
+**Your workers can use what the migration creates.** Skip this if one database role does everything. With a separate runtime role, the migration adds tables and functions that the *running* 0.6 workers need at once. If the role has no access to them, enqueues succeed but no job is claimed until you add the grants. Default privileges prevent that. Run this as a role that can act as the schema owner, with your role names:
+
+```sql
+ALTER DEFAULT PRIVILEGES FOR ROLE awa_owner IN SCHEMA awa
+  GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLES TO awa_runtime;
+ALTER DEFAULT PRIVILEGES FOR ROLE awa_owner IN SCHEMA awa
+  GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO awa_runtime;
+ALTER DEFAULT PRIVILEGES FOR ROLE awa_owner IN SCHEMA awa
+  GRANT EXECUTE ON FUNCTIONS TO awa_runtime;
+```
+
+`FOR ROLE` must name the role that runs the migration's SQL. Repeat the statements for a custom storage schema. This query shows what is set, and should list tables (`r`), sequences (`S`) and functions (`f`):
+
+```sql
+SELECT pg_get_userbyid(defaclrole) AS creator, defaclobjtype AS kind, defaclacl
+FROM pg_default_acl
+WHERE defaclnamespace = 'awa'::regnamespace;
+```
+
+**The runtime role can't add objects.** `awa migrate` refuses, changing nothing, if a role other than the owner holds `CREATE` on the schema or `TRIGGER` on its tables, which `GRANT ALL` includes. First run `awa migrate` once with your 0.6.20 CLI, so that 0.6 no longer needs `CREATE`. Then:
+
+```sql
+REVOKE CREATE ON SCHEMA awa FROM awa_runtime;
+REVOKE TRIGGER, REFERENCES ON ALL TABLES IN SCHEMA awa FROM awa_runtime;
+```
+
+**Your application doesn't migrate at startup.** After the 0.7 migration, a 0.6 process that calls `migrate()` when it starts fails with `schema not migrated: expected version 40, found …`. A 0.6 pod that restarts during the rollout would then not come back. Move the call to a deploy step first.
+
+**Your code and scripts are ready.** Read [What changes for your code](#what-changes-for-your-code), above all if you use unique jobs.
+
+Take a backup. There is no schema downgrade.
+
+## 2. Migrate
+
+Pick a quiet moment. The migration is one transaction, and enqueues, claims and completions wait while it runs. It took about 5 seconds beside a live 0.6.20 worker on a small test database.
+
+```bash
+PGOPTIONS='-c role=awa_owner -c lock_timeout=5s' \
+  awa --database-url "$AWA_MIGRATOR_DATABASE_URL" migrate
+```
+
+Use the 0.7 CLI. With a single database role, leave out `-c role=awa_owner`. If the command fails, nothing was applied, and you can run it again. A lock timeout means a long transaction, a report or a backup is in the way. For Flyway, Liquibase or plain `psql`, see [External migration tools](../migration-notes-0.7/index.md#external-migration-tools).
+
+Then check:
+
+```bash
+awa --database-url "$DATABASE_URL" health
+awa --database-url "$DATABASE_URL" control status            # state: running
+awa --database-url "$DATABASE_URL" storage lane-sequences    # exit code 0
+```
+
+If jobs stop being claimed and the 0.6 workers log `permission denied`, the runtime role lacks access to the new objects. Run the [runtime grants](../security/database-roles/index.md#runtime-grants), including the statements that follow them.
+
+**If you use cron,** a 0.6.20 worker can log `cached plan must not change result type` and fire schedules late, for up to 30 minutes, until its database connections are replaced. Roll the workers promptly. If some must stay up, close the idle connections of the runtime role once:
+
+```sql
+SELECT count(pg_terminate_backend(pid))
+FROM pg_stat_activity
+WHERE datname = current_database()
+  AND usename = 'awa_runtime'  -- your runtime role
+  AND state = 'idle'
+  AND pid <> pg_backend_pid();
+```
+
+This needs membership in that role or `pg_signal_backend`, and closes idle connections of anything else that uses the role.
+
+## 3. Roll the workers and producers
+
+Deploy 0.7 as you would any release. 0.6.20 and 0.7 processes work side by side on the migrated database.
+
+Migrating first matters: a 0.7 worker refuses to start on a 0.6 schema.
+
+**Decide when to give up the way back.** About 10 minutes after the last 0.6 worker is gone, the maintenance leader switches the storage rings to their 0.7 bookkeeping. That is the point of no return: see [Roll back](#roll-back). There is no setting to turn it off, but it never happens while a 0.6 worker is live, so keep one 0.6.20 worker running for as long as you want to be able to go back. Check the state at any time:
+
+```bash
+awa --database-url "$DATABASE_URL" storage flip-ring-authority --check
+```
+
+`authority=columns` means you can still roll back. `authority=ledger` means the switch has happened. Only workers count in this check, so roll your producers before you stop the last 0.6 worker.
+
+## 4. Finish
+
+1. Stop the last 0.6 worker. The switch follows by itself, or run it at once as the schema owner with `awa storage flip-ring-authority`.
+2. Build the indexes that make finding jobs by tag fast, as the migrator: `awa storage build-tag-index --wait`. See [Building the tag indexes](../finding-jobs/index.md#building-the-tag-indexes).
+3. Import the 0.7 [Grafana dashboards and alert rules](../grafana/index.md).
+
+You are done. Two optional features help if [one stalled queue or a long job holds up storage cleanup](../troubleshooting/index.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane) for the others: [parked slots and compact claim routing](../parked-slots-and-claim-routing/index.md). Both are off until you enable them, and both need every worker on 0.7.0 or later.
+
+## Roll back
+
+| When | What you can do |
+| --- | --- |
+| Before the migration | Nothing has changed. |
+| After the migration, `authority=columns` | Deploy 0.6.20 again. It runs on the migrated schema. Leave the schema as it is. |
+| After the switch, `authority=ledger` | Go back only to another 0.7 build. |
+
+Don't run a 0.6 worker after the switch. Releases up to 0.6.18 fail with an error when they write to the rings. **0.6.19 and later start and process jobs without an error, but they don't rotate the storage rings.** If one of them leads maintenance, storage grows until a 0.7 worker takes over.
+
+## What changes for your code
+
+### Unique jobs
+
+A unique key is now released when its job is pruned, which on a busy queue can be seconds after the job finishes. In 0.6.20 the key of a pruned job stayed claimed for ever. 0.6.21 and later already behave this way.
+
+If you rely on a finished job to block duplicates for a while, including with `by_period`, use `unique_for_period` (Rust) or `unique_opts={"period": ...}` (Python). The key is then held until the window ends. The hold is reliable from the first window that starts after every worker has been upgraded; a window that is open during the rollout can still accept a duplicate.
+
+The maintenance leader deletes claims that earlier releases left behind. `awa storage release-unique-claims` does it at once, and `--dry-run` counts them.
+
+### Retries
+
+Retry delays spread over a wider range: between half and one and a half times `2^attempt` seconds, where it was between 1 and 1.25 times. This applies to every worker as soon as the migration commits. `RetryAfter` and `Snooze` are unchanged.
+
+### CLI and scripts
+
+| 0.6.20 | 0.7 |
+| --- | --- |
+| `--batch-size` and `--limit` on `job retry-failed`, `job discard`, `queue drain`, `dlq retry-bulk`, `dlq move`, `dlq purge` | Removed; the command fails if you pass them. For large sets, submit a [batch operation](../configuration/index.md#bulk-actions-as-batch-operations), which works in chunks. |
+| `batch-ops purge --batch-size` | Use `--limit`. |
+| `dlq retry-bulk` and `dlq purge` finish the work and print a count | They submit a batch operation and print its id. Add `--wait` to wait for it. |
+| A batch operation could filter by state alone | It also needs a kind, queue, tag, ids or created bound, or `allow_all`. |
+
+### Python
+
+- `batch_size=` is gone from `retry_failed`, `discard_failed`, `drain_queue`, `bulk_retry_from_dlq`, `bulk_move_failed_to_dlq` and `purge_dlq`. Passing it raises `TypeError`.
+- `bulk_retry_from_dlq` and `purge_dlq` return the batch operation as a dict, not a count.
+- `purge_dlq(before_id=..., before_dlq_at=...)` is now `purge_dlq_before(...)`.
+- `awa.schema_patches()` is gone. 0.7 has numbered migrations only.
+
+### Rust
+
+- awa uses sqlx 0.9.1, and `awa-seaorm` uses sea-orm 2.0. Upgrade them together with awa. sqlx accepts only `&'static str` as SQL; wrap a query you build at run time in `awa::audited_sql` after validating what you interpolate.
+- `JobRow` and `callback_contract::CompletePayload` are `#[non_exhaustive]`, so struct literals of them no longer compile.
+- `BatchOperationFilter` is now `JobFilter`, with `states` and `tags` lists.
+- The `awa::bulk` module and the `*_batch` admin functions of 0.6.19 are gone. Use batch operations.
+- Closures passed to `on_*_enqueue_with` return `Option<EnqueueRequest<_>>`. Wrap the existing result in `Some(...)`.
+- `#[derive(JobArgs)]` rejects unknown `#[awa(...)]` keys.
+
+### HTTP API
+
+- `GET /api/jobs`, `/api/jobs/count` and `/api/dlq` answer 400 to a query parameter they don't know. 0.6 ignored it.
+- To retry or purge dead letters by any filter, use `POST /api/dlq/retry-matching` and `/api/dlq/purge-matching`. The old `/bulk-retry` and `/bulk-purge` accept only the fields they had in 0.6.
+
+### Deprecated
+
+Queue stripes (`queue_stripe_count`) still work and are removed in 0.8. See [Moving off queue stripes](../concepts/scaling-a-hot-queue/index.md#moving-off-queue-stripes). The old canonical storage engine is removed in 0.8 too.
+
+The [changelog](https://github.com/hardbyte/awa/blob/main/CHANGELOG.md) lists every change.
+
+## If the migration is refused
+
+Nothing is applied when `awa migrate` refuses.
+
+| Error | What to do |
+| --- | --- |
+| `storage transition not finalized` | Finalize on 0.6 first: [Other starting points](#other-starting-points). |
+| `requires all live runtimes to be version 0.6.2 or newer` | Upgrade the workers it names to 0.6.20. |
+| `unsafe ownership or privileges in the awa schema` | See the next section. |
+| `unsafe configured queue-storage schema` | See the next section. |
+| `could not lock …`, or `canceling statement due to lock timeout` | Run it again when the long transaction or backup has finished. |
+| `deadlock detected` | The migration retries this itself. If it still fails, run it again at a quieter time. |
+
+### Custom-schema discovery during migration
+
+The migration checks that nobody but the schema owner could have planted code in the schemas it is about to change. The error names up to five objects and the rule each one breaks:
+
+- **`TRIGGER granted to …`** or **`CREATE granted to …`:** revoke it, as in [step 1](#1-check-before-you-migrate). Also check default privileges that grant `ALL`.
+- **An object owned by another role:** hand it to the owner of the `awa` schema with `ALTER SCHEMA … OWNER TO`, `ALTER TABLE … OWNER TO` or `ALTER FUNCTION … OWNER TO`. This happens when a worker or a DBA prepared a custom storage schema. Sequences may belong to another role.
+- **A trigger of your own on an awa table:** drop it.
+
+A schema that looks like awa storage but isn't in use is skipped with a warning. The full rules are in [Schema trust checks](../migration-notes-0.7/index.md#schema-trust-checks).
+
+## Other starting points
+
+**0.6.2 to 0.6.19.** Upgrade to 0.6.20 first, workers and `awa migrate` both, then follow this guide. 0.6.2 is the oldest release that 0.7 accepts beside it.
+
+**0.6.0 or 0.6.1.** Upgrade every process to 0.6.20 before anything else. These two can damage a newer schema if they run `awa migrate` on it ([#392](https://github.com/hardbyte/awa/issues/392)).
+
+**0.6 with the storage transition unfinished.** Finish it on 0.6, following [Upgrade 0.5 to 0.6](../upgrade-0.5-to-0.6/index.md#phase-2-06-rollout):
+
+```bash
+awa storage prepare --engine queue_storage
+awa storage enter-mixed-transition
+awa storage finalize --wait
+```
+
+**0.5.** Go through 0.6: upgrade to 0.6.20, finish the storage transition, then follow this guide. 0.7 does not migrate a 0.5 database that holds jobs.
+
+**A new database.** Run `awa migrate`. None of this applies.
+
+## Details
+
+[0.7 migration notes](../migration-notes-0.7/index.md) describe each schema version from v041, the locks it takes and how it behaves beside older binaries.
