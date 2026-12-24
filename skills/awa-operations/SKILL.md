@@ -438,7 +438,7 @@ From v071, parked slots contain both. They are off by default. Once every live r
 
 Compare `awa_maintenance_prune_attempts_total` by ring and outcome with
 `awa.ring.generation`. A `blocked` prune rolls back and retries on a later
-tick. `already_pruned` is healthy: the oldest slot is empty and the ring has
+tick. `already_pruned` is healthy: this leader has pruned the oldest slot and the ring has
 not rotated since, because it is idle or its current slot is still filling. If `pruned` and generation stop advancing, [sample lock holders](../../docs/troubleshooting.md#ring-prune-stays-blocked-under-claim-load).
 Check long transactions and overlapping claimers. Bound or move reporting
 queries and check claim p99 before adjusting the timeout. Lengthening the
