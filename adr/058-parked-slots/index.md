@@ -36,9 +36,11 @@ One tick looks for such attempts once and moves them batch by batch for up to 2 
 
 - A completion, cancel or rescue that waited on a lease row would find it gone after the move and report a running attempt as lost. The table lock makes it wait before its statement takes a snapshot, so it finds the row in its new partition.
 - A heartbeat normally finds an attempt by its claim. One that finds no open claim looks in `leases_1000` and locks the row before it writes, so it cannot bring back the state of an attempt that has just ended.
+- A heartbeat does not wait for an attempt that is being moved. It skips it, and the same pass tries it again up to five times, 200 ms apart, or less when heartbeats are frequent.
 - An attempt that had no lease gets one whose heartbeat is its start time, unless `attempt_state` holds a newer one, so moving it cannot make a dead worker look alive.
+- That lease is made in `leases_1000` directly. Made in the lease ring first, each move would leave a dead row there for the ring to rotate and prune.
 
-`leases_1000` is never truncated. It holds one row per long attempt and relies on autovacuum.
+`leases_1000` is never truncated. It holds one row per long attempt and relies on autovacuum. The lease ring's idle check leaves it out; otherwise one parked attempt would keep an unused lease ring rotating and pruning.
 
 **The parked slots take turns.** Moved rows go to the active slot. When nothing in it is pending or running, it is truncated in place. When at least 1,000 of its positions, and at least half of them, are spent, the two swap roles, what is still pending or running moves to the new active slot, and the old one is truncated. Each swap copies at most as many rows as were spent, so parked storage stays within a constant factor of the parked backlog. Emptying a parked slot uses the same checks, retention of failed jobs and counter folding as pruning a ring slot.
 
