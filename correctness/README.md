@@ -61,6 +61,10 @@ What is intentionally not modeled:
 - `storage/AwaSegmentedStorageTrace.tla` / `storage/AwaSegmentedStorageTrace.cfg` / `storage/AwaSegmentedStorageTraceReceiptRescue.cfg` / `storage/AwaSegmentedStorageTraceRescueToDlq.cfg` / `storage/AwaSegmentedStorageTraceRescueToTerminal.cfg` / `storage/AwaSegmentedStorageTraceCallbackTimeoutToTerminal.cfg` / `storage/AwaSegmentedStorageTraceLostClaimAdvance.cfg` / `storage/AwaSegmentedStorageTraceRunningCancel.cfg` / `storage/AwaSegmentedStorageTraceReceiptOnlyCancel.cfg` / `storage/AwaSegmentedStorageTraceCallbackWait.cfg` / `storage/AwaSegmentedStorageTraceDlqRetry.cfg` / `storage/AwaSegmentedStorageTraceDlqPurge.cfg` / `storage/AwaSegmentedStorageTraceBroken.cfg`: trace-validation harness. Takes hand-transcribed sequences of queue-storage runtime events and verifies each transition is accepted by the storage spec. Current positive traces cover snooze, receipt rescue, an exhausted rescue dead-lettering or failing, running cancel, receipt-only cancel, callback wait/resume, DLQ retry, and DLQ purge. A deliberately-broken variant trips deadlock at traceIdx = 2 to confirm the checker rejects invalid sequences.
 - `storage/AwaSessionAdvisoryLock.tla` and its five configs: session advisory locks held on pooled connections. Workers check connections out of a two-connection pool and either run a PL/pgSQL helper that takes the lock, works and unlocks (`set_sequence_next`, the enqueue-head trigger's block allocation, and on 0.7 `enqueue_ring_cursor`), or run a Rust holder that takes it, works and unlocks (the maintenance leader, the batch-operation runner, and on 0.6 the migration runner). A helper can raise an ordinary error in its work, or `query_canceled` while it waits, just after the lock is granted (Postgres checks for interrupts there), or in its work; an `EXCEPTION` handler runs only for an error raised inside its block that matches a condition it names. A Rust holder's future can be dropped while its lock request, work or unlock is in flight, and its unlock can fail. The passing config takes the lock inside the block, names `OTHERS` and `query_canceled`, and closes a Rust holder's connection unless its unlock succeeded, and checks that no pooled connection holds the lock, that the lock stays exclusive, and, through TLC's deadlock check, that no worker waits for a lock nobody will release. Negative witnesses drop `query_canceled` from the handler (the released helpers), take the lock before the handler's block, drop `OTHERS`, and return a dropped holder's connection to the pool. One lock key, re-entrant counts per session, and a handler that unlocks only a lock its session holds (the `pg_locks` check); transaction-scoped locks are not modelled.
 - `storage/AwaDeadTupleContract.tla` / `storage/AwaDeadTupleContract.cfg`: static architectural contract for table reclaim kinds, hot mutation surfaces, and partition-truncate wiring.
+- `storage/AwaParkedSlots.tla` and `storage/AwaParkedAttempts.tla` with their configs: ADR-058 parked slots. The first moves the unclaimed rows of one lane between ring and parked slots against claims, cancels and prune. The second moves one running attempt against the calls that end it, its heartbeat and prune; its `ByPriority` config is the counterexample of #969.
+- `storage/AwaClaimSlotClosure.tla` and its five configs: the closures of compact claims against the two counts that claim prune compares. The passing config checks that every claim is closed once, in its own slot, whichever of completion, rescue and parking gets there first. The four others close a claim twice, in another slot or after it is gone, and prune drops a running attempt or a rescue runs a finished one again.
+- `storage/AwaUniqueClaimLifetime.tla` and its five configs: ADR-057 lifetime of a unique key, from enqueue through prune, with periods, failed jobs carried forward and two concurrent sweeps.
+- `storage/AwaFleetRateShares.tla` and its three configs: ADR-056 shares of a fleet rate limit as runtimes join, stop and crash, in ticks of the snapshot interval. The late-snapshot config shows the limit exceeded by a live runtime that has stopped publishing.
 - `AwaExtended.tla` / `AwaExtended.cfg`: multi-instance model for shutdown sequencing, split permit/claim/execute stages, leader failover, weighted overflow capacity, bounded batch behavior, abstract rate limiting, and post-timeout abandonment / recovery
 - `AwaBatcher.tla` / `AwaBatcher.cfg` / `AwaBatcherLiveness.cfg`: completion batcher model verifying that the async batched completion path (handler → batcher buffer → DB flush) preserves lease-guarded finalization, at-most-once completion, and no-loss-on-shutdown, including the direct fallback path after batcher failure
 - `AwaCbk.tla` / `AwaCbk.cfg` / `AwaCbkLiveness.cfg`: external callback resolution model for the three-way race between complete/fail, timeout rescue, and heartbeat rescue with Postgres row-lock semantics
@@ -125,13 +129,15 @@ Expected counterexample or positive-witness configs:
 ./correctness/run-tlc.sh storage/AwaShardedPrune.tla storage/AwaShardedPruneBroken.cfg
 ```
 
-The whole suite — every config with its expected outcome (clean pass, expected counterexample, or trace witness) — runs with one command, which is also what nightly CI executes:
+The whole suite — every config with its expected outcome (clean pass, expected counterexample, or trace witness) — runs with one command, which CI runs on `main`, on pull requests that change a model or have the `full-ci` label, and every week:
 
 ```sh
 ./correctness/run-tlc-suite.sh
 ```
 
-Adding a model means adding one line to the table in that script.
+Adding a model means adding one line to the table in that script. A model outside `storage/` is named with its directory.
+
+Two sets are too slow for it. `scripts/check-cron-models.sh` runs the cron models, in the weekly workflow and the release gate. `protocol/AwaExtended.cfg` is run by hand; the suite runs its smaller `AwaExtendedHungHandlers` configs.
 
 The `AwaSegmentedStorageTrace*` positive configs intentionally assert a `TraceIncomplete` invariant. A valid trace reaches the end and violates that invariant; a broken trace deadlocks at the first invalid step. The `Old`, `Broken`, `DeadlockDemo`, and `CurrentGate` configs are historical regression witnesses and should keep producing the named counterexamples.
 
@@ -322,6 +328,14 @@ That produced exactly the observed flake in the callback failover chaos test: on
 3. **Generated traces already showed the shape once the abstraction was too weak.** Some historical `AwaExtended` trace artifacts contain `running -> running` / `attempt+1` transitions. Those traces are a sign that the model's reserve/claim split was permissive enough to allow the same bad shape, but the checked invariants did not explicitly forbid it.
 
 **Fix:** The dispatcher SQL re-checks `state = 'available'` both in the `FOR UPDATE SKIP LOCKED` subquery and in the outer `UPDATE ... WHERE` clause, preventing a stale candidate from claiming a row that has already transitioned.
+
+### Aged jobs with a lease ran twice (0.6 and 0.7 alphas, #969)
+
+A job that waits long enough is claimed at a better priority than its lane's. If the attempt then got a lease, by registering a callback or writing progress, the lease stored the priority it was claimed at, and completion looked for the lease under the priority of the lane. It found none and took itself for a stale attempt, so the finished job stayed running until rescue ran it again.
+
+**Why the TLA+ models missed it:** they identify a lease by its attempt, as completion should have, and leave queue priorities out, so there was no second key for the two sides to disagree on. A model that replaces a SQL join by identity should name the columns the SQL joins on.
+
+**Fix and coverage:** completion matches `job_id` and `run_lease` only (#971). `AwaParkedAttempts` has aged jobs, and its `ByPriority` config reproduces the bug.
 
 ### Concurrent UPDATE race on the `awa.jobs` view (v0.5.1, #132)
 

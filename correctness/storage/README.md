@@ -66,7 +66,7 @@ What it intentionally does not model:
 - queue priorities and fairness
 - local worker-capacity accounting and completion-batcher scheduling
 - `queue_counts()` caching details such as the cold `{schema}.queue_terminal_rollups` table and the transitional `queue_lanes.pruned_completed_count` fallback; Rust keeps those as post-prune rollups rather than as part of the completion hot path
-- unique-claim key semantics; the Rust `retry_from_dlq` unique-conflict contract (see `awa-model/src/dlq.rs::retry_from_dlq`) is enforced at the SQL layer via `release_queue_storage_unique_claim` and is out of scope here
+- unique-claim key semantics; the Rust `retry_from_dlq` unique-conflict contract (see `awa-model/src/dlq.rs::retry_from_dlq`) is enforced at the SQL layer via `release_queue_storage_unique_claim` and is out of scope here. [`AwaUniqueClaimLifetime.tla`](./AwaUniqueClaimLifetime.tla) checks how long a key stays claimed
 - liveness/fairness properties; this spec is still safety-oriented
 
 Run it with:
@@ -269,6 +269,25 @@ Run:
 ```
 
 What this proves: the finalize and abort gates are captured at the same abstraction level as the migration SQL, and the mixed-transition gate needs to prove executor liveness rather than only queue-storage capability. The current implementation can require explicit operator discipline, but the SQL gate itself cannot distinguish a pre-mixed auto runtime from an explicit queue-storage target.
+
+## Claim closure companion spec
+
+[`AwaClaimSlotClosure.tla`](./AwaClaimSlotClosure.tla) checks the premise of claim prune's count proof. Prune truncates a claim slot when the closures recorded there number as many as its claims, and compact closures have no unique constraint, so a claim closed twice makes room for one that is still open. The passing configuration has two attempts in two reused slots, each ended by a completion or a rescue, with or without a lease, and possibly parked first. `NoLostAttempt`, `EndsOnce`, `CountExact` and `EndedIsClosed` hold.
+
+| Configuration | Guard removed | Result |
+| --- | --- | --- |
+| `StaleSnapshot` | the attempt lock is taken before the snapshot that finds the claim open | prune drops a running attempt |
+| `Unchecked` | an attempt that ends on its lease closes only a claim still open | prune drops a running attempt |
+| `FromMemory` | a completion closes only a claim it finds in the slot | prune drops a running attempt after the slot is reused |
+| `OtherSlot` | the closure goes to the slot of the claim | the attempt is ended twice |
+
+## Unique-claim lifetime companion spec
+
+[`AwaUniqueClaimLifetime.tla`](./AwaUniqueClaimLifetime.tla) checks ADR-057 for one key and three jobs. `RetainedOwnsKey`, `OncePerPeriod` and `NoStrandedKey` hold; the four other configurations remove the release at prune, the hold for a period, the match on the job id and the sweep's table lock, and each breaks one of them.
+
+## Fleet rate shares companion spec
+
+[`AwaFleetRateShares.tla`](./AwaFleetRateShares.tla) checks the tolerance stated in ADR-056 for three runtimes of equal weight. With snapshots on time, the settled runtimes together never exceed the limit, and one that has left is forgotten. `LateSnapshot` is the case the ADR excludes.
 
 ## Dead-tuple architectural contract
 
