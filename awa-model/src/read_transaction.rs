@@ -507,8 +507,10 @@ mod tests {
                     .execute(tx.as_mut())
                     .await
                     .unwrap();
-                    tx.commit().await.unwrap();
+                    // Counted before the commit lets go of the gate, so a held
+                    // gate means every finished read has been counted.
                     reads.fetch_add(1, Ordering::Relaxed);
+                    tx.commit().await.unwrap();
                 }
             }));
         }

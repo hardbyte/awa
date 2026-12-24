@@ -1384,22 +1384,46 @@ fn open_receipt_running_claims_sql_from(
             format!("{schema}.lease_claim_closure_batches"),
         ),
     };
-    // One slot has one set of closed receipts, so a read of the whole slot
-    // builds it once. Looking each receipt up in the closure batches took 6 s
-    // for 200,000 receipts and 7,000 closure batches, and this takes 0.2 s.
-    let (prelude, closed_ranges) = match slot {
-        Some(_) => (
+    // A read of whole slots collects each slot's closed receipts once. Jobs
+    // finish out of order, so a closure batch spans many claims, and looking
+    // each receipt up in the closure batches took 6 s for 200,000 receipts and
+    // 7,000 closure batches. This takes 0.2 s.
+    let slot_closed_receipts = format!(
+        "FROM {closure_batch_rel} AS closure_batches
+            CROSS JOIN LATERAL unnest(closure_batches.receipt_ranges) AS closed"
+    );
+    let (prelude, closed_ranges) = match (slot, job_ids) {
+        (Some(_), _) => (
             format!(
                 "WITH closed_receipts AS MATERIALIZED (
             SELECT COALESCE(range_agg(closed), '{{}}'::int8multirange) AS ranges
-            FROM {closure_batch_rel} AS closure_batches
-            CROSS JOIN LATERAL unnest(closure_batches.receipt_ranges) AS closed
+            {slot_closed_receipts}
         )"
             ),
             Some("(SELECT ranges FROM closed_receipts)"),
         ),
-        None => (String::new(), None),
+        (None, None) => (
+            format!(
+                "WITH closed_receipts AS MATERIALIZED (
+            SELECT closure_batches.claim_slot, range_agg(closed) AS ranges
+            {slot_closed_receipts}
+            GROUP BY closure_batches.claim_slot
+        )"
+            ),
+            // NULL for a slot that has closed none.
+            Some("slot_closed.ranges"),
+        ),
+        (None, Some(_)) => (String::new(), None),
     };
+    let closed_join = |claims: &str| match (slot, job_ids) {
+        (None, None) => format!(
+            "
+        LEFT JOIN closed_receipts AS slot_closed
+          ON slot_closed.claim_slot = {claims}.claim_slot"
+        ),
+        _ => String::new(),
+    };
+    let (claims_join, batches_join) = (closed_join("claims"), closed_join("batches"));
     let row_open = receipt_evidence_sql(
         schema,
         &closure_rel,
@@ -1408,10 +1432,12 @@ fn open_receipt_running_claims_sql_from(
         ReceiptEvidence::Open,
         closed_ranges,
     );
+    // Comparing a batch's whole span is a binary search in the closed ranges.
+    // Comparing its ranges with theirs reads all of them, once per batch.
     let (batch_closed, item_closed) = match closed_ranges {
         Some(ranges) => (
-            format!("batches.receipt_ranges <@ {ranges}"),
-            format!("NOT ({ranges} @> items.receipt_id)"),
+            format!("COALESCE({ranges} @> range_merge(batches.receipt_ranges), FALSE)"),
+            format!("NOT COALESCE({ranges} @> items.receipt_id, FALSE)"),
         ),
         None => (
             format!(
@@ -1446,7 +1472,7 @@ fn open_receipt_running_claims_sql_from(
         r#"
         {prelude}
         SELECT claims.job_id, claims.run_lease, claims.queue
-        FROM {claims_rel} AS claims
+        FROM {claims_rel} AS claims{claims_join}
         WHERE {row_filter}{row_open}
           AND NOT EXISTS (
               SELECT 1 FROM {schema}.leases AS lease
@@ -1455,7 +1481,7 @@ fn open_receipt_running_claims_sql_from(
           )
         UNION ALL
         SELECT items.job_id, items.run_lease, batches.queue
-        FROM {batches_rel} AS batches
+        FROM {batches_rel} AS batches{batches_join}
         CROSS JOIN LATERAL unnest(
             batches.job_ids,
             batches.run_leases,
@@ -9206,10 +9232,7 @@ impl QueueStorage {
     ) -> Result<QueueCounts, AwaError> {
         let schema = self.schema();
         let queues = self.physical_queues_for_logical(queue);
-        let closure_rel = format!("{schema}.lease_claim_closures");
-        let closure_batch_rel = format!("{schema}.lease_claim_closure_batches");
-        let closed_evidence =
-            receipt_closed_evidence_sql(schema, &closure_rel, &closure_batch_rel, "claims");
+        let open_running = open_receipt_running_claims_sql(schema);
         let counter_trusted = self.terminal_counter_trusted(pool).await?;
         // The live-terminal CTE swaps between counter-fed and
         // scan-fed depending on trust. Build it as a string so the
@@ -9322,72 +9345,15 @@ impl QueueStorage {
                           AND state = 'running'
                     ), 0)
                     +
-                    -- Derive the receipt-backed running count from
-                    -- lease_claims anti-joined with every durable
-                    -- closure evidence shape.
+                    -- Receipt-backed attempts that no closure, terminal row
+                    -- or lease supersedes.
                     COALESCE((
                         SELECT count(*)::bigint
-                        FROM {schema}.lease_claims AS claims
-                        WHERE claims.queue = ANY($1)
-                          AND NOT {closed_evidence}
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM {schema}.leases AS lease
-	                              WHERE lease.job_id = claims.job_id
-	                                AND lease.run_lease = claims.run_lease
-	                          )
-	                    ), 0)
-	                    +
-	                    -- Zero-deadline compact receipt claims live in
-	                    -- lease_claim_batches until they complete or a cold
-	                    -- path materializes them. Expand only for exact
-	                    -- admin-grade counts.
-	                    COALESCE((
-	                        SELECT count(*)::bigint
-	                        FROM {schema}.lease_claim_batches AS batches
-	                        CROSS JOIN LATERAL unnest(
-	                            batches.job_ids,
-	                            batches.run_leases,
-	                            batches.receipt_ids
-	                        ) AS items(job_id, run_lease, receipt_id)
-	                        WHERE batches.queue = ANY($1)
-	                          AND NOT EXISTS (
-	                              SELECT 1
-	                              FROM {schema}.lease_claim_closures AS closures
-	                              WHERE closures.claim_slot = batches.claim_slot
-	                                AND closures.job_id = items.job_id
-	                                AND closures.run_lease = items.run_lease
-	                          )
-	                          AND NOT EXISTS (
-	                              SELECT 1
-	                              FROM {schema}.lease_claim_closure_batches AS closure_batches
-	                              WHERE closure_batches.claim_slot = batches.claim_slot
-	                                AND closure_batches.receipt_ranges @> items.receipt_id
-	                          )
-	                          AND NOT EXISTS (
-	                              SELECT 1
-	                              FROM {schema}.leases AS lease
-	                              WHERE lease.job_id = items.job_id
-	                                AND lease.run_lease = items.run_lease
-	                          )
-	                          AND NOT EXISTS (
-	                              SELECT 1 FROM {schema}.done_entries AS done
-	                              WHERE done.job_id = items.job_id
-	                                AND done.run_lease = items.run_lease
-	                          )
-	                          AND NOT EXISTS (
-	                              SELECT 1 FROM {schema}.deferred_jobs AS deferred
-	                              WHERE deferred.job_id = items.job_id
-	                                AND deferred.run_lease = items.run_lease
-	                          )
-	                          AND NOT EXISTS (
-	                              SELECT 1 FROM {schema}.dlq_entries AS dlq
-	                              WHERE dlq.job_id = items.job_id
-	                                AND dlq.run_lease = items.run_lease
-	                          )
-	                    ), 0)
-	                )::bigint AS running
-	            ),
+                        FROM ({open_running}) AS open_claims
+                        WHERE open_claims.queue = ANY($1)
+                    ), 0)
+                )::bigint AS running
+            ),
             {live_terminal_cte}
             SELECT
                 lane_counts.available,
@@ -15562,31 +15528,23 @@ impl QueueStorage {
             .into_iter()
             .map(|slot| ring_slot_number(slot, "queue"))
             .collect::<Result<BTreeSet<_>, _>>()?;
-        let child_sources = |tombstones: bool| {
+        let child_sources = |parent: &str, child_name: fn(&str, usize) -> String| {
             if ready_slots.is_empty() {
-                let table = if tombstones {
-                    "ready_tombstones"
-                } else {
-                    "ready_entries"
-                };
-                format!("SELECT * FROM ONLY {schema}.{table} WHERE FALSE")
+                format!("SELECT * FROM ONLY {schema}.{parent} WHERE FALSE")
             } else {
                 ready_slots
                     .iter()
-                    .map(|&slot| {
-                        let child = if tombstones {
-                            ready_tombstone_child_name(schema, slot)
-                        } else {
-                            ready_child_name(schema, slot)
-                        };
-                        format!("SELECT * FROM {child}")
-                    })
+                    .map(|&slot| format!("SELECT * FROM {}", child_name(schema, slot)))
                     .collect::<Vec<_>>()
                     .join(" UNION ALL ")
             }
         };
-        let ready_sources = child_sources(false);
-        let tombstone_sources = child_sources(true);
+        let ready_sources = child_sources("ready_entries", ready_child_name);
+        let tombstone_sources = child_sources("ready_tombstones", ready_tombstone_child_name);
+        let completion_sources = child_sources(
+            "receipt_completion_batches",
+            receipt_completion_batch_child_name,
+        );
         let ready_rows: Vec<ReadyJobRow> = sqlx::query_as(&format!(
             r#"
             SELECT
@@ -15973,32 +15931,96 @@ impl QueueStorage {
             .execute(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
+        // What `terminal_jobs` holds for this job. Read through the view, a
+        // lookup expands every retained completion batch and can hash every
+        // retained ready row. A compact completion keeps its ready row, so
+        // `ready_slots` names the ring slots whose batches to look in.
         let done_rows: Vec<DoneJobRow> = sqlx::query_as(&format!(
             r#"
             SELECT
-                ready_slot,
-                ready_generation,
-                job_id,
-                kind,
-                queue,
-                args,
-                state,
-                priority,
-                attempt,
-                run_lease,
-                max_attempts,
-                lane_seq,
-                enqueue_shard,
-                run_at,
-                attempted_at,
-                finalized_at,
-                created_at,
-                unique_key,
-                unique_states,
-                payload
-            FROM {schema}.terminal_jobs AS done
+                done.ready_slot,
+                done.ready_generation,
+                done.job_id,
+                done.kind,
+                done.queue,
+                COALESCE(done.args, ready.args, '{{}}'::jsonb) AS args,
+                done.state,
+                done.priority,
+                done.attempt,
+                done.run_lease,
+                COALESCE(done.max_attempts, ready.max_attempts, 25::smallint) AS max_attempts,
+                done.lane_seq,
+                done.enqueue_shard,
+                COALESCE(done.run_at, ready.run_at, done.finalized_at) AS run_at,
+                COALESCE(done.attempted_at, ready.attempted_at) AS attempted_at,
+                done.finalized_at,
+                COALESCE(done.created_at, ready.created_at, done.finalized_at) AS created_at,
+                COALESCE(done.unique_key, ready.unique_key) AS unique_key,
+                COALESCE(done.unique_states, ready.unique_states) AS unique_states,
+                COALESCE(done.payload, ready.payload, '{{}}'::jsonb) AS payload
+            FROM {schema}.done_entries AS done
+            LEFT JOIN LATERAL (
+                SELECT *
+                FROM {schema}.ready_entries AS ready_probe
+                WHERE ready_probe.ready_slot = done.ready_slot
+                  AND ready_probe.ready_generation = done.ready_generation
+                  AND ready_probe.queue = done.queue
+                  AND ready_probe.priority = done.priority
+                  AND ready_probe.enqueue_shard = done.enqueue_shard
+                  AND ready_probe.lane_seq = done.lane_seq
+                OFFSET 0
+            ) AS ready ON true
             WHERE done.job_id = $1
-            ORDER BY done.run_lease DESC, done.finalized_at DESC
+            UNION ALL
+            SELECT
+                batch.ready_slot,
+                batch.ready_generation,
+                item.job_id,
+                ready.kind,
+                batch.queue,
+                ready.args,
+                'completed'::awa.job_state AS state,
+                batch.priority,
+                item.attempt,
+                item.run_lease,
+                ready.max_attempts,
+                item.lane_seq,
+                batch.enqueue_shard,
+                ready.run_at,
+                item.attempted_at,
+                batch.finalized_at,
+                ready.created_at,
+                ready.unique_key,
+                ready.unique_states,
+                COALESCE(ready.payload, '{{}}'::jsonb) AS payload
+            FROM ({completion_sources}) AS batch
+            CROSS JOIN LATERAL unnest(
+                batch.job_ids,
+                batch.run_leases,
+                batch.lane_seqs,
+                batch.attempts,
+                batch.attempted_ats
+            ) AS item(job_id, run_lease, lane_seq, attempt, attempted_at)
+            JOIN ({ready_sources}) AS ready
+              ON ready.job_id = item.job_id
+             AND ready.ready_slot = batch.ready_slot
+             AND ready.ready_generation = batch.ready_generation
+             AND ready.queue = batch.queue
+             AND ready.priority = batch.priority
+             AND ready.enqueue_shard = batch.enqueue_shard
+             AND ready.lane_seq = item.lane_seq
+            WHERE batch.job_ids @> ARRAY[$1::bigint]
+              AND item.job_id = $1
+              AND ready.job_id = $1
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM {schema}.receipt_completion_tombstones AS tomb
+                  WHERE tomb.ready_slot = batch.ready_slot
+                    AND tomb.ready_generation = batch.ready_generation
+                    AND tomb.job_id = item.job_id
+                    AND tomb.run_lease = item.run_lease
+              )
+            ORDER BY run_lease DESC, finalized_at DESC
             "#,
         ))
         .bind(job_id)

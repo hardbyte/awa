@@ -2,6 +2,15 @@
 
 Notable changes between releases. Detailed migration notes for storage transitions live in [`docs/upgrade-0.5-to-0.6.md`](docs/upgrade-0.5-to-0.6.md).
 
+## [Unreleased]
+
+### Fixed
+
+- **Reads of jobs no longer slow down sharply as finished jobs pile up.** A slow read also holds back storage cleanup until it ends. Run `awa migrate` for the first fix; the schema version does not change, and earlier 0.6 workers run the same before and after it.
+  - A read of the `awa.jobs` view could compare every retained job with every batch of completions. With 200,000 retained jobs, a count that ran for over 45 seconds takes about 2.5. The view returns the same rows. It still reads every retained job, whatever the `WHERE` clause, so prefer the admin API or `awa job` on a busy database.
+  - `QueueStorage::queue_counts` looked each claim up in the closure ledger: 24 s for the same 200,000 jobs, now about 1 s. Cancelling by unique key without a queue made the same lookups.
+  - Looking up one job, which the job list does for each row, read every retained completion batch. It now reads only those in the ring slots that hold the job.
+
 ## [0.6.21] — 2026-12-24
 
 Recommended for everyone on 0.6.19 or 0.6.20 using queue storage, and most of all on PostgreSQL 15 or 16, or if you insert jobs in long transactions, run bulk operations or keep the admin UI open. Those could stop storage cleanup for minutes at a time.

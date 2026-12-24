@@ -830,6 +830,17 @@ pub const SCHEMA_PATCHES: &[SchemaPatch] = &[
             ")"
         ),
     },
+    SchemaPatch {
+        name: "jobs_compat_linear_reads",
+        description: "Keep awa.jobs reads linear in retained jobs (awa 0.7 migration v077)",
+        // Replaces one function that no other patch touches, so it can run in
+        // any order.
+        sql: include_str!("../migrations/patches/jobs_compat_linear_reads.sql"),
+        applied_probe: "SELECT EXISTS (SELECT 1 FROM pg_proc \
+                                       WHERE pronamespace = 'awa'::regnamespace \
+                                         AND proname = 'jobs_compat' \
+                                         AND prosrc LIKE '%completed_receipts AS MATERIALIZED%')",
+    },
 ];
 
 /// Schema patches a database still needs to reach this binary's schema shape.
