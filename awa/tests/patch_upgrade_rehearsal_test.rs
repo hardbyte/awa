@@ -200,6 +200,24 @@ const RELEASED: &[Released] = &[
         ],
         observes_runtime_controls: true,
     },
+    Released {
+        version: "0.6.21",
+        shipped_patches: &[
+            "wait_free_dirty_marks",
+            "prepared_lane_sequences",
+            "definer_lane_provisioning",
+            "claim_batch_job_index",
+            "insert_jobs_compat_batch",
+            "prune_controls",
+            "runtime_maintenance_eligibility",
+            "correlated_claim_tombstones",
+            "replica_identity",
+            "ring_generation_floor",
+            "sequence_lock_cancel_release",
+            "spent_claim_prefix_gaps",
+        ],
+        observes_runtime_controls: true,
+    },
 ];
 
 fn released() -> &'static Released {
