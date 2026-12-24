@@ -39,7 +39,7 @@ groups:
           description: |
             The oldest `available` job on {{ $labels.awa_job_queue }} has been
             waiting more than 5 minutes — workers aren't keeping up with the
-            producer rate. See the "Queue Lag" panel on the Awa Job Queue
+            producer rate. See "Oldest waiting job by queue" on the Awa Job Queue
             dashboard and drill into /queues/{{ $labels.awa_job_queue }} in
             awa-ui for per-job detail and pause/drain controls.
         data:
@@ -104,7 +104,7 @@ groups:
               expr: |
                 sum(rate(awa_job_failed_total[5m]))
                   / clamp_min(
-                    sum(rate(awa_job_completed_total[5m]))
+                    (sum(rate(awa_job_completed_total[5m])) or vector(0))
                       + sum(rate(awa_job_failed_total[5m])),
                     1e-9
                   )
@@ -151,7 +151,7 @@ groups:
             Maintenance is rescuing jobs at a sustained rate >1/s. Likely
             causes: worker OOMs or handler deadlocks (heartbeat rescues),
             handlers exceeding job deadline, or external callbacks timing
-            out. See "Maintenance Rescues" on the dashboard.
+            out. See "Rescued jobs by kind" on the dashboard.
         data:
           - refId: A
             relativeTimeRange: { from: 300, to: 0 }
@@ -201,7 +201,7 @@ groups:
           summary: "No runtime has emitted awa_job_in_flight in the last 5 minutes"
           description: |
             Every worker in the fleet has either stopped exporting metrics
-            or is down. See the "Active runtimes" stat on the dashboard
+            or is down. See the "Runtimes" stat on the dashboard
             and /runtime in awa-ui. Page the on-call for awa.
         data:
           - refId: A
@@ -422,7 +422,7 @@ groups:
             for the same queue / kind descriptor. Brief drift is normal
             during a rolling deploy; persistent drift means two code
             revisions are running simultaneously. See the "Descriptor
-            Health" panel on the Postgres dashboard or /runtime in awa-ui.
+            health" panel on the Postgres dashboard or /runtime in awa-ui.
         data:
           - refId: A
             relativeTimeRange: { from: 900, to: 0 }
@@ -482,7 +482,7 @@ groups:
             Workers on {{ $labels.awa_job_queue }} record job outputs
             (ADR-048), but the queue-storage schema has no output columns, so
             completion outputs are dropped. A binary is running ahead of its
-            migration: run `awa migrate` to apply v052. See "Job Outputs" on
+            migration: run `awa migrate` to apply v052. See "Job outputs" on
             the dashboard.
         data:
           - refId: A
@@ -536,7 +536,7 @@ groups:
             (ADR-046) and then returned WaitForCallback, which parks the job
             without completing it, so the follow-ups were dropped. Stage them
             after the callback resumes the handler instead. See "Staged
-            Follow-ups" on the dashboard.
+            follow-ups" on the dashboard.
         data:
           - refId: A
             relativeTimeRange: { from: 900, to: 0 }
@@ -544,7 +544,6 @@ groups:
             model:
               refId: A
               datasource: { type: prometheus, uid: DS_PROMETHEUS }
-              expr: sum by (awa_job_queue) (rate(awa_job_output_dropped_total{awa_output_reason="schema_missing"}[5m]))
               expr: sum by (awa_job_kind) (increase(awa_job_staged_follow_ups_discarded_total[15m]))
               instant: true
               intervalMs: 1000
@@ -590,8 +589,8 @@ groups:
             minutes and found the next slot still in use every time. Storage keeps
             growing until it rotates. On the queue ring the usual cause is a backlog
             older than one full turn of the ring; on the lease and claim rings it is a
-            long-running or stuck attempt still holding the oldest slot. See "Rotation
-            skip blockers" on the Awa dashboard, and /runtime in awa-ui.
+            long-running or stuck attempt still holding the oldest slot. See "What
+            blocks rotation" on the Awa dashboard, and /runtime in awa-ui.
         data:
           - refId: A
             relativeTimeRange: { from: 900, to: 0 }
@@ -644,7 +643,7 @@ groups:
             timed out waiting for a lock, and none succeeded. A session holding a lock
             or a long transaction on the oldest partition is the usual cause; completed
             rows are not reclaimed until it ends. Find it with the "Inspect long
-            transactions" query in the troubleshooting guide. See "Prune rate by ring +
+            transactions" query in the troubleshooting guide. See "Cleanup attempts by
             outcome" on the Awa dashboard.
         data:
           - refId: A
@@ -697,7 +696,7 @@ groups:
             The {{ $labels.awa_maintenance_branch }} maintenance branch has taken
             longer than its interval in every 10-minute window for 15 minutes, so its
             work (rescue, promotion, rotation or pruning) runs late. Check database
-            load and the branch's duration histogram on the Awa dashboard.
+            load and "Maintenance run time p99 by branch" on the Awa dashboard.
         data:
           - refId: A
             relativeTimeRange: { from: 600, to: 0 }
@@ -804,7 +803,8 @@ groups:
             while a rescue branch fails, stuck attempts are not recovered; while a
             rotate branch fails, its ring stops reclaiming space. The leader's logs
             carry the error message. This fires from metrics alone, whichever
-            runtime holds the leader lock.
+            runtime holds the leader lock. See "Failed maintenance runs" on the
+            Awa dashboard.
         data:
           - refId: A
             relativeTimeRange: { from: 600, to: 0 }
@@ -861,7 +861,8 @@ groups:
             but it is still deferred. Promotion is failing or stalled; check
             awa_maintenance_branch_failing and that exactly one runtime leads
             (awa_maintenance_leader). Unlike awa_queue_depth{awa_job_state="scheduled"},
-            this ignores jobs scheduled for later.
+            this ignores jobs scheduled for later. See "Overdue jobs by queue"
+            on the Awa dashboard.
         data:
           - refId: A
             relativeTimeRange: { from: 600, to: 0 }
@@ -915,7 +916,8 @@ groups:
             runtime promotes due jobs, rescues stuck attempts or prunes the rings:
             check that some runtime is running and can reach Postgres. A fleet
             with no runtime reporting the metric counts as 0. Above 1 past a
-            handover, two runtimes believe they lead.
+            handover, two runtimes believe they lead. See "Current maintenance
+            leader" on the Awa dashboard.
         data:
           - refId: A
             relativeTimeRange: { from: 600, to: 0 }
