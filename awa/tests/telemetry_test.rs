@@ -11,6 +11,8 @@
 //! See docs/test-plan.md for local setup instructions.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod ci_timing;
+
 use async_trait::async_trait;
 use awa::audited_sql;
 use awa::model::{insert_with, migrations, InsertOpts};
@@ -741,7 +743,7 @@ async fn wait_for_job_state(pool: &sqlx::PgPool, job_id: i64, state: &str) {
         match awa::model::admin::get_job(pool, job_id).await {
             Ok(job) if job.state.to_string() == state => return,
             Ok(job) => {
-                if start.elapsed() > Duration::from_secs(60) {
+                if start.elapsed() > ci_timing::scaled_timeout(Duration::from_secs(60)) {
                     panic!(
                         "Timed out waiting for job {job_id} to reach state {state}; current state: {}",
                         job.state
@@ -749,7 +751,7 @@ async fn wait_for_job_state(pool: &sqlx::PgPool, job_id: i64, state: &str) {
                 }
             }
             Err(awa::model::AwaError::JobNotFound { .. }) => {
-                if start.elapsed() > Duration::from_secs(60) {
+                if start.elapsed() > ci_timing::scaled_timeout(Duration::from_secs(60)) {
                     panic!("Timed out waiting for job {job_id} to reach state {state}; job disappeared");
                 }
             }
@@ -1119,7 +1121,7 @@ async fn test_otlp_metrics_reach_prometheus() {
             break;
         }
 
-        if start.elapsed() > Duration::from_secs(60) {
+        if start.elapsed() > ci_timing::scaled_timeout(Duration::from_secs(60)) {
             panic!("Timed out waiting for jobs to complete; only {count}/{num_jobs} completed");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1136,7 +1138,7 @@ async fn test_otlp_metrics_reach_prometheus() {
 
     // 6. Query Prometheus HTTP API for AWA metrics.
     let http = reqwest::Client::new();
-    let timeout = Duration::from_secs(60);
+    let timeout = ci_timing::scaled_timeout(Duration::from_secs(60));
 
     eprintln!("Querying Prometheus for awa metrics...");
 
@@ -1356,7 +1358,7 @@ async fn test_failure_path_metrics_reach_prometheus() {
 
     // 7. Query Prometheus for failure-path metrics.
     let http = reqwest::Client::new();
-    let timeout = Duration::from_secs(60);
+    let timeout = ci_timing::scaled_timeout(Duration::from_secs(60));
 
     eprintln!("Querying Prometheus for failure-path metrics...");
 
@@ -2362,7 +2364,7 @@ async fn wait_for_tempo_trace(
     trace_id_hex: &str,
     minimum_spans: usize,
 ) -> Vec<serde_json::Value> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let deadline = tokio::time::Instant::now() + ci_timing::scaled_timeout(Duration::from_secs(60));
     loop {
         if let Some(spans) = tempo_trace_spans(client, trace_id_hex).await {
             if spans.len() >= minimum_spans {
@@ -2527,7 +2529,7 @@ async fn test_trace_pipeline_reaches_tempo() {
     let retry_site_trace_hex = retry_site.trace_id().to_string();
     let retry_site_span_b64 = hex_to_base64(&retry_site.span_id().to_string());
     let query = format!("{{ span.messaging.message.id = \"{}\" }}", retry_job.id);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let deadline = tokio::time::Instant::now() + ci_timing::scaled_timeout(Duration::from_secs(60));
     let retry_trace_hex = loop {
         let resp: serde_json::Value = http
             .get(format!("{}/api/search", tempo_url()))
