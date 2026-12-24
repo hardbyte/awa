@@ -12,11 +12,16 @@ use std::time::Duration;
 
 const MAX_ROWS: usize = 25;
 
-/// The terminal checks read every slot of the queue ring in one snapshot, so prune waits for
-/// them. They run this often while they are quick, and take at most a tenth of the time once
-/// a ring that does not turn retains enough rows to slow them down.
+/// The terminal checks read every row the queue ring retains. They run this often while they
+/// are quick, and take at most a tenth of the time once a ring that does not turn retains
+/// enough rows to slow them down.
 const TERMINAL_CHECK_MIN_GAP: Duration = Duration::from_secs(10);
 const TERMINAL_CHECK_MAX_GAP: Duration = Duration::from_secs(45);
+
+/// job id, run lease, the terminal rows of that attempt.
+type DuplicateRow = (i64, i64, Vec<String>);
+/// job id, where it is live, terminal run lease, live run lease.
+type OverlapRow = (i64, String, i64, i64);
 
 /// count, min and max job id, min and max lane sequence.
 type ForensicRow = (i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
@@ -45,6 +50,15 @@ fn terminal_cte(schema: &str) -> String {
 /// Jobs the lane cursors still consider claimable: at or after the claim cursor and
 /// not tombstoned.
 pub fn available_cte(schema: &str) -> String {
+    available_where(schema, "")
+}
+
+/// [`available_cte`], reading only one queue slot's partitions.
+fn available_in_slot_cte(schema: &str, slot: i32) -> String {
+    available_where(schema, &format!("AND r.ready_slot = {slot}"))
+}
+
+fn available_where(schema: &str, slot: &str) -> String {
     format!(
         "heads AS MATERIALIZED (
             SELECT queue, priority, enqueue_shard, {schema}.sequence_next_value(seq_name) AS claim_seq
@@ -54,7 +68,7 @@ pub fn available_cte(schema: &str) -> String {
             SELECT r.job_id, r.run_lease, r.queue
             FROM {schema}.ready_entries r
             JOIN heads h ON h.queue = r.queue AND h.priority = r.priority AND h.enqueue_shard = r.enqueue_shard
-            WHERE r.lane_seq >= h.claim_seq
+            WHERE r.lane_seq >= h.claim_seq {slot}
               AND NOT EXISTS (
                 SELECT 1 FROM {schema}.ready_tombstones t
                 WHERE t.ready_slot = r.ready_slot AND t.ready_generation = r.ready_generation
@@ -211,118 +225,183 @@ impl Oracle {
     /// Returns whether every query answered.
     async fn check_terminal_uniqueness(&mut self) -> bool {
         super::gate_proof::check_lease_duplicates(&self.shared).await;
-        let schema = schema(&self.shared);
-        let terminal = terminal_cte(&schema);
         let started = std::time::Instant::now();
-        let mut answered = true;
-
-        let duplicates: Result<Vec<(i64, i64, Vec<String>)>, _> =
-            sqlx::query_as(awa::audited_sql(format!(
-                "WITH {terminal}
-             SELECT job_id, run_lease, array_agg(src ORDER BY src)
-             FROM terminal GROUP BY job_id, run_lease HAVING count(*) > 1
-             ORDER BY job_id LIMIT {MAX_ROWS}"
-            )))
-            .fetch_all(&self.pool)
-            .await;
-        match duplicates {
-            Ok(rows) => {
-                let fresh: Vec<_> = rows
-                    .iter()
-                    .filter(|(job_id, run_lease, _)| {
-                        self.reported_duplicates.insert((*job_id, *run_lease))
-                    })
-                    .collect();
-                if !fresh.is_empty() {
-                    self.shared.violation(
-                        "duplicate_terminal_rows",
-                        format!("{} job attempt(s) have more than one terminal row", fresh.len()),
-                        fresh
-                            .iter()
-                            .map(|(job_id, run_lease, sources)| {
-                                format!("{{\"job_id\":{job_id},\"run_lease\":{run_lease},\"terminal_rows\":{sources:?}}}")
-                            })
-                            .collect(),
-                    );
-                }
+        let answered = match self.read_terminal_uniqueness().await {
+            Ok((duplicates, overlaps)) => {
+                self.report_terminal_duplicates(duplicates);
+                self.report_terminal_and_live(overlaps);
+                self.shared.check_answered("terminal_uniqueness");
+                true
             }
             Err(error) => {
-                answered = false;
                 self.query_failed("terminal_uniqueness", &error);
+                false
             }
-        }
-
-        let available = available_cte(&schema);
-        let overlap: Result<Vec<(i64, String, i64, i64)>, _> = sqlx::query_as(awa::audited_sql(format!(
-            "WITH {terminal}, {available}
-             SELECT t.job_id, 'available'::text, t.run_lease, a.run_lease
-               FROM terminal t JOIN available a ON a.job_id = t.job_id AND a.run_lease <= t.run_lease
-             UNION ALL
-             SELECT t.job_id, 'deferred:' || d.state::text, t.run_lease, d.run_lease
-               FROM terminal t JOIN {schema}.deferred_jobs d ON d.job_id = t.job_id AND d.run_lease <= t.run_lease
-             UNION ALL
-             SELECT t.job_id, 'leased:' || l.state::text, t.run_lease, l.run_lease
-               FROM terminal t JOIN {schema}.leases l ON l.job_id = t.job_id AND l.run_lease <= t.run_lease
-             LIMIT {MAX_ROWS}"
-        )))
-        .fetch_all(&self.pool)
-        .await;
-        match overlap {
-            Ok(rows) if !rows.is_empty() => {
-                // Confirm on a second read: a single statement is one snapshot, so a
-                // repeat that still shows the overlap is not a race with this probe.
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                let ids: Vec<i64> = rows.iter().map(|row| row.0).collect();
-                let still: Result<Vec<(i64, String)>, _> = sqlx::query_as(awa::audited_sql(format!(
-                    "WITH {terminal}, {available}
-                     SELECT t.job_id, 'available'::text FROM terminal t JOIN available a ON a.job_id = t.job_id AND a.run_lease <= t.run_lease WHERE t.job_id = ANY($1)
-                     UNION ALL SELECT t.job_id, 'deferred' FROM terminal t JOIN {schema}.deferred_jobs d ON d.job_id = t.job_id AND d.run_lease <= t.run_lease WHERE t.job_id = ANY($1)
-                     UNION ALL SELECT t.job_id, 'leased' FROM terminal t JOIN {schema}.leases l ON l.job_id = t.job_id AND l.run_lease <= t.run_lease WHERE t.job_id = ANY($1)"
-                )))
-                .bind(&ids)
-                .fetch_all(&self.pool)
-                .await;
-                let confirmed: std::collections::HashSet<i64> = match still {
-                    Ok(rows) => rows.into_iter().map(|row| row.0).collect(),
-                    Err(error) => {
-                        answered = false;
-                        self.query_failed("terminal_uniqueness", &error);
-                        Default::default()
-                    }
-                };
-                let confirmed_rows: Vec<String> = rows
-                    .iter()
-                    .filter(|row| confirmed.contains(&row.0))
-                    .filter(|row| self.reported_duplicates.insert((row.0, -row.2 - 1)))
-                    .map(|(job_id, place, terminal_lease, live_lease)| {
-                        format!("{{\"job_id\":{job_id},\"also_in\":\"{place}\",\"terminal_run_lease\":{terminal_lease},\"live_run_lease\":{live_lease}}}")
-                    })
-                    .collect();
-                if !confirmed_rows.is_empty() {
-                    self.shared.violation(
-                        "terminal_and_live",
-                        format!(
-                            "{} job(s) are terminal and still available, deferred or leased",
-                            confirmed_rows.len()
-                        ),
-                        confirmed_rows,
-                    );
-                }
-            }
-            Ok(_) => {}
-            Err(error) => {
-                answered = false;
-                self.query_failed("terminal_uniqueness", &error);
-            }
-        }
-        if answered {
-            self.shared.check_answered("terminal_uniqueness");
-        }
+        };
         self.shared.run.observe(
             "oracle_terminal_check_ms",
             started.elapsed().as_millis() as i64,
         );
         answered
+    }
+
+    /// Attempts with more than one terminal row, and terminal jobs that are still live.
+    ///
+    /// The terminal rows are copied to a temporary table one queue slot at a time, each in a
+    /// transaction of its own, so prune never waits for more than one slot's read. A row can
+    /// move while the slots are read, so whatever looks wrong is read again in one snapshot,
+    /// and only what that snapshot shows counts.
+    async fn read_terminal_uniqueness(
+        &self,
+    ) -> Result<(Vec<DuplicateRow>, Vec<OverlapRow>), sqlx::Error> {
+        let schema = schema(&self.shared);
+        let mut conn = self.pool.acquire().await?;
+        sqlx::raw_sql(
+            "DROP TABLE IF EXISTS pg_temp.soak_terminal;
+             CREATE TEMP TABLE soak_terminal (job_id bigint, run_lease bigint)",
+        )
+        .execute(&mut *conn)
+        .await?;
+        let slots: Vec<i32> = sqlx::query_scalar(awa::audited_sql(format!(
+            "SELECT slot FROM {schema}.queue_ring_slots ORDER BY slot"
+        )))
+        .fetch_all(&mut *conn)
+        .await?;
+        sqlx::query(awa::audited_sql(format!(
+            "INSERT INTO soak_terminal SELECT job_id, run_lease FROM {schema}.dlq_entries"
+        )))
+        .execute(&mut *conn)
+        .await?;
+        for slot in &slots {
+            // The slot is a literal, so the plan leaves the other partitions unlocked.
+            sqlx::raw_sql(awa::audited_sql(format!(
+                "INSERT INTO soak_terminal
+                 SELECT job_id, run_lease FROM {schema}.done_entries WHERE ready_slot = {slot}
+                 UNION ALL SELECT b.job_id, b.run_lease
+                   FROM {schema}.receipt_completion_batches c,
+                        LATERAL unnest(c.job_ids, c.run_leases) AS b(job_id, run_lease)
+                  WHERE c.ready_slot = {slot}"
+            )))
+            .execute(&mut *conn)
+            .await?;
+        }
+        sqlx::raw_sql("ANALYZE soak_terminal")
+            .execute(&mut *conn)
+            .await?;
+
+        let suspects: Vec<i64> = sqlx::query_scalar(awa::audited_sql(format!(
+            "SELECT job_id FROM soak_terminal GROUP BY job_id, run_lease HAVING count(*) > 1
+             ORDER BY job_id LIMIT {MAX_ROWS}"
+        )))
+        .fetch_all(&mut *conn)
+        .await?;
+        let terminal = terminal_cte(&schema);
+        let duplicates = if suspects.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_as(awa::audited_sql(format!(
+                "WITH {terminal}
+                 SELECT job_id, run_lease, array_agg(src ORDER BY src)
+                 FROM terminal WHERE job_id = ANY($1)
+                 GROUP BY job_id, run_lease HAVING count(*) > 1 ORDER BY job_id"
+            )))
+            .bind(&suspects)
+            .fetch_all(&mut *conn)
+            .await?
+        };
+
+        let mut suspects: Vec<i64> = sqlx::query_scalar(awa::audited_sql(format!(
+            "SELECT t.job_id FROM soak_terminal t
+               JOIN {schema}.deferred_jobs d ON d.job_id = t.job_id AND d.run_lease <= t.run_lease
+             UNION ALL
+             SELECT t.job_id FROM soak_terminal t
+               JOIN {schema}.leases l ON l.job_id = t.job_id AND l.run_lease <= t.run_lease
+             LIMIT {MAX_ROWS}"
+        )))
+        .fetch_all(&mut *conn)
+        .await?;
+        for slot in &slots {
+            let available = available_in_slot_cte(&schema, *slot);
+            let found: Vec<i64> = sqlx::query_scalar(awa::audited_sql(format!(
+                "WITH {available}
+                 SELECT t.job_id FROM soak_terminal t
+                   JOIN available a ON a.job_id = t.job_id AND a.run_lease <= t.run_lease
+                 LIMIT {MAX_ROWS}"
+            )))
+            .persistent(false)
+            .fetch_all(&mut *conn)
+            .await?;
+            suspects.extend(found);
+        }
+        let overlaps = if suspects.is_empty() {
+            Vec::new()
+        } else {
+            let available = available_cte(&schema);
+            sqlx::query_as(awa::audited_sql(format!(
+                "WITH {terminal}, {available}
+                 SELECT t.job_id, 'available'::text, t.run_lease, a.run_lease
+                   FROM terminal t JOIN available a ON a.job_id = t.job_id AND a.run_lease <= t.run_lease
+                  WHERE t.job_id = ANY($1)
+                 UNION ALL
+                 SELECT t.job_id, 'deferred:' || d.state::text, t.run_lease, d.run_lease
+                   FROM terminal t JOIN {schema}.deferred_jobs d ON d.job_id = t.job_id AND d.run_lease <= t.run_lease
+                  WHERE t.job_id = ANY($1)
+                 UNION ALL
+                 SELECT t.job_id, 'leased:' || l.state::text, t.run_lease, l.run_lease
+                   FROM terminal t JOIN {schema}.leases l ON l.job_id = t.job_id AND l.run_lease <= t.run_lease
+                  WHERE t.job_id = ANY($1)
+                 LIMIT {MAX_ROWS}"
+            )))
+            .bind(&suspects)
+            .fetch_all(&mut *conn)
+            .await?
+        };
+        sqlx::raw_sql("DROP TABLE soak_terminal")
+            .execute(&mut *conn)
+            .await?;
+        Ok((duplicates, overlaps))
+    }
+
+    fn report_terminal_duplicates(&mut self, rows: Vec<DuplicateRow>) {
+        let fresh: Vec<String> = rows
+            .into_iter()
+            .filter(|(job_id, run_lease, _)| {
+                self.reported_duplicates.insert((*job_id, *run_lease))
+            })
+            .map(|(job_id, run_lease, sources)| {
+                format!("{{\"job_id\":{job_id},\"run_lease\":{run_lease},\"terminal_rows\":{sources:?}}}")
+            })
+            .collect();
+        if !fresh.is_empty() {
+            self.shared.violation(
+                "duplicate_terminal_rows",
+                format!(
+                    "{} job attempt(s) have more than one terminal row",
+                    fresh.len()
+                ),
+                fresh,
+            );
+        }
+    }
+
+    fn report_terminal_and_live(&mut self, rows: Vec<OverlapRow>) {
+        let fresh: Vec<String> = rows
+            .into_iter()
+            .filter(|row| self.reported_duplicates.insert((row.0, -row.2 - 1)))
+            .map(|(job_id, place, terminal_lease, live_lease)| {
+                format!("{{\"job_id\":{job_id},\"also_in\":\"{place}\",\"terminal_run_lease\":{terminal_lease},\"live_run_lease\":{live_lease}}}")
+            })
+            .collect();
+        if !fresh.is_empty() {
+            self.shared.violation(
+                "terminal_and_live",
+                format!(
+                    "{} job(s) are terminal and still available, deferred or leased",
+                    fresh.len()
+                ),
+                fresh,
+            );
+        }
     }
 
     /// A `cancelled` terminal row nobody asked for: no operator cancel, drain or purge
@@ -1398,6 +1477,56 @@ mod tests {
                         .any(|row| row.contains(&format!("\"job_id\":{late},")))),
             "a cancellation after the first 2,000 in the window is still checked"
         );
+        run.drop().await;
+    }
+
+    /// The terminal checks read one queue slot at a time; a contradiction between two slots,
+    /// or between a terminal row and a live one, must still be found.
+    #[tokio::test]
+    async fn terminal_check_finds_contradictions_across_queue_slots() {
+        let mut run = TestRun::create().await;
+        let schema = schema(&run.shared);
+        for queue in ["oracle_done", "oracle_live"] {
+            run.store
+                .enqueue_batch(&run.pool, queue, 2, 1)
+                .await
+                .expect("enqueue");
+        }
+        awa::model::admin::drain_queue(&run.pool, "oracle_done")
+            .await
+            .expect("cancel the queue");
+        assert!(run.oracle.check_terminal_uniqueness().await);
+        assert!(
+            run.shared.violations.lock().expect("violations").is_empty(),
+            "one terminal row for one job and a live job are consistent"
+        );
+
+        let live: i64 = sqlx::query_scalar(awa::audited_sql(format!(
+            "SELECT job_id FROM {schema}.ready_entries WHERE queue = 'oracle_live'"
+        )))
+        .fetch_one(&run.pool)
+        .await
+        .expect("the live job");
+        // A second terminal row for the cancelled job in the next slot, and one for the live job.
+        for job_id in [None, Some(live)] {
+            sqlx::query(awa::audited_sql(format!(
+                "INSERT INTO {schema}.done_entries
+                 SELECT (jsonb_populate_record(d, jsonb_build_object(
+                            'ready_slot', (d.ready_slot + 1) % 16,
+                            'lane_seq', d.lane_seq + coalesce($1, 0),
+                            'job_id', coalesce($1, d.job_id)))).*
+                 FROM {schema}.done_entries d WHERE queue = 'oracle_done' ORDER BY job_id, lane_seq LIMIT 1"
+            )))
+            .bind(job_id)
+            .execute(&run.pool)
+            .await
+            .expect("contradicting terminal row");
+        }
+        for _ in 0..2 {
+            assert!(run.oracle.check_terminal_uniqueness().await);
+        }
+        assert_eq!(violations_of(&run.shared, "duplicate_terminal_rows"), 1);
+        assert_eq!(violations_of(&run.shared, "terminal_and_live"), 1);
         run.drop().await;
     }
 
