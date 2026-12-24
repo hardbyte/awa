@@ -346,6 +346,9 @@ pub struct ClaimHeartbeatRef {
     pub job_id: i64,
     pub run_lease: i64,
     pub claim_slot: i32,
+    /// The queue slot of the claimed row, which is also where the attempt's
+    /// terminal row goes while its receipt is open.
+    pub ready_slot: i32,
     pub claim_batch_id: i64,
     pub claim_batch_index: i32,
     pub receipt_id: i64,
@@ -362,6 +365,7 @@ impl ClaimHeartbeatRef {
             job_id,
             run_lease,
             claim_slot: claim.claim_slot,
+            ready_slot: claim.ready_slot,
             claim_batch_id: claim.claim_batch_id?,
             claim_batch_index: claim.claim_batch_index?,
             receipt_id: claim.receipt_id?,
@@ -1685,35 +1689,22 @@ fn receipt_evidence_without_done_sql(
     )
 }
 
-/// The `done_entries` term of a rescue walk's closed evidence.
-fn done_evidence_sql(schema: &str, claims_alias: &str) -> String {
-    format!(
-        r#"OR EXISTS (
-                            SELECT 1 FROM {schema}.done_entries AS done
-                            WHERE done.job_id = {claims_alias}.job_id
-                              AND done.run_lease = {claims_alias}.run_lease
-                        )"#
-    )
-}
-
 /// The CTEs of the stale-heartbeat walk over claim slot `slot`: the first `$3`
 /// claims after the slot's cursor taken before `$2`, as `candidate_rows`, and
 /// what became of them, as `judged`. With `confirm`, only the claims in `$10`
-/// (job ids) and `$11` (run leases) are judged, and `done_entries` counts as
-/// evidence, which locks every queue partition.
+/// (job ids) and `$11` (run leases) are judged. Neither reads `done_entries`,
+/// which would lock every queue partition; see
+/// `attempts_in_done_entries_tx`.
 fn stale_claim_window_sql(schema: &str, slot: usize, confirm: bool) -> String {
     let claim_child = claim_child_name(schema, slot);
     let claim_batch_child = claim_batch_child_name(schema, slot);
     let closure_child = closure_child_name(schema, slot);
     let closure_batch_child = claim_closure_batch_child_name(schema, slot);
-    let (only_open, done_evidence) = if confirm {
-        (
-            "JOIN unnest($10::bigint[], $11::bigint[]) AS open(job_id, run_lease)
-                  USING (job_id, run_lease)",
-            done_evidence_sql(schema, "candidate_rows"),
-        )
+    let only_open = if confirm {
+        "JOIN unnest($10::bigint[], $11::bigint[]) AS open(job_id, run_lease)
+                  USING (job_id, run_lease)"
     } else {
-        ("", String::new())
+        ""
     };
     format!(
         r#"
@@ -1971,7 +1962,6 @@ fn stale_claim_window_sql(schema: &str, slot: usize, confirm: bool) -> String {
                             FROM {closure_batch_child} AS closure_batches
                             WHERE closure_batches.receipt_ranges @> candidate_rows.receipt_id
                         )
-                        {done_evidence}
                         OR EXISTS (
                             SELECT 1 FROM {schema}.deferred_jobs AS deferred
                             WHERE deferred.job_id = candidate_rows.job_id
@@ -17507,9 +17497,10 @@ impl QueueStorage {
         };
         let mut remaining = RECEIPT_RESCUE_BATCH_LIMIT;
         let mut slots = self.rescue_slot_order_tx(tx, options).await?.into_iter();
-        // Closing a claim locks the whole queue ring until the transaction
-        // ends, and looking for one can take seconds. So look first, at as
-        // many slots as it takes to fill the batch, and close afterwards.
+        // Closing a claim reads `done_entries`, which locks the whole queue
+        // ring for a moment, and looking for one can take seconds. So look
+        // first, at as many slots as it takes to fill the batch, and close
+        // afterwards.
         // Another round is needed only when `done_entries` settled so many
         // of the claims found that the batch has room left.
         while remaining > 0 {
@@ -17804,9 +17795,46 @@ impl QueueStorage {
         })
     }
 
-    /// Close those of `found.open` that are still stale and open, now that
-    /// `done_entries` is read too. That locks every queue partition until the
-    /// transaction ends, which holds back queue prune.
+    /// Those of `attempts` with a terminal row in `done_entries`.
+    ///
+    /// The lookup locks every queue partition, and queue prune cannot reclaim
+    /// one that is locked. So it runs in a savepoint rolled back at once: a
+    /// rescue's walk over a claim slot can take seconds, and must not hold
+    /// those locks meanwhile.
+    async fn attempts_in_done_entries_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        attempts: &[(i64, i64)],
+    ) -> Result<HashSet<(i64, i64)>, AwaError> {
+        if attempts.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let (job_ids, run_leases): (Vec<i64>, Vec<i64>) = attempts.iter().copied().unzip();
+        let mut lookup = tx.begin().await.map_err(map_sqlx_error)?;
+        let found = sqlx::query_as::<_, (i64, i64)>(audited_sql(format!(
+            r#"
+            SELECT input.job_id, input.run_lease
+            FROM unnest($1::bigint[], $2::bigint[]) AS input(job_id, run_lease)
+            CROSS JOIN LATERAL (
+                SELECT 1 FROM {schema}.done_entries AS done
+                WHERE done.job_id = input.job_id
+                  AND done.run_lease = input.run_lease
+                LIMIT 1
+            ) AS done
+            "#,
+            schema = self.schema(),
+        )))
+        .persistent(false)
+        .bind(&job_ids)
+        .bind(&run_leases)
+        .fetch_all(lookup.as_mut())
+        .await;
+        lookup.rollback().await.map_err(map_sqlx_error)?;
+        Ok(found.map_err(map_sqlx_error)?.into_iter().collect())
+    }
+
+    /// Close those of `found.open` that are still stale and open, and that
+    /// `done_entries`, which the look left out, has no row for either.
     #[allow(clippy::too_many_arguments)]
     async fn close_stale_receipt_claims_tx<'a>(
         &self,
@@ -17819,7 +17847,13 @@ impl QueueStorage {
         selected: Option<&BTreeSet<(i64, i64)>>,
     ) -> Result<ReceiptRescueScan, AwaError> {
         let slot = found.slot;
-        let (open_job_ids, open_run_leases): (Vec<_>, Vec<_>) = found.open.iter().copied().unzip();
+        let mut done = self.attempts_in_done_entries_tx(tx, &found.open).await?;
+        // A claim left out here counts as closed below.
+        let still_open = |done: &HashSet<(i64, i64)>| -> (Vec<i64>, Vec<i64>) {
+            let open = found.open.iter().copied();
+            open.filter(|claim| !done.contains(claim)).unzip()
+        };
+        let (open_job_ids, open_run_leases) = still_open(&done);
         let (excluded_job_ids, excluded_run_leases): (Vec<_>, Vec<_>) =
             excluded.iter().copied().unzip();
         let (selected_job_ids, selected_run_leases): (Vec<i64>, Vec<i64>) = selected
@@ -17867,9 +17901,8 @@ impl QueueStorage {
         // so the statement that decides and writes the closure starts after
         // any closer that held a lock first has committed and sees its
         // evidence. Only attempts locked here may be closed below.
-        let (locked_job_ids, locked_run_leases): (Vec<i64>, Vec<i64>) =
-            sqlx::query_as::<_, (i64, i64)>(audited_sql(format!(
-                r#"
+        let locked: Vec<(i64, i64)> = sqlx::query_as::<_, (i64, i64)>(audited_sql(format!(
+            r#"
                 WITH {candidate_ctes}
                 SELECT job_id, run_lease
                 FROM stale_candidates
@@ -17880,24 +17913,26 @@ impl QueueStorage {
                     )
                 )
                 "#
-            )))
-            .persistent(false)
-            .bind(slot)
-            .bind(cutoff)
-            .bind(scan_limit)
-            .bind(rescue_limit)
-            .bind(&excluded_job_ids)
-            .bind(&excluded_run_leases)
-            .bind(selected.is_none())
-            .bind(&selected_job_ids)
-            .bind(&selected_run_leases)
-            .bind(&open_job_ids)
-            .bind(&open_run_leases)
-            .fetch_all(tx.as_mut())
-            .await
-            .map_err(map_sqlx_error)?
-            .into_iter()
-            .unzip();
+        )))
+        .persistent(false)
+        .bind(slot)
+        .bind(cutoff)
+        .bind(scan_limit)
+        .bind(rescue_limit)
+        .bind(&excluded_job_ids)
+        .bind(&excluded_run_leases)
+        .bind(selected.is_none())
+        .bind(&selected_job_ids)
+        .bind(&selected_run_leases)
+        .bind(&open_job_ids)
+        .bind(&open_run_leases)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        // The locks settle `done_entries` for these attempts too.
+        done.extend(self.attempts_in_done_entries_tx(tx, &locked).await?);
+        let (locked_job_ids, locked_run_leases): (Vec<i64>, Vec<i64>) = locked.into_iter().unzip();
+        let (open_job_ids, open_run_leases) = still_open(&done);
         let (rescued, scan_full, cursor_at, cursor_job_id, cursor_run_lease): ReceiptRescueScanRow = sqlx::query_as(audited_sql(format!(
             r#"
             WITH {candidate_ctes},
@@ -17920,11 +17955,6 @@ impl QueueStorage {
                       SELECT 1
                       FROM {closure_batch_child} AS closure_batches
                       WHERE closure_batches.receipt_ranges @> claims.receipt_id
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM {schema}.done_entries AS done
-                      WHERE done.job_id = claims.job_id
-                        AND done.run_lease = claims.run_lease
                   )
                   AND NOT EXISTS (
                       SELECT 1 FROM {schema}.deferred_jobs AS deferred
@@ -17969,11 +17999,6 @@ impl QueueStorage {
                       SELECT 1
                       FROM {closure_batch_child} AS closure_batches
                       WHERE closure_batches.receipt_ranges @> stale_candidates.receipt_id
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM {schema}.done_entries AS done
-                      WHERE done.job_id = stale_candidates.job_id
-                        AND done.run_lease = stale_candidates.run_lease
                   )
                   AND NOT EXISTS (
                       SELECT 1 FROM {schema}.deferred_jobs AS deferred
@@ -18867,15 +18892,24 @@ impl QueueStorage {
         };
         // Look without the queue ring first; see
         // `rescue_stale_receipt_claims_tx`.
-        let (open, scan_full, cursor_at, cursor_id, cursor_run_lease): ReceiptRescueLookRow =
+        let (
+            scan_full,
+            open_job_ids,
+            open_run_leases,
+            cursor_at,
+            cursor_id,
+            cursor_run_lease,
+        ): StaleReceiptLookRow =
             sqlx::query_as(audited_sql(format!(
                 r#"
                 WITH {candidate_ctes},
                 seen AS (
                     SELECT
                         (SELECT COALESCE(sum(claimed_count), 0) >= $2 FROM candidate_keys) AS scan_full,
-                        count(*) FILTER (WHERE NOT is_closed AND NOT is_lease_managed) AS open
+                        array_agg(job_id ORDER BY rn, receipt_id) AS open_job_ids,
+                        array_agg(run_lease ORDER BY rn, receipt_id) AS open_run_leases
                     FROM members
+                    WHERE NOT is_closed AND NOT is_lease_managed
                 ),
                 advance_cursor AS (
                     UPDATE {schema}.claim_ring_slots AS slots
@@ -18884,7 +18918,7 @@ impl QueueStorage {
                     FROM (
                         SELECT deadline_at, batch_id
                         FROM members
-                        WHERE (SELECT open FROM seen) = 0
+                        WHERE (SELECT open_job_ids FROM seen) IS NULL
                         ORDER BY rn DESC
                         LIMIT 1
                     ) AS last
@@ -18892,8 +18926,9 @@ impl QueueStorage {
                     RETURNING slots.batch_deadline_cursor_deadline_at, slots.batch_deadline_cursor_batch_id
                 )
                 SELECT
-                    seen.open > 0,
                     seen.scan_full,
+                    COALESCE(seen.open_job_ids, '{{}}'),
+                    COALESCE(seen.open_run_leases, '{{}}'),
                     (SELECT batch_deadline_cursor_deadline_at FROM advance_cursor),
                     (SELECT batch_deadline_cursor_batch_id FROM advance_cursor),
                     (SELECT 0::bigint FROM advance_cursor)
@@ -18913,7 +18948,7 @@ impl QueueStorage {
             .fetch_one(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
-        if !open {
+        if open_job_ids.is_empty() {
             return Ok((
                 Vec::new(),
                 scan_full,
@@ -18923,11 +18958,18 @@ impl QueueStorage {
                     .map(|((at, id), lease)| (at, id, lease)),
             ));
         }
-        let candidate_ctes = candidate_ctes(&done_evidence_sql(schema, "items"));
+        let open: Vec<_> = open_job_ids.into_iter().zip(open_run_leases).collect();
+        let mut done = self.attempts_in_done_entries_tx(tx, &open).await?;
+        let (done_job_ids, done_run_leases): (Vec<i64>, Vec<i64>) = done.iter().copied().unzip();
+        let candidate_ctes = candidate_ctes(
+            "OR (items.job_id, items.run_lease) IN (
+                            SELECT done.job_id, done.run_lease
+                            FROM unnest($9::bigint[], $10::bigint[]) AS done(job_id, run_lease)
+                        )",
+        );
         // Lock before deciding; see `close_stale_receipt_claims_tx`.
-        let (locked_job_ids, locked_run_leases): (Vec<i64>, Vec<i64>) =
-            sqlx::query_as::<_, (i64, i64)>(audited_sql(format!(
-                r#"
+        let locked: Vec<(i64, i64)> = sqlx::query_as::<_, (i64, i64)>(audited_sql(format!(
+            r#"
                 WITH {candidate_ctes}
                 SELECT job_id, run_lease
                 FROM expired_members
@@ -18938,21 +18980,24 @@ impl QueueStorage {
                     )
                 )
                 "#
-            )))
-            .persistent(false)
-            .bind(slot)
-            .bind(scan_limit)
-            .bind(rescue_limit)
-            .bind(&excluded_job_ids)
-            .bind(&excluded_run_leases)
-            .bind(selected.is_none())
-            .bind(&selected_job_ids)
-            .bind(&selected_run_leases)
-            .fetch_all(tx.as_mut())
-            .await
-            .map_err(map_sqlx_error)?
-            .into_iter()
-            .unzip();
+        )))
+        .persistent(false)
+        .bind(slot)
+        .bind(scan_limit)
+        .bind(rescue_limit)
+        .bind(&excluded_job_ids)
+        .bind(&excluded_run_leases)
+        .bind(selected.is_none())
+        .bind(&selected_job_ids)
+        .bind(&selected_run_leases)
+        .bind(&done_job_ids)
+        .bind(&done_run_leases)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        done.extend(self.attempts_in_done_entries_tx(tx, &locked).await?);
+        let (done_job_ids, done_run_leases): (Vec<i64>, Vec<i64>) = done.into_iter().unzip();
+        let (locked_job_ids, locked_run_leases): (Vec<i64>, Vec<i64>) = locked.into_iter().unzip();
         let (rescued, scan_full, cursor_at, cursor_batch_id, cursor_run_lease): ReceiptRescueScanRow = sqlx::query_as(audited_sql(format!(
             r#"
             WITH {candidate_ctes},
@@ -18975,11 +19020,6 @@ impl QueueStorage {
                       WHERE closure_batches.receipt_ranges @> expired_members.receipt_id
                   )
                   AND NOT EXISTS (
-                      SELECT 1 FROM {schema}.done_entries AS done
-                      WHERE done.job_id = expired_members.job_id
-                        AND done.run_lease = expired_members.run_lease
-                  )
-                  AND NOT EXISTS (
                       SELECT 1 FROM {schema}.deferred_jobs AS deferred
                       WHERE deferred.job_id = expired_members.job_id
                         AND deferred.run_lease = expired_members.run_lease
@@ -18991,7 +19031,7 @@ impl QueueStorage {
                   )
                   AND (expired_members.job_id, expired_members.run_lease) IN (
                       SELECT locked.job_id, locked.run_lease
-                      FROM unnest($9::bigint[], $10::bigint[]) AS locked(job_id, run_lease)
+                      FROM unnest($11::bigint[], $12::bigint[]) AS locked(job_id, run_lease)
                   )
                   AND NOT EXISTS (
                       SELECT 1 FROM {schema}.leases AS lease
@@ -19112,6 +19152,8 @@ impl QueueStorage {
         .bind(selected.is_none())
         .bind(&selected_job_ids)
         .bind(&selected_run_leases)
+        .bind(&done_job_ids)
+        .bind(&done_run_leases)
         .bind(&locked_job_ids)
         .bind(&locked_run_leases)
         .fetch_one(tx.as_mut())
@@ -21199,6 +21241,22 @@ impl QueueStorage {
             let batch_indices: Vec<i32> =
                 group.iter().map(|claim| claim.claim_batch_index).collect();
             let receipt_ids: Vec<i64> = group.iter().map(|claim| claim.receipt_id).collect();
+            // Naming each queue slot's own child leaves the others to queue
+            // prune, which these claims already keep out of their own.
+            let ready_slots: BTreeSet<i32> = group.iter().map(|claim| claim.ready_slot).collect();
+            let not_done = ready_slots
+                .into_iter()
+                .map(|slot| {
+                    let done_child = done_child_name(schema, ring_slot_number(slot, "queue")?);
+                    Ok(format!(
+                        "AND NOT EXISTS (
+                          SELECT 1 FROM {done_child} AS done
+                          WHERE done.job_id = inflight.job_id AND done.run_lease = inflight.run_lease
+                      )"
+                    ))
+                })
+                .collect::<Result<Vec<_>, AwaError>>()?
+                .join("\n                      ");
             // Every pass sends one text per slot, too rarely to earn a place in
             // the connection's statement cache.
             let refreshed: i64 = sqlx::query_scalar(audited_sql(format!(
@@ -21227,10 +21285,7 @@ impl QueueStorage {
                           WHERE closure_batches.claim_slot = inflight.claim_slot
                             AND closure_batches.receipt_ranges @> inflight.receipt_id
                       )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM {schema}.done_entries AS done
-                          WHERE done.job_id = inflight.job_id AND done.run_lease = inflight.run_lease
-                      )
+                      {not_done}
                       AND NOT EXISTS (
                           SELECT 1 FROM {schema}.deferred_jobs AS deferred
                           WHERE deferred.job_id = inflight.job_id AND deferred.run_lease = inflight.run_lease
