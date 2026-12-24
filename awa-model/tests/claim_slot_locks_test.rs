@@ -350,3 +350,90 @@ async fn receipt_rescue_locks_only_the_slots_it_walks(pool: PgPool) -> TestResul
     }
     Ok(())
 }
+
+/// Most walks find every claim closed. Those must not touch the queue ring:
+/// each partition they lock stays locked until the rescue transaction ends.
+#[sqlx::test(migrations = false)]
+async fn receipt_rescue_of_closed_claims_leaves_the_queue_ring_alone(pool: PgPool) -> TestResult {
+    migrations::run(&pool).await?;
+    let store = QueueStorage::new(QueueStorageConfig {
+        schema: SCHEMA.into(),
+        claim_slot_count: SLOTS as usize,
+        ..Default::default()
+    })?;
+    store.install(&pool).await?;
+
+    let mut jobs = claim(&pool, &store, 3, false).await?;
+    jobs.extend(claim(&pool, &store, 3, true).await?);
+    for n in 0..3 {
+        let params = params_with(&Work { n }, InsertOpts::default())?;
+        store.enqueue_params_batch(&pool, &[params]).await?;
+    }
+    let with_deadline = store
+        .claim_runtime_batch(&pool, "default", 3, Duration::from_millis(1))
+        .await?;
+    assert_eq!(with_deadline.len(), 3);
+    jobs.extend(with_deadline);
+    let done = store.complete_runtime_batch(&pool, &jobs).await?;
+    assert_eq!(done.len(), jobs.len());
+    let slot = jobs[0].claim.receipt_claim_slot().ok_or("a receipt")?;
+    // A claim of the older row-per-claim shape, closed too.
+    sqlx::query(audited_sql(format!(
+        "INSERT INTO {SCHEMA}.lease_claims
+             (claim_slot, ready_slot, ready_generation, job_id, run_lease, queue, priority,
+              attempt, max_attempts, lane_seq, deadline_at, claimed_at, closed_at)
+         VALUES ($1, 0, 0, 1000000, 1, $2, 2, 1, 5, 1000000,
+                 clock_timestamp(), clock_timestamp(), clock_timestamp())"
+    )))
+    .bind(slot)
+    .bind(QUEUE)
+    .execute(&pool)
+    .await?;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Stand in for queue prune.
+    let mut prune = pool.begin().await?;
+    sqlx::query(audited_sql(format!(
+        "LOCK TABLE {SCHEMA}.done_entries, {SCHEMA}.ready_entries, {SCHEMA}.ready_segments,
+             {SCHEMA}.receipt_completion_batches IN ACCESS EXCLUSIVE MODE"
+    )))
+    .execute(prune.as_mut())
+    .await?;
+    let rescuer = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            pool.connect_options()
+                .as_ref()
+                .clone()
+                .options([("lock_timeout", "300ms")]),
+        )
+        .await?;
+    let options = RescueBatchOptions::default();
+    let stale = store
+        .rescue_stale_heartbeats_batch(&rescuer, Duration::from_millis(1), &|_| false, &options)
+        .await?;
+    let expired = store
+        .rescue_expired_deadlines_batch(&rescuer, &|_| false, &options)
+        .await?;
+    prune.rollback().await?;
+
+    for (what, batch, cursors) in [("stale", stale, 1), ("expired", expired, 2)] {
+        assert_eq!(batch.rescued.len(), 0, "{what}");
+        assert!(!batch.saturated, "{what}");
+        assert!(batch.idle_slots.contains(&slot), "{what}");
+        let walked = batch
+            .scan_progress
+            .iter()
+            .find(|progress| progress.slot == slot)
+            .ok_or("the slot was not walked")?;
+        assert_eq!(walked.cursors.len(), cursors, "{what}");
+        assert!(
+            walked
+                .cursors
+                .iter()
+                .all(|cursor| cursor.position.is_some()),
+            "{what}: the cursor stayed behind: {walked:?}"
+        );
+    }
+    Ok(())
+}

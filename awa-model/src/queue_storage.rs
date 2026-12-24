@@ -810,6 +810,9 @@ type ReceiptRescueScanRow = (
     Option<i64>,
     Option<i64>,
 );
+/// What a rescue walk found without `done_entries`: whether any candidate may
+/// still need rescue, whether the scan window filled, and the advanced cursor.
+type ReceiptRescueLookRow = (bool, bool, Option<DateTime<Utc>>, Option<i64>, Option<i64>);
 
 /// Where a rescue sends an exhausted attempt on a queue whose DLQ is enabled.
 struct RescueDlq<'a> {
@@ -1520,6 +1523,56 @@ fn receipt_evidence_sql(
     evidence: ReceiptEvidence,
     closed_ranges: Option<&str>,
 ) -> String {
+    receipt_evidence_sql_from(
+        schema,
+        closure_rel,
+        closure_batch_rel,
+        claims_alias,
+        evidence,
+        closed_ranges,
+        true,
+    )
+}
+
+/// Closed evidence from everything but `done_entries`, whose partitions belong
+/// to the queue ring.
+fn receipt_evidence_without_done_sql(
+    schema: &str,
+    closure_rel: &str,
+    closure_batch_rel: &str,
+    claims_alias: &str,
+) -> String {
+    receipt_evidence_sql_from(
+        schema,
+        closure_rel,
+        closure_batch_rel,
+        claims_alias,
+        ReceiptEvidence::Closed,
+        None,
+        false,
+    )
+}
+
+/// The `done_entries` term of a rescue walk's closed evidence.
+fn done_evidence_sql(schema: &str, claims_alias: &str) -> String {
+    format!(
+        r#"OR EXISTS (
+                            SELECT 1 FROM {schema}.done_entries AS done
+                            WHERE done.job_id = {claims_alias}.job_id
+                              AND done.run_lease = {claims_alias}.run_lease
+                        )"#
+    )
+}
+
+fn receipt_evidence_sql_from(
+    schema: &str,
+    closure_rel: &str,
+    closure_batch_rel: &str,
+    claims_alias: &str,
+    evidence: ReceiptEvidence,
+    closed_ranges: Option<&str>,
+    include_done: bool,
+) -> String {
     let (null_test, join, exists, range_fence) = match evidence {
         ReceiptEvidence::Closed => ("NOT NULL", "OR", "EXISTS", ""),
         ReceiptEvidence::Open => (
@@ -1543,6 +1596,17 @@ fn receipt_evidence_sql(
             )"
         ),
     };
+    let done_evidence = if include_done {
+        format!(
+            "{join} {exists} (
+                SELECT 1 FROM {schema}.done_entries AS done
+                WHERE done.job_id = {claims_alias}.job_id
+                  AND done.run_lease = {claims_alias}.run_lease
+            )"
+        )
+    } else {
+        String::new()
+    };
     // `receipt_id` is allocated from a global sequence and identifies a claim.
     // Closures retain that claim's slot; match it to prune unrelated partitions.
     // Compact closure batches retain the raw receipt array for audit/debugging,
@@ -1558,11 +1622,7 @@ fn receipt_evidence_sql(
                   AND closures.run_lease = {claims_alias}.run_lease
             )
             {join} {closure_batch_evidence}
-            {join} {exists} (
-                SELECT 1 FROM {schema}.done_entries AS done
-                WHERE done.job_id = {claims_alias}.job_id
-                  AND done.run_lease = {claims_alias}.run_lease
-            )
+            {done_evidence}
             {join} {exists} (
                 SELECT 1 FROM {schema}.deferred_jobs AS deferred
                 WHERE deferred.job_id = {claims_alias}.job_id
@@ -17222,8 +17282,9 @@ impl QueueStorage {
         let claim_batch_child = claim_batch_child_name(schema, slot as usize);
         let closure_child = closure_child_name(schema, slot as usize);
         let closure_batch_child = claim_closure_batch_child_name(schema, slot as usize);
-        let candidate_ctes = format!(
-            r#"
+        let candidate_ctes = |done_evidence: &str| {
+            format!(
+                r#"
             cursor_row AS (
                 SELECT
                     rescue_cursor_claimed_at,
@@ -17478,11 +17539,7 @@ impl QueueStorage {
                             FROM {closure_batch_child} AS closure_batches
                             WHERE closure_batches.receipt_ranges @> candidate_rows.receipt_id
                         )
-                        OR EXISTS (
-                            SELECT 1 FROM {schema}.done_entries AS done
-                            WHERE done.job_id = candidate_rows.job_id
-                              AND done.run_lease = candidate_rows.run_lease
-                        )
+                        {done_evidence}
                         OR EXISTS (
                             SELECT 1 FROM {schema}.deferred_jobs AS deferred
                             WHERE deferred.job_id = candidate_rows.job_id
@@ -17522,7 +17579,73 @@ impl QueueStorage {
                 ORDER BY rn
                 LIMIT $4
             )"#
-        );
+            )
+        };
+        // Almost every walk finds nothing to rescue, and only `done_entries`
+        // needs the queue ring, so look without it first. A statement that
+        // names it locks every queue partition until the rescue transaction
+        // ends, which holds back queue prune.
+        let (open, scan_full, cursor_at, cursor_job_id, cursor_run_lease): ReceiptRescueLookRow =
+            sqlx::query_as(audited_sql(format!(
+                r#"
+                WITH {candidate_ctes},
+                seen AS (
+                    SELECT
+                        count(*) AS count,
+                        count(*) FILTER (
+                            WHERE is_stale AND NOT is_closed AND NOT is_lease_managed
+                        ) AS open
+                    FROM candidates
+                ),
+                advance_cursor AS (
+                    UPDATE {schema}.claim_ring_slots AS slots
+                    SET rescue_cursor_claimed_at = last.claimed_at,
+                        rescue_cursor_job_id = last.job_id,
+                        rescue_cursor_run_lease = last.run_lease
+                    FROM (
+                        SELECT claimed_at, job_id, run_lease
+                        FROM candidates
+                        WHERE (SELECT open FROM seen) = 0
+                        ORDER BY rn DESC
+                        LIMIT 1
+                    ) AS last
+                    WHERE slots.slot = $1
+                    RETURNING slots.rescue_cursor_claimed_at, slots.rescue_cursor_job_id, slots.rescue_cursor_run_lease
+                )
+                SELECT
+                    seen.open > 0,
+                    seen.count >= $3,
+                    (SELECT rescue_cursor_claimed_at FROM advance_cursor),
+                    (SELECT rescue_cursor_job_id FROM advance_cursor),
+                    (SELECT rescue_cursor_run_lease FROM advance_cursor)
+                FROM seen
+                "#,
+                candidate_ctes = candidate_ctes("")
+            )))
+            .persistent(false)
+            .bind(slot)
+            .bind(cutoff)
+            .bind(scan_limit)
+            .bind(rescue_limit)
+            .bind(&excluded_job_ids)
+            .bind(&excluded_run_leases)
+            .bind(selected.is_none())
+            .bind(&selected_job_ids)
+            .bind(&selected_run_leases)
+            .fetch_one(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        if !open {
+            return Ok((
+                Vec::new(),
+                scan_full,
+                cursor_at
+                    .zip(cursor_job_id)
+                    .zip(cursor_run_lease)
+                    .map(|((at, id), lease)| (at, id, lease)),
+            ));
+        }
+        let candidate_ctes = candidate_ctes(&done_evidence_sql(schema, "candidate_rows"));
         // Closers take the attempt's advisory lock before their statement
         // snapshot. Rescue takes the same locks in a statement of its own,
         // so the statement that decides and writes the closure starts after
@@ -17952,8 +18075,15 @@ impl QueueStorage {
         let closure_batch_child = claim_closure_batch_child_name(schema, slot as usize);
         let closed_evidence =
             receipt_closed_evidence_sql(schema, &closure_child, &closure_batch_child, "claims");
-        let candidate_ctes = format!(
-            r#"
+        let ring_evidence = receipt_evidence_without_done_sql(
+            schema,
+            &closure_child,
+            &closure_batch_child,
+            "claims",
+        );
+        let candidate_ctes = |closed_evidence: &str| {
+            format!(
+                r#"
             cursor_row AS (
                 SELECT
                     deadline_cursor_deadline_at,
@@ -18062,7 +18192,70 @@ impl QueueStorage {
                 ORDER BY rn
                 LIMIT $3
             )"#
-        );
+            )
+        };
+        // Look without the queue ring first; see
+        // `rescue_stale_receipt_claims_for_slot_tx`.
+        let (open, scan_full, cursor_at, cursor_id, cursor_run_lease): ReceiptRescueLookRow =
+            sqlx::query_as(audited_sql(format!(
+                r#"
+                WITH {candidate_ctes},
+                seen AS (
+                    SELECT
+                        count(*) >= $2 AS scan_full,
+                        count(*) FILTER (
+                            WHERE is_expired AND NOT is_closed AND NOT is_lease_managed
+                        ) AS open
+                    FROM candidates
+                ),
+                advance_cursor AS (
+                    UPDATE {schema}.claim_ring_slots AS slots
+                    SET deadline_cursor_deadline_at = last.deadline_at,
+                        deadline_cursor_job_id = last.job_id,
+                        deadline_cursor_run_lease = last.run_lease
+                    FROM (
+                        SELECT deadline_at, job_id, run_lease
+                        FROM candidates
+                        WHERE (SELECT open FROM seen) = 0
+                        ORDER BY rn DESC
+                        LIMIT 1
+                    ) AS last
+                    WHERE slots.slot = $1
+                    RETURNING slots.deadline_cursor_deadline_at, slots.deadline_cursor_job_id, slots.deadline_cursor_run_lease
+                )
+                SELECT
+                    seen.open > 0,
+                    seen.scan_full,
+                    (SELECT deadline_cursor_deadline_at FROM advance_cursor),
+                    (SELECT deadline_cursor_job_id FROM advance_cursor),
+                    (SELECT deadline_cursor_run_lease FROM advance_cursor)
+                FROM seen
+                "#,
+                candidate_ctes = candidate_ctes(&ring_evidence)
+            )))
+            .persistent(false)
+            .bind(slot)
+            .bind(scan_limit)
+            .bind(rescue_limit)
+            .bind(&excluded_job_ids)
+            .bind(&excluded_run_leases)
+            .bind(selected.is_none())
+            .bind(&selected_job_ids)
+            .bind(&selected_run_leases)
+            .fetch_one(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        if !open {
+            return Ok((
+                Vec::new(),
+                scan_full,
+                cursor_at
+                    .zip(cursor_id)
+                    .zip(cursor_run_lease)
+                    .map(|((at, id), lease)| (at, id, lease)),
+            ));
+        }
+        let candidate_ctes = candidate_ctes(&closed_evidence);
         // Lock before deciding; see `rescue_stale_receipt_claims_for_slot_tx`.
         let (locked_job_ids, locked_run_leases): (Vec<i64>, Vec<i64>) =
             sqlx::query_as::<_, (i64, i64)>(audited_sql(format!(
@@ -18267,8 +18460,9 @@ impl QueueStorage {
         let claim_batch_child = claim_batch_child_name(schema, slot as usize);
         let closure_child = closure_child_name(schema, slot as usize);
         let closure_batch_child = claim_closure_batch_child_name(schema, slot as usize);
-        let candidate_ctes = format!(
-            r#"
+        let candidate_ctes = |done_evidence: &str| {
+            format!(
+                r#"
             cursor_row AS (
                 SELECT
                     batch_deadline_cursor_deadline_at,
@@ -18402,11 +18596,7 @@ impl QueueStorage {
                             FROM {closure_batch_child} AS closure_batches
                             WHERE closure_batches.receipt_ranges @> items.receipt_id
                         )
-                        OR EXISTS (
-                            SELECT 1 FROM {schema}.done_entries AS done
-                            WHERE done.job_id = items.job_id
-                              AND done.run_lease = items.run_lease
-                        )
+                        {done_evidence}
                         OR EXISTS (
                             SELECT 1 FROM {schema}.deferred_jobs AS deferred
                             WHERE deferred.job_id = items.job_id
@@ -18453,7 +18643,67 @@ impl QueueStorage {
                 ORDER BY rn, receipt_id
                 LIMIT $3
             )"#
-        );
+            )
+        };
+        // Look without the queue ring first; see
+        // `rescue_stale_receipt_claims_for_slot_tx`.
+        let (open, scan_full, cursor_at, cursor_id, cursor_run_lease): ReceiptRescueLookRow =
+            sqlx::query_as(audited_sql(format!(
+                r#"
+                WITH {candidate_ctes},
+                seen AS (
+                    SELECT
+                        (SELECT COALESCE(sum(claimed_count), 0) >= $2 FROM candidate_keys) AS scan_full,
+                        count(*) FILTER (WHERE NOT is_closed AND NOT is_lease_managed) AS open
+                    FROM members
+                ),
+                advance_cursor AS (
+                    UPDATE {schema}.claim_ring_slots AS slots
+                    SET batch_deadline_cursor_deadline_at = last.deadline_at,
+                        batch_deadline_cursor_batch_id = last.batch_id
+                    FROM (
+                        SELECT deadline_at, batch_id
+                        FROM members
+                        WHERE (SELECT open FROM seen) = 0
+                        ORDER BY rn DESC
+                        LIMIT 1
+                    ) AS last
+                    WHERE slots.slot = $1
+                    RETURNING slots.batch_deadline_cursor_deadline_at, slots.batch_deadline_cursor_batch_id
+                )
+                SELECT
+                    seen.open > 0,
+                    seen.scan_full,
+                    (SELECT batch_deadline_cursor_deadline_at FROM advance_cursor),
+                    (SELECT batch_deadline_cursor_batch_id FROM advance_cursor),
+                    (SELECT 0::bigint FROM advance_cursor)
+                FROM seen
+                "#,
+                candidate_ctes = candidate_ctes("")
+            )))
+            .persistent(false)
+            .bind(slot)
+            .bind(scan_limit)
+            .bind(rescue_limit)
+            .bind(&excluded_job_ids)
+            .bind(&excluded_run_leases)
+            .bind(selected.is_none())
+            .bind(&selected_job_ids)
+            .bind(&selected_run_leases)
+            .fetch_one(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+        if !open {
+            return Ok((
+                Vec::new(),
+                scan_full,
+                cursor_at
+                    .zip(cursor_id)
+                    .zip(cursor_run_lease)
+                    .map(|((at, id), lease)| (at, id, lease)),
+            ));
+        }
+        let candidate_ctes = candidate_ctes(&done_evidence_sql(schema, "items"));
         // Lock before deciding; see `rescue_stale_receipt_claims_for_slot_tx`.
         let (locked_job_ids, locked_run_leases): (Vec<i64>, Vec<i64>) =
             sqlx::query_as::<_, (i64, i64)>(audited_sql(format!(
