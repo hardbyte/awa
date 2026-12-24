@@ -1408,6 +1408,36 @@ async fn a_long_attempt_claimed_from_a_parked_slot_is_parked(pool: PgPool) -> Te
     Ok(())
 }
 
+/// Each claim slot is searched by itself, and the leases after them.
+#[sqlx::test(migrations = false)]
+async fn the_oldest_attempts_are_found_first_across_claim_slots(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_oldest").await?;
+    enqueue(&pool, &store, LANE, 0..6).await?;
+    let mut started = Vec::new();
+    for round in 0..3 {
+        let claimed = store
+            .claim_runtime_batch(&pool, LANE, 2, Duration::from_secs(600))
+            .await?;
+        assert_eq!(claimed.len(), 2);
+        started.extend(claimed.iter().map(|job| (job.job.id, job.job.run_lease)));
+        if round < 2 {
+            store.rotate_claims(&pool).await?;
+        }
+    }
+    for (job_id, run_lease) in [started[0], started[3]] {
+        store
+            .register_callback(&pool, job_id, run_lease, Duration::from_secs(600))
+            .await?;
+    }
+    for limit in [1, 3, 5, 6, 100] {
+        let found = store
+            .long_attempts_in_rings(&pool, Duration::ZERO, limit)
+            .await?;
+        assert_eq!(found, started[..limit.min(6)]);
+    }
+    Ok(())
+}
+
 /// Moves fill the parked partition faster than statistics are gathered on it.
 /// A heartbeat must look its attempts up one by one even so: comparing every
 /// one of them with every parked lease takes seconds once there are thousands.

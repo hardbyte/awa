@@ -122,44 +122,51 @@ impl QueueStorage {
         limit: usize,
     ) -> Result<Vec<(i64, i64)>, AwaError> {
         let schema = self.schema();
-        // The search names every partition of eight tables for each claim
-        // slot. Compiling the plan can take ten seconds and more, against a
-        // tenth of a second to run it.
+        // Compiling the plans can take far longer than running them.
         let mut tx = pool
             .begin_with(DRAIN_TRANSACTION_BEGIN)
             .await
             .map_err(map_sqlx_error)?;
-        let open_claims = (0..self.claim_slot_count())
+        // Each claim slot's search names every partition of eight tables. One
+        // statement for all slots took PostgreSQL 24 MB to plan, which the
+        // connection's backend then kept. Leases come last, so an attempt that
+        // gets its lease meanwhile is found twice rather than missed.
+        let searches = (0..self.claim_slot_count())
             .map(|slot| {
                 format!(
-                    "SELECT job_id, run_lease, claimed_at FROM ({}) AS slot_claims",
+                    "SELECT job_id, run_lease, claimed_at AS started_at FROM ({}) AS slot_claims",
                     open_receipt_running_claim_times_sql_in_slot(schema, slot)
                 )
             })
-            .collect::<Vec<_>>()
-            .join(" UNION ALL ");
-        let attempts = sqlx::query_as(audited_sql(format!(
-            r#"
-            SELECT job_id, run_lease FROM (
-                SELECT job_id, run_lease, attempted_at AS started_at
-                FROM {schema}.leases
-                WHERE lease_slot <> {PARKED_LEASE_SLOT}
-                UNION ALL
-                SELECT job_id, run_lease, claimed_at FROM ({open_claims}) AS open_claims
-            ) AS attempts
-            WHERE started_at < clock_timestamp() - make_interval(secs => $1)
-            ORDER BY started_at, job_id
-            LIMIT $2
-            "#
-        )))
-        .persistent(false)
-        .bind(min_age.as_secs_f64())
-        .bind(limit as i64)
-        .fetch_all(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?;
+            .chain(std::iter::once(format!(
+                "SELECT job_id, run_lease, attempted_at AS started_at FROM {schema}.leases \
+                 WHERE lease_slot <> {PARKED_LEASE_SLOT}"
+            )));
+        let mut attempts = BTreeMap::new();
+        for search in searches {
+            let found: Vec<(i64, i64, DateTime<Utc>)> = sqlx::query_as(audited_sql(format!(
+                r#"
+                SELECT job_id, run_lease, started_at FROM ({search}) AS attempts
+                WHERE started_at < clock_timestamp() - make_interval(secs => $1)
+                ORDER BY started_at, job_id
+                LIMIT $2
+                "#
+            )))
+            .persistent(false)
+            .bind(min_age.as_secs_f64())
+            .bind(limit as i64)
+            .fetch_all(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
+            for (job_id, run_lease, started_at) in found {
+                attempts.insert((job_id, run_lease), started_at);
+            }
+        }
         tx.commit().await.map_err(map_sqlx_error)?;
-        Ok(attempts)
+        let mut attempts: Vec<_> = attempts.into_iter().collect();
+        attempts.sort_by_key(|&((job_id, _), started_at)| (started_at, job_id));
+        attempts.truncate(limit);
+        Ok(attempts.into_iter().map(|(attempt, _)| attempt).collect())
     }
 
     async fn park_attempts_batch(

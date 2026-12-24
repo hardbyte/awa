@@ -127,6 +127,10 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   lease gets one there directly. That partition is number 1,000, so a worker
   configured with more than 1,000 lease slots (the default is 8) now refuses to
   start.
+- **Looking for attempts to park takes less database memory** (#779). The
+  maintenance leader searched every claim slot in one statement, and planning
+  it added about 24 MB or more to each connection it ran on. It now searches one
+  slot at a time, which needs about 4 MB.
 - **Heartbeats stay fast after thousands of attempts are parked at once**
   (#779). PostgreSQL has no statistics on newly parked leases, so a pass
   compared each of them with each heartbeat: 2,750 leases took up to four
