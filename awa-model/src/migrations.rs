@@ -5,7 +5,7 @@ use sqlx::PgPool;
 use tracing::{info, warn};
 
 /// Current schema version.
-pub const CURRENT_VERSION: i32 = 76;
+pub const CURRENT_VERSION: i32 = 77;
 
 /// Migrations that require an exclusive (no-live-runtime) upgrade window.
 ///
@@ -403,6 +403,7 @@ const MIGRATIONS: &[(i32, &str, &[&str])] = &[
         "Use compact claim routing and parked slots together",
         &[V23_UP, V66_UP, V71_UP, V76_UP],
     ),
+    (77, "Keep awa.jobs reads linear in retained jobs", &[V77_UP]),
 ];
 
 const V1_UP: &str = include_str!("../migrations/v001_canonical_schema.sql");
@@ -487,6 +488,7 @@ const V73_UP: &str = include_str!("../migrations/v073_restrict_lane_provisioning
 const V74_UP: &str = include_str!("../migrations/v074_long_queue_notify_channel.sql");
 const V75_UP: &str = include_str!("../migrations/v075_new_databases_use_queue_storage.sql");
 const V76_UP: &str = include_str!("../migrations/v076_route_parked_slots.sql");
+const V77_UP: &str = include_str!("../migrations/v077_jobs_compat_linear_reads.sql");
 
 /// Old version numbers from pre-0.4 releases that used V3/V4/V5 numbering.
 /// Also tolerates the unreleased inline-V6 branch numbering used during review.

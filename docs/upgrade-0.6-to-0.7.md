@@ -594,6 +594,12 @@ If you use a custom storage schema in a new database, start a worker configured 
 
 [Compact claim routing](#optional-compact-claim-routing-v066) and [parked slots](#optional-parked-slots-v071) refused to be enabled in the same schema. v076 removes that limit. It replaces functions only, and both stay off until you enable them. If you turned one on before v076, enabling the other updates what the first installed.
 
+## v077: faster reads of `awa.jobs`
+
+v077 replaces the function behind the `awa.jobs` view again. The rows are the same, but the time a read takes now grows in step with the jobs that storage retains, where it could grow with their square. In one test with 233,000 retained jobs, a count that timed out after 90 seconds takes 3. Binaries before v077 can run before or after it.
+
+Every read of the view still visits every retained job, whatever its `WHERE` clause, and holds back storage reclamation while it runs. If you use the [Postgres-only dashboard or alert rules](grafana/README.md), apply this migration, and prefer the Prometheus ones on a busy database.
+
 ## Queue stripes are deprecated
 
 `queue_stripe_count` (Python `queue_storage_queue_stripe_count`) is deprecated and will be removed in 0.8 ([#752](https://github.com/hardbyte/awa/issues/752)). A value above 1 logs a warning, and Python also raises a `DeprecationWarning`. Use `enqueue_shards` for more throughput on one queue, or `PartitionedQueue` where partitions need their own policies; see [Scaling a hot queue](concepts/scaling-a-hot-queue.md).
