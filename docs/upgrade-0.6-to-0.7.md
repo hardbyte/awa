@@ -600,7 +600,7 @@ v077 replaces the function behind the `awa.jobs` view again. The rows are the sa
 
 Every read of the view still visits every retained job, whatever its `WHERE` clause, and holds back storage reclamation while it runs. If you use the [Postgres-only dashboard or alert rules](grafana/README.md), apply this migration, and prefer the Prometheus ones on a busy database.
 
-The function now reads two tables that it used to reach through `terminal_jobs`. A role with `SELECT` on every table in the schema needs nothing. A read-only role with grants on chosen tables needs these before the migration, or its reads of `awa.jobs` fail with `permission denied`:
+The function now reads two tables that it used to reach through `terminal_jobs`. A role with `SELECT` on every table in the schema needs nothing. A read-only role with grants on chosen tables needs these before the migration, or its reads of `awa.jobs` fail with `permission denied`. Use your storage schema in place of `awa`:
 
 ```sql
 GRANT SELECT ON awa.receipt_completion_batches, awa.receipt_completion_tombstones TO awa_readonly;

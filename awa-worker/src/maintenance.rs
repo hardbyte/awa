@@ -2541,7 +2541,10 @@ impl MaintenanceService {
                     IdleRotateBackoff::new(vacuum_claim_interval.unwrap_or(Duration::from_secs(1)));
                 // Runs beside the ring branches, so that waiting for long reads
                 // to end does not hold up the rings they do not block.
-                let mut gate_wait: Option<GateWait<'_>> = None;
+                // While it waits, they use its pool: the reads held back keep
+                // connections of the leader's, and a branch waiting for one
+                // would keep the gate shut once it closes.
+                let mut gate_wait: Option<(PgPool, GateWait<'_>)> = None;
                 let mut next_gate_wait = Instant::now();
                 loop {
                     if gate_wait.is_none()
@@ -2550,11 +2553,15 @@ impl MaintenanceService {
                     {
                         gate_wait = self.hold_long_reads();
                     }
+                    let pool = match &gate_wait {
+                        Some((pool, _)) => pool.clone(),
+                        None => self.pool.clone(),
+                    };
                     tokio::select! {
                         _ = term.cancelled() => return,
                         gate = async {
                             match &mut gate_wait {
-                                Some(wait) => wait.as_mut().await,
+                                Some((_, wait)) => wait.as_mut().await,
                                 None => std::future::pending().await,
                             }
                         } => {
@@ -2583,8 +2590,8 @@ impl MaintenanceService {
                             }
                             if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::RotateQueue.classification().0, interval, &self.metrics) {
                                 let idle = self.admitted(MaintenanceBranch::RotateQueue, timer, async {
-                                    let idle = self.rotate_queue_storage_queue(&self.pool, &prune_tracker).await;
-                                    self.maintain_parked_slots(&self.pool, &prune_tracker).await;
+                                    let idle = self.rotate_queue_storage_queue(&pool, &prune_tracker).await;
+                                    self.maintain_parked_slots(&pool, &prune_tracker).await;
                                     idle
                                 }).await;
                                 queue_idle_backoff.record(idle);
@@ -2605,7 +2612,7 @@ impl MaintenanceService {
                                 continue;
                             }
                             if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::RotateLease.classification().0, interval, &self.metrics) {
-                                let idle = self.admitted(MaintenanceBranch::RotateLease, timer, self.rotate_queue_storage_leases(&self.pool, &prune_tracker)).await;
+                                let idle = self.admitted(MaintenanceBranch::RotateLease, timer, self.rotate_queue_storage_leases(&pool, &prune_tracker)).await;
                                 lease_idle_backoff.record(idle);
                             }
                         }
@@ -2624,7 +2631,7 @@ impl MaintenanceService {
                                 continue;
                             }
                             if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::RotateClaim.classification().0, interval, &self.metrics) {
-                                let idle = self.admitted(MaintenanceBranch::RotateClaim, timer, self.rotate_queue_storage_claims(&self.pool, &prune_tracker)).await;
+                                let idle = self.admitted(MaintenanceBranch::RotateClaim, timer, self.rotate_queue_storage_claims(&pool, &prune_tracker)).await;
                                 claim_idle_backoff.record(idle);
                             }
                         }
@@ -5406,19 +5413,20 @@ impl MaintenanceService {
     /// bounded lock requests can't wait them out without stalling claims. A
     /// ring that stays blocked stops rotating, and all work then lands in one
     /// ever larger slot, which makes those reads, and claims, slower still.
-    fn hold_long_reads(&self) -> Option<GateWait<'_>> {
+    fn hold_long_reads(&self) -> Option<(PgPool, GateWait<'_>)> {
         let runtime = self.storage.queue_storage()?;
         if !self.control.allowed() {
             return None;
         }
-        Some(Box::pin(async move {
-            let pool = self
-                .pool
-                .options()
-                .clone()
-                .min_connections(0)
-                .max_connections(GATED_PRUNE_CONNECTIONS)
-                .connect_lazy_with((*self.pool.connect_options()).clone());
+        let pool = self
+            .pool
+            .options()
+            .clone()
+            .min_connections(0)
+            .max_connections(GATED_PRUNE_CONNECTIONS)
+            .connect_lazy_with((*self.pool.connect_options()).clone());
+        let ring_pool = pool.clone();
+        let wait: GateWait<'_> = Box::pin(async move {
             match runtime
                 .store
                 .hold_long_reads(&pool, GATED_PRUNE_READ_WAIT)
@@ -5437,11 +5445,12 @@ impl MaintenanceService {
                     None
                 }
             }
-        }))
+        });
+        Some((ring_pool, wait))
     }
 
-    /// Turns the queue and claim rings, and empties the parked slots, while
-    /// `gate` holds back long reads, until neither ring has more to reclaim or
+    /// Turns the rings, and empties the parked slots, while `gate` holds back
+    /// long reads, until no ring has more to reclaim or
     /// [`GATED_PRUNE_BUDGET`] is spent. Then lets the reads through.
     async fn run_gated_prune(&self, pass: GatedPass, prune_tracker: &PruneBackoffTracker) {
         let GatedPass { gate, pool } = pass;
@@ -5449,13 +5458,15 @@ impl MaintenanceService {
             let deadline = Instant::now() + GATED_PRUNE_BUDGET;
             admission
                 .run(Box::pin(async {
-                    for branch in [PRUNE_BRANCH_QUEUE, PRUNE_BRANCH_CLAIM] {
+                    for branch in [PRUNE_BRANCH_QUEUE, PRUNE_BRANCH_CLAIM, PRUNE_BRANCH_LEASE] {
                         loop {
                             let (_, pruned_before) = prune_tracker.progress(branch);
                             if branch == PRUNE_BRANCH_QUEUE {
                                 self.rotate_queue_storage_queue(&pool, prune_tracker).await;
-                            } else {
+                            } else if branch == PRUNE_BRANCH_CLAIM {
                                 self.rotate_queue_storage_claims(&pool, prune_tracker).await;
+                            } else {
+                                self.rotate_queue_storage_leases(&pool, prune_tracker).await;
                             }
                             let (blocked, pruned) = prune_tracker.progress(branch);
                             if (!blocked && pruned == pruned_before) || Instant::now() >= deadline {
@@ -5466,11 +5477,15 @@ impl MaintenanceService {
                             }
                         }
                     }
-                    *self
-                        .parked_slots_due
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                    self.maintain_parked_slots(&pool, prune_tracker).await;
+                    // Each ring gets at least one try, and the parked slots what
+                    // is left of the budget.
+                    if Instant::now() < deadline {
+                        *self
+                            .parked_slots_due
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                        self.maintain_parked_slots(&pool, prune_tracker).await;
+                    }
                 }))
                 .await;
         }
@@ -9617,7 +9632,10 @@ mod tests {
 
         let gate = tokio::time::timeout(
             Duration::from_secs(10),
-            service.hold_long_reads().expect("queue storage is active"),
+            service
+                .hold_long_reads()
+                .expect("queue storage is active")
+                .1,
         )
         .await
         .expect("the reads in progress end")
