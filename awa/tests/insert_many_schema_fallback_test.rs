@@ -2,11 +2,10 @@
 //! `awa.insert_jobs_compat_batch` (migration v055), and the migrations that
 //! install it (v055) and replace its body (v057).
 //!
-//! A binary may run ahead of `awa migrate`. Generic `insert_many` keeps using
-//! the per-row function; COPY probes its own connection and uses the batch
-//! function when it is installed and callable. Different databases in one
-//! process can differ in whether they have the function without aborting their
-//! caller's transactions.
+//! A binary may run ahead of `awa migrate`. `insert_many` then fails and says
+//! to migrate; COPY probes its own connection and uses the batch function when
+//! it is installed and callable. Different databases in one process can differ
+//! in whether they have the function.
 //!
 //! Requires a running Postgres instance and a role that may create databases
 //! and roles.
@@ -104,6 +103,15 @@ fn jobs(queue: &str, range: std::ops::Range<i64>, unique: bool) -> Vec<InsertPar
         .collect()
 }
 
+/// A call that needs the batch function says so, and how to get it.
+fn assert_asks_for_migration(result: Result<Vec<awa::JobRow>, AwaError>) {
+    assert!(
+        matches!(&result, Err(AwaError::Validation(message))
+            if message.contains(BATCH_FUNCTION) && message.contains("awa migrate")),
+        "{result:?}"
+    );
+}
+
 async fn segments(pool: &PgPool, queue: &str) -> i64 {
     sqlx::query_scalar("SELECT count(*)::bigint FROM awa.ready_segments WHERE queue = $1")
         .bind(queue)
@@ -160,64 +168,55 @@ async fn binary_ahead_of_the_migration_falls_back_and_recovers() {
 
     roll_back_to_before_batch_function(pool).await;
 
-    let first = insert_many(pool, &jobs("fallback_a", 0..3, false))
-        .await
-        .expect("insert_many without the batch function");
-    assert_eq!(seqs(&first), vec![0, 1, 2]);
-    assert_eq!(segments(pool, "fallback_a").await, 3, "per-row path");
-    let copied = insert_many_copy_from_pool(pool, &jobs("fallback_a", 3..6, false))
+    assert_asks_for_migration(insert_many(pool, &jobs("fallback_a", 0..3, false)).await);
+    let copied = insert_many_copy_from_pool(pool, &jobs("fallback_a", 0..3, false))
         .await
         .expect("insert_many_copy without the batch function");
-    assert_eq!(seqs(&copied), vec![3, 4, 5]);
-    assert_eq!(segments(pool, "fallback_a").await, 6, "COPY stays per-row");
-    assert_eq!(ready_seqs(pool, "fallback_a").await, vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(seqs(&copied), vec![0, 1, 2]);
+    assert_eq!(segments(pool, "fallback_a").await, 3, "COPY stays per-row");
+    assert_eq!(ready_seqs(pool, "fallback_a").await, vec![0, 1, 2]);
 
-    // Unique handling on the per-row path: a duplicate fails `insert_many`
-    // and is skipped by `insert_many_copy`.
-    insert_many(pool, &jobs("fallback_u", 0..2, true))
+    // Unique handling on the per-row path: `insert_many_copy` skips a
+    // duplicate.
+    insert_many_copy_from_pool(pool, &jobs("fallback_u", 0..2, true))
         .await
         .expect("seed unique jobs");
-    let duplicate = insert_many(pool, &jobs("fallback_u", 1..3, true))
-        .await
-        .expect_err("a unique conflict fails the batch");
-    assert!(
-        matches!(&duplicate, AwaError::Database(sqlx::Error::Database(e)) if e.code().as_deref() == Some("23505")),
-        "{duplicate:?}"
-    );
     let copied = insert_many_copy_from_pool(pool, &jobs("fallback_u", 1..4, true))
         .await
         .expect("unique insert_many_copy without the batch function");
     assert_eq!(seqs(&copied), vec![2, 3], "duplicate skipped");
 
-    // The skip API needs the function and says so.
-    let skipped = insert_many_skip_unique_conflicts(pool, &jobs("fallback_u", 0..1, true))
-        .await
-        .expect_err("needs the batch function");
-    assert!(
-        matches!(&skipped, AwaError::Validation(message) if message.contains(BATCH_FUNCTION)),
-        "{skipped:?}"
+    assert_asks_for_migration(
+        insert_many_skip_unique_conflicts(pool, &jobs("fallback_u", 0..1, true)).await,
     );
 
     migrations::run(pool).await.expect("migrate");
     assert!(has_batch_function(pool).await);
 
-    // Generic insert_many stays on the per-row path; COPY picks the batch
-    // function on its next call, on the same pool.
+    // Every entry point uses the batch function on its next call, on the same
+    // pool.
     insert_many(pool, &jobs("fallback_b", 0..3, false))
         .await
         .expect("generic insert after the migration");
-    assert_eq!(segments(pool, "fallback_b").await, 3, "per-row path");
+    assert_eq!(segments(pool, "fallback_b").await, 1, "one segment");
     let copied = insert_many_copy_from_pool(pool, &jobs("fallback_b", 3..6, false))
         .await
         .expect("COPY after the migration");
     assert_eq!(seqs(&copied), vec![3, 4, 5]);
     assert_eq!(
         segments(pool, "fallback_b").await,
-        4,
+        2,
         "COPY writes its batch as one segment"
     );
     assert_eq!(ready_seqs(pool, "fallback_b").await, vec![0, 1, 2, 3, 4, 5]);
 
+    let duplicate = insert_many(pool, &jobs("fallback_u", 1..5, true))
+        .await
+        .expect_err("a unique conflict fails the batch");
+    assert!(
+        matches!(&duplicate, AwaError::Database(sqlx::Error::Database(e)) if e.code().as_deref() == Some("23505")),
+        "{duplicate:?}"
+    );
     let copied = insert_many_copy_from_pool(pool, &jobs("fallback_u", 2..6, true))
         .await
         .expect("insert_many_copy with the batch function");
@@ -228,29 +227,25 @@ async fn binary_ahead_of_the_migration_falls_back_and_recovers() {
     assert_eq!(seqs(&skipped), vec![6, 7]);
 
     // Removing the function after a successful batch does not poison the next
-    // generic or COPY call with a stale answer.
+    // COPY call with a stale answer.
     sqlx::query(DROP_BATCH_FUNCTION)
         .execute(pool)
         .await
         .expect("drop batch function again");
     let mut tx = pool.begin().await.expect("caller transaction");
-    insert_many(&mut *tx, &jobs("fallback_c", 0..3, false))
-        .await
-        .expect("generic insert still works");
-    insert_many_copy(&mut tx, &jobs("fallback_c", 3..6, false))
+    insert_many_copy(&mut tx, &jobs("fallback_c", 0..3, false))
         .await
         .expect("COPY re-probes its own connection");
     tx.commit()
         .await
         .expect("caller transaction remains usable");
-    assert_eq!(segments(pool, "fallback_c").await, 6, "per-row paths");
+    assert_eq!(segments(pool, "fallback_c").await, 3, "per-row path");
 
     db.drop().await;
 }
 
-/// What one database says about the batch function never selects SQL for
-/// another, and both paths join the caller's transaction, including its
-/// rollback.
+/// What one database says about the batch function never selects COPY's SQL for
+/// another, and COPY joins the caller's transaction, including its rollback.
 #[tokio::test]
 async fn mixed_batch_function_databases_do_not_abort_caller_transactions() {
     let with_function = ScratchDatabase::create().await;
@@ -279,13 +274,13 @@ async fn mixed_batch_function_databases_do_not_abort_caller_transactions() {
             .execute(&mut *tx)
             .await
             .expect("application write");
-        let inserted = insert_many(&mut *tx, &jobs(&queue, 0..3, true))
+        let inserted = insert_many_copy(&mut tx, &jobs(&queue, 0..3, true))
             .await
-            .expect("generic insert must use SQL every schema supports");
+            .expect("COPY must probe this database");
         assert_eq!(seqs(&inserted), vec![0, 1, 2]);
         let copied = insert_many_copy(&mut tx, &jobs(&queue, 2..5, true))
             .await
-            .expect("COPY must probe this database");
+            .expect("second COPY in the transaction");
         assert_eq!(seqs(&copied), vec![3, 4], "duplicate skipped");
         let written: i64 =
             sqlx::query_scalar("SELECT count(*) FROM application_writes WHERE id = $1")
@@ -305,10 +300,7 @@ async fn mixed_batch_function_databases_do_not_abort_caller_transactions() {
             .execute(&mut *tx)
             .await
             .expect("application write to roll back");
-        insert_many(&mut *tx, &jobs(&queue, 5..7, true))
-            .await
-            .expect("generic insert to roll back");
-        insert_many_copy(&mut tx, &jobs(&queue, 7..9, true))
+        insert_many_copy(&mut tx, &jobs(&queue, 5..9, true))
             .await
             .expect("COPY to roll back");
         tx.rollback().await.expect("roll back caller transaction");

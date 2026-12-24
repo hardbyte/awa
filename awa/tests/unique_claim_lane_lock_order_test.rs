@@ -1104,8 +1104,8 @@ fn unique_key_of(params: &InsertParams) -> Vec<u8> {
     .to_vec()
 }
 
-/// `insert_many` reserves its rows' lane before it claims the second row's
-/// key unless it takes every key first.
+/// `insert_many` takes every key of its batch before it reserves a lane, so a
+/// fresh enqueue that holds one of the keys is never waiting for that lane.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn insert_many_and_fresh_enqueue_of_one_key_do_not_deadlock() {
     let _guard = GUARD.lock().await;

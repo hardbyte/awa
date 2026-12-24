@@ -145,6 +145,7 @@ Retry delays spread over a wider range: between half and one and a half times `2
 
 ### Rust
 
+- `insert_many` inserts its batch through `awa.insert_jobs_compat_batch` instead of one row at a time, so large batches are much faster. 0.6.15 and later already have that function, so 0.7 producers work before and after `awa migrate`. On an older schema `insert_many` returns an error that says to run `awa migrate`, and the transaction it ran in is aborted. A role without `EXECUTE` on the function gets `permission denied`.
 - awa uses sqlx 0.9.1, and `awa-seaorm` uses sea-orm 2.0. Upgrade them together with awa. sqlx accepts only `&'static str` as SQL; wrap a query you build at run time in `awa::audited_sql` after validating what you interpolate.
 - `JobRow` and `callback_contract::CompletePayload` are `#[non_exhaustive]`, so struct literals of them no longer compile.
 - `BatchOperationFilter` is now `JobFilter`, with `states` and `tags` lists.

@@ -19,9 +19,9 @@ use std::collections::HashSet;
 // `str`). `QueueStorage` batch enqueues group rows in a `BTreeMap` keyed that
 // way.
 //
-// `insert_many_copy` and `insert_many_skip_unique_conflicts` use
-// `awa.insert_jobs_compat_batch` (migration v055), which does the lane-independent work first (job ids, unique claims,
-// payloads) and then registers and reserves its lanes one at a time in
+// `insert_many`, `insert_many_copy` and `insert_many_skip_unique_conflicts` use
+// `awa.insert_jobs_compat_batch` (migration v055), which does the
+// lane-independent work first (job ids, unique claims, payloads) and then registers and reserves its lanes one at a time in
 // canonical order. Each lane's lock is taken when the batch reaches that
 // lane rather than at the batch's first ready row, and like every enqueue
 // lock it is held until the transaction ends. From migration v057, while it
@@ -31,24 +31,19 @@ use std::collections::HashSet;
 // the batch's keys usually proceeds instead of deadlocking with it. After 2 s
 // of retries it makes one last attempt with ordinary lock waits.
 //
-// Generic `insert_many` always uses the per-row path, as does
-// `insert_many_copy` on a schema before v055: rows are sorted by the
-// same key, stably, before they reach `awa.insert_job_compat`, and returned in
-// input order. Both paths take the same lane lock, so producers on either, and
-// older binaries, share a lane without reordering it.
+// `insert_many_copy` falls back to inserting row by row when the batch function
+// is missing or may not be executed: rows are sorted by the same key, stably,
+// before they reach `awa.insert_job_compat`, and returned in input order. Both
+// paths take the same lane lock, so producers on either, and older binaries,
+// share a lane without reordering it.
 //
 // `awa.insert_job_compat` claims a row's unique key and then reserves its
-// lane. A multi-row per-row insert takes every key its rows claim before the
-// first row, in key order, like the batch function and the `QueueStorage`
-// enqueue paths: it inserts a placeholder claim for each key and deletes it in
-// the same statement, which keeps the key locked against other claimants
-// until the transaction ends. A key another job holds fails that insert with
-// the `idx_awa_jobs_unique` conflict its row would raise, before any lane is
-// reserved, so the statement never waits for a key while it holds a lane: a
-// holder that released the key later could otherwise let a fresh enqueue take
-// it and wait for the batch's lane. The `insert_many_copy` fallback, which
-// skips conflicting rows, skips the rows whose key was held at that point
-// instead of trying them.
+// lane. The row-by-row fallback takes every key its rows claim before the first
+// row, in key order, like the batch function and the `QueueStorage` enqueue
+// paths, and skips the rows whose key was held at that point instead of trying
+// them. It therefore never waits for a key while it holds a lane: a holder that
+// released the key later could otherwise let a fresh enqueue take it and wait
+// for the batch's lane.
 //
 // The shard is derived as `insert_job_compat` derives it: rows with an
 // ordering key use `ordering_key_hash64 % enqueue_shards`, other rows
@@ -233,103 +228,6 @@ impl PreparedJobInsert {
         self.ordering_key.as_deref()
     }
 }
-
-/// Multi-row insert with one array bind per column, so the statement text and
-/// bind count do not depend on the number of jobs (Postgres allows at most
-/// 65,535 bind parameters per statement).
-///
-/// `state` and `unique_states` travel as text and `tags` as one JSON array per
-/// job, because sqlx has no array encoding for the enum, the bit string, or a
-/// ragged array of arrays. `ordering_hash` carries each row's
-/// [`ordering_key_hash64`] as decimal text (the value exceeds `bigint`) so the
-/// statement can place keyed rows on the shard `insert_job_compat` will pick.
-///
-/// One `awa.insert_job_compat` call per row, rows inserted in canonical lane
-/// order (see "Lane lock order" above) and returned in input order. With more
-/// than one row, the unique keys the rows claim are taken first, in key order,
-/// by `held` and `released`; a key another job holds fails the statement
-/// there, before any lane. It works with and without
-/// `awa.insert_jobs_compat_batch`, including when one process writes to
-/// databases that differ in whether they have it.
-const INSERT_MANY_ROW_FUNCTION_SQL: &str = r#"
-    WITH claim_keys AS (
-        SELECT DISTINCT claim.unique_key
-        FROM unnest($4::text[], $10::bytea[], $11::text[]) AS claim(state, unique_key, unique_states)
-        WHERE cardinality($1::text[]) > 1
-          AND claim.unique_key IS NOT NULL
-          AND claim.unique_states IS NOT NULL
-          AND awa.job_state_in_bitmask(claim.unique_states::bit(8), claim.state::awa.job_state)
-    ),
-    held AS MATERIALIZED (
-        INSERT INTO awa.job_unique_claims (unique_key, job_id)
-        SELECT claim_keys.unique_key, 0
-        FROM claim_keys
-        ORDER BY claim_keys.unique_key
-        RETURNING unique_key, job_id
-    ),
-    released AS MATERIALIZED (
-        SELECT awa.release_queue_storage_unique_claim(held.job_id, held.unique_key, '11111111', 'available')
-        FROM held
-    ),
-    claims_taken AS (
-        SELECT count(*) AS released FROM released
-    ),
-    input AS MATERIALIZED (
-        SELECT
-            raw.*,
-            MOD(
-                CASE WHEN raw.ordering_hash IS NULL
-                     THEN pg_backend_pid()::numeric
-                     ELSE raw.ordering_hash::numeric
-                END,
-                COALESCE(
-                    (SELECT meta.enqueue_shards FROM awa.queue_meta AS meta WHERE meta.queue = raw.queue),
-                    1
-                )::numeric
-            ) AS lane_shard
-        FROM unnest(
-            $1::text[],
-            $2::text[],
-            $3::jsonb[],
-            $4::text[],
-            $5::smallint[],
-            $6::smallint[],
-            $7::timestamptz[],
-            $8::jsonb[],
-            $9::jsonb[],
-            $10::bytea[],
-            $11::text[],
-            $12::bytea[],
-            $13::text[]
-        ) WITH ORDINALITY AS raw(
-            kind, queue, args, state, priority, max_attempts, run_at,
-            metadata, tags, unique_key, unique_states, ordering_key, ordering_hash, ord
-        )
-        CROSS JOIN claims_taken
-        ORDER BY raw.queue COLLATE "C", raw.priority, lane_shard, raw.ord
-    )
-    SELECT inserted.*
-    FROM input
-    CROSS JOIN LATERAL awa.insert_job_compat(
-        input.kind,
-        input.queue,
-        input.args,
-        input.state::awa.job_state,
-        input.priority,
-        input.max_attempts,
-        input.run_at,
-        input.metadata,
-        ARRAY(
-            SELECT tag.value
-            FROM jsonb_array_elements_text(input.tags) WITH ORDINALITY AS tag(value, ord)
-            ORDER BY tag.ord
-        ),
-        input.unique_key,
-        input.unique_states::bit(8),
-        input.ordering_key
-    ) AS inserted
-    ORDER BY input.ord
-"#;
 
 /// Compute unique_key and unique_states from opts.
 fn compute_unique_fields(
@@ -540,16 +438,11 @@ fn ordering_hash_text(row: &PreparedRow) -> Option<String> {
 /// (SQLSTATE `23505`, as [`AwaError::Database`]); use
 /// [`insert_many_skip_unique_conflicts`] to insert the rest instead.
 ///
-/// Calls `awa.insert_job_compat` per row, in canonical lane order, on every
-/// supported schema. A generic executor is consumed by one statement and
-/// cannot be probed first, so this path never assumes the database has
-/// `awa.insert_jobs_compat_batch` (migration v055). [`insert_many_copy`]
-/// probes its connection and uses the batch function when it is installed;
-/// [`insert_many_skip_unique_conflicts`] requires it.
-///
-/// Use one of those two for thousands of jobs. The cost here is per row, and
-/// until the transaction ends the storage ring cannot reclaim the slot its
-/// rows are in.
+/// Inserts the batch through `awa.insert_jobs_compat_batch` (migration v055,
+/// also installed by 0.6.15 and later). On a schema without it, returns
+/// [`AwaError::Validation`] asking for `awa migrate`; PostgreSQL has then
+/// aborted the caller's transaction, if there is one. [`insert_many_copy`]
+/// works on such a schema, one row at a time.
 #[tracing::instrument(
     skip(executor, jobs),
     fields(
@@ -570,53 +463,14 @@ where
     }
 
     let rows = precompute_rows(jobs)?;
-    let results = sqlx::query_as::<_, JobRow>(INSERT_MANY_ROW_FUNCTION_SQL)
-        .bind(rows.iter().map(|row| row.kind.as_str()).collect::<Vec<_>>())
-        .bind(
-            rows.iter()
-                .map(|row| row.queue.as_str())
-                .collect::<Vec<_>>(),
-        )
-        .bind(rows.iter().map(|row| &row.args).collect::<Vec<_>>())
-        .bind(
-            rows.iter()
-                .map(|row| row.state_db_str())
-                .collect::<Vec<_>>(),
-        )
-        .bind(rows.iter().map(|row| row.priority).collect::<Vec<_>>())
-        .bind(rows.iter().map(|row| row.max_attempts).collect::<Vec<_>>())
-        .bind(rows.iter().map(|row| row.run_at).collect::<Vec<_>>())
-        .bind(rows.iter().map(|row| &row.metadata).collect::<Vec<_>>())
-        .bind(
-            rows.iter()
-                .map(|row| serde_json::json!(row.tags))
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            rows.iter()
-                .map(|row| row.unique_key.as_deref())
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            rows.iter()
-                .map(|row| row.unique_states.as_deref())
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            rows.iter()
-                .map(|row| row.ordering_key.as_deref())
-                .collect::<Vec<_>>(),
-        )
-        .bind(rows.iter().map(ordering_hash_text).collect::<Vec<_>>())
-        .fetch_all(executor)
-        .await?;
-
-    Ok(results)
+    insert_batch(executor, &rows, false, "insert_many").await
 }
 
 /// `awa.insert_jobs_compat_batch` over parallel column arrays, one element per
-/// job. `$12` is each row's [`ordering_key_hash64`] as decimal text, as in
-/// [`INSERT_MANY_ROW_FUNCTION_SQL`]; `$13` skips rows whose unique key is
+/// job. `state` and `unique_states` travel as text and `tags` as one JSON array per
+/// job, because sqlx has no array encoding for the enum, the bit string, or a
+/// ragged array of arrays. `$12` is each row's [`ordering_key_hash64`] as
+/// decimal text (the value exceeds `bigint`); `$13` skips rows whose unique key is
 /// already claimed instead of failing the batch. Rows come back in input
 /// order; skipped rows are absent.
 const INSERT_MANY_BATCH_SQL: &str = r#"
@@ -679,17 +533,28 @@ where
         return Ok(Vec::new());
     }
     let rows = precompute_rows(jobs)?;
-    match bind_batch_columns(sqlx::query_as::<_, JobRow>(INSERT_MANY_BATCH_SQL), &rows)
-        .bind(true)
+    insert_batch(executor, &rows, true, "insert_many_skip_unique_conflicts").await
+}
+
+/// Run [`INSERT_MANY_BATCH_SQL`] on behalf of the public function `caller`.
+async fn insert_batch<'e, E>(
+    executor: E,
+    rows: &[PreparedRow],
+    skip_unique_conflicts: bool,
+    caller: &str,
+) -> Result<Vec<JobRow>, AwaError>
+where
+    E: PgExecutor<'e>,
+{
+    match bind_batch_columns(sqlx::query_as::<_, JobRow>(INSERT_MANY_BATCH_SQL), rows)
+        .bind(skip_unique_conflicts)
         .fetch_all(executor)
         .await
     {
         Ok(results) => Ok(results),
-        Err(err) if is_missing_batch_function(&err) => Err(AwaError::Validation(
-            "insert_many_skip_unique_conflicts needs awa.insert_jobs_compat_batch (migration v055); \
-             run `awa migrate`"
-                .to_string(),
-        )),
+        Err(err) if is_missing_batch_function(&err) => Err(AwaError::Validation(format!(
+            "{caller} needs awa.insert_jobs_compat_batch (migration v055); run `awa migrate`"
+        ))),
         Err(err) => Err(err.into()),
     }
 }
