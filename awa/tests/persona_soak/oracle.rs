@@ -958,6 +958,10 @@ impl Oracle {
                             })
                         });
                         if drained {
+                            eprintln!(
+                                "unresolved at the end, on a drained queue: {}",
+                                describe("absent")
+                            );
                             continue;
                         }
                         if !executed {

@@ -14,6 +14,7 @@ use awa_model::queue_storage::{
     DlqExpiry, PROMOTED_DUPLICATE_ERROR, RESCUED_EXPIRED_DUPLICATE_ERROR,
     RESCUED_STALE_DUPLICATE_ERROR, RESCUED_TIMED_OUT_DUPLICATE_ERROR,
 };
+use awa_model::LongReadHold;
 use awa_model::{
     AttemptParkOutcome, AwaError, JobRow, JobState, LaneParkOutcome, PeriodicJob, PromotionLane,
     PruneOutcome, QueueRingPin, QueueStorage, RescueBatch, RescueBatchOptions, RescueScanProgress,
@@ -933,8 +934,8 @@ impl MaintenanceBranchTracker {
 /// exclusive child lock and liveness checks.
 /// Under a pinned snapshot the child can't be reclaimed, so prune
 /// returns `SkippedActive` repeatedly. This tracker skips the next
-/// 2^level ticks (capped at 32) after `SkippedActive`, doubling on each
-/// repeat. `Blocked` is transient lock contention and retries next tick;
+/// 2^level ticks (capped at 32, and at [`MAX_PRUNE_BACKOFF`]) after
+/// `SkippedActive`, doubling on each repeat. `Blocked` is transient lock contention and retries next tick;
 /// it and a successful `Pruned` reset to no backoff. `Noop` (nothing to
 /// consider) leaves state unchanged — backoff is for "I tried and couldn't",
 /// not "there's nothing to do."
@@ -949,6 +950,10 @@ struct PruneBackoffState {
     /// Decremented on every `should_skip` poll; the tick where it
     /// reaches 0 actually runs prune again.
     skip_remaining: u32,
+    /// When prune runs again even with ticks left to skip.
+    retry_by: Option<Instant>,
+    /// Lock contention outcomes since the last other one.
+    blocked_in_a_row: u32,
     /// Last backoff exponent applied. Used to set `skip_remaining` to
     /// `1 << level` on the next failure. Reset to 0 on `Pruned`.
     backoff_level: u8,
@@ -965,6 +970,44 @@ struct PruneBackoffState {
 /// snapshot is released.
 const MAX_PRUNE_BACKOFF_LEVEL: u8 = 5;
 
+/// The longest one backoff lasts. Ticks stretch to several seconds on a busy
+/// database, where 32 of them would keep a ring from turning for minutes.
+const MAX_PRUNE_BACKOFF: Duration = Duration::from_secs(32);
+
+/// How many times in a row a prune is blocked before the leader holds back
+/// long reads for it. One blocked prune is routine and retries next tick.
+const BLOCKED_PRUNES_BEFORE_GATE: u32 = 2;
+
+/// How long a gated prune waits for the long reads in progress. New ones wait
+/// behind it, so this also bounds how long they are held back.
+const GATED_PRUNE_READ_WAIT: Duration = Duration::from_secs(30);
+
+/// How long one gated pass keeps pruning, and so keeps long reads waiting,
+/// before it lets them through. The prune in progress then still finishes.
+const GATED_PRUNE_BUDGET: Duration = Duration::from_secs(5);
+
+/// The pause before a gated pass tries again after some other statement
+/// blocked it.
+const GATED_PRUNE_RETRY_GAP: Duration = Duration::from_millis(50);
+
+/// Connections of the pool a gated pass works on: one holds the gate, and a
+/// rotation or prune uses at most two.
+const GATED_PRUNE_CONNECTIONS: u32 = 3;
+
+/// Long reads held back, and the connections to prune on meanwhile. The reads
+/// wait for the gate on connections of their own pool, which can be the
+/// leader's: a pass that needed one of those could wait for them while they
+/// wait for it.
+struct GatedPass {
+    gate: LongReadHold,
+    pool: PgPool,
+}
+
+/// The wait for the gate that holds back long reads, `None` when they outlast
+/// it.
+type GateWait<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<GatedPass>> + Send + 'a>>;
+
 impl PruneBackoffTracker {
     fn new() -> Self {
         Self::default()
@@ -975,6 +1018,13 @@ impl PruneBackoffTracker {
     fn should_skip(&self, branch: &'static str) -> bool {
         let mut branches = self.branches.lock_unpoisoned();
         let state = branches.entry(branch).or_default();
+        if state
+            .retry_by
+            .is_some_and(|retry_by| Instant::now() >= retry_by)
+        {
+            state.skip_remaining = 0;
+            state.retry_by = None;
+        }
         if state.skip_remaining > 0 {
             state.skip_remaining -= 1;
             true
@@ -991,11 +1041,41 @@ impl PruneBackoffTracker {
         state.backoff_level = 0;
     }
 
+    /// Whether prune of some ring keeps losing its locks to other statements.
+    fn wants_gate(&self) -> bool {
+        self.branches
+            .lock_unpoisoned()
+            .values()
+            .any(|state| state.blocked_in_a_row >= BLOCKED_PRUNES_BEFORE_GATE)
+    }
+
+    /// Starts the count for [`Self::wants_gate`] again on every branch.
+    fn forget_blocked(&self) {
+        for state in self.branches.lock_unpoisoned().values_mut() {
+            state.blocked_in_a_row = 0;
+        }
+    }
+
+    /// What a repeat of `branch`'s prune would work from: whether the last one
+    /// was blocked, and the last slot and generation pruned.
+    fn progress(&self, branch: &'static str) -> (bool, Option<(i32, i64)>) {
+        self.branches
+            .lock_unpoisoned()
+            .get(branch)
+            .map_or((false, None), |state| {
+                (state.blocked_in_a_row > 0, state.last_pruned)
+            })
+    }
+
     /// Update backoff state: active data backs off, lock contention retries
     /// next tick, successful pruning resets, and no-work outcomes are neutral.
     fn record_outcome(&self, branch: &'static str, outcome: &PruneOutcome) {
         let mut branches = self.branches.lock_unpoisoned();
         let state = branches.entry(branch).or_default();
+        state.blocked_in_a_row = match outcome {
+            PruneOutcome::Blocked { .. } => state.blocked_in_a_row.saturating_add(1),
+            _ => 0,
+        };
         match outcome {
             PruneOutcome::Pruned {
                 slot, generation, ..
@@ -1014,6 +1094,7 @@ impl PruneBackoffTracker {
                     .saturating_add(1)
                     .min(MAX_PRUNE_BACKOFF_LEVEL);
                 state.skip_remaining = 1u32 << state.backoff_level;
+                state.retry_by = Some(Instant::now() + MAX_PRUNE_BACKOFF);
             }
             PruneOutcome::Noop => {}
         }
@@ -1287,6 +1368,7 @@ impl QueueRingPinReport {
 const PRUNE_BRANCH_LEASE: &str = "lease";
 const PRUNE_BRANCH_CLAIM: &str = "claim";
 const PRUNE_BRANCH_QUEUE: &str = "queue";
+const PRUNE_BRANCH_PARKED: &str = "parked";
 
 /// Claims checked per statement of the stale unique claim cleanup, how long
 /// one cleanup tick may spend on it, and the rest between whole passes.
@@ -1304,6 +1386,53 @@ struct UniqueClaimPass {
     rest_until: Option<Instant>,
 }
 
+/// One queue's depth, lag and DLQ gauges, as the maintenance leader reads them.
+struct QueueHealth {
+    queue: String,
+    available: i64,
+    running: i64,
+    failed: i64,
+    scheduled: i64,
+    retryable: i64,
+    waiting_external: i64,
+    /// `None` on the canonical engine, which has no dead-letter queue.
+    dlq: Option<i64>,
+    lag_seconds: f64,
+}
+
+impl QueueHealth {
+    fn empty(queue: String) -> Self {
+        Self {
+            queue,
+            available: 0,
+            running: 0,
+            failed: 0,
+            scheduled: 0,
+            retryable: 0,
+            waiting_external: 0,
+            dlq: Some(0),
+            lag_seconds: 0.0,
+        }
+    }
+
+    fn record(&self, metrics: &crate::metrics::AwaMetrics) {
+        for (state, depth) in [
+            ("available", self.available),
+            ("running", self.running),
+            ("failed", self.failed),
+            ("scheduled", self.scheduled),
+            ("retryable", self.retryable),
+            ("waiting_external", self.waiting_external),
+        ] {
+            metrics.record_queue_depth(&self.queue, state, depth);
+        }
+        if let Some(dlq) = self.dlq {
+            metrics.record_dlq_depth(&self.queue, dlq);
+        }
+        metrics.record_queue_lag(&self.queue, self.lag_seconds);
+    }
+}
+
 /// Maintenance service: runs leader-elected background tasks.
 ///
 /// Tasks: heartbeat rescue, deadline rescue, scheduled promotion, cleanup,
@@ -1317,6 +1446,9 @@ pub struct MaintenanceService {
     /// The `(queue, state)` keys the last queue-health pass recorded due
     /// gauges for; see [`DueWork::points`].
     due_recorded: std::sync::Mutex<HashSet<(String, String)>>,
+    /// The queues the last queue-health pass recorded depth and lag for; see
+    /// [`Self::record_queue_health`].
+    health_recorded: std::sync::Mutex<HashSet<String>>,
     pool: PgPool,
     metrics: crate::metrics::AwaMetrics,
     cancel: CancellationToken,
@@ -1800,6 +1932,7 @@ impl MaintenanceService {
             unique_claim_pass: tokio::sync::Mutex::default(),
             instance_id: None,
             due_recorded: std::sync::Mutex::new(HashSet::new()),
+            health_recorded: std::sync::Mutex::new(HashSet::new()),
             pool,
             metrics,
             cancel,
@@ -2212,8 +2345,8 @@ impl MaintenanceService {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
-            // Per-branch overrun tracker (#242), shared by the recovery and
-            // hygiene loops below (#303, ADR-051).
+            // Per-branch overrun tracker (#242), shared by the recovery,
+            // hygiene and ring loops below (#303, ADR-051).
             let branch_tracker = MaintenanceBranchTracker::new();
             // Per-segment prune backoff (#169). Gates the prune step of
             // each rotate branch so a pinned MVCC snapshot doesn't make
@@ -2263,7 +2396,7 @@ impl MaintenanceService {
 
             // #303 (ADR-051): promotion and rescue run in their own loop, so
             // a hygiene branch waiting on a lock or scanning a large table
-            // cannot hold back the work users wait on. Both loops run on this
+            // cannot hold back the work users wait on. All loops run on this
             // task and end with the term: `term` is cancelled on shutdown or
             // when the observer loses the lock session, and each loop returns
             // at its next select. `run_leader_term` then waits for a branch
@@ -2328,12 +2461,6 @@ impl MaintenanceService {
             };
 
             let hygiene = async {
-                let mut queue_idle_backoff =
-                    IdleRotateBackoff::new(vacuum_queue_interval.unwrap_or(Duration::from_secs(1)));
-                let mut lease_idle_backoff =
-                    IdleRotateBackoff::new(vacuum_lease_interval.unwrap_or(Duration::from_secs(1)));
-                let mut claim_idle_backoff =
-                    IdleRotateBackoff::new(vacuum_claim_interval.unwrap_or(Duration::from_secs(1)));
                 // Do an initial sync immediately on becoming leader
                 self.sync_periodic_jobs_to_db().await;
                 loop {
@@ -2396,6 +2523,57 @@ impl MaintenanceService {
                                 self.admitted(MaintenanceBranch::TerminalRollup, timer, self.rollup_terminal_count_deltas()).await;
                             }
                         }
+                    }
+                }
+            };
+
+            // Rotation and prune run in their own loop: a batch operation scan,
+            // a cleanup or a cron sync can take a minute on a busy database,
+            // and rings that stop turning for that long make every statement
+            // over them slower. One loop for all the rings, the gated pass
+            // included, so they still take their locks one at a time.
+            let rings = async {
+                let mut queue_idle_backoff =
+                    IdleRotateBackoff::new(vacuum_queue_interval.unwrap_or(Duration::from_secs(1)));
+                let mut lease_idle_backoff =
+                    IdleRotateBackoff::new(vacuum_lease_interval.unwrap_or(Duration::from_secs(1)));
+                let mut claim_idle_backoff =
+                    IdleRotateBackoff::new(vacuum_claim_interval.unwrap_or(Duration::from_secs(1)));
+                // Runs beside the ring branches, so that waiting for long reads
+                // to end does not hold up the rings they do not block.
+                // While it waits, they use its pool: the reads held back keep
+                // connections of the leader's, and a branch waiting for one
+                // would keep the gate shut once it closes.
+                let mut gate_wait: Option<(PgPool, GateWait<'_>)> = None;
+                let mut next_gate_wait = Instant::now();
+                loop {
+                    if gate_wait.is_none()
+                        && prune_tracker.wants_gate()
+                        && Instant::now() >= next_gate_wait
+                    {
+                        gate_wait = self.hold_long_reads();
+                    }
+                    let pool = match &gate_wait {
+                        Some((pool, _)) => pool.clone(),
+                        None => self.pool.clone(),
+                    };
+                    tokio::select! {
+                        _ = term.cancelled() => return,
+                        gate = async {
+                            match &mut gate_wait {
+                                Some((_, wait)) => wait.as_mut().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            if term_over() { return; }
+                            gate_wait = None;
+                            match gate {
+                                Some(pass) => self.run_gated_prune(pass, &prune_tracker).await,
+                                // The reads held back meanwhile get as long to
+                                // run before the next wait holds new ones back.
+                                None => next_gate_wait = Instant::now() + GATED_PRUNE_READ_WAIT,
+                            }
+                        }
                         _ = async {
                             if let Some(timer) = &mut vacuum_queue_timer {
                                 timer.tick().await;
@@ -2412,8 +2590,8 @@ impl MaintenanceService {
                             }
                             if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::RotateQueue.classification().0, interval, &self.metrics) {
                                 let idle = self.admitted(MaintenanceBranch::RotateQueue, timer, async {
-                                    let idle = self.rotate_queue_storage_queue(&prune_tracker).await;
-                                    self.maintain_parked_slots().await;
+                                    let idle = self.rotate_queue_storage_queue(&pool, &prune_tracker).await;
+                                    self.maintain_parked_slots(&pool, &prune_tracker).await;
                                     idle
                                 }).await;
                                 queue_idle_backoff.record(idle);
@@ -2434,7 +2612,7 @@ impl MaintenanceService {
                                 continue;
                             }
                             if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::RotateLease.classification().0, interval, &self.metrics) {
-                                let idle = self.admitted(MaintenanceBranch::RotateLease, timer, self.rotate_queue_storage_leases(&prune_tracker)).await;
+                                let idle = self.admitted(MaintenanceBranch::RotateLease, timer, self.rotate_queue_storage_leases(&pool, &prune_tracker)).await;
                                 lease_idle_backoff.record(idle);
                             }
                         }
@@ -2453,7 +2631,7 @@ impl MaintenanceService {
                                 continue;
                             }
                             if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::RotateClaim.classification().0, interval, &self.metrics) {
-                                let idle = self.admitted(MaintenanceBranch::RotateClaim, timer, self.rotate_queue_storage_claims(&prune_tracker)).await;
+                                let idle = self.admitted(MaintenanceBranch::RotateClaim, timer, self.rotate_queue_storage_claims(&pool, &prune_tracker)).await;
                                 claim_idle_backoff.record(idle);
                             }
                         }
@@ -2462,20 +2640,20 @@ impl MaintenanceService {
             };
 
             let work = async {
-                tokio::join!(recovery, hygiene);
+                tokio::join!(recovery, hygiene, rings);
             };
-            // The leader and due gauges drop to 0 as soon as the term
+            // The leader and queue gauges drop to 0 as soon as the term
             // relinquishes leadership, not after the branch in flight drains.
-            // The due gauges are cleared again below, in case the draining
+            // The queue gauges are cleared again below, in case the draining
             // branch recorded them once more.
             run_leader_term(observer, &self.cancel, work, || {
                 self.record_leader_metric(false);
-                self.clear_due_work();
+                self.clear_queue_gauges();
                 cron_eval_cancel.cancel();
             })
             .await;
             self.record_leader_metric(false);
-            self.clear_due_work();
+            self.clear_queue_gauges();
             self.clear_queue_ring_pin(Instant::now());
             self.release_idle_check_conn().await;
             Self::stop_cron_evaluator(&cron_eval_cancel, &cron_eval_task);
@@ -4716,26 +4894,23 @@ impl MaintenanceService {
     /// the next call opens a fresh one.
     async fn gated_rotate(
         &self,
+        pool: &PgPool,
         runtime: &QueueStorageRuntime,
         ring: GatedRing,
     ) -> Result<RotateOutcome, AwaError> {
-        let mut conn = self.take_idle_check_conn().await?;
+        let mut conn = self.take_idle_check_conn(pool).await?;
         let store = &runtime.store;
         let cadence = runtime.rotation_cadence;
         let outcome = match ring {
-            GatedRing::Queue => {
-                store
-                    .rotate_with_cadence_on(&mut conn, &self.pool, cadence)
-                    .await
-            }
+            GatedRing::Queue => store.rotate_with_cadence_on(&mut conn, pool, cadence).await,
             GatedRing::Lease => {
                 store
-                    .rotate_leases_with_cadence_on(&mut conn, &self.pool, cadence)
+                    .rotate_leases_with_cadence_on(&mut conn, pool, cadence)
                     .await
             }
             GatedRing::Claim => {
                 store
-                    .rotate_claims_with_cadence_on(&mut conn, &self.pool, cadence)
+                    .rotate_claims_with_cadence_on(&mut conn, pool, cadence)
                     .await
             }
         };
@@ -4759,7 +4934,7 @@ impl MaintenanceService {
         outcome
     }
 
-    async fn take_idle_check_conn(&self) -> Result<sqlx::PgConnection, AwaError> {
+    async fn take_idle_check_conn(&self, pool: &PgPool) -> Result<sqlx::PgConnection, AwaError> {
         let held = self
             .idle_check_conn
             .lock()
@@ -4770,7 +4945,7 @@ impl MaintenanceService {
         }
         // Detached, the connection never returns to the pool and does not count
         // against the pool's size, and the pool may open a replacement.
-        let mut conn = self.pool.acquire().await?.detach();
+        let mut conn = pool.acquire().await?.detach();
         if let Err(err) = sqlx::query("SELECT set_config('application_name', $1, false)")
             .bind(IDLE_CHECK_APPLICATION_NAME)
             .execute(&mut conn)
@@ -4793,13 +4968,17 @@ impl MaintenanceService {
         }
     }
 
-    async fn rotate_queue_storage_queue(&self, prune_tracker: &PruneBackoffTracker) -> bool {
+    async fn rotate_queue_storage_queue(
+        &self,
+        pool: &PgPool,
+        prune_tracker: &PruneBackoffTracker,
+    ) -> bool {
         let Some(runtime) = self.storage.queue_storage() else {
             return false;
         };
 
         let ring_full;
-        let idle_cursor = match self.gated_rotate(runtime, GatedRing::Queue).await {
+        let idle_cursor = match self.gated_rotate(pool, runtime, GatedRing::Queue).await {
             Ok(outcome) => {
                 self.metrics.record_rotate_outcome("queue", &outcome);
                 ring_full = matches!(outcome, RotateOutcome::SkippedBusy { .. });
@@ -4873,7 +5052,7 @@ impl MaintenanceService {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .refresh_due(Instant::now());
             if refresh_due {
-                self.observe_queue_ring_pin(runtime, prune_tracker, ring_full)
+                self.observe_queue_ring_pin(pool, runtime, prune_tracker, ring_full)
                     .await;
             }
             return idle;
@@ -4884,7 +5063,7 @@ impl MaintenanceService {
         }
         match runtime
             .store
-            .prune_oldest(&self.pool, self.failed_retention)
+            .prune_oldest(pool, self.failed_retention)
             .await
         {
             Ok(outcome) => {
@@ -4899,7 +5078,7 @@ impl MaintenanceService {
                             ..
                         }
                     )
-                    && self.park_long_attempts(runtime).await
+                    && self.park_long_attempts(pool, runtime).await
                 {
                     prune_tracker.reset(PRUNE_BRANCH_QUEUE);
                 }
@@ -4910,7 +5089,7 @@ impl MaintenanceService {
                         reason: SkipReason::QueuePendingReady | SkipReason::QueueActiveLeases,
                         ..
                     } => {
-                        self.observe_queue_ring_pin(runtime, prune_tracker, ring_full)
+                        self.observe_queue_ring_pin(pool, runtime, prune_tracker, ring_full)
                             .await
                     }
                     PruneOutcome::Blocked { .. } => {}
@@ -4970,12 +5149,13 @@ impl MaintenanceService {
     /// the next tick.
     async fn observe_queue_ring_pin(
         &self,
+        pool: &PgPool,
         runtime: &QueueStorageRuntime,
         prune_tracker: &PruneBackoffTracker,
         ring_full: bool,
     ) {
         let read_at = Instant::now();
-        let pin = match runtime.store.queue_ring_pin(&self.pool).await {
+        let pin = match runtime.store.queue_ring_pin(pool).await {
             Ok(Some(pin)) => pin,
             Ok(None) => {
                 self.clear_queue_ring_pin(read_at);
@@ -4986,7 +5166,8 @@ impl MaintenanceService {
                 return;
             }
         };
-        let (pin, released, advance_pending) = self.release_spent_pinning_lanes(runtime, pin).await;
+        let (pin, released, advance_pending) =
+            self.release_spent_pinning_lanes(pool, runtime, pin).await;
         if released {
             prune_tracker.reset(PRUNE_BRANCH_QUEUE);
         }
@@ -4994,10 +5175,13 @@ impl MaintenanceService {
             self.clear_queue_ring_pin(read_at);
             return;
         };
-        let pin = if self.park_pinning_lanes(runtime, &pin, ring_full).await {
+        let pin = if self
+            .park_pinning_lanes(pool, runtime, &pin, ring_full)
+            .await
+        {
             prune_tracker.reset(PRUNE_BRANCH_QUEUE);
             // A lane whose rows were moved no longer pins the slot.
-            match runtime.store.queue_ring_pin(&self.pool).await {
+            match runtime.store.queue_ring_pin(pool).await {
                 Ok(Some(pin)) => pin,
                 Ok(None) => {
                     self.clear_queue_ring_pin(read_at);
@@ -5012,7 +5196,7 @@ impl MaintenanceService {
             pin
         };
         let causes = self.ring_pin_watch.publish(
-            crate::ring_pin::read_pin(&runtime.store, &self.pool, &pin).await,
+            crate::ring_pin::read_pin(&runtime.store, pool, &pin).await,
             read_at,
         );
         let pinning: Vec<(ReadyLaneKey, Duration)> = pin
@@ -5059,6 +5243,7 @@ impl MaintenanceService {
     /// on the next tick: rows moved, or a lane could not be locked.
     async fn park_pinning_lanes(
         &self,
+        pool: &PgPool,
         runtime: &QueueStorageRuntime,
         pin: &QueueRingPin,
         ring_full: bool,
@@ -5067,7 +5252,7 @@ impl MaintenanceService {
             return false;
         }
         let store = &runtime.store;
-        match store.parked_slots(&self.pool).await {
+        match store.parked_slots(pool).await {
             Ok(Some(parked)) if parked.enabled => {}
             Ok(_) => return false,
             Err(err) => {
@@ -5075,7 +5260,7 @@ impl MaintenanceService {
                 return false;
             }
         }
-        let cursors = match store.lane_claim_cursors(&self.pool, &pin.lanes).await {
+        let cursors = match store.lane_claim_cursors(pool, &pin.lanes).await {
             Ok(cursors) => cursors,
             Err(err) => {
                 debug!(error = %err, "Failed to read the claim cursors of lanes pinning the queue ring");
@@ -5105,7 +5290,7 @@ impl MaintenanceService {
             (stalled, blocked >= park_after)
         };
         let mostly_spent = slot_due
-            && match store.queue_slot_usage(&self.pool, pin.slot).await {
+            && match store.queue_slot_usage(pool, pin.slot).await {
                 Ok(usage) => {
                     usage.positions - usage.pending >= usage.pending * QUEUE_RING_PARK_SPENT_RATIO
                 }
@@ -5128,7 +5313,7 @@ impl MaintenanceService {
             loop {
                 match store
                     .park_lane(
-                        &self.pool,
+                        pool,
                         &lane.queue,
                         lane.priority,
                         lane.enqueue_shard,
@@ -5190,13 +5375,13 @@ impl MaintenanceService {
     /// [`QUEUE_RING_PARK_AFTER`] out of the rings, for one pin read's budget.
     /// Called when an open attempt keeps a full ring from reclaiming its oldest
     /// slot. Returns whether any moved.
-    async fn park_long_attempts(&self, runtime: &QueueStorageRuntime) -> bool {
+    async fn park_long_attempts(&self, pool: &PgPool, runtime: &QueueStorageRuntime) -> bool {
         let started = Instant::now();
         let budget = queue_ring_pin_advance_budget(runtime);
         let min_age = queue_ring_park_after(runtime);
         let mut parked = 0;
         while self.control.allowed() {
-            match runtime.store.park_attempts(&self.pool, min_age).await {
+            match runtime.store.park_attempts(pool, min_age).await {
                 Ok(AttemptParkOutcome::Parked { attempts, more }) => {
                     parked += attempts;
                     if !more || started.elapsed() >= budget {
@@ -5222,10 +5407,100 @@ impl MaintenanceService {
         parked > 0
     }
 
+    /// Starts holding back new long reads for a prune that keeps being blocked,
+    /// and waits for those in progress. Overlapping admin reads can keep every
+    /// partition locked for as long as dashboards are open, and prune's own
+    /// bounded lock requests can't wait them out without stalling claims. A
+    /// ring that stays blocked stops rotating, and all work then lands in one
+    /// ever larger slot, which makes those reads, and claims, slower still.
+    fn hold_long_reads(&self) -> Option<(PgPool, GateWait<'_>)> {
+        let runtime = self.storage.queue_storage()?;
+        if !self.control.allowed() {
+            return None;
+        }
+        let pool = self
+            .pool
+            .options()
+            .clone()
+            .min_connections(0)
+            .max_connections(GATED_PRUNE_CONNECTIONS)
+            .connect_lazy_with((*self.pool.connect_options()).clone());
+        let ring_pool = pool.clone();
+        let wait: GateWait<'_> = Box::pin(async move {
+            match runtime
+                .store
+                .hold_long_reads(&pool, GATED_PRUNE_READ_WAIT)
+                .await
+            {
+                Ok(Some(gate)) => Some(GatedPass { gate, pool }),
+                Ok(None) => {
+                    warn!(
+                        waited_secs = GATED_PRUNE_READ_WAIT.as_secs(),
+                        "Admin reads outlasted the wait for a gated ring prune"
+                    );
+                    None
+                }
+                Err(err) => {
+                    warn!(error = %err, "Failed to hold back admin reads for ring prune");
+                    None
+                }
+            }
+        });
+        Some((ring_pool, wait))
+    }
+
+    /// Turns the rings, and empties the parked slots, while `gate` holds back
+    /// long reads, until no ring has more to reclaim or
+    /// [`GATED_PRUNE_BUDGET`] is spent. Then lets the reads through.
+    async fn run_gated_prune(&self, pass: GatedPass, prune_tracker: &PruneBackoffTracker) {
+        let GatedPass { gate, pool } = pass;
+        if let Some(admission) = self.control.admit(MaintenanceBranch::RotateQueue) {
+            let deadline = Instant::now() + GATED_PRUNE_BUDGET;
+            admission
+                .run(Box::pin(async {
+                    for branch in [PRUNE_BRANCH_QUEUE, PRUNE_BRANCH_CLAIM, PRUNE_BRANCH_LEASE] {
+                        loop {
+                            let (_, pruned_before) = prune_tracker.progress(branch);
+                            if branch == PRUNE_BRANCH_QUEUE {
+                                self.rotate_queue_storage_queue(&pool, prune_tracker).await;
+                            } else if branch == PRUNE_BRANCH_CLAIM {
+                                self.rotate_queue_storage_claims(&pool, prune_tracker).await;
+                            } else {
+                                self.rotate_queue_storage_leases(&pool, prune_tracker).await;
+                            }
+                            let (blocked, pruned) = prune_tracker.progress(branch);
+                            if (!blocked && pruned == pruned_before) || Instant::now() >= deadline {
+                                break;
+                            }
+                            if blocked {
+                                tokio::time::sleep(GATED_PRUNE_RETRY_GAP).await;
+                            }
+                        }
+                    }
+                    // Each ring gets at least one try, and the parked slots what
+                    // is left of the budget.
+                    if Instant::now() < deadline {
+                        *self
+                            .parked_slots_due
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                        self.maintain_parked_slots(&pool, prune_tracker).await;
+                    }
+                }))
+                .await;
+        }
+        // Another gated pass takes new evidence that prune is blocked.
+        prune_tracker.forget_blocked();
+        if let Err(err) = gate.release().await {
+            debug!(error = %err, "Failed to close the ring prune gate's connection");
+        }
+        pool.close().await;
+    }
+
     /// Reclaims what claims have left behind in the parked slots, at most once
     /// per [`PARKED_SLOTS_INTERVAL`] unless the last call ran out of time. A
     /// schema that never enabled parking has none.
-    async fn maintain_parked_slots(&self) {
+    async fn maintain_parked_slots(&self, pool: &PgPool, prune_tracker: &PruneBackoffTracker) {
         let Some(runtime) = self.storage.queue_storage() else {
             return;
         };
@@ -5246,13 +5521,16 @@ impl MaintenanceService {
         match runtime
             .store
             .compact_parked_slots(
-                &self.pool,
+                pool,
                 self.failed_retention,
                 queue_ring_pin_advance_budget(runtime),
             )
             .await
         {
             Ok(outcome) => {
+                if let Some(prune) = &outcome.prune {
+                    prune_tracker.record_outcome(PRUNE_BRANCH_PARKED, prune);
+                }
                 if outcome.more || outcome.switched {
                     *self
                         .parked_slots_due
@@ -5279,13 +5557,14 @@ impl MaintenanceService {
     /// read the pin again.
     async fn release_spent_pinning_lanes(
         &self,
+        pool: &PgPool,
         runtime: &QueueStorageRuntime,
         pin: QueueRingPin,
     ) -> (Option<QueueRingPin>, bool, bool) {
         let store = &runtime.store;
         let budget = queue_ring_pin_advance_budget(runtime);
         let outcome = match store
-            .advance_spent_claim_heads_within(&self.pool, &pin.lanes, budget)
+            .advance_spent_claim_heads_within(pool, &pin.lanes, budget)
             .await
         {
             Ok(outcome) => outcome,
@@ -5335,7 +5614,7 @@ impl MaintenanceService {
                 "advanced",
             );
         }
-        let after = match store.queue_ring_pin(&self.pool).await {
+        let after = match store.queue_ring_pin(pool).await {
             Ok(after) => after,
             Err(err) => {
                 debug!(error = %err, "Failed to read the lanes pinning the queue ring");
@@ -5395,13 +5674,17 @@ impl MaintenanceService {
         }
     }
 
-    async fn rotate_queue_storage_leases(&self, prune_tracker: &PruneBackoffTracker) -> bool {
+    async fn rotate_queue_storage_leases(
+        &self,
+        pool: &PgPool,
+        prune_tracker: &PruneBackoffTracker,
+    ) -> bool {
         let Some(runtime) = self.storage.queue_storage() else {
             return false;
         };
 
         let ring_full;
-        let idle_cursor = match self.gated_rotate(runtime, GatedRing::Lease).await {
+        let idle_cursor = match self.gated_rotate(pool, runtime, GatedRing::Lease).await {
             Ok(outcome) => {
                 self.metrics.record_rotate_outcome("lease", &outcome);
                 ring_full = matches!(outcome, RotateOutcome::SkippedBusy { .. });
@@ -5469,7 +5752,7 @@ impl MaintenanceService {
         if !self.control.allowed() {
             return idle;
         }
-        match runtime.store.prune_oldest_leases(&self.pool).await {
+        match runtime.store.prune_oldest_leases(pool).await {
             Ok(outcome) => {
                 self.metrics.record_prune_outcome("lease", &outcome);
                 prune_tracker.record_outcome(PRUNE_BRANCH_LEASE, &outcome);
@@ -5481,7 +5764,7 @@ impl MaintenanceService {
                             ..
                         }
                     )
-                    && self.park_long_attempts(runtime).await
+                    && self.park_long_attempts(pool, runtime).await
                 {
                     prune_tracker.reset(PRUNE_BRANCH_LEASE);
                 }
@@ -5520,13 +5803,17 @@ impl MaintenanceService {
     /// Claim-ring maintenance tick (see ADR-023). Rotates the claim-ring
     /// cursor and prunes the oldest fully-closed partition, mirroring the
     /// lease-ring rotate/prune pair above.
-    async fn rotate_queue_storage_claims(&self, prune_tracker: &PruneBackoffTracker) -> bool {
+    async fn rotate_queue_storage_claims(
+        &self,
+        pool: &PgPool,
+        prune_tracker: &PruneBackoffTracker,
+    ) -> bool {
         let Some(runtime) = self.storage.queue_storage() else {
             return false;
         };
 
         let ring_full;
-        let idle_cursor = match self.gated_rotate(runtime, GatedRing::Claim).await {
+        let idle_cursor = match self.gated_rotate(pool, runtime, GatedRing::Claim).await {
             Ok(outcome) => {
                 self.metrics.record_rotate_outcome("claim", &outcome);
                 ring_full = matches!(outcome, RotateOutcome::SkippedBusy { .. });
@@ -5596,7 +5883,7 @@ impl MaintenanceService {
         if !self.control.allowed() {
             return idle;
         }
-        match runtime.store.prune_oldest_claims(&self.pool).await {
+        match runtime.store.prune_oldest_claims(pool).await {
             Ok(outcome) => {
                 self.metrics.record_prune_outcome("claim", &outcome);
                 prune_tracker.record_outcome(PRUNE_BRANCH_CLAIM, &outcome);
@@ -5608,7 +5895,7 @@ impl MaintenanceService {
                             ..
                         }
                     )
-                    && self.park_long_attempts(runtime).await
+                    && self.park_long_attempts(pool, runtime).await
                 {
                     prune_tracker.reset(PRUNE_BRANCH_CLAIM);
                 }
@@ -6126,7 +6413,7 @@ impl MaintenanceService {
             return;
         }
 
-        let stats = match awa_model::admin::queue_overviews(&self.pool).await {
+        let stats = match awa_model::admin::queue_overviews_for_maintenance(&self.pool).await {
             Ok(stats) => stats,
             Err(err) => {
                 branch_failed(&err);
@@ -6135,28 +6422,22 @@ impl MaintenanceService {
             }
         };
 
-        for queue_stat in &stats {
-            let queue = &queue_stat.queue;
-
-            // Depth per state
-            self.metrics
-                .record_queue_depth(queue, "available", queue_stat.available);
-            self.metrics
-                .record_queue_depth(queue, "running", queue_stat.running);
-            self.metrics
-                .record_queue_depth(queue, "failed", queue_stat.failed);
-            self.metrics
-                .record_queue_depth(queue, "scheduled", queue_stat.scheduled);
-            self.metrics
-                .record_queue_depth(queue, "retryable", queue_stat.retryable);
-            self.metrics
-                .record_queue_depth(queue, "waiting_external", queue_stat.waiting_external);
-
-            // Lag
-            if let Some(lag_seconds) = queue_stat.lag_seconds {
-                self.metrics.record_queue_lag(queue, lag_seconds);
-            }
-        }
+        self.record_queue_health(
+            stats
+                .iter()
+                .map(|stat| QueueHealth {
+                    queue: stat.queue.clone(),
+                    available: stat.available,
+                    running: stat.running,
+                    failed: stat.failed,
+                    scheduled: stat.scheduled,
+                    retryable: stat.retryable,
+                    waiting_external: stat.waiting_external,
+                    dlq: None,
+                    lag_seconds: stat.lag_seconds.unwrap_or(0.0),
+                })
+                .collect(),
+        );
 
         // A canonical leader also promotes the active standby queue-storage
         // plane's backlog (#456), so its due work counts here too.
@@ -6232,7 +6513,7 @@ impl MaintenanceService {
     /// a gauge falls back to 0 once its backlog is promoted or its queue is
     /// gone. See [`DueWork::points`]. Records nothing once this runtime has
     /// relinquished leadership, so a health pass that drains afterwards cannot
-    /// undo [`Self::clear_due_work`]; both hold the lock while they record.
+    /// undo [`Self::clear_queue_gauges`]; both hold the lock while they record.
     fn record_due_work(&self, queues: impl Iterator<Item = String>, due: DueWork) {
         let mut recorded = self
             .due_recorded
@@ -6247,9 +6528,41 @@ impl MaintenanceService {
         }
     }
 
-    /// Record 0 for every due gauge this runtime recorded, when it stops
-    /// leading and so stops updating them.
-    fn clear_due_work(&self) {
+    /// Record the depth, lag and DLQ gauges of every queue in `queues`, and
+    /// zeroes for each queue the previous pass recorded that is gone. Like
+    /// [`Self::record_due_work`], records nothing once this runtime has
+    /// relinquished leadership.
+    fn record_queue_health(&self, queues: Vec<QueueHealth>) {
+        let mut recorded = self
+            .health_recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.leader.load(Ordering::SeqCst) {
+            return;
+        }
+        let current: HashSet<String> = queues.iter().map(|health| health.queue.clone()).collect();
+        for queue in recorded.difference(&current) {
+            QueueHealth::empty(queue.clone()).record(&self.metrics);
+        }
+        for health in &queues {
+            health.record(&self.metrics);
+        }
+        *recorded = current;
+    }
+
+    /// Record 0 for every per-queue gauge this runtime recorded as leader,
+    /// when it stops leading and so stops updating them. Otherwise it would
+    /// export its last values beside the new leader's for as long as it runs.
+    fn clear_queue_gauges(&self) {
+        {
+            let mut recorded = self
+                .health_recorded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for queue in std::mem::take(&mut *recorded) {
+                QueueHealth::empty(queue).record(&self.metrics);
+            }
+        }
         let mut recorded = self
             .due_recorded
             .lock()
@@ -6300,6 +6613,7 @@ impl MaintenanceService {
 
         let mut due = DueWork::default();
         let mut queues = Vec::with_capacity(rows.len());
+        let mut health = Vec::with_capacity(rows.len());
 
         for (
             queue,
@@ -6317,18 +6631,17 @@ impl MaintenanceService {
             due_retryable_lag,
         ) in rows
         {
-            self.metrics
-                .record_queue_depth(&queue, "available", available);
-            self.metrics.record_queue_depth(&queue, "running", running);
-            self.metrics
-                .record_queue_depth(&queue, "failed", failed_done + failed_dlq);
-            self.metrics
-                .record_queue_depth(&queue, "scheduled", scheduled);
-            self.metrics
-                .record_queue_depth(&queue, "retryable", retryable);
-            self.metrics
-                .record_queue_depth(&queue, "waiting_external", waiting_external);
-            self.metrics.record_dlq_depth(&queue, failed_dlq);
+            health.push(QueueHealth {
+                queue: queue.clone(),
+                available,
+                running,
+                failed: failed_done + failed_dlq,
+                scheduled,
+                retryable,
+                waiting_external,
+                dlq: Some(failed_dlq),
+                lag_seconds: lag_seconds.unwrap_or(0.0),
+            });
             if due_scheduled > 0 {
                 due.add(
                     queue.clone(),
@@ -6345,12 +6658,9 @@ impl MaintenanceService {
                     due_retryable_lag.unwrap_or(0.0),
                 );
             }
-            queues.push(queue.clone());
-
-            if let Some(lag_seconds) = lag_seconds {
-                self.metrics.record_queue_lag(&queue, lag_seconds);
-            }
+            queues.push(queue);
         }
+        self.record_queue_health(health);
 
         // A queue-storage leader also promotes the canonical plane while a
         // storage transition drains it (#456), so its due work counts here
@@ -8901,8 +9211,12 @@ mod tests {
                 .complete_runtime_batch(&pool, &claimed)
                 .await
                 .expect("complete");
-            service.rotate_queue_storage_queue(&prune_tracker).await;
-            service.maintain_parked_slots().await;
+            service
+                .rotate_queue_storage_queue(&service.pool, &prune_tracker)
+                .await;
+            service
+                .maintain_parked_slots(&service.pool, &prune_tracker)
+                .await;
             generation = sqlx::query_scalar("SELECT max(ready_generation) FROM leader_parking.ready_entries WHERE ready_slot < 1000")
             .fetch_one(&pool)
             .await
@@ -8991,9 +9305,15 @@ mod tests {
                 .complete_runtime_batch(&pool, &claimed)
                 .await
                 .expect("complete");
-            service.rotate_queue_storage_queue(&prune_tracker).await;
-            service.rotate_queue_storage_claims(&prune_tracker).await;
-            service.maintain_parked_slots().await;
+            service
+                .rotate_queue_storage_queue(&service.pool, &prune_tracker)
+                .await;
+            service
+                .rotate_queue_storage_claims(&service.pool, &prune_tracker)
+                .await;
+            service
+                .maintain_parked_slots(&service.pool, &prune_tracker)
+                .await;
             (ready_generation, claims) = sqlx::query_as(
                 "SELECT (SELECT max(ready_generation) FROM leader_attempts.ready_entries WHERE ready_slot < 1000),
                         (SELECT count(*) FROM leader_attempts.lease_claim_batches WHERE $1 = ANY(job_ids))",
@@ -9087,7 +9407,7 @@ mod tests {
             .await
             .expect("read prune control");
         service
-            .rotate_queue_storage_queue(&PruneBackoffTracker::new())
+            .rotate_queue_storage_queue(&service.pool, &PruneBackoffTracker::new())
             .await;
 
         let pin = store
@@ -9173,7 +9493,9 @@ mod tests {
                 .observe_pool(&pool)
                 .await
                 .expect("read prune control");
-            service.rotate_queue_storage_queue(&prune_tracker).await;
+            service
+                .rotate_queue_storage_queue(&service.pool, &prune_tracker)
+                .await;
             ticks += 1;
             if store
                 .queue_ring_pin(&pool)
@@ -9201,6 +9523,189 @@ mod tests {
             "released in {:?}, not on the refresh cadence",
             started.elapsed()
         );
+    }
+
+    /// Ring prunes that keep being blocked make the leader hold long reads back
+    /// and prune, although the reads overlap without a pause.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn blocked_ring_prunes_are_followed_by_a_gated_pass() {
+        // The key admin snapshot reads take, see `close_prune_gate` in awa-model.
+        const GATE: &str = "hashtextextended('awa.queue_prune_read_gate:awa', 0)";
+        let _guard = db_test_mutex().lock().await;
+        let pool = setup_pool(12).await;
+        reset_schema(&pool).await;
+        migrations::run(&pool).await.expect("migrations");
+        let config = QueueStorageConfig::default();
+        let store = QueueStorage::new(config.clone()).expect("queue storage");
+        store.install(&pool).await.expect("install");
+        store
+            .enqueue_batch(&pool, "gated_prune", 2, 4)
+            .await
+            .expect("enqueue");
+        let claimed = store
+            .claim_runtime_batch(&pool, "gated_prune", 4, Duration::from_secs(60))
+            .await
+            .expect("claim");
+        store
+            .complete_runtime_batch(&pool, &claimed)
+            .await
+            .expect("complete");
+        assert!(matches!(
+            store.rotate(&pool).await.expect("rotate"),
+            RotateOutcome::Rotated { .. }
+        ));
+        assert!(matches!(
+            store.rotate_claims(&pool).await.expect("rotate claims"),
+            RotateOutcome::Rotated { .. }
+        ));
+
+        let stop = CancellationToken::new();
+        let mut readers = Vec::new();
+        for reader in 0..3u32 {
+            let (pool, stop) = (pool.clone(), stop.clone());
+            readers.push(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500) * reader).await;
+                while !stop.is_cancelled() {
+                    sqlx::query(audited_sql(format!(
+                        "SELECT pg_advisory_xact_lock_shared({GATE})"
+                    )))
+                    .execute(&pool)
+                    .await
+                    .expect("wait at the gate");
+                    let mut tx = pool.begin().await.expect("begin");
+                    sqlx::query(audited_sql(format!(
+                        "SELECT pg_try_advisory_xact_lock_shared({GATE})"
+                    )))
+                    .execute(&mut *tx)
+                    .await
+                    .expect("enter the gate");
+                    sqlx::query(
+                        "SELECT (SELECT count(*) FROM awa.ready_entries)
+                              + (SELECT count(*) FROM awa.lease_claims)
+                              + (SELECT count(*) FROM awa.lease_claim_batches)
+                         FROM pg_sleep(1.5)",
+                    )
+                    .execute(&mut *tx)
+                    .await
+                    .expect("read");
+                    tx.commit().await.expect("commit");
+                }
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+
+        let service = ring_pin_leader(&pool, config, None);
+        service
+            .control
+            .observe_pool(&pool)
+            .await
+            .expect("observe the runtime control");
+        let prune_tracker = PruneBackoffTracker::new();
+        let sealed_rows = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT (SELECT count(*) FROM awa.ready_entries_0)
+                      + (SELECT count(*) FROM awa.lease_claims_0)
+                      + (SELECT count(*) FROM awa.lease_claim_batches_0)",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("count")
+        };
+        let before = sealed_rows().await;
+        assert!(
+            before > 4,
+            "both rings hold rows in their sealed slot: {before}"
+        );
+        service
+            .rotate_queue_storage_queue(&service.pool, &prune_tracker)
+            .await;
+        assert!(!prune_tracker.wants_gate(), "one blocked prune is routine");
+        service
+            .rotate_queue_storage_queue(&service.pool, &prune_tracker)
+            .await;
+        assert!(prune_tracker.wants_gate());
+        assert_eq!(
+            sealed_rows().await,
+            before,
+            "the ticks' prunes were blocked"
+        );
+
+        let gate = tokio::time::timeout(
+            Duration::from_secs(10),
+            service
+                .hold_long_reads()
+                .expect("queue storage is active")
+                .1,
+        )
+        .await
+        .expect("the reads in progress end")
+        .expect("the reads in progress end within the wait");
+        service
+            .control
+            .observe_pool(&pool)
+            .await
+            .expect("observe the runtime control");
+        // The reads wait on connections of the leader's own pool, and can hold
+        // all of them.
+        let mut taken = Vec::new();
+        while let Ok(Ok(conn)) =
+            tokio::time::timeout(Duration::from_millis(500), pool.acquire()).await
+        {
+            taken.push(conn);
+        }
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            service.run_gated_prune(gate, &prune_tracker),
+        )
+        .await
+        .expect("the pass needs no connection of the exhausted pool");
+        drop(taken);
+        assert_eq!(sealed_rows().await, 0, "the gated pass pruned both slots");
+        assert!(!prune_tracker.wants_gate());
+
+        stop.cancel();
+        for reader in readers {
+            reader.await.expect("reader");
+        }
+    }
+
+    #[test]
+    fn prune_backoff_ends_by_the_clock_when_ticks_are_slow() {
+        let tracker = PruneBackoffTracker::new();
+        for _ in 0..=MAX_PRUNE_BACKOFF_LEVEL {
+            tracker.record_outcome(
+                PRUNE_BRANCH_QUEUE,
+                &PruneOutcome::SkippedActive {
+                    slot: 0,
+                    reason: SkipReason::QueueActiveLeases,
+                    count: 1,
+                },
+            );
+        }
+        assert!(tracker.should_skip(PRUNE_BRANCH_QUEUE));
+        tracker
+            .branches
+            .lock()
+            .unwrap()
+            .get_mut(PRUNE_BRANCH_QUEUE)
+            .unwrap()
+            .retry_by = Some(Instant::now());
+        assert!(!tracker.should_skip(PRUNE_BRANCH_QUEUE));
+    }
+
+    #[test]
+    fn only_repeated_lock_contention_asks_to_hold_reads_back() {
+        let tracker = PruneBackoffTracker::new();
+        let blocked = PruneOutcome::Blocked { slot: 0 };
+        tracker.record_outcome(PRUNE_BRANCH_CLAIM, &blocked);
+        assert!(!tracker.wants_gate());
+        tracker.record_outcome(PRUNE_BRANCH_CLAIM, &PruneOutcome::Noop);
+        tracker.record_outcome(PRUNE_BRANCH_CLAIM, &blocked);
+        assert!(!tracker.wants_gate());
+        tracker.record_outcome(PRUNE_BRANCH_CLAIM, &blocked);
+        assert!(tracker.wants_gate());
+        tracker.forget_blocked();
+        assert!(!tracker.wants_gate());
     }
 
     #[test]

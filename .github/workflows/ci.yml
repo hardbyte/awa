@@ -58,8 +58,6 @@ jobs:
               - 'scripts/tests/test_check_package_layers.py'
               - '**/pyproject.toml'
               - 'docs/security/database-roles.md'
-              - 'docs/grafana/awa-dashboard-postgres.json'
-              - 'docs/grafana/alerts/awa-alerts-postgres.yaml'
               - '.github/workflows/ci.yml'
             python:
               - 'awa-python/**'

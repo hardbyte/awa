@@ -45,15 +45,34 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Changed
 
+- **Redesigned Grafana dashboards.** The overview opens with the state of each storage ring's rotation and cleanup, how overdue scheduled jobs are, and a sortable table of every queue. Per-queue and per-kind charts draw the top ten series, and the diagnostic rows start collapsed. Queue detail adds up all partitions of a partitioned queue. The Postgres dashboard no longer reads `awa.jobs`, which took half a minute on an overloaded database with 240,000 retained jobs, and adds overdue jobs, runtimes, storage rings, open transactions and cron schedules. It now picks its datasource with a variable, so provisioning needs no edit. See [`docs/grafana`](docs/grafana/README.md).
+
 - **A batch of ready jobs is enqueued in three round trips instead of eight ([#522](https://github.com/hardbyte/awa/issues/522)).** `QueueStorage::enqueue_params_batch`, and `enqueue_params_copy` below its 2,048-row `COPY` threshold, now write a batch of ready jobs without uniqueness claims in one statement between `BEGIN` and `COMMIT`. It reserves the lanes, reads the ring cursor, allocates the job ids, and appends the rows and their segments. Lane order, segments and wakeups are unchanged. Batches with deferred or unique jobs, lanes not provisioned yet, and schemas before v062 take the separate statements as before. No configuration or schema change.
 
 ### Fixed
+
+- **Ring cleanup no longer stops under a bulk operation or a busy admin UI** ([#721](https://github.com/hardbyte/awa/issues/721)). A ring that stops turning puts all new work in one partition, which slows claims, completions and the admin UI. No schema change.
+  - Rotation and prune shared one maintenance loop with cleanup, cron sync and bulk cancel, retry, move and reprioritise scans, and waited for whichever was running. They now have a loop of their own ([ADR-051](docs/adr/051-maintenance-recovery-loop.md)), and a leader can hold one more pool connection. While it holds reads back, it uses up to three more connections outside its pool.
+  - Overlapping admin reads could keep a partition locked for as long as a dashboard was open. When prune is blocked twice in a row, new admin scans and bulk-operation scans wait while those in progress finish and prune runs. Claims, completions, heartbeats and single-job reads never wait for this.
+  - The admin read of running receipt claims looked each claim up in the closure ledger. It now collects a slot's closed receipts once.
+  - Queue prune's release of unique keys (#577) could compare every key with every finished job when the partition's statistics were from an earlier lap: about 20 s for 50,000 jobs, with writes to the partition held. It now makes one index probe per job, about 0.2 s in the same case.
+  - Prune's backoff counted maintenance ticks, which stretch on a busy database, so a ring could go minutes between tries. One backoff now lasts at most 32 seconds.
+- **The Prometheus alert rules load in Grafana again.** `awa-alerts-prometheus.yaml` had a duplicate key in the `awa_staged_follow_ups_discarded` rule, and Grafana refuses the whole file for that, so none of its rules were provisioned. Import the file again.
+- **Per-queue gauges no longer outlive a term of leadership.** A runtime that stopped leading but kept running went on exporting its last queue depth, lag and DLQ size, and the dashboards and alerts take the highest value of any runtime. It now sets them to 0, as it already did for due jobs, and so does the leader for a queue that is gone.
+- **The Postgres queue lag and error rate alerts read the live storage tables** instead of `awa.jobs`, once a minute each. With storage in another schema than `awa`, see the [alert guide](docs/grafana/alerts/README.md).
+- **`awa.queue.lag` falls back to 0 when a queue drains.** The maintenance leader recorded no value for a queue without available jobs, so the gauge kept exporting the last age it saw: the dashboards showed a waiting job that was gone, and the queue lag alert could keep firing.
+- **The Postgres dashboard shows the backlog on queue storage.** Its backlog and queue depth panels read `awa.queue_state_counts`, which only the canonical engine maintains, so they showed 0. The queue detail dashboard's *Running* count came from a gauge that misses most running jobs on queue storage; it now counts jobs in flight.
 
 - **A worker's heartbeats, completions, retries and failures no longer lock
   every claim-ring partition** (#721). Each locked the partitions of all claim
   slots, so under steady load claim prune could keep finding its slot in use.
   They now name the partitions of the slot the attempt was claimed in. No
   migration is required.
+- **Rescuing stale or expired attempts no longer searches every claim slot
+  twice** (#721). The rescue closed each attempt in the slot where it found it,
+  then looked through all slots for the same attempts to close them again. That
+  second search could take seconds and kept claim prune out of every slot until
+  the rescue committed. No migration is required.
 - **Reading `awa.jobs` no longer takes minutes on a busy database** (v077). The view compared every retained claim with every batch of finished claims, and could compare every retained job with every completion batch in its lane, so a count could run for minutes once a few hundred thousand jobs were retained. Such a read also stops storage reclamation until it ends. The Postgres-only Grafana dashboard and alert rules run these reads every 30 to 60 seconds.
 
 - **Preparing a schema that is already in use no longer deadlocks with the fleet** (migration v070). `QueueStorage::prepare_schema` and `install`, `awa storage prepare-queue-storage-schema` and the Python client's `prepare_queue_storage_schema` and `install_queue_storage` can run against a live database. The installer behind them locked about 200 tables in modes that block writes even when the schema was current, so it or a producer could fail with `deadlock detected`. It now looks in the catalog first and locks a table only when it has something to change there. An ordinary worker start was not affected: it does not run the installer once queue storage is active. See [v070](docs/upgrade-0.6-to-0.7.md#v070-repeat-installs-beside-a-live-fleet).

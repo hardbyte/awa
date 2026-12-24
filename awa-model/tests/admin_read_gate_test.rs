@@ -1,0 +1,297 @@
+//! Admin reads over the queue-storage rings hold ring prune's gate.
+//!
+//! A statement over a ring table locks every partition until it ends, so
+//! overlapping reads can keep prune from ever locking a sealed slot, and
+//! a ring that is not pruned stops rotating (#721). A blocked prune takes the
+//! gate exclusively and reads that hold it shared wait. That only works if
+//! every such read holds it, so a new admin function has to be listed here.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use awa_model::admin::{self, AttentionQuery};
+use awa_model::batch_operations::{
+    preview_batch_operation, BatchOperationFilter, BatchOperationSpec,
+};
+use awa_model::filter::{JobFilter, JobPage};
+use awa_model::{migrations, AwaError, QueueStorage, QueueStorageConfig};
+use sqlx::PgPool;
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
+type Read = Pin<Box<dyn Future<Output = Result<(), AwaError>> + Send>>;
+
+/// Every admin read that scans ring tables, by name.
+fn gated_reads(pool: &PgPool) -> Vec<(&'static str, Read)> {
+    macro_rules! read {
+        ($name:literal, |$pool:ident| $call:expr) => {{
+            let $pool = pool.clone();
+            let read: Read = Box::pin(async move { $call.await.map(|_| ()) });
+            ($name, read)
+        }};
+    }
+    vec![
+        read!("queue_overviews", |p| admin::queue_overviews(&p)),
+        read!("queue_overview", |p| admin::queue_overview(&p, "q")),
+        read!("find_jobs", |p| admin::find_jobs(
+            &p,
+            &JobFilter::default(),
+            JobPage::default()
+        )),
+        read!("find_jobs_with_source", |p| admin::find_jobs_with_source(
+            &p,
+            &JobFilter::default(),
+            JobPage::default()
+        )),
+        read!("list_jobs", |p| {
+            #[allow(deprecated)]
+            admin::list_jobs(&p, &admin::ListJobsFilter::default())
+        }),
+        read!("count_jobs", |p| admin::count_jobs(
+            &p,
+            &JobFilter::default()
+        )),
+        read!("state_counts", |p| admin::state_counts(&p)),
+        read!("job_kind_overviews", |p| admin::job_kind_overviews(&p)),
+        read!("job_kind_overview", |p| admin::job_kind_overview(&p, "k")),
+        read!("distinct_kinds", |p| admin::distinct_kinds(&p)),
+        read!("distinct_queues", |p| admin::distinct_queues(&p)),
+        read!("state_timeseries", |p| admin::state_timeseries(&p, 60)),
+        read!("attention_counts", |p| admin::attention_counts(
+            &p,
+            &AttentionQuery::default()
+        )),
+        read!("preview_batch_operation", |p| async move {
+            preview_batch_operation(
+                &p,
+                BatchOperationSpec::SetPriority { priority: 1 },
+                BatchOperationFilter {
+                    queue: Some("q".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+        }),
+    ]
+}
+
+/// The names in [`gated_reads`].
+const GATED_NAMES: &[&str] = &[
+    "queue_overviews",
+    "queue_overview",
+    "find_jobs",
+    "find_jobs_with_source",
+    "list_jobs",
+    "count_jobs",
+    "state_counts",
+    "job_kind_overviews",
+    "job_kind_overview",
+    "distinct_kinds",
+    "distinct_queues",
+    "state_timeseries",
+    "attention_counts",
+    "preview_batch_operation",
+];
+
+/// Functions that do not hold the gate, and why that is right.
+const UNGATED: &[(&str, &[&str])] = &[
+    (
+        "run by the maintenance leader, which must not wait for its own prune",
+        &["queue_overviews_for_maintenance"],
+    ),
+    (
+        "read one job by id, which must not wait for a dashboard",
+        &[
+            "get_job",
+            "get_job_with_source",
+            "dump_job",
+            "dump_run",
+            "check_callback_state",
+        ],
+    ),
+    (
+        "read no ring table",
+        &[
+            "maintenance_eligibility_reportable",
+            "list_runtime_instances",
+            "runtime_overview",
+            "queue_runtime_summary",
+            "queue_descriptors_for_names",
+            "job_kind_descriptors_for_names",
+            "list_batch_operations",
+            "get_batch_operation",
+            "list_dlq",
+            "get_dlq_job",
+            "dlq_depth",
+            "dlq_depth_by_queue",
+            "attempt_instances",
+            "runtime_attempts",
+            "live_queue_rate_weights",
+            "queue_override_application",
+            "queue_runtime_overrides",
+            "queue_runtime_override_state",
+            "queue_runtime_override_states_for",
+            "find_batch_operation",
+            "find_dlq",
+            "dlq_metadata_for",
+            "dlq_reasons",
+            "job_outcomes",
+        ],
+    ),
+    (
+        "scan through functions that hold the gate, between short writes",
+        &["run_one_batch_operation_chunk", "run_one_default_chunk"],
+    ),
+    (
+        "change jobs, callbacks, queues or bookkeeping rather than report on them",
+        &[
+            "retry",
+            "cancel",
+            "cancel_tx",
+            "cancel_by_unique_key",
+            "cancel_by_unique_key_tx",
+            "retry_failed_by_kind",
+            "retry_failed_by_queue",
+            "discard_failed",
+            "pause_queue",
+            "resume_queue",
+            "drain_queue",
+            "sync_queue_descriptors",
+            "sync_job_kind_descriptors",
+            "upsert_runtime_snapshot",
+            "cleanup_runtime_maintenance_eligibility",
+            "cleanup_runtime_snapshots",
+            "cleanup_stale_descriptors",
+            "recompute_dirty_admin_metadata",
+            "flush_dirty_admin_metadata",
+            "refresh_admin_metadata",
+            "bulk_retry",
+            "bulk_cancel",
+            "register_callback",
+            "complete_external",
+            "complete_external_in_tx",
+            "resume_external",
+            "resume_external_in_tx",
+            "fail_external",
+            "fail_external_in_tx",
+            "retry_external",
+            "retry_external_in_tx",
+            "heartbeat_callback",
+            "cancel_callback",
+            "enter_callback_wait",
+            "take_callback_payload",
+            "register_callback_with_config",
+            "resolve_callback",
+            "resolve_callback_in_tx",
+            "submit_batch_operation",
+            "request_batch_operation_cancellation",
+            "cleanup_expired_batch_operations",
+            "purge_batch_operations_before",
+            "finalize_expired_batch_operation_retention",
+            "move_failed_to_dlq",
+            "bulk_move_failed_to_dlq",
+            "retry_from_dlq",
+            "bulk_retry_from_dlq",
+            "purge_dlq_matching",
+            "purge_dlq_matching_before",
+            "bulk_retry_from_dlq_matching",
+            "set_queue_runtime_overrides",
+            "set_queue_runtime_overrides_audited",
+            "clear_queue_runtime_overrides",
+            "clear_queue_runtime_overrides_audited",
+            "upsert_runtime_snapshot_on",
+            "cleanup_runtime_attempts",
+            "complete_external_with",
+            "complete_external_with_in_tx",
+            "complete_external_reporting_output",
+            "complete_external_reporting_output_in_tx",
+            "purge_dlq",
+            "purge_dlq_job",
+            "cleanup_dlq",
+        ],
+    ),
+];
+
+#[sqlx::test(migrations = false)]
+async fn every_admin_scan_waits_for_ring_prune(pool: PgPool) {
+    migrations::run(&pool).await.unwrap();
+    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
+    let names: Vec<_> = gated_reads(&pool).iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, GATED_NAMES);
+    for (name, read) in gated_reads(&pool) {
+        tokio::time::timeout(Duration::from_secs(30), read)
+            .await
+            .unwrap_or_else(|_| panic!("{name} waits with the gate open"))
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
+    }
+
+    let held = store
+        .hold_long_reads(&pool, Duration::from_secs(5))
+        .await
+        .unwrap()
+        .expect("nothing else holds the gate");
+    for (name, read) in gated_reads(&pool) {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), read)
+                .await
+                .is_err(),
+            "{name} did not wait for ring prune's gate"
+        );
+    }
+    drop(held);
+}
+
+/// A read that took a second connection while it holds the gate could wait for
+/// one that a read queued behind a prune holds, while that prune waits for it.
+#[sqlx::test(migrations = false)]
+async fn every_gated_read_runs_on_one_connection(pool: PgPool) {
+    migrations::run(&pool).await.unwrap();
+    let single = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(3))
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    // A job for the reads that load what they find.
+    awa_model::insert_with(&single, &OneJob {}, awa_model::InsertOpts::default())
+        .await
+        .unwrap();
+    for (name, read) in gated_reads(&single) {
+        read.await.unwrap_or_else(|err| panic!("{name}: {err}"));
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, awa_model::JobArgs)]
+struct OneJob {}
+
+/// A new public function in these modules has to be placed: behind the gate,
+/// or in [`UNGATED`] with a reason.
+#[test]
+fn every_admin_function_is_placed() {
+    let sources = [
+        include_str!("../src/admin.rs"),
+        include_str!("../src/batch_operations.rs"),
+        include_str!("../src/dlq.rs"),
+    ];
+    let public: BTreeSet<&str> = sources
+        .iter()
+        .flat_map(|source| source.lines())
+        .filter_map(|line| line.strip_prefix("pub async fn "))
+        .map(|rest| rest.split(['(', '<']).next().unwrap())
+        .collect();
+    let gated: BTreeSet<&str> = GATED_NAMES.iter().copied().collect();
+    let ungated: BTreeSet<&str> = UNGATED
+        .iter()
+        .flat_map(|(_, names)| names.iter().copied())
+        .collect();
+    assert!(gated.is_disjoint(&ungated));
+    let placed: BTreeSet<&str> = gated.union(&ungated).copied().collect();
+    let unplaced: Vec<_> = public.difference(&placed).collect();
+    assert!(
+        unplaced.is_empty(),
+        "{unplaced:?}: a function that scans ring tables must hold ring prune's gate and be \
+         added to gated_reads(); any other goes in UNGATED under its reason"
+    );
+    let gone: Vec<_> = placed.difference(&public).collect();
+    assert!(gone.is_empty(), "{gone:?} no longer exist");
+}

@@ -12,13 +12,15 @@
 #[path = "ci_timing.rs"]
 mod ci_timing;
 
-use awa::model::{QueueStorage, QueueStorageConfig};
-use awa::{Client, InsertOpts, JobArgs, JobResult, JobState, PeriodicJob, QueueConfig};
+use awa::model::QueueStorageConfig;
+use awa::{Client, InsertOpts, JobArgs, JobResult, PeriodicJob, QueueConfig};
 use awa_testing::setup::TestDatabase;
 use ci_timing::scaled_timeout;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::cell::Cell;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing_subscriber::layer::SubscriberExt;
 
@@ -37,9 +39,14 @@ struct IsolationProbe {
     overrun: bool,
 }
 
+/// The jobs whose handler returned `Completed`, with that attempt. Prune can
+/// delete a completed job's rows within seconds, so the tests can't rely on
+/// reading them back.
+type Completions = Arc<Mutex<HashMap<i64, i16>>>;
+
 /// A runtime on its own pool, so the test's own reads and the lock holder
 /// never compete with it for connections.
-async fn client(pool: &PgPool) -> Client {
+async fn client(pool: &PgPool, completions: Completions) -> Client {
     let runtime_pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(10)
         .connect_with((*pool.connect_options()).clone())
@@ -61,12 +68,14 @@ async fn client(pool: &PgPool) -> Client {
                 ..Default::default()
             },
         )
-        .register::<IsolationProbe, _, _>(|args: IsolationProbe, ctx: &awa::JobContext| {
-            let first_attempt = ctx.job.attempt <= 1;
+        .register::<IsolationProbe, _, _>(move |args: IsolationProbe, ctx: &awa::JobContext| {
+            let (id, attempt) = (ctx.job.id, ctx.job.attempt);
+            let completions = completions.clone();
             async move {
-                if args.overrun && first_attempt {
+                if args.overrun && attempt <= 1 {
                     tokio::time::sleep(Duration::from_secs(30)).await;
                 }
+                completions.lock().unwrap().insert(id, attempt);
                 Ok(JobResult::Completed)
             }
         })
@@ -95,10 +104,11 @@ async fn client(pool: &PgPool) -> Client {
 /// returned transaction holds `FOR UPDATE`.
 async fn leader_with_blocked_cron_sync(
     pool: &PgPool,
+    completions: Completions,
 ) -> (Client, sqlx::Transaction<'static, sqlx::Postgres>) {
     // Register both schedules once, then lock `CRON`'s row so the next
     // leader's startup sync waits on it.
-    let first = client(pool).await;
+    let first = client(pool, completions.clone()).await;
     first.start().await.unwrap();
     let deadline = tokio::time::Instant::now() + scaled_timeout(Duration::from_secs(10));
     loop {
@@ -124,7 +134,7 @@ async fn leader_with_blocked_cron_sync(
         .await
         .unwrap();
 
-    let leader = client(pool).await;
+    let leader = client(pool, completions).await;
     leader.start().await.unwrap();
     let deadline = tokio::time::Instant::now() + scaled_timeout(Duration::from_secs(10));
     while !leader.health_check().await.leader {
@@ -163,8 +173,8 @@ async fn leader_with_blocked_cron_sync(
 async fn a_blocked_cron_sync_does_not_delay_promotion_or_rescue() {
     let db = TestDatabase::queue_storage().await;
     let pool = db.pool().clone();
-    let (leader, holder) = leader_with_blocked_cron_sync(&pool).await;
-    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
+    let completions = Completions::default();
+    let (leader, holder) = leader_with_blocked_cron_sync(&pool, completions.clone()).await;
     let scheduled = awa::insert_with(
         &pool,
         &IsolationProbe { overrun: false },
@@ -193,22 +203,14 @@ async fn a_blocked_cron_sync_does_not_delay_promotion_or_rescue() {
     let started = Instant::now();
     let finished = tokio::time::timeout(scaled_timeout(Duration::from_secs(15)), async {
         for id in [scheduled.id, overrun.id] {
-            loop {
-                let state = store.load_job(&pool, id).await.unwrap().unwrap().state;
-                if state == JobState::Completed {
-                    break;
-                }
+            while !completions.lock().unwrap().contains_key(&id) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
     })
     .await;
     let waited = started.elapsed();
-    let mut states = Vec::new();
-    for id in [scheduled.id, overrun.id] {
-        let job = store.load_job(&pool, id).await.unwrap().unwrap();
-        states.push(format!("job {id}: {:?} attempt {}", job.state, job.attempt));
-    }
+    let completed = completions.lock().unwrap().clone();
 
     // Shutdown waits for the branch in flight, so release the lock first.
     holder.rollback().await.unwrap();
@@ -216,7 +218,59 @@ async fn a_blocked_cron_sync_does_not_delay_promotion_or_rescue() {
 
     assert!(
         finished.is_ok(),
-        "with the cron sync blocked, promotion and deadline rescue made no progress for {waited:?}: {states:?}"
+        "with the cron sync blocked, promotion and deadline rescue made no progress for {waited:?}: \
+         jobs {} and {}, completed (by attempt) {completed:?}",
+        scheduled.id,
+        overrun.id
+    );
+    assert!(
+        completed[&overrun.id] > 1,
+        "the overrunning first attempt completed, so nothing was rescued"
+    );
+}
+
+/// Rotation and prune run in a loop of their own, so a stuck hygiene branch
+/// does not stop the rings: a ring that stops turning puts every new row in
+/// one ever larger partition.
+#[tokio::test]
+async fn a_blocked_cron_sync_does_not_stop_the_rings() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool().clone();
+    let (leader, holder) = leader_with_blocked_cron_sync(&pool, Completions::default()).await;
+    let generations = "SELECT ARRAY[
+             (SELECT coalesce(max(generation), 0) FROM awa.queue_ring_rotations),
+             (SELECT coalesce(max(generation), 0) FROM awa.claim_ring_rotations)]";
+    let before: Vec<i64> = sqlx::query_scalar(generations)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    // An idle ring does not rotate, so keep jobs flowing while watching. The
+    // schedule that fires every second is not enough to rely on.
+    let deadline = tokio::time::Instant::now() + scaled_timeout(Duration::from_secs(20));
+    let mut after = before.clone();
+    let both_turned = |after: &[i64]| after.iter().zip(&before).all(|(now, then)| now > then);
+    while !both_turned(&after) && tokio::time::Instant::now() < deadline {
+        awa::insert_with(
+            &pool,
+            &IsolationProbe { overrun: false },
+            InsertOpts {
+                queue: QUEUE.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        after = sqlx::query_scalar(generations)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(holder);
+    leader.shutdown(Duration::from_secs(5)).await;
+    assert!(
+        both_turned(&after),
+        "the queue and claim rings did not both rotate while the cron sync was blocked: {before:?} to {after:?}"
     );
 }
 
@@ -226,7 +280,7 @@ async fn a_blocked_cron_sync_does_not_delay_promotion_or_rescue() {
 async fn stored_schedules_fire_while_the_startup_sync_waits() {
     let db = TestDatabase::queue_storage().await;
     let pool = db.pool().clone();
-    let (leader, holder) = leader_with_blocked_cron_sync(&pool).await;
+    let (leader, holder) = leader_with_blocked_cron_sync(&pool, Completions::default()).await;
     let since = chrono::Utc::now();
     let deadline = tokio::time::Instant::now() + scaled_timeout(Duration::from_secs(10));
     let fired = loop {
@@ -286,15 +340,15 @@ fn count_promotion_starts() {
 }
 
 /// Losing the leader lock while the hygiene loop is stuck must still be
-/// noticed and must fence recovery: no promotion pass starts while no session
-/// holds the lock. A pass already in flight when the lock is lost finishes
-/// (ADR-051), so the test counts starts rather than promoted jobs.
+/// noticed and must fence recovery: no promotion pass starts once the runtime
+/// has seen the loss. A pass already in flight then finishes (ADR-051), so the
+/// test counts starts rather than promoted jobs.
 #[tokio::test]
 async fn losing_leadership_while_hygiene_is_stuck_stops_promotion() {
     count_promotion_starts();
     let db = TestDatabase::queue_storage().await;
     let pool = db.pool().clone();
-    let (leader, holder) = leader_with_blocked_cron_sync(&pool).await;
+    let (leader, holder) = leader_with_blocked_cron_sync(&pool, Completions::default()).await;
 
     // The count is only evidence if this leader's passes reach it.
     let before = PROMOTION_STARTS.get();

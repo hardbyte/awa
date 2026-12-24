@@ -1,5 +1,6 @@
 //! #721: a worker's heartbeats, completions and closes lock only the claim
 //! slot of the attempts they name, so they do not hold up the prune of others.
+//! Neither does a rescue of attempts found in the slots it walks.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -7,7 +8,7 @@ use awa_model::insert::params_with;
 use awa_model::queue_storage::ClaimHeartbeatRef;
 use awa_model::{
     audited_sql, migrations, AwaError, ClaimedRuntimeJob, InsertOpts, JobArgs, JobState,
-    PruneOutcome, QueueStorage, QueueStorageConfig, RotateOutcome,
+    PruneOutcome, QueueStorage, QueueStorageConfig, RescueBatchOptions, RotateOutcome,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
@@ -261,5 +262,91 @@ async fn workers_lock_only_the_slots_of_their_attempts(pool: PgPool) -> TestResu
         pruned.contains(&first) && pruned.contains(&second),
         "an unclosed receipt keeps its slot: {pruned:?}"
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn receipt_rescue_locks_only_the_slots_it_walks(pool: PgPool) -> TestResult {
+    migrations::run(&pool).await?;
+    let store = QueueStorage::new(QueueStorageConfig {
+        schema: SCHEMA.into(),
+        claim_slot_count: SLOTS as usize,
+        ..Default::default()
+    })?;
+    store.install(&pool).await?;
+
+    let stale = claim(&pool, &store, 3, false).await?;
+    let slot = stale[0].claim.receipt_claim_slot().ok_or("a receipt")?;
+    let others: Vec<i32> = (0..SLOTS).filter(|other| *other != slot).collect();
+    let options = RescueBatchOptions {
+        skip_slots: others.clone(),
+        ..Default::default()
+    };
+
+    let mut prune = pool.begin().await?;
+    for other in &others {
+        sqlx::query(audited_sql(format!(
+            "LOCK TABLE {SCHEMA}.lease_claims_{other}, {SCHEMA}.lease_claim_batches_{other},
+                 {SCHEMA}.lease_claim_closures_{other}, {SCHEMA}.lease_claim_closure_batches_{other}
+             IN ACCESS EXCLUSIVE MODE"
+        )))
+        .execute(prune.as_mut())
+        .await?;
+    }
+    let rescuer = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            pool.connect_options()
+                .as_ref()
+                .clone()
+                .options([("lock_timeout", "300ms")]),
+        )
+        .await?;
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let rescued = store
+        .rescue_stale_heartbeats_batch(&rescuer, Duration::from_millis(1), &|_| false, &options)
+        .await?
+        .rescued;
+    assert_eq!(rescued.len(), stale.len());
+
+    let mut expired = Vec::new();
+    for n in 0..3 {
+        let params = params_with(
+            &Work { n },
+            InsertOpts {
+                queue: "deadlines".into(),
+                ..Default::default()
+            },
+        )?;
+        store.enqueue_params_batch(&pool, &[params]).await?;
+        expired.extend(
+            store
+                .claim_runtime_batch(&pool, "deadlines", 1, Duration::from_millis(1))
+                .await?,
+        );
+    }
+    assert_eq!(expired.len(), 3);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let rescued = store
+        .rescue_expired_deadlines_batch(&rescuer, &|_| false, &options)
+        .await?
+        .rescued;
+    assert_eq!(rescued.len(), expired.len());
+    prune.rollback().await?;
+
+    // Every receipt is closed exactly once: claim prune counts claims
+    // against closures, and a second closure would hide an open claim.
+    let closed: i64 = sqlx::query_scalar(audited_sql(format!(
+        "SELECT (SELECT count(*) FROM {SCHEMA}.lease_claim_closures)
+              + (SELECT COALESCE(sum(closed_count), 0) FROM {SCHEMA}.lease_claim_closure_batches)::bigint"
+    )))
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(closed, 6);
+    for job in stale.iter().chain(&expired) {
+        let row = store.load_job(&pool, job.job.id).await?.ok_or("no job")?;
+        assert_eq!(row.state, JobState::Retryable);
+    }
     Ok(())
 }
