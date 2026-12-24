@@ -3,7 +3,7 @@
 Two dashboards are provided:
 
 - **`awa-dashboard.json`** — Prometheus / OTel metrics dashboard. Requires an OTLP collector (e.g., Grafana LGTM, Prometheus + OTLP receiver). Shows time-series metrics: throughput, latency, queue depth, rescues, completion flush performance.
-- **`awa-dashboard-postgres.json`** — SQL dashboard querying Postgres directly. No collector needed. Shows queue depth, lag, descriptor health, recent failures, cron schedules, and runtime instances. Queue depth and backlog panels read from `queue_state_counts` (cache table, eventually consistent within the ~2s dirty-key recompute window). Lag and recent-failure panels read through the `awa.jobs` compatibility view, so they follow the active queue-storage schema instead of assuming `jobs_hot` is the live worker engine. Queue-related tables LEFT JOIN `queue_descriptors` so declared display names and owners appear alongside raw queue names, and declared-but-idle queues stay visible. The **Descriptor Health** panel surfaces stale and drifted descriptors (see `docs/architecture.md#descriptors-and-runtime-liveness` for the model); an empty table = healthy fleet.
+- **`awa-dashboard-postgres.json`** — SQL dashboard querying Postgres directly. No collector needed. Shows queue depth, lag, descriptor health, recent failures, cron schedules, and runtime instances. One query a minute over the live storage tables feeds the backlog, completion and failure tiles, the queue depth table and the lag table; no panel reads the `awa.jobs` view, which can take minutes on a busy database. It finds the storage schema with `awa.active_queue_storage_schema()`. *Available* is enqueued minus claimed, so it can briefly count a job that was just claimed or cancelled, and *running* comes from each runtime's last snapshot. Queue-related tables LEFT JOIN `queue_descriptors` so declared display names and owners appear alongside raw queue names, and declared-but-idle queues stay visible. The **Descriptor Health** panel surfaces stale and drifted descriptors (see `docs/architecture.md#descriptors-and-runtime-liveness` for the model); an empty table = healthy fleet. The datasource's role needs [read access](#postgres-read-access) to tables and sequences.
 
 Previews (live demo workload, both dashboards rendered against a local `grafana/otel-lgtm` collector + Postgres):
 
@@ -32,6 +32,21 @@ sum by (awa_job_queue, awa_queue_display_name) (
 ```
 
 The dashboard ships three example panels — **Queue Descriptor Catalog**, **Job Kind Descriptor Catalog** (both instant-query tables), and **Throughput by Queue (with display names)** (a live timeseries demonstrating the join). Descriptor drift / stale detection still lives on the Postgres dashboard because deriving it from metrics alone would require emitting per-runtime hash gauges, which the Postgres catalog does more cleanly.
+
+## Postgres read access
+
+The role behind the Postgres datasource needs `SELECT` on sequences as well as tables. Without the sequences, the queue depth table, the panels that share its query and the queue lag alert fail.
+
+```sql
+GRANT USAGE ON SCHEMA awa TO grafana;
+GRANT SELECT ON ALL TABLES IN SCHEMA awa TO grafana;
+GRANT SELECT ON ALL SEQUENCES IN SCHEMA awa TO grafana;
+-- Tables and lane sequences created later. awa_owner is the role that owns the schema's objects.
+ALTER DEFAULT PRIVILEGES FOR ROLE awa_owner IN SCHEMA awa GRANT SELECT ON TABLES TO grafana;
+ALTER DEFAULT PRIVILEGES FOR ROLE awa_owner IN SCHEMA awa GRANT SELECT ON SEQUENCES TO grafana;
+```
+
+If queue storage uses another schema (`SELECT awa.active_queue_storage_schema()`), repeat all five statements for it.
 
 ## Prometheus / OTel Dashboard
 

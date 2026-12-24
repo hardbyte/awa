@@ -44,12 +44,41 @@ groups:
               refId: A
               datasource: { type: grafana-postgresql-datasource, uid: DS_POSTGRES }
               rawSql: |
-                SELECT
-                  now() AS time,
-                  queue,
-                  EXTRACT(EPOCH FROM (now() - min(run_at)))::float8 AS value
-                FROM awa.jobs
-                WHERE state = 'available'
+                -- Fails, and so alerts, when queue storage uses another schema than
+                -- the one named here. See the alert guide.
+                WITH heads AS (
+                  SELECT e.queue, e.priority, e.enqueue_shard,
+                         "awa".sequence_next_value(e.seq_name) AS next_seq,
+                         "awa".sequence_next_value(c.seq_name) AS claim_seq
+                  FROM "awa".queue_enqueue_heads e
+                  JOIN "awa".queue_claim_heads c USING (queue, priority, enqueue_shard)
+                ), waiting AS (
+                  SELECT h.queue, n.run_at
+                  FROM heads h CROSS JOIN LATERAL (
+                    SELECT r.run_at
+                    FROM "awa".ready_segments s CROSS JOIN LATERAL (
+                      SELECT e.run_at FROM "awa".ready_entries e
+                      WHERE e.ready_slot = s.ready_slot AND e.ready_generation = s.ready_generation
+                        AND e.queue = s.queue AND e.priority = s.priority AND e.enqueue_shard = s.enqueue_shard
+                        AND e.lane_seq >= GREATEST(s.first_lane_seq, h.claim_seq) AND e.lane_seq < s.next_lane_seq
+                        AND NOT EXISTS (
+                          SELECT 1 FROM "awa".ready_tombstones t
+                          WHERE t.ready_slot = e.ready_slot AND t.ready_generation = e.ready_generation
+                            AND t.queue = e.queue AND t.priority = e.priority
+                            AND t.enqueue_shard = e.enqueue_shard AND t.lane_seq = e.lane_seq)
+                      ORDER BY e.lane_seq LIMIT 1
+                    ) r
+                    WHERE h.next_seq > h.claim_seq AND s.queue = h.queue AND s.priority = h.priority
+                      AND s.enqueue_shard = h.enqueue_shard AND s.next_lane_seq > h.claim_seq
+                    ORDER BY s.next_lane_seq LIMIT 1
+                  ) n
+                  UNION ALL
+                  SELECT queue, run_at FROM awa.jobs_hot WHERE state = 'available'
+                )
+                SELECT now() AS time, queue,
+                       EXTRACT(EPOCH FROM (now() - min(run_at)))::float8 AS value
+                FROM waiting
+                WHERE (SELECT 1 / ('"awa".ready_entries'::regclass = COALESCE(to_regclass(format('%I.ready_entries', awa.active_queue_storage_schema())), '"awa".ready_entries'::regclass))::int) = 1
                 GROUP BY queue
               format: time_series
               intervalMs: 1000
@@ -102,19 +131,26 @@ groups:
               refId: A
               datasource: { type: grafana-postgresql-datasource, uid: DS_POSTGRES }
               rawSql: |
-                SELECT
-                  now() AS time,
-                  COALESCE(
-                    (SELECT count(*)::float FROM awa.jobs
-                       WHERE state = 'failed' AND finalized_at > now() - interval '5 minutes')
-                    / GREATEST(
-                      (SELECT count(*)::float FROM awa.jobs
-                         WHERE state IN ('completed', 'failed')
-                           AND finalized_at > now() - interval '5 minutes'),
-                      1
-                    ),
-                    0
-                  ) AS value
+                WITH finished AS (
+                  SELECT completed_count AS completed, 0 AS failed
+                  FROM "awa".receipt_completion_batches
+                  WHERE finalized_at > now() - interval '5 minutes'
+                  UNION ALL
+                  SELECT (state = 'completed')::int, (state = 'failed')::int
+                  FROM "awa".done_entries
+                  WHERE state IN ('completed', 'failed') AND finalized_at > now() - interval '5 minutes'
+                  UNION ALL
+                  SELECT 0, 1 FROM "awa".dlq_entries
+                  WHERE finalized_at > now() - interval '5 minutes'
+                  UNION ALL
+                  SELECT (state = 'completed')::int, (state = 'failed')::int
+                  FROM awa.jobs_hot
+                  WHERE state IN ('completed', 'failed') AND finalized_at > now() - interval '5 minutes'
+                )
+                SELECT now() AS time,
+                       COALESCE(sum(failed), 0)::float8 / GREATEST(sum(completed + failed), 1) AS value
+                FROM finished
+                WHERE (SELECT 1 / ('"awa".ready_entries'::regclass = COALESCE(to_regclass(format('%I.ready_entries', awa.active_queue_storage_schema())), '"awa".ready_entries'::regclass))::int) = 1
               format: time_series
               intervalMs: 1000
               maxDataPoints: 43200
