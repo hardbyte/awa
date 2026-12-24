@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 mod attempt_parking;
 mod parking;
-pub use attempt_parking::{AttemptParkOutcome, PARKED_LEASE_SLOT};
+pub use attempt_parking::{AttemptParkOutcome, PARKED_LEASE_SLOT, PARK_ATTEMPT_BATCH};
 pub(crate) use parking::queue_slots_sql;
 pub use parking::{
     LaneParkOutcome, ParkedSlots, ParkedSlotsOutcome, ParkedSlotsUsage, PARKED_QUEUE_SLOTS,

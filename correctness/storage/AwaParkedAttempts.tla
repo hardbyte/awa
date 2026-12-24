@@ -19,8 +19,10 @@ EXTENDS Naturals, FiniteSets, TLC
 \*   Act     ends the attempt if the row it saw is still there.
 \* It has "missed" when it reports an attempt lost that has not ended.
 \*
-\* TableLock    the move locks the leases table, so no ending has looked and
-\*              not yet acted while it runs (production: TRUE).
+\* TableLock    the move locks the leases table if the attempt has a lease, so
+\*              no ending has seen that lease and not yet acted while it runs
+\*              (production: TRUE). An attempt with only a claim moves without
+\*              the lock.
 \* ByIdentity   a completion finds the lease by job_id and run_lease, not by
 \*              the queue slot it claimed from (production: TRUE).
 \* ByPriority   a completion also matches the lease on its lane's priority. The
@@ -84,8 +86,10 @@ Act(e) ==
 \* Out of the ring to P1, and between the parked slots when they swap.
 Park ==
     /\ Running
-    /\ TableLock => \A e \in Endings : looks[e] \in {"idle", "done", "claim", "nothing"}
-    /\ TableLock => beat # "locked"
+    /\ (TableLock /\ lease # "none") =>
+          \A e \in Endings : looks[e] \in {"idle", "done", "claim", "nothing"}
+    \* A heartbeat holds the attempt's lock, and a parked attempt's lease row.
+    /\ beat # "locked"
     /\ ref' = IF ref = "P1" THEN "P2" ELSE "P1"
     /\ body' = IF body = ref THEN ref' ELSE body
     /\ lease' = "parked"
