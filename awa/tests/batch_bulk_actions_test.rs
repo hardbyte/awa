@@ -556,6 +556,123 @@ async fn a_job_that_moved_on_before_its_chunk_is_skipped() {
     assert_eq!(job_state(&pool, moved_on).await, JobState::Available);
 }
 
+/// Insert `count` jobs that are not due for a day. Returns their ids.
+async fn scheduled_jobs(pool: &PgPool, count: i64) -> Vec<i64> {
+    let run_at = Utc::now() + ChronoDuration::days(1);
+    let jobs: Vec<_> = (0..count)
+        .map(|n| {
+            params(
+                n,
+                InsertOpts {
+                    run_at: Some(run_at),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let mut ids = insert(pool, &jobs).await;
+    ids.sort_unstable();
+    ids
+}
+
+/// #578: a scan stopped between pages restarted from the first job with a new
+/// upper bound, so it added later jobs and lost count of the items it held.
+#[tokio::test]
+async fn an_interrupted_scan_resumes_with_its_bound_and_its_items() {
+    // One full scan page, and two jobs on the next.
+    const JOBS: i64 = 10_002;
+    let (_db, pool, _store) = setup().await;
+    let ids = scheduled_jobs(&pool, JOBS).await;
+    let op = submit(
+        &pool,
+        BatchOperationSpec::Cancel,
+        JobFilter::new().queue(QUEUE),
+    )
+    .await;
+
+    // Stop the scan while it writes its second page.
+    sqlx::raw_sql(audited_sql(format!(
+        "CREATE FUNCTION public.stop_scan() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN RAISE EXCEPTION 'scan stopped'; END $$;
+         CREATE TRIGGER stop_scan BEFORE INSERT ON awa.batch_operation_items
+             FOR EACH ROW WHEN (NEW.job_id = {}) EXECUTE FUNCTION public.stop_scan()",
+        ids[ids.len() - 1]
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    batch_operations::run_one_batch_operation_chunk(&pool, Uuid::new_v4(), CHUNK)
+        .await
+        .expect_err("the second page fails");
+    let stopped = batch_operations::get_batch_operation(&pool, op.id)
+        .await
+        .unwrap();
+    assert_eq!(stopped.state, BatchOperationState::Scanning);
+    assert_eq!(stopped.total_matched, None, "not known until the scan ends");
+    let cursor = stopped.cursor.expect("the first page's checkpoint").0;
+    assert_eq!(cursor.after_job_id, ids[9_999]);
+    assert_eq!(cursor.max_job_id, ids[ids.len() - 1]);
+
+    // Two captured jobs stop matching, and a new job starts to.
+    for &id in &ids[..2] {
+        admin::cancel(&pool, id).await.unwrap().unwrap();
+    }
+    let late = scheduled_jobs(&pool, 1).await[0];
+    sqlx::raw_sql("DROP TRIGGER stop_scan ON awa.batch_operation_items")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Another runner finishes the scan and applies the first chunk.
+    let runner = Uuid::new_v4();
+    let first = batch_operations::run_one_batch_operation_chunk(&pool, runner, CHUNK)
+        .await
+        .unwrap();
+    assert_eq!((first.processed, first.skipped), (CHUNK - 2, 2));
+    let mut items: Vec<i64> = item_outcomes(&pool, op.id).await.into_keys().collect();
+    items.sort_unstable();
+    assert_eq!(items, ids, "the first scan's jobs, and no later one");
+
+    // Cancelling settles the rest without touching 10,000 jobs.
+    batch_operations::request_batch_operation_cancellation(&pool, op.id)
+        .await
+        .unwrap();
+    let done = run_to_completion(&pool, op.id).await;
+    assert_eq!(done.total_matched, Some(JOBS));
+    assert_eq!(done.processed + done.skipped + done.errored, JOBS);
+    assert_eq!(job_state(&pool, late).await, JobState::Scheduled);
+}
+
+/// A leader older than the checkpoint leaves items but no cursor.
+#[tokio::test]
+async fn a_scan_without_a_checkpoint_counts_the_items_it_finds() {
+    let (_db, pool, _store) = setup().await;
+    let ids = scheduled_jobs(&pool, 4).await;
+    let op = submit(
+        &pool,
+        BatchOperationSpec::Cancel,
+        JobFilter::new().queue(QUEUE),
+    )
+    .await;
+    sqlx::query("UPDATE awa.batch_operations SET state = 'scanning' WHERE id = $1")
+        .bind(op.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO awa.batch_operation_items (operation_id, job_id) VALUES ($1, $2)")
+        .bind(op.id)
+        .bind(ids[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+    admin::cancel(&pool, ids[0]).await.unwrap().unwrap();
+
+    let done = run_to_completion(&pool, op.id).await;
+    assert_eq!(done.state, BatchOperationState::Completed);
+    assert_eq!(done.total_matched, Some(4));
+    assert_eq!((done.processed, done.skipped, done.errored), (3, 1, 0));
+}
+
 #[tokio::test]
 async fn a_bulk_action_can_be_cancelled_mid_run() {
     let (_db, pool, store) = setup().await;
