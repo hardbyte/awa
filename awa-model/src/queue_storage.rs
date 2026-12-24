@@ -1,5 +1,6 @@
 use crate::admin::{CallbackConfig, CallbackPollResult};
 use crate::audited_sql;
+use crate::begin_with_step;
 use crate::dlq::{ListDlqFilter, RetryFromDlqOpts};
 use crate::error::AwaError;
 use crate::insert::prepare_row_raw;
@@ -12314,6 +12315,9 @@ impl QueueStorage {
         skip(self, pool, completions),
         name = "queue_storage.complete_job_batch_by_id"
     )]
+    /// Fails at once with [`AwaError::is_lock_contention`] while another
+    /// transaction holds a lane it needs. Nothing is completed then, and the
+    /// call can be repeated.
     pub async fn complete_job_batch_by_id(
         &self,
         pool: &PgPool,
@@ -12955,8 +12959,7 @@ impl QueueStorage {
     }
 
     pub async fn retry_job(&self, pool: &PgPool, job_id: i64) -> Result<Option<JobRow>, AwaError> {
-        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
-        let row = self.retry_job_tx(&mut tx, job_id).await?;
+        let (tx, row) = begin_with_step!(pool, |tx| self.retry_job_tx(tx, job_id).await);
         tx.commit().await.map_err(map_sqlx_error)?;
         if let Some(row) = &row {
             self.wake_queues_after_commit(pool, [row.queue.clone()]);
@@ -12981,13 +12984,15 @@ impl QueueStorage {
             return Ok((Vec::new(), 0));
         }
 
-        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
-        let mut taken = Vec::with_capacity(unique_ids.len());
-        for job_id in &unique_ids {
-            if let Some((ready_row, old_state)) = self.take_retry_row_tx(&mut tx, *job_id).await? {
-                taken.push((ready_row, Some(old_state)));
+        let (mut tx, taken) = begin_with_step!(pool, |tx| {
+            let mut taken = Vec::with_capacity(unique_ids.len());
+            for job_id in &unique_ids {
+                if let Some((ready_row, old_state)) = self.take_retry_row_tx(tx, *job_id).await? {
+                    taken.push((ready_row, Some(old_state)));
+                }
             }
-        }
+            Ok(taken)
+        });
         let rows = taken
             .iter()
             .map(|(ready_row, _)| Self::retried_job_row(ready_row.clone()))
@@ -21060,10 +21065,10 @@ impl QueueStorage {
         run_lease: Option<i64>,
         resume: bool,
     ) -> Result<JobRow, AwaError> {
-        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
-        let result = self
-            .complete_external_in_tx(&mut tx, callback_id, payload, run_lease, resume)
-            .await?;
+        let (tx, result) = begin_with_step!(pool, |tx| {
+            self.complete_external_in_tx(tx, callback_id, payload.clone(), run_lease, resume)
+                .await
+        });
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(result)
     }
@@ -21291,10 +21296,15 @@ impl QueueStorage {
         error_entry: serde_json::Value,
         run_lease: Option<i64>,
     ) -> Result<JobRow, AwaError> {
-        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
-        let result = self
-            .fail_external_with_error_entry_in_tx(&mut tx, callback_id, error_entry, run_lease)
-            .await?;
+        let (tx, result) = begin_with_step!(pool, |tx| {
+            self.fail_external_with_error_entry_in_tx(
+                tx,
+                callback_id,
+                error_entry.clone(),
+                run_lease,
+            )
+            .await
+        });
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(result)
     }
@@ -21384,10 +21394,9 @@ impl QueueStorage {
         callback_id: Uuid,
         run_lease: Option<i64>,
     ) -> Result<JobRow, AwaError> {
-        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
-        let result = self
-            .retry_external_in_tx(&mut tx, callback_id, run_lease)
-            .await?;
+        let (tx, result) = begin_with_step!(pool, |tx| {
+            self.retry_external_in_tx(tx, callback_id, run_lease).await
+        });
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(result)
     }

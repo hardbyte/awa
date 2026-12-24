@@ -51,7 +51,11 @@ impl From<std::sync::Arc<crate::cache::CacheError>> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let retry = matches!(&self, Self::ObservationBusy | Self::ObservationChanged);
+        let retry = match &self {
+            Self::ObservationBusy | Self::ObservationChanged => true,
+            Self::Awa(err) => err.is_lock_contention(),
+            _ => false,
+        };
         let (status, message) = match self {
             ApiError::ObservationBusy => (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -68,6 +72,10 @@ impl IntoResponse for ApiError {
             ),
             ApiError::NotFound(message) => (StatusCode::NOT_FOUND, message),
             ApiError::Unauthorized(message) => (StatusCode::UNAUTHORIZED, message),
+            ApiError::Awa(err) if err.is_lock_contention() => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "another transaction holds a lock this request needs; retry".to_string(),
+            ),
             ApiError::Awa(err) => match &err {
                 awa_model::AwaError::JobNotFound { .. } => (StatusCode::NOT_FOUND, err.to_string()),
                 awa_model::AwaError::CallbackNotFound { .. } => {

@@ -64,12 +64,19 @@ fn completion_shards(storage: &RuntimeStorage, runtime_worker_capacity: u32) -> 
         .filter(|value| *value > 0)
         .unwrap_or_else(|| default_completion_shards(storage, runtime_worker_capacity))
 }
+/// Completes canonical attempts, locking them in ID order.
+///
+/// The update finds its rows by ID, not by the `ctid` that `locked` could
+/// return. When the lock waits for a heartbeat, it locks the version that the
+/// heartbeat wrote. That version is newer than this statement's snapshot, so a
+/// scan by its `ctid` finds nothing, and the finished attempt would be taken
+/// for a stale one and stay running until rescue.
 const COMPLETE_BATCH_SQL: &str = r#"
     WITH completed (id, run_lease) AS (
         SELECT * FROM unnest($1::bigint[], $2::bigint[])
     ),
     locked AS (
-        SELECT jobs.ctid, jobs.id, jobs.run_lease
+        SELECT jobs.id, jobs.run_lease
         FROM awa.jobs_hot AS jobs
         JOIN completed
           ON jobs.id = completed.id
@@ -83,7 +90,9 @@ const COMPLETE_BATCH_SQL: &str = r#"
         finalized_at = now(),
         progress = NULL
     FROM locked
-    WHERE jobs.ctid = locked.ctid
+    WHERE jobs.id = locked.id
+      AND jobs.run_lease = locked.run_lease
+      AND jobs.state = 'running'
     RETURNING locked.id, locked.run_lease
 "#;
 
@@ -1432,6 +1441,58 @@ mod tests {
                 "expected both rows completed after concurrent batch iteration {iteration}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn completion_that_waits_for_a_heartbeat_still_completes() {
+        let pool = setup(4).await;
+        let queue = "test_completion_waits_for_heartbeat";
+        clean_queue(&pool, queue).await;
+        let jobs = seed_running_jobs(&pool, queue, 1).await;
+        let (job_id, run_lease) = jobs[0];
+
+        let mut heartbeat = pool.begin().await.expect("begin heartbeat");
+        let heartbeat_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(heartbeat.as_mut())
+            .await
+            .expect("heartbeat backend");
+        sqlx::query("UPDATE awa.jobs_hot SET heartbeat_at = clock_timestamp() WHERE id = $1")
+            .bind(job_id)
+            .execute(heartbeat.as_mut())
+            .await
+            .expect("heartbeat the attempt");
+
+        let completion_pool = pool.clone();
+        let completion = tokio::spawn(async move {
+            sqlx::query_as::<_, (i64, i64)>(COMPLETE_BATCH_SQL)
+                .bind(vec![job_id])
+                .bind(vec![run_lease])
+                .fetch_all(&completion_pool)
+                .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(heartbeat_pid)
+            .fetch_one(&pool)
+            .await
+            .expect("look for the waiting completion");
+            if waiting {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the completion never waited");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        heartbeat.commit().await.expect("commit heartbeat");
+
+        let completed = completion
+            .await
+            .expect("completion task")
+            .expect("completion batch");
+        assert_eq!(completed, vec![(job_id, run_lease)]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
