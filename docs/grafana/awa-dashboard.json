@@ -356,7 +356,7 @@
       },
       "targets": [
         {
-          "expr": "sum(rate(awa_job_failed_total{awa_job_queue=~\"$queue\"}[5m])) / clamp_min(sum(rate(awa_job_completed_total{awa_job_queue=~\"$queue\"}[5m])) + sum(rate(awa_job_failed_total{awa_job_queue=~\"$queue\"}[5m])), 1e-9)",
+          "expr": "sum(rate(awa_job_failed_total{awa_job_queue=~\"$queue\"}[5m])) / clamp_min((sum(rate(awa_job_completed_total{awa_job_queue=~\"$queue\"}[5m])) or vector(0)) + sum(rate(awa_job_failed_total{awa_job_queue=~\"$queue\"}[5m])), 1e-9)",
           "legendFormat": "",
           "datasource": {
             "type": "prometheus",
@@ -631,8 +631,12 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "green",
+                "color": "red",
                 "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
               },
               {
                 "color": "orange",
@@ -675,7 +679,9 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "gridPos": {
@@ -734,7 +740,9 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "gridPos": {
@@ -798,7 +806,9 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "gridPos": {
@@ -862,7 +872,9 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "gridPos": {
@@ -1330,7 +1342,7 @@
           "format": "table"
         },
         {
-          "expr": "sum by (awa_job_queue) (rate(awa_job_failed_total{awa_job_queue=~\"$queue\"}[5m])) / (sum by (awa_job_queue) (rate(awa_job_completed_total{awa_job_queue=~\"$queue\"}[5m])) + sum by (awa_job_queue) (rate(awa_job_failed_total{awa_job_queue=~\"$queue\"}[5m])) > 0)",
+          "expr": "(sum by (awa_job_queue) (rate(awa_job_failed_total{awa_job_queue=~\"$queue\"}[5m])) or sum by (awa_job_queue) (rate(awa_job_completed_total{awa_job_queue=~\"$queue\"}[5m])) * 0) / ((sum by (awa_job_queue) (rate(awa_job_completed_total{awa_job_queue=~\"$queue\"}[5m])) or sum by (awa_job_queue) (rate(awa_job_failed_total{awa_job_queue=~\"$queue\"}[5m])) * 0) + (sum by (awa_job_queue) (rate(awa_job_failed_total{awa_job_queue=~\"$queue\"}[5m])) or sum by (awa_job_queue) (rate(awa_job_completed_total{awa_job_queue=~\"$queue\"}[5m])) * 0) > 0)",
           "legendFormat": "",
           "datasource": {
             "type": "prometheus",
@@ -3631,7 +3643,7 @@
           "id": 1012,
           "type": "timeseries",
           "title": "Wake to first claim",
-          "description": "p95 time from a dispatcher wake-up to its first claim attempt, by wake reason. Quantiles need AWA 0.6.13 or later; earlier versions export buckets too coarse below 5 s, so use the mean.",
+          "description": "Time from a dispatcher wake-up to its first claim attempt, by wake reason. Quantiles need AWA 0.6.13 or later; earlier versions export buckets too coarse below 5 s, so use the mean.",
           "datasource": {
             "type": "prometheus",
             "uid": "${datasource}"
@@ -3665,12 +3677,21 @@
           "targets": [
             {
               "expr": "histogram_quantile(0.95, sum by (le, awa_dispatch_reason) (rate(awa_dispatch_wake_to_claim_duration_seconds_bucket{awa_job_queue=~\"$queue\"}[$__rate_interval])))",
-              "legendFormat": "{{awa_dispatch_reason}}",
+              "legendFormat": "p95 {{awa_dispatch_reason}}",
               "datasource": {
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
               "refId": "A"
+            },
+            {
+              "expr": "sum by (awa_dispatch_reason) (rate(awa_dispatch_wake_to_claim_duration_seconds_sum{awa_job_queue=~\"$queue\"}[$__rate_interval])) / sum by (awa_dispatch_reason) (rate(awa_dispatch_wake_to_claim_duration_seconds_count{awa_job_queue=~\"$queue\"}[$__rate_interval]))",
+              "legendFormat": "mean {{awa_dispatch_reason}}",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "refId": "B"
             }
           ],
           "gridPos": {

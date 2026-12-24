@@ -49,7 +49,7 @@ sed 's/DS_POSTGRES/awa-pg/' docs/grafana/alerts/awa-alerts-postgres.yaml \
 systemctl reload grafana-server
 ```
 
-If your queue storage uses another schema than the default `awa` (`SELECT awa.active_queue_storage_schema()` names it), put it in the Postgres rules too: add `-e 's/"awa"\./"my_schema"./g'` to the `sed` command. Without that, the two rules that read the storage tables fail, and Grafana alerts on the error.
+If your queue storage uses another schema than the default `awa` (`SELECT awa.active_queue_storage_schema()` names it), put it in the Postgres rules too: add `-e 's/"awa"\./"my_schema"./g'` to the `sed` command. Without that, the two rules that read the storage tables fail, and Grafana alerts on the error. The datasource's role needs the [read access the Postgres dashboard needs](../README.md#postgres-dashboard), sequences included.
 
 ### Option B — Grafana HTTP API
 
