@@ -830,15 +830,21 @@ async fn strong_locks_held_by(pool: &PgPool, role: &str, relation_ids: &[i64]) -
 /// state to seed the floor. `AccessShareLock` conflicts only with
 /// `ACCESS EXCLUSIVE`, which nothing takes on `queue_ring_state` while the
 /// fleet runs (only the installer alters it, and the patch does not wait for
-/// the installer's lock), so it blocks no reader or writer.
+/// the installer's lock), so it blocks no reader or writer. On a release that
+/// already has the floor, seeding also takes the `RowExclusiveLock` that every
+/// enqueue's own raise takes on the sequence, which conflicts with neither.
 fn ring_floor_seed_lock(lock: &str) -> bool {
     let Some((relation, mode)) = lock.rsplit_once(' ') else {
         return false;
     };
-    mode == "AccessShareLock"
-        && relation
-            .split_once('.')
-            .is_some_and(|(_, table)| matches!(table, "queue_ring_state" | "queue_ring_state_pkey"))
+    let Some((_, table)) = relation.split_once('.') else {
+        return false;
+    };
+    match table {
+        "queue_ring_state" | "queue_ring_state_pkey" => mode == "AccessShareLock",
+        "queue_ring_generation_floor" => matches!(mode, "AccessShareLock" | "RowExclusiveLock"),
+        _ => false,
+    }
 }
 
 /// The locks the `replica_identity` patch takes on the tables it alters, as
