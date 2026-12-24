@@ -15,11 +15,7 @@ pub const PARKED_LEASE_SLOT: i32 = 1000;
 
 /// Attempts parked per transaction. Bounds how long completions and callbacks
 /// of attempts that have a lease wait for the move.
-const PARK_ATTEMPT_BATCH: usize = 200;
-
-/// Attempts one pass looks for. The search costs the same however many it
-/// returns, so a pass searches once and moves what it found batch by batch.
-const PARK_ATTEMPT_SCAN: usize = 10_000;
+pub const PARK_ATTEMPT_BATCH: usize = 200;
 
 /// The outcome of the claim closure a parked attempt leaves behind.
 const PARKED_CLAIM_OUTCOME: &str = "parked";
@@ -42,73 +38,52 @@ pub enum AttemptParkOutcome {
 }
 
 impl QueueStorage {
-    /// Move up to 200 attempts that started at least `min_age` ago out of the
-    /// queue, claim and lease rings. See [`Self::park_attempts_within`].
+    /// Move up to [`PARK_ATTEMPT_BATCH`] attempts that started at least
+    /// `min_age` ago out of the queue, claim and lease rings.
     pub async fn park_attempts(
         &self,
         pool: &PgPool,
         min_age: Duration,
     ) -> Result<AttemptParkOutcome, AwaError> {
-        self.park_attempts_pass(pool, min_age, Duration::ZERO, PARK_ATTEMPT_BATCH)
-            .await
+        let attempts = self
+            .long_attempts_in_rings(pool, min_age, PARK_ATTEMPT_BATCH)
+            .await?;
+        self.park_attempts_found(pool, &attempts).await
     }
 
-    /// Move attempts that started at least `min_age` ago out of the queue,
-    /// claim and lease rings, oldest first and 200 per transaction. No
-    /// transaction starts once `budget` has passed, but the first always does.
+    /// The `job_id` and `run_lease` of attempts that started at least `min_age`
+    /// ago and are still in a ring, oldest first and at most `limit` of them.
+    /// Empty while parking is off.
+    #[tracing::instrument(skip(self, pool), name = "queue_storage.long_attempts_in_rings")]
+    pub async fn long_attempts_in_rings(
+        &self,
+        pool: &PgPool,
+        min_age: Duration,
+        limit: usize,
+    ) -> Result<Vec<(i64, i64)>, AwaError> {
+        match self.parked_slots(pool).await? {
+            Some(parked) if parked.enabled && self.lease_claim_receipts() => {
+                self.attempts_in_rings(pool, min_age, limit).await
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Move the given attempts, at most [`PARK_ATTEMPT_BATCH`], out of the
+    /// queue, claim and lease rings in one transaction.
     ///
     /// The attempts go on running: they keep their `run_lease`, heartbeat,
     /// deadline and callback, and end through the same calls. An attempt whose
-    /// lock a completion, heartbeat or rescue holds is left for the next call.
+    /// lock a completion, heartbeat or rescue holds is left for a later call.
     /// So is one its lane's claim cursor has not passed; the call moves the
-    /// cursor. Attempts it has to leave do not hold up the ones behind them.
-    pub async fn park_attempts_within(
+    /// cursor. One that has ended since it was found is ignored.
+    #[tracing::instrument(skip_all, name = "queue_storage.park_attempts")]
+    pub async fn park_attempts_found(
         &self,
         pool: &PgPool,
-        min_age: Duration,
-        budget: Duration,
+        attempts: &[(i64, i64)],
     ) -> Result<AttemptParkOutcome, AwaError> {
-        self.park_attempts_pass(pool, min_age, budget, PARK_ATTEMPT_SCAN)
-            .await
-    }
-
-    #[tracing::instrument(skip(self, pool), name = "queue_storage.park_attempts")]
-    async fn park_attempts_pass(
-        &self,
-        pool: &PgPool,
-        min_age: Duration,
-        budget: Duration,
-        limit: usize,
-    ) -> Result<AttemptParkOutcome, AwaError> {
-        let started = Instant::now();
-        let Some(parked) = self.parked_slots(pool).await? else {
-            return Ok(AttemptParkOutcome::Nothing);
-        };
-        if !parked.enabled || !self.lease_claim_receipts() {
-            return Ok(AttemptParkOutcome::Nothing);
-        }
-        let attempts = self.attempts_in_rings(pool, min_age, limit).await?;
-        let (mut moved, mut blocked) = (0, false);
-        let mut more = attempts.len() == limit;
-        for (index, batch) in attempts.chunks(PARK_ATTEMPT_BATCH).enumerate() {
-            if index > 0 && started.elapsed() >= budget {
-                more = true;
-                break;
-            }
-            match self.park_attempts_batch(pool, batch, true).await? {
-                AttemptParkOutcome::Parked { attempts, .. } => moved += attempts,
-                AttemptParkOutcome::Blocked => blocked = true,
-                AttemptParkOutcome::Nothing => {}
-            }
-        }
-        Ok(match moved {
-            0 if blocked => AttemptParkOutcome::Blocked,
-            0 => AttemptParkOutcome::Nothing,
-            attempts => AttemptParkOutcome::Parked {
-                attempts,
-                more: more || blocked,
-            },
-        })
+        self.park_attempts_batch(pool, attempts, true).await
     }
 
     /// Move the attempts whose ready row is in the standby parked slot to the

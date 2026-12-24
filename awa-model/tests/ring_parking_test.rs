@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use awa_model::insert::params_with;
-use awa_model::queue_storage::ClaimHeartbeatRef;
+use awa_model::queue_storage::{ClaimHeartbeatRef, PARK_ATTEMPT_BATCH};
 use awa_model::unique_claims::release_stale_unique_claims;
 use awa_model::{
     admin::{self, ListJobsFilter},
@@ -1393,7 +1393,17 @@ async fn attempts_without_a_lease_are_parked_while_leases_is_in_use(pool: PgPool
             )
             .await?;
     }
-    let park = || store.park_attempts_within(&pool, Duration::ZERO, Duration::from_secs(60));
+    let park = || async {
+        let found = store
+            .long_attempts_in_rings(&pool, Duration::ZERO, 1_000)
+            .await?;
+        let mut outcomes = Vec::new();
+        for batch in found.chunks(PARK_ATTEMPT_BATCH) {
+            outcomes.push(store.park_attempts_found(&pool, batch).await?);
+        }
+        TestResult::Ok(outcomes)
+    };
+    let parked = |attempts, more| AttemptParkOutcome::Parked { attempts, more };
 
     let mut writer = pool.begin().await?;
     sqlx::query("LOCK TABLE parking_busy.leases IN ROW EXCLUSIVE MODE")
@@ -1401,21 +1411,12 @@ async fn attempts_without_a_lease_are_parked_while_leases_is_in_use(pool: PgPool
         .await?;
     assert_eq!(
         park().await?,
-        AttemptParkOutcome::Parked {
-            attempts: 50,
-            more: true
-        }
+        [AttemptParkOutcome::Blocked, parked(50, true)]
     );
-    assert_eq!(park().await?, AttemptParkOutcome::Blocked);
+    assert_eq!(park().await?, [AttemptParkOutcome::Blocked; 2]);
     writer.commit().await?;
-    assert_eq!(
-        park().await?,
-        AttemptParkOutcome::Parked {
-            attempts: LEASED,
-            more: false
-        }
-    );
-    assert_eq!(park().await?, AttemptParkOutcome::Nothing);
+    assert_eq!(park().await?, [parked(200, true), parked(50, false)]);
+    assert_eq!(park().await?, []);
     assert_eq!(
         store.complete_runtime_batch(&pool, &claimed).await?.len(),
         claimed.len()
