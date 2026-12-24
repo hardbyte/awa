@@ -49,6 +49,11 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Fixed
 
+- **A worker's heartbeats, completions, retries and failures no longer lock
+  every claim-ring partition** (#721). Each locked the partitions of all claim
+  slots, so under steady load claim prune could keep finding its slot in use.
+  They now name the partitions of the slot the attempt was claimed in. No
+  migration is required.
 - **Reading `awa.jobs` no longer takes minutes on a busy database** (v077). The view compared every retained claim with every batch of finished claims, and could compare every retained job with every completion batch in its lane, so a count could run for minutes once a few hundred thousand jobs were retained. Such a read also stops storage reclamation until it ends. The Postgres-only Grafana dashboard and alert rules run these reads every 30 to 60 seconds.
 
 - **Preparing a schema that is already in use no longer deadlocks with the fleet** (migration v070). `QueueStorage::prepare_schema` and `install`, `awa storage prepare-queue-storage-schema` and the Python client's `prepare_queue_storage_schema` and `install_queue_storage` can run against a live database. The installer behind them locked about 200 tables in modes that block writes even when the schema was current, so it or a producer could fail with `deadlock detected`. It now looks in the catalog first and locks a table only when it has something to change there. An ordinary worker start was not affected: it does not run the installer once queue storage is active. See [v070](docs/upgrade-0.6-to-0.7.md#v070-repeat-installs-beside-a-live-fleet).
