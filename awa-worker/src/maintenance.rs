@@ -11,7 +11,7 @@ use awa_model::cron::{
 };
 use awa_model::isolation::BeginReadCommitted;
 use awa_model::queue_storage::{
-    DlqExpiry, PROMOTED_DUPLICATE_ERROR, RESCUED_EXPIRED_DUPLICATE_ERROR,
+    DlqExpiry, PARK_ATTEMPT_BATCH, PROMOTED_DUPLICATE_ERROR, RESCUED_EXPIRED_DUPLICATE_ERROR,
     RESCUED_STALE_DUPLICATE_ERROR, RESCUED_TIMED_OUT_DUPLICATE_ERROR,
 };
 use awa_model::LongReadHold;
@@ -1225,6 +1225,10 @@ const QUEUE_RING_PARK_AFTER: Duration = Duration::from_secs(60);
 /// turn before all of those in its oldest slot have moved, so this is longer
 /// than a pin read's budget. Each batch commits on its own.
 const PARK_ATTEMPTS_BUDGET: Duration = Duration::from_secs(2);
+
+/// Attempts one tick looks for. The search costs the same however many it
+/// returns, so a tick searches once and moves what it found batch by batch.
+const PARK_ATTEMPTS_SEARCH: usize = 10_000;
 
 /// How soon prune looks again at a full ring held by attempts that are not old
 /// enough to park yet. Its own backoff grows to [`MAX_PRUNE_BACKOFF`].
@@ -5413,17 +5417,28 @@ impl MaintenanceService {
             }
         }
         let started = Instant::now();
-        let min_age = queue_ring_park_after(runtime);
+        let attempts = match runtime
+            .store
+            .long_attempts_in_rings(pool, queue_ring_park_after(runtime), PARK_ATTEMPTS_SEARCH)
+            .await
+        {
+            Ok(attempts) => attempts,
+            Err(err) => {
+                self.control.record_reclamation_error(&err);
+                branch_failed(&err);
+                warn!(error = %err, "Failed to look for long-running attempts");
+                Vec::new()
+            }
+        };
         let mut parked = 0;
-        while self.control.allowed() {
-            match runtime.store.park_attempts(pool, min_age).await {
-                Ok(AttemptParkOutcome::Parked { attempts, more }) => {
-                    parked += attempts;
-                    if !more || started.elapsed() >= PARK_ATTEMPTS_BUDGET {
-                        break;
-                    }
-                }
-                Ok(_) => break,
+        for (index, batch) in attempts.chunks(PARK_ATTEMPT_BATCH).enumerate() {
+            if !self.control.allowed() || (index > 0 && started.elapsed() >= PARK_ATTEMPTS_BUDGET) {
+                break;
+            }
+            match runtime.store.park_attempts_found(pool, batch).await {
+                Ok(AttemptParkOutcome::Parked { attempts, .. }) => parked += attempts,
+                // The ones behind may be free to move.
+                Ok(_) => {}
                 Err(err) => {
                     self.control.record_reclamation_error(&err);
                     branch_failed(&err);
@@ -5506,12 +5521,18 @@ impl MaintenanceService {
                                 self.rotate_queue_storage_leases(&pool, prune_tracker).await;
                             }
                             let (blocked, pruned) = prune_tracker.progress(branch);
-                            if (!blocked && pruned == pruned_before) || Instant::now() >= deadline {
+                            if !blocked && pruned == pruned_before {
                                 break;
                             }
-                            if blocked {
-                                tokio::time::sleep(GATED_PRUNE_RETRY_GAP).await;
+                            let gap = if blocked {
+                                GATED_PRUNE_RETRY_GAP
+                            } else {
+                                Duration::ZERO
+                            };
+                            if Instant::now() + gap >= deadline {
+                                break;
                             }
+                            tokio::time::sleep(gap).await;
                         }
                     }
                     // Each ring gets at least one try, and the parked slots what

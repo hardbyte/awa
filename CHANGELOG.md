@@ -61,6 +61,7 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   - The admin read of running receipt claims looked each claim up in the closure ledger. It now collects a slot's closed receipts once.
   - Listing jobs, counting a queue's jobs and looking one job up took time that grew much faster than the finished jobs still retained, and held the rings meanwhile. With 400,000 retained, the five newest jobs took 18 s and one job 1.2 s. They now take about 0.5 s and 20 ms.
   - Queue prune's release of unique keys (#577) could compare every key with every finished job when the partition's statistics were from an earlier lap: about 20 s for 50,000 jobs, with writes to the partition held. It now makes one index probe per job, about 0.2 s in the same case.
+  - The search for abandoned and overdue receipt claims locked every queue partition until its transaction ended, seconds on a loaded database, although it almost always finds nothing. It now looks without those partitions first.
   - Prune's backoff counted maintenance ticks, which stretch on a busy database, so a ring could go minutes between tries. One backoff now lasts at most 32 seconds.
 - **The Prometheus alert rules load in Grafana again.** `awa-alerts-prometheus.yaml` had a duplicate key in the `awa_staged_follow_ups_discarded` rule, and Grafana refuses the whole file for that, so none of its rules were provisioned. Import the file again.
 - **Per-queue gauges no longer outlive a term of leadership.** A runtime that stopped leading but kept running went on exporting its last queue depth, lag and DLQ size, and the dashboards and alerts take the highest value of any runtime. It now sets them to 0, as it already did for due jobs, and so does the leader for a queue that is gone.
@@ -83,6 +84,14 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   hundred attempts per tick, and could wait 32 seconds before it looked at the
   ring again. It now moves them for up to 2 seconds per tick and looks every 5
   seconds.
+- **Long-running attempts are parked on a busy database too** (#779). With parked
+  slots enabled, every move took a lock on the whole `leases` table and gave up
+  after 100 ms, so under load most moves failed and the rings stayed full. Only
+  attempts that already have a lease, such as those waiting for a callback, need
+  that lock now. The search for them no longer spends seconds compiling its
+  query, and runs once per tick instead of once per 200 attempts. New
+  `QueueStorage::long_attempts_in_rings` and `park_attempts_found`. No migration
+  is required.
 - **Reading `awa.jobs` no longer takes minutes on a busy database** (v077). The view compared every retained claim with every batch of finished claims, and could compare every retained job with every completion batch in its lane, so a count could run for minutes once a few hundred thousand jobs were retained. Such a read also stops storage reclamation until it ends. The Postgres-only Grafana dashboard and alert rules run these reads every 30 to 60 seconds.
 
 - **Preparing a schema that is already in use no longer deadlocks with the fleet** (migration v070). `QueueStorage::prepare_schema` and `install`, `awa storage prepare-queue-storage-schema` and the Python client's `prepare_queue_storage_schema` and `install_queue_storage` can run against a live database. The installer behind them locked about 200 tables in modes that block writes even when the schema was current, so it or a producer could fail with `deadlock detected`. It now looks in the catalog first and locks a table only when it has something to change there. An ordinary worker start was not affected: it does not run the installer once queue storage is active. See [v070](docs/migration-notes-0.7.md#v070-repeat-installs-beside-a-live-fleet).
