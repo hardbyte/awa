@@ -1111,7 +1111,7 @@ impl PruneBackoffTracker {
         }
     }
 
-    fn already_pruned_for_idle_cursor(
+    fn already_pruned_for_cursor(
         &self,
         branch: &'static str,
         current_slot: i32,
@@ -1186,10 +1186,24 @@ impl IdleRotateBackoff {
     }
 }
 
-/// True for an idle ring still at generation 0, which has never sealed a
+/// The slot and generation of a ring whose cursor the tick left in place with
+/// nothing in the way of its next rotation: the ring is empty, or its current
+/// slot is still filling. While the cursor stays, so does the slot prune would
+/// pick, and once pruned it takes no new rows until the ring comes round to it.
+/// A row that lands there late makes the rotation into it busy, and prune
+/// resumes.
+fn resting_ring_cursor(outcome: &RotateOutcome) -> Option<(i32, i64)> {
+    match outcome {
+        RotateOutcome::SkippedIdle { slot, generation }
+        | RotateOutcome::SkippedFilling { slot, generation } => Some((*slot, *generation)),
+        RotateOutcome::Rotated { .. } | RotateOutcome::SkippedBusy { .. } => None,
+    }
+}
+
+/// True for a resting ring still at generation 0, which has never sealed a
 /// slot and so has nothing to prune.
-fn idle_ring_at_genesis(idle_cursor: Option<(i32, i64)>) -> bool {
-    matches!(idle_cursor, Some((_, 0)))
+fn resting_ring_at_genesis(resting_cursor: Option<(i32, i64)>) -> bool {
+    matches!(resting_cursor, Some((_, 0)))
 }
 
 /// How often the maintenance leader repeats its warning while the same lanes
@@ -5002,14 +5016,13 @@ impl MaintenanceService {
         };
 
         let ring_full;
-        let idle_cursor = match self.gated_rotate(pool, runtime, GatedRing::Queue).await {
+        let idle;
+        let resting_cursor = match self.gated_rotate(pool, runtime, GatedRing::Queue).await {
             Ok(outcome) => {
                 self.metrics.record_rotate_outcome("queue", &outcome);
                 ring_full = matches!(outcome, RotateOutcome::SkippedBusy { .. });
-                let idle_cursor = match &outcome {
-                    RotateOutcome::SkippedIdle { slot, generation } => Some((*slot, *generation)),
-                    _ => None,
-                };
+                idle = matches!(outcome, RotateOutcome::SkippedIdle { .. });
+                let resting_cursor = resting_ring_cursor(&outcome);
                 match outcome {
                     RotateOutcome::Rotated { slot, generation } => {
                         debug!(slot, generation, "Rotated queue storage queue segment");
@@ -5037,7 +5050,7 @@ impl MaintenanceService {
                         );
                     }
                 }
-                idle_cursor
+                resting_cursor
             }
             Err(err) => {
                 self.control.record_reclamation_error(&err);
@@ -5046,13 +5059,12 @@ impl MaintenanceService {
                 return false;
             }
         };
-        let idle = idle_cursor.is_some();
 
-        if idle_ring_at_genesis(idle_cursor) {
+        if resting_ring_at_genesis(resting_cursor) {
             return idle;
         }
-        if let Some((slot, generation)) = idle_cursor.and_then(|(slot, generation)| {
-            prune_tracker.already_pruned_for_idle_cursor(
+        if let Some((slot, generation)) = resting_cursor.and_then(|(slot, generation)| {
+            prune_tracker.already_pruned_for_cursor(
                 PRUNE_BRANCH_QUEUE,
                 slot,
                 generation,
@@ -5742,14 +5754,13 @@ impl MaintenanceService {
         };
 
         let ring_full;
-        let idle_cursor = match self.gated_rotate(pool, runtime, GatedRing::Lease).await {
+        let idle;
+        let resting_cursor = match self.gated_rotate(pool, runtime, GatedRing::Lease).await {
             Ok(outcome) => {
                 self.metrics.record_rotate_outcome("lease", &outcome);
                 ring_full = matches!(outcome, RotateOutcome::SkippedBusy { .. });
-                let idle_cursor = match &outcome {
-                    RotateOutcome::SkippedIdle { slot, generation } => Some((*slot, *generation)),
-                    _ => None,
-                };
+                idle = matches!(outcome, RotateOutcome::SkippedIdle { .. });
+                let resting_cursor = resting_ring_cursor(&outcome);
                 match outcome {
                     RotateOutcome::Rotated { slot, generation } => {
                         debug!(slot, generation, "Rotated queue storage lease segment");
@@ -5771,7 +5782,7 @@ impl MaintenanceService {
                         );
                     }
                 }
-                idle_cursor
+                resting_cursor
             }
             Err(err) => {
                 self.control.record_reclamation_error(&err);
@@ -5780,13 +5791,12 @@ impl MaintenanceService {
                 return false;
             }
         };
-        let idle = idle_cursor.is_some();
 
-        if idle_ring_at_genesis(idle_cursor) {
+        if resting_ring_at_genesis(resting_cursor) {
             return idle;
         }
-        if let Some((slot, generation)) = idle_cursor.and_then(|(slot, generation)| {
-            prune_tracker.already_pruned_for_idle_cursor(
+        if let Some((slot, generation)) = resting_cursor.and_then(|(slot, generation)| {
+            prune_tracker.already_pruned_for_cursor(
                 PRUNE_BRANCH_LEASE,
                 slot,
                 generation,
@@ -5871,14 +5881,13 @@ impl MaintenanceService {
         };
 
         let ring_full;
-        let idle_cursor = match self.gated_rotate(pool, runtime, GatedRing::Claim).await {
+        let idle;
+        let resting_cursor = match self.gated_rotate(pool, runtime, GatedRing::Claim).await {
             Ok(outcome) => {
                 self.metrics.record_rotate_outcome("claim", &outcome);
                 ring_full = matches!(outcome, RotateOutcome::SkippedBusy { .. });
-                let idle_cursor = match &outcome {
-                    RotateOutcome::SkippedIdle { slot, generation } => Some((*slot, *generation)),
-                    _ => None,
-                };
+                idle = matches!(outcome, RotateOutcome::SkippedIdle { .. });
+                let resting_cursor = resting_ring_cursor(&outcome);
                 match outcome {
                     RotateOutcome::Rotated { slot, generation } => {
                         debug!(slot, generation, "Rotated queue storage claim segment");
@@ -5902,7 +5911,7 @@ impl MaintenanceService {
                         );
                     }
                 }
-                idle_cursor
+                resting_cursor
             }
             Err(err) => {
                 self.control.record_reclamation_error(&err);
@@ -5911,13 +5920,12 @@ impl MaintenanceService {
                 return false;
             }
         };
-        let idle = idle_cursor.is_some();
 
-        if idle_ring_at_genesis(idle_cursor) {
+        if resting_ring_at_genesis(resting_cursor) {
             return idle;
         }
-        if let Some((slot, generation)) = idle_cursor.and_then(|(slot, generation)| {
-            prune_tracker.already_pruned_for_idle_cursor(
+        if let Some((slot, generation)) = resting_cursor.and_then(|(slot, generation)| {
+            prune_tracker.already_pruned_for_cursor(
                 PRUNE_BRANCH_CLAIM,
                 slot,
                 generation,
@@ -9865,6 +9873,26 @@ mod tests {
     }
 
     #[test]
+    fn a_ring_rests_while_empty_or_filling() {
+        let (slot, generation) = (3, 7);
+        for resting in [
+            RotateOutcome::SkippedIdle { slot, generation },
+            RotateOutcome::SkippedFilling { slot, generation },
+        ] {
+            assert_eq!(resting_ring_cursor(&resting), Some((3, 7)), "{resting:?}");
+        }
+        for moving in [
+            RotateOutcome::Rotated { slot, generation },
+            RotateOutcome::SkippedBusy {
+                slot,
+                busy: Default::default(),
+            },
+        ] {
+            assert_eq!(resting_ring_cursor(&moving), None, "{moving:?}");
+        }
+    }
+
+    #[test]
     fn idle_prune_suppression_requires_exact_oldest_generation() {
         let tracker = PruneBackoffTracker::new();
         tracker.record_outcome(
@@ -9878,17 +9906,17 @@ mod tests {
         );
 
         assert_eq!(
-            tracker.already_pruned_for_idle_cursor(PRUNE_BRANCH_QUEUE, 3, 3, 4),
+            tracker.already_pruned_for_cursor(PRUNE_BRANCH_QUEUE, 3, 3, 4),
             Some((0, 0)),
             "a frozen fully initialized cursor must suppress the repeated prune"
         );
         assert_eq!(
-            tracker.already_pruned_for_idle_cursor(PRUNE_BRANCH_QUEUE, 0, 4, 4),
+            tracker.already_pruned_for_cursor(PRUNE_BRANCH_QUEUE, 0, 4, 4),
             None,
             "a cursor advance changes the oldest target and must re-enable prune"
         );
         assert_eq!(
-            tracker.already_pruned_for_idle_cursor(PRUNE_BRANCH_QUEUE, 1, 1, 4),
+            tracker.already_pruned_for_cursor(PRUNE_BRANCH_QUEUE, 1, 1, 4),
             Some((0, 0)),
             "partial-ring startup derives the same generation as storage prune"
         );
@@ -9943,14 +9971,14 @@ mod tests {
     }
 
     #[test]
-    fn idle_ring_at_genesis_skips_only_a_ring_that_never_sealed() {
-        assert!(idle_ring_at_genesis(Some((0, 0))));
+    fn resting_ring_at_genesis_skips_only_a_ring_that_never_sealed() {
+        assert!(resting_ring_at_genesis(Some((0, 0))));
         assert!(
-            !idle_ring_at_genesis(Some((1, 1))),
+            !resting_ring_at_genesis(Some((1, 1))),
             "one rotation seals slot 0, which prune may still need to reclaim"
         );
         assert!(
-            !idle_ring_at_genesis(None),
+            !resting_ring_at_genesis(None),
             "a non-idle outcome keeps the prune path"
         );
     }
