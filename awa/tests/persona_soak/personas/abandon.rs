@@ -19,6 +19,7 @@ use super::super::abandon_oracle::{
 use super::super::config::{Persona, DEFAULT_HEARTBEAT_SECONDS, DEFAULT_STALENESS_SECONDS};
 use super::super::db::{connect_pool, connect_pool_with_timeout, ClientFactory};
 use super::super::fleet::Fleet;
+use super::super::intent::Intent;
 use super::super::ledger::{expect, flag, JobRecord};
 use super::super::rng::Rng;
 use super::super::shared::Shared;
@@ -1036,6 +1037,9 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
             format!("process {generation} started with {workers_per_queue} workers on each queue"),
         );
         let mut unexpected_exit = false;
+        // From the second process on there are more jobs than it can hold, so the rest
+        // wait in the ring until the kill. No claim can move those lanes meanwhile.
+        let mut full = Vec::new();
         loop {
             importer.import(&shared);
             if shared.load_stop.sleep(Duration::from_secs(1)).await {
@@ -1066,6 +1070,20 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
                 shared
                     .stats(persona)
                     .observe("ramp_seconds", spawned.elapsed().as_secs() as i64);
+            }
+            if full.is_empty()
+                && shared.abandon.child_active.load(Ordering::Relaxed)
+                    >= i64::from(workers_per_queue) * 2
+            {
+                full = [QUEUE_PLAIN, QUEUE_DEADLINE]
+                    .map(|queue| {
+                        shared.declare(
+                            Some(queue),
+                            Intent::Unserved,
+                            format!("every worker of process {generation} holds a job"),
+                        )
+                    })
+                    .into();
             }
             if spawned.elapsed() >= config.abandon_kill_every {
                 break;
@@ -1109,6 +1127,7 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
                 }
             }
         };
+        drop(full);
         let signalled_run_ms = shared.now_ms();
         shared.abandon.child_alive.store(false, Ordering::Relaxed);
         shared.abandon.child_active.store(0, Ordering::Relaxed);
