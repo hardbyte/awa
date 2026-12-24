@@ -77,8 +77,12 @@ pub(crate) async fn release_pruned_claims_tx(
     } = slot;
     let ready_until = unique_until_sql("ready");
     let done_until = unique_until_sql("done");
-    // Driven from the claims, so a slot full of jobs without unique keys
-    // costs an index probe per claim rather than a scan of its job bodies.
+    // The slot is usually newer than any statistics, so the planner can take
+    // `finished` for a few rows when it holds a hundred thousand, and rescan
+    // the whole of it for every row it joins to: 18 s for 50,000 jobs. The
+    // lateral subqueries fix the direction of those joins. `OFFSET 0` and
+    // `FOR UPDATE` keep the planner from flattening them, so each row costs one
+    // index probe whatever the estimates say.
     sqlx::query_as(&format!(
         r#"
         WITH completed AS (
@@ -104,35 +108,39 @@ pub(crate) async fn release_pruned_claims_tx(
             SELECT completed.job_id, NULL::bytea, NULL::bigint
             FROM completed
         ),
-        removed AS (
-            SELECT claims.unique_key, claims.job_id, {ready_until} AS held_until
-            FROM awa.job_unique_claims AS claims
-            JOIN {ready} AS ready
-              ON ready.job_id = claims.job_id
-             AND ready.unique_key = claims.unique_key
-            WHERE claims.job_id IN (SELECT finished.job_id FROM finished)
-            UNION ALL
-            SELECT claims.unique_key, claims.job_id, finished.held_until
+        keyed AS (
+            SELECT keyed_ready.unique_key, keyed_ready.job_id, keyed_ready.held_until
             FROM finished
-            JOIN awa.job_unique_claims AS claims
-              ON claims.unique_key = finished.unique_key
-             AND claims.job_id = finished.job_id
+            CROSS JOIN LATERAL (
+                SELECT ready.unique_key, ready.job_id, {ready_until} AS held_until
+                FROM {ready} AS ready
+                WHERE ready.job_id = finished.job_id
+                  AND ready.unique_key IS NOT NULL
+                OFFSET 0
+            ) AS keyed_ready
+            UNION ALL
+            SELECT finished.unique_key, finished.job_id, finished.held_until
+            FROM finished
+            WHERE finished.unique_key IS NOT NULL
         ),
-        ending AS (
+        ending AS MATERIALIZED (
             SELECT unique_key, job_id, max(held_until) AS held_until
-            FROM removed
+            FROM keyed
             GROUP BY unique_key, job_id
+            ORDER BY unique_key
         ),
         locked AS MATERIALIZED (
             SELECT claims.unique_key,
                    COALESCE(ending.held_until > extract(epoch FROM now()), FALSE) AS held,
                    ending.held_until
             FROM ending
-            JOIN awa.job_unique_claims AS claims
-              ON claims.unique_key = ending.unique_key
-             AND claims.job_id = ending.job_id
-            ORDER BY claims.unique_key
-            FOR UPDATE OF claims
+            CROSS JOIN LATERAL (
+                SELECT owned.unique_key
+                FROM awa.job_unique_claims AS owned
+                WHERE owned.unique_key = ending.unique_key
+                  AND owned.job_id = ending.job_id
+                FOR UPDATE
+            ) AS claims
         ),
         held AS (
             UPDATE awa.job_unique_claims AS claims
@@ -372,4 +380,90 @@ pub async fn release_stale_unique_claims(
         expired,
         next: last.filter(|_| scanned == limit),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::migrations;
+    use crate::queue_storage::{QueueStorage, QueueStorageConfig};
+    use sqlx::PgPool;
+
+    /// A slot that has been analyzed once, then truncated and filled again,
+    /// misleads the planner until it is analyzed once more. The release must
+    /// not compare every key with every finished job then, nor when the planner
+    /// takes a nested loop for every join.
+    #[sqlx::test(migrations = false)]
+    async fn releasing_a_large_slot_with_stale_statistics_stays_linear(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        migrations::run(&pool).await?;
+        let schema = "unique_release_plan";
+        QueueStorage::new(QueueStorageConfig {
+            schema: schema.into(),
+            ..Default::default()
+        })?
+        .install(&pool)
+        .await?;
+        // 50,000 finished jobs, one in five with a key, and one key that
+        // belongs to a job outside the slot.
+        let fill = format!(
+            "INSERT INTO {schema}.ready_entries
+                 (ready_slot, ready_generation, job_id, kind, queue, priority, lane_seq, unique_key)
+             SELECT 0, 0, id, 'k', 'q', 2, id,
+                    CASE WHEN id % 5 = 0 THEN decode(md5(id::text), 'hex') END
+             FROM generate_series(1, 50000) AS id;
+             INSERT INTO awa.job_unique_claims (unique_key, job_id)
+             SELECT unique_key, job_id FROM {schema}.ready_entries WHERE unique_key IS NOT NULL
+             UNION ALL SELECT decode(md5('other'), 'hex'), 60000;
+             INSERT INTO {schema}.receipt_completion_batches
+                 (ready_slot, ready_generation, claim_slot, queue, priority, completed_count,
+                  job_ids, run_leases, lane_seqs, attempts, attempted_ats)
+             SELECT 0, 0, 0, 'q', 2, count(*), array_agg(id), array_agg(1::bigint),
+                    array_agg(id), array_agg(1::smallint), array_agg(now())
+             FROM generate_series(1, 50000) AS id GROUP BY id / 50;"
+        );
+        sqlx::raw_sql(&format!(
+            "{fill}
+             ANALYZE {schema}.ready_entries_0;
+             ANALYZE {schema}.receipt_completion_batches_0;
+             ANALYZE awa.job_unique_claims;
+             TRUNCATE {schema}.ready_entries, {schema}.receipt_completion_batches,
+                      awa.job_unique_claims;
+             {fill}"
+        ))
+        .execute(&pool)
+        .await?;
+
+        let child = |table: &str| format!("{schema}.{table}_0");
+        for planner in [
+            "",
+            "SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;",
+        ] {
+            let mut tx = pool.begin().await?;
+            // A linear plan takes a fraction of a second, a quadratic one
+            // tens of seconds.
+            sqlx::raw_sql(&format!("{planner} SET LOCAL statement_timeout = '8s'"))
+                .execute(&mut *tx)
+                .await?;
+            let released = release_pruned_claims_tx(
+                &mut tx,
+                PrunedSlot {
+                    ready: &child("ready_entries"),
+                    done: &child("done_entries"),
+                    receipt_batches: &child("receipt_completion_batches"),
+                    receipt_tombstones: &child("receipt_completion_tombstones"),
+                },
+                0,
+            )
+            .await?;
+            assert_eq!(released, (10_000, 0), "planner settings: {planner:?}");
+            let left: Vec<i64> = sqlx::query_scalar("SELECT job_id FROM awa.job_unique_claims")
+                .fetch_all(&mut *tx)
+                .await?;
+            assert_eq!(left, [60_000]);
+            tx.rollback().await?;
+        }
+        Ok(())
+    }
 }

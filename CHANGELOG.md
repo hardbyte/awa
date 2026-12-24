@@ -15,6 +15,7 @@ Notable changes between releases. Detailed migration notes for storage transitio
   - Those scans read a lane's claim cursor again for every ready row. They read it once per lane, which took a scan of 200,000 ready rows from 2 s to 50 ms.
   - Overlapping admin reads could keep a partition locked for as long as a dashboard was open. When prune is blocked, new admin scans and bulk-operation scans wait while those in progress finish and prune runs. Claims, completions, heartbeats and single-job reads never wait for this.
   - The admin read of running receipt claims looked each claim up in the closure ledger. It now collects a slot's closed receipts once, which took a slot of 200,000 claims from 6.3 s to 0.2 s.
+  - Queue prune's release of unique keys (#577) could compare every key with every finished job when the partition had no statistics yet: 18 s for 50,000 jobs, with writes to the partition held. It now makes one index probe per job, 0.2 s in the same case.
   - Prune's backoff counted maintenance ticks, which stretch on a busy database, so a blocked ring could go minutes between tries. One backoff now lasts at most 32 seconds.
 
 ## [0.6.21] — 2026-12-23
