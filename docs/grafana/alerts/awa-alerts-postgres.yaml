@@ -104,17 +104,11 @@ groups:
               rawSql: |
                 SELECT
                   now() AS time,
-                  COALESCE(
-                    (SELECT count(*)::float FROM awa.jobs
-                       WHERE state = 'failed' AND finalized_at > now() - interval '5 minutes')
-                    / GREATEST(
-                      (SELECT count(*)::float FROM awa.jobs
-                         WHERE state IN ('completed', 'failed')
-                           AND finalized_at > now() - interval '5 minutes'),
-                      1
-                    ),
-                    0
-                  ) AS value
+                  count(*) FILTER (WHERE state = 'failed')::float8
+                    / GREATEST(count(*), 1) AS value
+                FROM awa.jobs
+                WHERE state IN ('completed', 'failed')
+                  AND finalized_at > now() - interval '5 minutes'
               format: time_series
               intervalMs: 1000
               maxDataPoints: 43200

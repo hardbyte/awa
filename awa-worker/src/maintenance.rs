@@ -6152,10 +6152,8 @@ impl MaintenanceService {
             self.metrics
                 .record_queue_depth(queue, "waiting_external", queue_stat.waiting_external);
 
-            // Lag
-            if let Some(lag_seconds) = queue_stat.lag_seconds {
-                self.metrics.record_queue_lag(queue, lag_seconds);
-            }
+            self.metrics
+                .record_queue_lag(queue, queue_stat.lag_seconds.unwrap_or(0.0));
         }
 
         // A canonical leader also promotes the active standby queue-storage
@@ -6347,9 +6345,8 @@ impl MaintenanceService {
             }
             queues.push(queue.clone());
 
-            if let Some(lag_seconds) = lag_seconds {
-                self.metrics.record_queue_lag(&queue, lag_seconds);
-            }
+            self.metrics
+                .record_queue_lag(&queue, lag_seconds.unwrap_or(0.0));
         }
 
         // A queue-storage leader also promotes the canonical plane while a
