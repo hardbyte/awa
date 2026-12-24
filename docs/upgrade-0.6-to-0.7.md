@@ -142,7 +142,7 @@ Retry delays spread over a wider range: between half and one and a half times `2
 - `bulk_retry_from_dlq` and `purge_dlq` return the batch operation as a dict, not a count.
 - `purge_dlq(before_id=..., before_dlq_at=...)` is now `purge_dlq_before(...)`.
 - `awa.schema_patches()` is gone. 0.7 has numbered migrations only.
-- `insert_many` on a transaction sends its jobs as one batch instead of one at a time, so large batches are much faster. It needs the same function as [Rust's](#rust).
+- `insert_many` on a transaction sends its jobs as one batch instead of one at a time, so large batches are much faster. It needs the same function as [Rust's](#rust), and refuses a batch with more than 1 GB of payload: split it.
 
 ### Rust
 

@@ -12,7 +12,8 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   install. It now inserts the batch through `awa.insert_jobs_compat_batch`
   instead of one row at a time, so a large batch is much faster and no longer
   holds a ring slot for a minute or more. On an older schema it returns an
-  error that asks for `awa migrate`.
+  error that asks for `awa migrate`. A batch with more than 1 GB of payload is
+  refused with a validation error: split it.
 - **A new database starts on queue storage as soon as `awa migrate` finishes**
   (v075). Before, an application that enqueued before its first worker started
   left the database on the deprecated canonical engine (#935). A worker
@@ -67,7 +68,7 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   - The admin read of running receipt claims looked each claim up in the closure ledger. It now collects a slot's closed receipts once.
   - Listing jobs, counting a queue's jobs and looking one job up took time that grew much faster than the finished jobs still retained, and held the rings meanwhile. With 400,000 retained, the five newest jobs took 18 s and one job 1.2 s. They now take about 0.5 s and 20 ms.
   - Queue prune's release of unique keys (#577) could compare every key with every finished job when the partition's statistics were from an earlier lap: about 20 s for 50,000 jobs, with writes to the partition held. It now makes one index probe per job, about 0.2 s in the same case.
-  - The search for abandoned and overdue receipt claims locked every queue partition until its transaction ended, seconds on a loaded database, although it almost always finds nothing. It now looks without those partitions first.
+  - The search for abandoned and overdue receipt claims locked every queue partition until its transaction ended, seconds on a loaded database, although it almost always finds nothing. It now looks without those partitions first, in every claim slot, and locks them only to close the claims it found. In a test with abandoned claims in three slots the partitions were held for 0.3 s instead of 1.3 s.
   - Prune's backoff counted maintenance ticks, which stretch on a busy database, so a ring could go minutes between tries. One backoff now lasts at most 32 seconds.
 - **The Prometheus alert rules load in Grafana again.** `awa-alerts-prometheus.yaml` had a duplicate key in the `awa_staged_follow_ups_discarded` rule, and Grafana refuses the whole file for that, so none of its rules were provisioned. Import the file again.
 - **Per-queue gauges no longer outlive a term of leadership.** A runtime that stopped leading but kept running went on exporting its last queue depth, lag and DLQ size, and the dashboards and alerts take the highest value of any runtime. It now sets them to 0, as it already did for due jobs, and so does the leader for a queue that is gone.

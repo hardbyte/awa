@@ -373,7 +373,7 @@ Model checking results:
 | Model | Code |
 | --- | --- |
 | `Begin`, `Snap`, `Close` by `complete` | `complete_receipt_runtime_batch_fast`: `lock_receipt_attempt_keys_tx`, then the statement on the claim slot's own child tables. `JoinClaim` is its join to `lease_claim_batches` by batch and index |
-| The same by `rescue` | `rescue_stale_receipt_claims_for_slot_tx`, which locks in one statement and decides in the next, and `close_open_receipt_claim_tx` for cancel and failure |
+| The same by `rescue` | `close_stale_receipt_claims_tx`, which locks in one statement and decides in the next, and `close_open_receipt_claim_tx` for cancel and failure |
 | `TakeLease`, `EndLease` | the lease `DELETE` of any ending, then `close_receipt_pairs_in_slot_tx`; `CheckEvidence` is its test for earlier closures |
 | `Materialize`, `Park` | `ensure_running_leases_from_receipts_tx`; `park_attempts`, which closes the claim |
 | `Prune` | the claim-ring prune after `claim_prune_has_open_claims_tx`; its `ACCESS EXCLUSIVE` lock waits for `snapped` |
