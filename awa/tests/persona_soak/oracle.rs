@@ -430,13 +430,11 @@ impl Oracle {
             let Some(record) = self.shared.ledger.get(job_id) else {
                 continue;
             };
-            let queue = self.shared.queues.get(&queue_name);
-            let drained = queue.as_ref().is_some_and(|queue| {
-                let drained_at = queue
-                    .drained_at_ms
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                drained_at > 0 && i64::from(record.enqueued_ms) <= drained_at + 1000
-            });
+            let drained = self
+                .shared
+                .queues
+                .get(&queue_name)
+                .is_some_and(|queue| drain_covers(&queue, &record));
             let explained = record.has(flag::OPERATOR_REMOVED)
                 || record.has(flag::HANDLER_CANCELLED)
                 || record.has(flag::OPERATOR_MOVED)
@@ -868,11 +866,17 @@ impl Oracle {
             sampled += i64::from(sampled_no_events);
             if record.has_durable_terminal() {
                 confirmed += i64::from(sampled_no_events);
+                let queue = self.shared.queues.by_index(record.queue);
+                let drained = queue
+                    .as_ref()
+                    .is_some_and(|queue| drain_covers(queue, record));
                 for outcome in unexpected_terminal_outcomes(record) {
                     if unexpected.len() >= MAX_ROWS {
                         break;
                     }
-                    let queue = self.shared.queues.by_index(record.queue);
+                    if outcome == "cancelled" && drained {
+                        continue;
+                    }
                     unexpected.push(serde_json::json!({
                         "job_id": id,
                         "outcome": outcome,
@@ -893,7 +897,7 @@ impl Oracle {
                         "last_start_ms": record.last_start_ms,
                         "completed_event_ms": record.completed_event_ms,
                         "operator_cancel_ms": record.operator_cancel_ms,
-                        "queue_drained_at_ms": queue.map(|queue| queue.drained_at_ms.load(std::sync::atomic::Ordering::Relaxed)),
+                        "queue_drained_at_ms": queue.as_ref().map(|queue| queue.drained_at_ms.load(std::sync::atomic::Ordering::Relaxed)),
                     }).to_string());
                 }
             } else if record.has(flag::NO_EVENTS)
@@ -1021,12 +1025,8 @@ impl Oracle {
                         if place.contains("done:cancelled") {
                             if let Some(record) = &record {
                                 let queue = self.shared.queues.by_index(record.queue);
-                                let drained = queue.is_some_and(|queue| {
-                                    let at = queue
-                                        .drained_at_ms
-                                        .load(std::sync::atomic::Ordering::Relaxed);
-                                    at > 0 && i64::from(record.enqueued_ms) <= at + 1000
-                                });
+                                let drained =
+                                    queue.is_some_and(|queue| drain_covers(&queue, record));
                                 if !(record.has(flag::OPERATOR_REMOVED) || drained)
                                     && record.expect & expect::CANCELLED == 0
                                 {
@@ -1043,12 +1043,10 @@ impl Oracle {
                             .as_ref()
                             .is_some_and(|r| r.has(flag::RETURNED_COMPLETED));
                         let drained = record.as_ref().is_some_and(|r| {
-                            self.shared.queues.by_index(r.queue).is_some_and(|queue| {
-                                let at = queue
-                                    .drained_at_ms
-                                    .load(std::sync::atomic::Ordering::Relaxed);
-                                at > 0 && i64::from(r.enqueued_ms) <= at + 1000
-                            })
+                            self.shared
+                                .queues
+                                .by_index(r.queue)
+                                .is_some_and(|queue| drain_covers(&queue, r))
                         });
                         if drained {
                             eprintln!(
@@ -1171,6 +1169,15 @@ impl Oracle {
     }
 }
 
+/// Whether an operator's drain can have cancelled the job: it was enqueued before the
+/// queue's last drain ended. The second allows for the insert's commit.
+fn drain_covers(queue: &super::registry::QueueInfo, record: &JobRecord) -> bool {
+    let drained_at = queue
+        .drained_at_ms
+        .load(std::sync::atomic::Ordering::Relaxed);
+    drained_at > 0 && i64::from(record.enqueued_ms) <= drained_at + 1000
+}
+
 /// The final verdict's outcome predicates, shared by deterministic lease-order controls.
 fn unexpected_terminal_outcomes(record: &JobRecord) -> Vec<&'static str> {
     if !record.has_durable_terminal() {
@@ -1260,6 +1267,24 @@ mod tests {
         record.note_observed_terminal(1, "cancelled");
         assert!(record.has(flag::DB_SEEN_CANCELLED));
         assert_eq!(unexpected_terminal_outcomes(&record), vec!["cancelled"]);
+    }
+
+    #[test]
+    fn drain_covers_only_jobs_enqueued_before_it_ended() {
+        let queue = super::super::registry::QueueRegistry::default().register(
+            "drained",
+            super::super::config::Persona::Tom,
+            false,
+        );
+        let mut record = current_terminal_record();
+        record.enqueued_ms = 5_000;
+        assert!(!drain_covers(&queue, &record), "never drained");
+        queue
+            .drained_at_ms
+            .store(6_000, std::sync::atomic::Ordering::Relaxed);
+        assert!(drain_covers(&queue, &record));
+        record.enqueued_ms = 7_001;
+        assert!(!drain_covers(&queue, &record), "enqueued after the drain");
     }
 
     #[test]
