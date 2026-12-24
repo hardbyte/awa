@@ -30676,6 +30676,10 @@ async fn test_receipt_list_refills_pages_past_closed_and_other_kind_claims() {
 /// A point read's snapshot can outlive completion. TRUNCATE is not MVCC-safe:
 /// pruning its claim/lease partition before the reader visits it would erase
 /// the old running evidence, while the new completion is outside that snapshot.
+///
+/// The read meets the gate while it reads the claims, whose partitions it
+/// holds, so prune waits for it. It has released the leases by then, so prune
+/// goes ahead, and the read notices and starts again.
 async fn point_read_snapshot_survives_ring_prune(receipts: bool) {
     let (_db_guard, pool) = setup_pool(6).await;
     let schema = if receipts {
@@ -30818,23 +30822,27 @@ async fn point_read_snapshot_survives_ring_prune(receipts: bool) {
         .expect("the job remains in its snapshot");
     let during_read =
         during_read.expect("completion/prune must not wait on the deferred read gate");
-    assert_eq!(
-        (
-            matches!(during_read, PruneOutcome::Blocked { slot: 0 }),
-            snapshot.state
-        ),
-        (true, JobState::Running),
-        "prune must retain the snapshot's running evidence: {during_read:?}"
-    );
     assert_eq!(snapshot.run_lease, claimed[0].job.run_lease);
     reader_pool.close().await;
-    let ring = if receipts {
-        PruneRing::Claim
+    if receipts {
+        assert!(
+            matches!(during_read, PruneOutcome::Blocked { slot: 0 }),
+            "prune must retain the evidence being read: {during_read:?}"
+        );
+        assert_eq!(snapshot.state, JobState::Running);
+        let after_read = prune_ring_retrying_blocked(&store, &pool, PruneRing::Claim, 0).await;
+        assert!(matches!(after_read, PruneOutcome::Pruned { slot: 0, .. }));
     } else {
-        PruneRing::Lease
-    };
-    let after_read = prune_ring_retrying_blocked(&store, &pool, ring, 0).await;
-    assert!(matches!(after_read, PruneOutcome::Pruned { slot: 0, .. }));
+        assert!(
+            matches!(during_read, PruneOutcome::Pruned { slot: 0, .. }),
+            "a read must not hold the leases it has read: {during_read:?}"
+        );
+        assert_eq!(
+            snapshot.state,
+            JobState::Completed,
+            "the read must start again after a truncation"
+        );
+    }
     assert_eq!(
         store.load_job(&pool, job_id).await.unwrap().unwrap().state,
         JobState::Completed
@@ -30847,7 +30855,7 @@ async fn test_point_read_snapshot_blocks_compact_claim_prune() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_point_read_snapshot_blocks_lease_prune() {
+async fn test_point_read_starts_again_after_a_lease_prune() {
     point_read_snapshot_survives_ring_prune(false).await;
 }
 
