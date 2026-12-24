@@ -5409,6 +5409,11 @@ impl QueueStorage {
                 "queue storage requires at least 2 lease slots".into(),
             ));
         }
+        if config.lease_slot_count > PARKED_LEASE_SLOT as usize {
+            return Err(AwaError::Validation(format!(
+                "queue storage allows at most {PARKED_LEASE_SLOT} lease slots"
+            )));
+        }
         if config.claim_slot_count < 2 {
             return Err(AwaError::Validation(
                 "queue storage requires at least 2 claim slots".into(),
