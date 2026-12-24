@@ -191,6 +191,8 @@ WHERE j.state = 'running';
 
 Cancel the `stuck_job` (cancelled is outside the default mask, so the transition succeeds). Delete a claim row only after proving its recorded holder no longer exists; deleting a live holder's claim admits a duplicate.
 
+A claim meets it when a mask names `running` but leaves out `available`: identical jobs wait together, and only one can take the key. Before 0.7.0, queue storage then failed every claim of that queue (`Failed to claim queue storage jobs` with `unique conflict`), so none of its jobs ran. Name `available` in any mask that names `running`, and cancel the waiting duplicates to free a stuck queue. From 0.7.0 the job that loses the key is cancelled with `claimed as duplicate` and the rest are claimed ([#1019](https://github.com/hardbyte/awa/issues/1019)).
+
 Promotion meets the same race when a scheduled or retryable job's mask leaves out the state it waits in: it holds no claim, a newer job takes the key, and the job then falls due. Up to 0.6.18 promotion failed on it every tick (`Failed to promote scheduled jobs` or `Failed to promote retryable jobs`, with `idx_awa_jobs_unique` or `unique conflict`), and the other due jobs in its batch (canonical storage) or in its lane and the lanes after it (queue storage) stayed scheduled. From 0.6.19 and 0.7.0 promotion cancels the job with `promoted as duplicate` and promotes the rest in the same pass. On an older build, find the due jobs whose mask claims `available` but not the state they wait in, while another job holds their key:
 
 ```sql
