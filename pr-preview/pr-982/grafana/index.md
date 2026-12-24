@@ -114,15 +114,23 @@ sum by (awa_job_queue) (awa_queue_worker_in_use)
 
 A weighted queue reaches its ceiling only while no other queue wants overflow, so it can be saturated below 1 when other queues hold part of the pool; for weighted runtimes also watch `sum(awa_queue_worker_in_use)` against `global_max_workers`. See [sizing workers from utilization](../configuration/index.md#sizing-workers-from-utilization) for how to read the number.
 
+### Partitioned queues
+
+A [partitioned queue](../configuration/index.md#partitioned-queues) is several physical queues: `email`, `email__p1`, `email__p2` and so on. The overview's **Queues** table and charts list each partition by its own name. On the queue detail dashboard, choosing `email` adds up all its partitions, and the **Partitions** row at the bottom lists them side by side; choosing `email__p1` shows that partition alone. The first partition has the queue's own name, so it can only be told apart in that table.
+
 ### What the dashboards cannot show
 
 - **Paused queues.** No metric reports them, so a paused queue looks like one without workers. The Postgres dashboard and awa-ui show them.
+- **Waits over 60 s in the wait time histogram.** Use *Oldest job* for those.
 - **All running jobs in `awa.queue.depth`.** Its `running` state counts only jobs with a materialised lease, which on queue storage is a small part. The dashboards use `awa.job.in_flight` instead.
 - **Runtime versions.** No metric reports the awa version a runtime runs. The Postgres dashboard lists them.
 
 ## Postgres dashboard
 
-Every tile and the **Queues** table share one read of `awa.jobs`, repeated every minute. A read of that view visits every retained job and holds back ring cleanup until it ends, so avoid a shorter refresh on a busy database. The **Recent work** row reads the view twice more, only while it is open. Every other panel reads small catalog tables.
+Every tile and the **Queues** table share one query a minute. No panel reads the `awa.jobs` view, which visits every retained job and takes many seconds on a busy fleet; they read the live storage tables instead, as awa's own queue metrics do. The **Recent work** row runs its two queries only while it is open.
+
+- **Waiting** is enqueued minus claimed, so it can briefly count a job that was just claimed or cancelled. **Running** comes from each runtime's last snapshot.
+- Failure counts include jobs that moved to the dead-letter queue.
 
 - Completed jobs leave storage as the queue ring rotates, often within minutes. The dashboard counts the last minute only; use the Prometheus dashboards for history.
 - **Storage rings** reports a ring as *stalled* when it has not rotated for 5 minutes and its current slot holds jobs. It finds the storage schema with `awa.active_queue_storage_schema()`.
@@ -309,7 +317,7 @@ Published by the maintenance leader every `queue_stats_interval`.
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
 | `awa.queue.depth` | Gauge | queue, state | Jobs per queue and state |
-| `awa.queue.lag` | Gauge (s) | queue | Age of the oldest available job |
+| `awa.queue.lag` | Gauge (s) | queue | Age of the oldest available job, `0` when there is none. Before 0.7 the gauge kept its last value after a queue drained, until the leader restarted |
 | `awa.queue.due.depth` | Gauge | queue, state (`scheduled`, `retryable`) | Deferred jobs whose `run_at` has passed but that are not yet promoted |
 | `awa.queue.due.lag` | Gauge (s) | queue, state (`scheduled`, `retryable`) | Age of the oldest of those, `0` when none is due: the deferred counterpart of `awa.queue.lag`. It grows when promotion stops, which `awa.queue.depth{state="scheduled"}` can't tell from work scheduled for later |
 
