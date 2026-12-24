@@ -261,3 +261,47 @@ async def test_get_job_sync_returns_progress(client):
     job = client._raw.get_job_sync(inserted.id)
     assert job.progress is not None
     assert job.progress["percent"] == 80
+
+
+@pytest.mark.asyncio
+async def test_unstorable_values_do_not_leave_a_job_running(client):
+    """Text and times PostgreSQL can't hold must not block the final write."""
+    queue = "progress_unstorable"
+    refused = []
+
+    @client.task(ProgressArgs, queue=queue)
+    async def handle(job):
+        with pytest.raises(awa.ValidationError):
+            job.update_metadata({"cursor": "a\0b"})
+        refused.append(job.args.data)
+        job.set_progress(10, "a\0b")
+        await job.flush_progress()
+        if job.args.data == "cancel":
+            return awa.Cancel("a\0b")
+        if job.args.data == "error":
+            raise awa.TerminalError("a\0b")
+        if job.args.data == "retry":
+            return awa.RetryAfter(1e300)
+        return awa.Snooze(float("inf"))
+
+    expected = {
+        "cancel": awa.JobState.Cancelled,
+        "error": awa.JobState.Failed,
+        "retry": awa.JobState.Retryable,
+        "snooze": awa.JobState.Scheduled,
+    }
+    ids = {
+        case: (await client.insert(ProgressArgs(data=case), queue=queue)).id
+        for case in expected
+    }
+    await client.start([(queue, 4)], **RUNTIME_START_KWARGS)
+    states = {}
+    for _ in range(100):
+        states = {case: (await client.get_job(job_id)).state for case, job_id in ids.items()}
+        if states == expected:
+            break
+        await asyncio.sleep(0.1)
+    await client.shutdown()
+
+    assert states == expected
+    assert sorted(refused) == sorted(expected)

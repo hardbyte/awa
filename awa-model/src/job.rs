@@ -92,12 +92,14 @@ pub struct JobRow {
     pub id: i64,
     pub kind: String,
     pub queue: String,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     pub args: serde_json::Value,
     pub state: JobState,
     pub priority: i16,
     pub attempt: i16,
     pub run_lease: i64,
     pub max_attempts: i16,
+    #[sqlx(try_from = "crate::readable::ReadableTime")]
     pub run_at: DateTime<Utc>,
     pub heartbeat_at: Option<DateTime<Utc>>,
     pub deadline_at: Option<DateTime<Utc>>,
@@ -105,6 +107,7 @@ pub struct JobRow {
     pub finalized_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub errors: Option<Vec<serde_json::Value>>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     pub metadata: serde_json::Value,
     pub tags: Vec<String>,
     pub unique_key: Option<Vec<u8>>,

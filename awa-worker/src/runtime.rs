@@ -91,7 +91,8 @@ impl ProgressState {
 
         let mut value = serde_json::json!({ "percent": percent });
         if let Some(msg) = message {
-            value["message"] = serde_json::Value::String(msg.to_string());
+            value["message"] =
+                serde_json::Value::String(awa_model::output::without_nul(msg).into_owned());
         }
         if let Some(meta) = existing_metadata {
             value["metadata"] = meta;
@@ -101,11 +102,31 @@ impl ProgressState {
     }
 
     /// Shallow-merge keys into the `metadata` sub-object.
-    /// Returns false if progress or its metadata sub-object is a non-object type (no-op).
-    pub fn merge_metadata(&mut self, updates: &serde_json::Map<String, serde_json::Value>) -> bool {
+    ///
+    /// Changes nothing and returns an error if an update can't be stored and
+    /// read back, or if progress or its metadata isn't a JSON object. Progress
+    /// is written with other jobs' heartbeats, so a value PostgreSQL refuses
+    /// would hold those back too.
+    pub fn merge_metadata(
+        &mut self,
+        updates: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), awa_model::AwaError> {
+        let not_an_object = || {
+            awa_model::AwaError::Validation(
+                "progress or progress.metadata is not a JSON object; cannot merge".into(),
+            )
+        };
+        for (key, value) in updates {
+            if key.contains('\0') {
+                return Err(awa_model::AwaError::Validation(
+                    "progress metadata keys must not contain null bytes".into(),
+                ));
+            }
+            awa_model::insert::check_storable_json("progress metadata", value)?;
+        }
         let progress = self.latest.get_or_insert_with(|| serde_json::json!({}));
         let Some(progress) = progress.as_object_mut() else {
-            return false;
+            return Err(not_an_object());
         };
         let metadata = progress
             .entry("metadata")
@@ -116,9 +137,9 @@ impl ProgressState {
                 meta_obj.insert(k.clone(), v.clone());
             }
             self.generation += 1;
-            true
+            Ok(())
         } else {
-            false
+            Err(not_an_object())
         }
     }
 
@@ -335,7 +356,7 @@ mod tests {
         let mut progress = ProgressState::new(Some(serde_json::json!(5)));
         let updates = serde_json::Map::from_iter([("step".to_string(), serde_json::json!(1))]);
 
-        assert!(!progress.merge_metadata(&updates));
+        assert!(progress.merge_metadata(&updates).is_err());
         assert!(progress.pending_snapshot().is_none());
     }
 

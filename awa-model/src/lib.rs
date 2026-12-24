@@ -19,6 +19,8 @@ pub mod output;
 pub mod partitioned_queue;
 pub mod queue_storage;
 mod read_transaction;
+#[doc(hidden)]
+pub mod readable;
 pub mod reschedule;
 pub mod runtime_control;
 pub mod storage;

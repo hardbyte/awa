@@ -70,6 +70,12 @@ async fn run_migrations_offthread(pool: PgPool) -> PyResult<()> {
         .map_err(map_awa_error)
 }
 
+/// `seconds` as a duration. Anything too long to hold becomes the longest one,
+/// and a negative or NaN value becomes zero.
+pub(crate) fn saturating_secs(seconds: f64) -> Duration {
+    Duration::try_from_secs_f64(seconds.max(0.0)).unwrap_or(Duration::MAX)
+}
+
 fn validate_timeout_seconds(timeout_seconds: f64) -> PyResult<Duration> {
     if !timeout_seconds.is_finite() || timeout_seconds.is_sign_negative() {
         return Err(map_awa_error(awa_model::AwaError::Validation(
@@ -77,7 +83,7 @@ fn validate_timeout_seconds(timeout_seconds: f64) -> PyResult<Duration> {
         )));
     }
 
-    Ok(Duration::from_secs_f64(timeout_seconds))
+    Ok(saturating_secs(timeout_seconds))
 }
 
 /// Default pool connection lifetime, equal to sqlx's own default.
@@ -2334,7 +2340,7 @@ impl PyClient {
                     "completed_retention_hours must be a non-negative finite number",
                 ));
             }
-            builder = builder.completed_retention(Duration::from_secs_f64(hours * 3600.0));
+            builder = builder.completed_retention(saturating_secs(hours * 3600.0));
         }
         if let Some(hours) = failed_retention_hours {
             if !hours.is_finite() || hours < 0.0 {
@@ -2342,7 +2348,7 @@ impl PyClient {
                     "failed_retention_hours must be a non-negative finite number",
                 ));
             }
-            builder = builder.failed_retention(Duration::from_secs_f64(hours * 3600.0));
+            builder = builder.failed_retention(saturating_secs(hours * 3600.0));
         }
         if let Some(days) = descriptor_retention_days {
             if !days.is_finite() || days < 0.0 {
@@ -2350,7 +2356,7 @@ impl PyClient {
                     "descriptor_retention_days must be a non-negative finite number (0 disables)",
                 ));
             }
-            builder = builder.descriptor_retention(Duration::from_secs_f64(days * 86400.0));
+            builder = builder.descriptor_retention(saturating_secs(days * 86400.0));
         }
         if let Some(batch_size) = cleanup_batch_size {
             if batch_size <= 0 {
@@ -4650,8 +4656,8 @@ fn parse_queue_retention_overrides(
         overrides.push((
             name,
             awa_worker::RetentionPolicy {
-                completed: Duration::from_secs_f64(completed_hours * 3600.0),
-                failed: Duration::from_secs_f64(failed_hours * 3600.0),
+                completed: saturating_secs(completed_hours * 3600.0),
+                failed: saturating_secs(failed_hours * 3600.0),
                 dlq: None,
             },
         ));

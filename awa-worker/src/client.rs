@@ -208,6 +208,49 @@ pub struct ClientBuilder {
 }
 
 impl ClientBuilder {
+    /// Hold every configured time to what PostgreSQL can add to a timestamp,
+    /// so that `Duration::MAX` works as "never".
+    fn hold_durations(&mut self) {
+        let queues = self.queues.iter_mut().flat_map(|(_, queue)| {
+            [
+                &mut queue.deadline_duration,
+                &mut queue.priority_aging_interval,
+            ]
+        });
+        let overrides = self
+            .queue_retention_overrides
+            .values_mut()
+            .flat_map(|policy| {
+                [&mut policy.completed, &mut policy.failed]
+                    .into_iter()
+                    .chain(policy.dlq.as_mut())
+            });
+        let optional = [
+            &mut self.heartbeat_rescue_interval,
+            &mut self.heartbeat_staleness,
+            &mut self.deadline_rescue_interval,
+            &mut self.callback_rescue_interval,
+            &mut self.priority_aging_interval,
+            &mut self.terminal_count_rollup_interval,
+            &mut self.completed_retention,
+            &mut self.failed_retention,
+            &mut self.descriptor_retention,
+            &mut self.cleanup_interval,
+            &mut self.queue_stats_interval,
+            &mut self.dlq_retention,
+        ]
+        .into_iter()
+        .filter_map(Option::as_mut);
+        for duration in [&mut self.runtime_snapshot_interval]
+            .into_iter()
+            .chain(queues)
+            .chain(overrides)
+            .chain(optional)
+        {
+            *duration = (*duration).min(awa_model::reschedule::MAX_DELAY);
+        }
+    }
+
     pub fn new(pool: PgPool) -> Self {
         // #169: keep lease rotation on the same conservative cadence as
         // queue / claim rotation. Faster lease rotation only advances a
@@ -1197,6 +1240,7 @@ impl ClientBuilder {
 
     /// Build the client.
     pub fn build(mut self) -> Result<Client, BuildError> {
+        self.hold_durations();
         let periodic_manifest = if let Some(config) = &self.periodic_reconciliation {
             config
                 .validate()

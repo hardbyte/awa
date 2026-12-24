@@ -120,17 +120,20 @@ struct QueueStorageDlqRow {
     job_id: i64,
     kind: String,
     queue: String,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     args: serde_json::Value,
     state: crate::JobState,
     priority: i16,
     attempt: i16,
     run_lease: i64,
     max_attempts: i16,
+    #[sqlx(try_from = "crate::readable::ReadableTime")]
     run_at: DateTime<Utc>,
     attempted_at: Option<DateTime<Utc>>,
     finalized_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
     unique_key: Option<Vec<u8>>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     payload: serde_json::Value,
     dlq_reason: String,
     dlq_at: DateTime<Utc>,

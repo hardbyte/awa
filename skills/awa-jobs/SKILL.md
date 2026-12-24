@@ -58,6 +58,11 @@ async def handle_email(job):
 Regardless of language, job args and metadata must not contain NUL bytes (`\u0000`) in string values
 or keys — they are rejected before reaching Postgres JSONB.
 
+Every insert path enforces the same limits and returns a validation error outside them: priority 1–4,
+`max_attempts` 1–1000, at most 20 tags, kind and queue names up to 200 characters, `metadata` a JSON
+object, and `args` and `metadata` nested at most 100 levels deep. Progress metadata, job outputs and
+callback payloads have the same nesting and NUL limits.
+
 ## Run A Worker
 
 **Rust** uses a builder; `start()` spawns background tasks and returns
