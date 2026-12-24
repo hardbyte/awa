@@ -127,6 +127,24 @@ fn released_python() -> PathBuf {
     }
 }
 
+/// Whether the released artifact is `minimum` or later.
+fn released_version_at_least(minimum: [u32; 3]) -> bool {
+    let output = std::process::Command::new(released_python())
+        .args([
+            "-c",
+            "import importlib.metadata as m; print(m.version('awa-pg'))",
+        ])
+        .output()
+        .expect("read the released awa-pg version");
+    let version = String::from_utf8(output.stdout).expect("version is UTF-8");
+    let parts: Vec<u32> = version
+        .trim()
+        .split('.')
+        .map(|part| part.parse().expect("a final release such as 0.6.21"))
+        .collect();
+    parts.as_slice() >= minimum.as_slice()
+}
+
 fn mixed_fleet_helper() -> PathBuf {
     workspace_root().join("awa-python/tests/mixed_fleet_helper.py")
 }
@@ -2653,8 +2671,10 @@ async fn test_released_producer_across_claim_route_activation() {
 
 /// A released worker beside parked slots (v071, ADR-058). It works off rows
 /// that were parked before it joined. Its attempts stay put while its runtime
-/// is reported. If one moves because the report has lapsed, the released
-/// completion cannot end it, and the job is rescued and runs again.
+/// is reported. One can still move once the report has lapsed. A completion
+/// from 0.6.21 or later finds it by job and attempt and ends it. An earlier
+/// one looks for it under its old slot, cannot end it, and the job is rescued
+/// and runs again.
 #[tokio::test]
 #[ignore = "requires a released awa-pg environment"]
 async fn test_released_worker_beside_parked_slots() {
@@ -2766,16 +2786,39 @@ async fn test_released_worker_beside_parked_slots() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
-    wait_for(ids[3], JobState::Running, 1).await;
+    let released_ends_moved_attempts = released_version_at_least([0, 6, 21]);
+    let (state, phase) = if released_ends_moved_attempts {
+        (
+            JobState::Completed,
+            "unreported_attempt_moved_and_completed",
+        )
+    } else {
+        (
+            JobState::Running,
+            "unreported_attempt_moved_and_not_completed",
+        )
+    };
+    wait_for(ids[3], state, 1).await;
     released.shutdown().await;
-    report.phase("unreported_attempt_moved_and_not_completed");
+    report.phase(phase);
 
     let completed = Arc::new(Mutex::new(HashSet::new()));
     let current = current_client(pool.clone(), &queue, completed.clone());
     current.start().await.unwrap();
-    wait_for(ids[3], JobState::Completed, 2).await;
+    if released_ends_moved_attempts {
+        // Long enough for a rescue to hand the job out again, if one would.
+        // The finished job may be pruned in that time.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    } else {
+        wait_for(ids[3], JobState::Completed, 2).await;
+    }
     current.shutdown(Duration::from_secs(5)).await;
-    assert_eq!(*completed.lock().unwrap(), HashSet::from([3]));
+    let rerun = if released_ends_moved_attempts {
+        HashSet::new()
+    } else {
+        HashSet::from([3])
+    };
+    assert_eq!(*completed.lock().unwrap(), rerun);
     let open: i64 = sqlx::query_scalar("SELECT count(*) FROM awa.leases")
         .fetch_one(&pool)
         .await
