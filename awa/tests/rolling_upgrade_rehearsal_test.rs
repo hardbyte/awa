@@ -946,7 +946,7 @@ async fn wait_for_drain(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a released awa-pg 0.6.19 environment"]
+#[ignore = "requires a released awa-pg environment"]
 async fn test_migrate_first_mixed_fleet_flip_and_fence() {
     let _rehearsal_guard = REHEARSAL_LOCK.lock().await;
     let mut report = RehearsalReport::new("migrate_first_mixed_fleet_flip_and_fence");
@@ -973,7 +973,7 @@ async fn test_migrate_first_mixed_fleet_flip_and_fence() {
     // Apply all current migrations while the released runtime and producer remain live.
     migrations::run(&pool)
         .await
-        .expect("current migrations must accept a live 0.6.19 runtime");
+        .expect("current migrations must accept a live released runtime");
     assert_eq!(schema_version(&pool).await, migrations::CURRENT_VERSION);
     let authority: String =
         sqlx::query_scalar("SELECT authority FROM awa.ring_cursor_authority WHERE singleton")
@@ -1115,7 +1115,7 @@ async fn test_migrate_first_mixed_fleet_flip_and_fence() {
 /// process is gone, and the job must complete on attempt 2. Which runtime
 /// rescued is recorded in the report, not asserted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a released awa-pg 0.6.19 environment"]
+#[ignore = "requires a released awa-pg environment"]
 async fn test_migrate_first_expired_deadline_claim_rescued_once_in_mixed_fleet() {
     let _rehearsal_guard = REHEARSAL_LOCK.lock().await;
     let mut report = RehearsalReport::new("migrate_first_deadline_rescue_handoff");
@@ -1437,7 +1437,7 @@ async fn wait_for_claim_cursor(
 /// it made could expire. Every runtime here is a real binary: the 0.6
 /// rotation is the released artifact's own, not SQL that emulates it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a released awa-pg 0.6.19 environment"]
+#[ignore = "requires a released awa-pg environment"]
 async fn test_compat_rescue_after_released_leader_rotates_claim_ring() {
     const CANARY_SEQ: i64 = 900_001;
     const DOOMED_SEQ: i64 = 900_002;
@@ -1459,7 +1459,7 @@ async fn test_compat_rescue_after_released_leader_rotates_claim_ring() {
     assert_eq!(schema_version(&pool).await, 40);
     migrations::run(&pool)
         .await
-        .expect("current migrations must accept a live 0.6.19 runtime");
+        .expect("current migrations must accept a live released runtime");
     assert_eq!(schema_version(&pool).await, migrations::CURRENT_VERSION);
     let authority: String =
         sqlx::query_scalar("SELECT authority FROM awa.ring_cursor_authority WHERE singleton")
@@ -1743,7 +1743,7 @@ async fn test_compat_rescue_after_released_leader_rotates_claim_ring() {
 /// migration lands; the released worker is then hard-killed (SIGKILL)
 /// mid-traffic, and the current fleet must rescue its in-flight work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a released awa-pg 0.6.19 environment"]
+#[ignore = "requires a released awa-pg environment"]
 async fn test_binary_first_current_refuses_v040_then_rolls_after_migration() {
     let _rehearsal_guard = REHEARSAL_LOCK.lock().await;
     let mut report = RehearsalReport::new("binary_first_refusal_then_roll");
@@ -1904,7 +1904,7 @@ async fn test_binary_first_current_refuses_v040_then_rolls_after_migration() {
 /// designed terminal state and attempt, and the DLQ to hold exactly the
 /// designed failures.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a released awa-pg 0.6.19 environment"]
+#[ignore = "requires a released awa-pg environment"]
 async fn test_migrate_first_full_workload_reconciles_designed_outcomes() {
     let _rehearsal_guard = REHEARSAL_LOCK.lock().await;
     let mut report = RehearsalReport::new("migrate_first_full_workload");
@@ -2141,7 +2141,7 @@ async fn test_migrate_first_full_workload_reconciles_designed_outcomes() {
 /// must come up unaided the moment the current migrations commit. Both versions must then
 /// claim and complete work concurrently before any flip.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a released awa-pg 0.6.19 environment"]
+#[ignore = "requires a released awa-pg environment"]
 async fn test_overlap_current_roll_races_live_migration() {
     let _rehearsal_guard = REHEARSAL_LOCK.lock().await;
     let mut report = RehearsalReport::new("overlap_roll_races_migration");
@@ -2342,7 +2342,7 @@ fn error_outputs(row: &awa::model::JobRow) -> Vec<Option<serde_json::Value>> {
 /// artifact without loss; compact receipt batches with and without
 /// outputs coexist.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a released awa-pg 0.6.19 environment"]
+#[ignore = "requires a released awa-pg environment"]
 async fn test_migrate_first_mixed_fleet_job_output() {
     let _rehearsal_guard = REHEARSAL_LOCK.lock().await;
     let mut report = RehearsalReport::new("migrate_first_mixed_fleet_job_output");
