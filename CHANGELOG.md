@@ -4,6 +4,17 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ## [Unreleased]
 
+## [0.6.22] — 2026-12-25
+
+Recommended for everyone on 0.6. It fixes three ways one job could stop its whole queue, and jobs that ran again or lost their outcome although their handler had finished.
+
+### Upgrading
+
+- **Run `awa migrate`.** The schema version does not change. It replaces the `awa.jobs` view's function with a faster one, and earlier 0.6 workers run the same before and after it. The other fixes are in the package.
+- **Upgrade workers in any order, with old and new ones running together.** A queue that one of these bugs stopped runs again as soon as an upgraded worker serves it. To go back, start the earlier workers again and leave the database as it is.
+- **Inserts from Rust and Python now refuse `args` and `metadata` nested more than 100 levels deep.** Workers cannot read a job back from about 128 levels, and the limit leaves a margin.
+- **A unique job can now end as cancelled with `claimed as duplicate`.** This happens only when its `states` name `running` but leave out `available`, and an identical job holds the key. Before, it stopped the queue.
+
 ### Fixed
 
 - **Reads of jobs no longer slow down sharply as finished jobs pile up.** A slow read also holds back storage cleanup until it ends. Run `awa migrate` for the first fix; the schema version does not change, and earlier 0.6 workers run the same before and after it.
@@ -22,6 +33,8 @@ Notable changes between releases. Detailed migration notes for storage transitio
 - **`insert_many_copy` no longer loses the batch on a connection with no transaction open.** It returned an empty list and stored nothing. It now opens a transaction for the batch. It also accepts a `run_at` past the year 9999, and keeps tabs and newlines at the ends of tags in batches of 2,048 jobs or more.
 - **A unique job whose key was taken while it ran keeps its own outcome** (#809, queue storage). If a job's `states` leave out `running`, an identical job can be enqueued and take the key. When the first job then finished in a state that its `states` name, the write failed, and rescue later recorded the job as cancelled ("rescued as duplicate"), even if it had completed. It never reached the DLQ, and an operator could not cancel it. The job now ends as completed, failed or cancelled, or in the DLQ, and the newer job keeps the key. A retry checks the key again. The default states include `running` and were not affected. No migration.
 - **Unique jobs that hold their key only while running no longer stop their queue** (#1019, queue storage). If a job's `states` name `running` but leave out `available`, identical jobs can wait together. When a worker claimed a second one, the whole claim failed with `unique conflict`, on every attempt, so no job in that queue ran. The job that loses the key is now cancelled with `claimed as duplicate`, as promotion does, and the rest run. The worker logs it, but no `Cancelled` hook runs. A retry works once the key is free. `QueueStorage::claim_batch` now also moves unique claims (#827). No migration.
+- **On the canonical engine, a completed job is no longer left running.** This affects databases that have not finished the move to queue storage. When a completion had to wait for a heartbeat of the same job, it changed nothing. The job stayed `running` until rescue took it, and ran again.
+- **On the canonical engine, a `deadline_duration` of zero means no deadline**, as on queue storage. It set the deadline to the moment of the claim, so deadline rescue took every job that was still running at its next pass, and the job ran again or failed.
 - **Retrying a cancelled job no longer brings back an old priority.** This could happen to a job that had run, was waiting to run again, got a new priority and was then cancelled. The retry could take the priority of its first run. No schema change.
 
 ## [0.6.21] — 2026-12-24

@@ -62,12 +62,19 @@ fn completion_shards(storage: &RuntimeStorage, runtime_worker_capacity: u32) -> 
         .filter(|value| *value > 0)
         .unwrap_or_else(|| default_completion_shards(storage, runtime_worker_capacity))
 }
+/// Completes canonical attempts, locking them in ID order.
+///
+/// The update finds its rows by ID, not by the `ctid` that `locked` could
+/// return. When the lock waits for a heartbeat, it locks the version that the
+/// heartbeat wrote. That version is newer than this statement's snapshot, so a
+/// scan by its `ctid` finds nothing, and the finished attempt would be taken
+/// for a stale one and stay running until rescue.
 const COMPLETE_BATCH_SQL: &str = r#"
     WITH completed (id, run_lease) AS (
         SELECT * FROM unnest($1::bigint[], $2::bigint[])
     ),
     locked AS (
-        SELECT jobs.ctid, jobs.id, jobs.run_lease
+        SELECT jobs.id, jobs.run_lease
         FROM awa.jobs_hot AS jobs
         JOIN completed
           ON jobs.id = completed.id
@@ -81,7 +88,9 @@ const COMPLETE_BATCH_SQL: &str = r#"
         finalized_at = now(),
         progress = NULL
     FROM locked
-    WHERE jobs.ctid = locked.ctid
+    WHERE jobs.id = locked.id
+      AND jobs.run_lease = locked.run_lease
+      AND jobs.state = 'running'
     RETURNING locked.id, locked.run_lease
 "#;
 
