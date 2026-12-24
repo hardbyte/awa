@@ -197,6 +197,7 @@ The router:
 - Does not apply permissive CORS.
 - Refuses to build against a read-only database (all three routes mutate job state).
 - Requires a callback signing secret by default. Pass `--allow-unsigned` only when the receiver lives on a trusted network (mTLS at the load balancer, IP allow-list, private VPC, etc.).
+- Reads `AWA_CALLBACK_PATH_PREFIX` and `AWA_CALLBACK_ALLOW_UNSIGNED` in place of `--path-prefix` and `--allow-unsigned`.
 
 The same router is available as a Rust library for embedding:
 

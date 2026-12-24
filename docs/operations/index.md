@@ -15,7 +15,7 @@ AWA keeps its control plane in PostgreSQL, so safe operation begins with databas
 
 - [Migrations](../migrations.md) explains forward-only schema changes and application/CLI entry points.
 - [Upgrade 0.5 to 0.6](../upgrade-0.5-to-0.6.md) covers the queue-storage transition.
-- [Upgrade 0.6 to 0.7](../upgrade-0.6-to-0.7.md) covers the current development-line rollout contract.
+- [Upgrade 0.6 to 0.7](../upgrade-0.6-to-0.7.md) has the steps for a running 0.6.20 fleet; the [0.7 migration notes](../migration-notes-0.7.md) describe each schema version.
 
 !!! note "Match documentation to your installed version"
     This site tracks `main` and 0.7 development. Use the release tag and package documentation for a stable 0.6 deployment, especially for migration and storage-transition procedures.

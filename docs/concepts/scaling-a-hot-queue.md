@@ -30,3 +30,25 @@ Judge a change by durable completions per second, end-to-end p99 latency, queue 
 - [Lanes and claiming](lanes-and-claiming.md): what a lane is and how a claim takes from it.
 - [Batching](batching.md): moving more jobs through each statement.
 - [Sharding the enqueue head](../configuration.md#sharding-the-enqueue-head-per-queue), [Hot-queue claim control](../configuration.md#hot-queue-claim-control) and [ADR-025](../adr/025-sharded-enqueue-heads.md): settings and design records.
+
+## Moving off queue stripes
+
+`queue_stripe_count` (Python `queue_storage_queue_stripe_count`) is deprecated and will be removed in 0.8 ([#752](https://github.com/hardbyte/awa/issues/752)). A value above 1 logs a warning, and Python also raises a `DeprecationWarning`. Use `enqueue_shards` for more throughput on one queue, or `PartitionedQueue` where partitions need their own policies.
+
+Striped jobs sit in physical queues named `<queue>#0`, `<queue>#1` and so on, and only a worker with stripes reads them. Drain them before removing the setting:
+
+1. Set the count to 1 on every direct-copy producer (`enqueue_params_copy`, `enqueue_many_copy`) and deploy. Other producers never stripe. Striped workers read the plain queue too.
+2. Keep the workers striped until no striped job is left, scheduled and retrying jobs included. This must return no rows:
+
+   ```sql
+   SELECT queue, state, count(*)
+   FROM awa.jobs
+   WHERE queue ~ '#[0-9]+$'
+     AND state NOT IN ('completed', 'failed', 'cancelled')
+   GROUP BY queue, state;
+   ```
+
+   If you use dead-letter queues, retry or purge the entries of the striped queues as well.
+3. Set the count to 1 on the workers and deploy.
+
+Jobs with one `ordering_key` can run out of order between steps 1 and 2, while older ones are still on a stripe.

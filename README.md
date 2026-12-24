@@ -72,7 +72,7 @@ Every queue in a database shares one set of rotating partitions, and Awa frees d
 
 Jobs keep flowing and nothing is lost, but tables grow at the write rate of all your queues until the lane is claimed or the attempt ends, and claims slow down as they grow. The oldest partition is reused after about 80 seconds on a busy system with the defaults, so "long" means minutes, not hours.
 
-From 0.7, [parked slots](https://github.com/hardbyte/awa/blob/main/docs/upgrade-0.6-to-0.7.md#optional-parked-slots-v071) contain both cases ([#779](https://github.com/hardbyte/awa/issues/779)): a stalled backlog or a long attempt is moved aside once the partitions run out. They are off until you enable them. On 0.6, or without them: put paused, batch and long-running queues in [their own database](https://github.com/hardbyte/awa/blob/main/docs/deployment.md#storage-isolation), or split long work into shorter jobs (a follow-up job instead of a long callback wait). Alert on `awa.ring.generation` standing still. [Troubleshooting](https://github.com/hardbyte/awa/blob/main/docs/troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane) shows how to find what is holding the ring.
+From 0.7, [parked slots](https://github.com/hardbyte/awa/blob/main/docs/parked-slots-and-claim-routing.md#parked-slots) contain both cases ([#779](https://github.com/hardbyte/awa/issues/779)): a stalled backlog or a long attempt is moved aside once the partitions run out. They are off until you enable them. On 0.6, or without them: put paused, batch and long-running queues in [their own database](https://github.com/hardbyte/awa/blob/main/docs/deployment.md#storage-isolation), or split long work into shorter jobs (a follow-up job instead of a long callback wait). Alert on `awa.ring.generation` standing still. [Troubleshooting](https://github.com/hardbyte/awa/blob/main/docs/troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane) shows how to find what is holding the ring.
 
 ## Benchmarks
 
@@ -135,7 +135,7 @@ Configuring real workloads:
 - [Dead Letter Queue](docs/configuration.md#dead-letter-queue) — when to enable, per-queue overrides, operator workflow
 - [Deploying on managed Postgres](docs/deploying-on-managed-postgres.md) — Cloud SQL / AlloyDB sizing data, IAM grants, auth-proxy sidecar, gotchas
 
-Already running 0.5? Read the [0.5 → 0.6 upgrade guide](docs/upgrade-0.5-to-0.6.md) before you bump — 0.6 introduces a staged storage transition (canonical → prepared → mixed_transition → active) with a refused-by-default gate that expects the operator to roll out queue-storage-capable workers first.
+Already running Awa? Read the upgrade guide before you bump: [0.6 → 0.7](docs/upgrade-0.6-to-0.7.md) or [0.5 → 0.6](docs/upgrade-0.5-to-0.6.md). Neither is a plain version bump.
 
 ## Python Example
 
@@ -402,6 +402,7 @@ All coordination through Postgres. The Rust runtime owns dispatch, leases, heart
 | [Python getting started](docs/getting-started-python.md) | From `uv init` to a job reaching `completed` |
 | [Deployment guide](docs/deployment.md) | Docker, Kubernetes, pool sizing, graceful shutdown |
 | [Migration guide](docs/migrations.md) | Fresh installs, upgrades, extracted SQL, rollback strategy |
+| [0.6 → 0.7 upgrade](docs/upgrade-0.6-to-0.7.md) | Check, migrate, roll the workers, roll back |
 | [0.5 → 0.6 upgrade](docs/upgrade-0.5-to-0.6.md) | Step-by-step operator checklist for the staged storage transition |
 | [Configuration reference](docs/configuration.md) | `QueueConfig`, `ClientBuilder`, Python `start()`, env vars |
 | [HTTP workers and callbacks](docs/http-callbacks.md) | Serverless dispatch, callback receiver endpoints, signature verification |
@@ -415,42 +416,7 @@ All coordination through Postgres. The Rust runtime owns dispatch, leases, heart
 | [TLA+ correctness models](correctness/README.md) | Formal verification of core invariants |
 | [Grafana dashboards](docs/grafana/README.md) | Pre-built Prometheus dashboards for monitoring |
 
-<details>
-<summary>Architecture Decision Records (ADRs)</summary>
-
-- [001: Postgres-only](docs/adr/001-postgres-only.md)
-- [002: BLAKE3 uniqueness](docs/adr/002-blake3-uniqueness.md)
-- [003: Heartbeat + deadline hybrid](docs/adr/003-heartbeat-deadline-hybrid.md)
-- [004: PyO3 async bridge](docs/adr/004-pyo3-async-bridge.md)
-- [005: Priority aging](docs/adr/005-priority-aging.md)
-- [006: AwaTransaction as narrow SQL surface](docs/adr/006-awa-transaction.md)
-- [007: Periodic cron jobs](docs/adr/007-periodic-cron-jobs.md)
-- [008: COPY batch ingestion](docs/adr/008-copy-batch-ingestion.md)
-- [009: Python sync support](docs/adr/009-python-sync-support.md)
-- [010: Per-queue rate limiting](docs/adr/010-rate-limiting.md)
-- [011: Weighted concurrency](docs/adr/011-weighted-concurrency.md)
-- [012: Split hot and deferred job storage](docs/adr/012-hot-deferred-job-storage.md)
-- [013: Durable run leases and guarded finalization](docs/adr/013-run-lease-and-guarded-finalization.md)
-- [014: Structured progress and metadata](docs/adr/014-structured-progress.md)
-- [015: Builder-side lifecycle hooks](docs/adr/015-post-commit-lifecycle-hooks.md)
-- [016: Public Rust Postgres enqueue adapter API](docs/adr/016-rust-postgres-enqueue-adapter-api.md)
-- [017: Python insert-only transaction bridging](docs/adr/017-python-transaction-bridging.md)
-- [018: HTTP Worker for serverless job dispatch](docs/adr/018-http-worker.md)
-- [019: Queue Storage Engine](docs/adr/019-queue-storage-redesign.md)
-- [020: Dead Letter Queue](docs/adr/020-dead-letter-queue.md)
-- [021: Sequential callbacks and callback heartbeats](docs/adr/021-enhanced-external-wait.md)
-- [022: Descriptor catalog](docs/adr/022-descriptor-catalog.md)
-- [023: Receipt plane ring partitioning](docs/adr/023-receipt-plane-ring-partitioning.md)
-- [025: Sharded enqueue heads](docs/adr/025-sharded-enqueue-heads.md)
-- [026: Narrow terminal history](docs/adr/026-narrow-terminal-history.md)
-- [027: Callback ingress as a deployable surface](docs/adr/027-callback-ingress-surface.md)
-- [028: Maintenance-only runtime role](docs/adr/028-maintenance-only-runtime-role.md)
-- [029: Transactional follow-up jobs](docs/adr/029-transactional-followup-jobs.md)
-- [030: Durable batch operations](docs/adr/030-batch-operations.md)
-
-See [docs/adr/README.md](docs/adr/README.md) for the index with status and supersession.
-
-</details>
+Design decisions are recorded in the [architecture decision records](docs/adr/README.md).
 
 ## Agent Skills
 

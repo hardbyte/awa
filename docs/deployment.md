@@ -259,7 +259,7 @@ schema migrated for this binary, and fleet heartbeat counts:
 $ awa health --database-url "$DATABASE_URL"
 ready:              yes
 postgres:           connected
-schema version:     39 (binary expects >= 39)
+schema version:     77 (binary expects >= 77)
 storage:            active (queue_storage)
 live runtimes:      3 (0 unhealthy)
 ```
@@ -292,9 +292,9 @@ Separate deployments isolate worker capacity and handler failures, but not stora
 
 ### Storage Isolation
 
-On queue storage, all queues in a database share one set of rings. A queue that stops being claimed while it holds ready jobs, such as a paused queue, a queue with no running workers, or a lower priority starved under strict priority, stops [queue-ring reclamation for every queue](troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane) in that database until it is claimed again. [An attempt that runs, or waits on a callback, for longer than a trip round the ring](troubleshooting.md#ring-stops-wrapping-behind-a-long-running-attempt) does the same until it ends. [Parked slots](upgrade-0.6-to-0.7.md#optional-parked-slots-v071) (0.7, opt-in) contain both. [Claims that starve ring prune](troubleshooting.md#ring-prune-stays-blocked-under-claim-load) are also per ring: every runtime that claims from the database adds to the overlap that keeps prune from its lock. To keep workloads with different risk profiles from stalling each other's reclamation, for example long-paused, long-running, batch or strictly prioritised queues apart from latency-sensitive ones, give each its own database.
+On queue storage, all queues in a database share one set of rings. A queue that stops being claimed while it holds ready jobs, such as a paused queue, a queue with no running workers, or a lower priority starved under strict priority, stops [queue-ring reclamation for every queue](troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane) in that database until it is claimed again. [An attempt that runs, or waits on a callback, for longer than a trip round the ring](troubleshooting.md#ring-stops-wrapping-behind-a-long-running-attempt) does the same until it ends. [Parked slots](parked-slots-and-claim-routing.md#parked-slots) (0.7, opt-in) contain both. [Claims that starve ring prune](troubleshooting.md#ring-prune-stays-blocked-under-claim-load) are also per ring: every runtime that claims from the database adds to the overlap that keeps prune from its lock. To keep workloads with different risk profiles from stalling each other's reclamation, for example long-paused, long-running, batch or strictly prioritised queues apart from latency-sensitive ones, give each its own database.
 
-The boundary is the database, not the queue-storage schema. A database holds one Awa installation: the `awa` control schema records a single active queue-storage schema, every producer path (Rust and Python inserts, `awa.insert_job` and the other SQL compatibility functions, cron, follow-up enqueues, retries, the DLQ and admin operations) writes to that schema, and a runtime configured with a `queue_storage_schema` other than the active one refuses to start. A [custom queue-storage schema](queue-storage-substrate.md#default-and-custom-schemas) replaces the default as the one active substrate; it does not run beside it.
+The boundary is the database, not the queue-storage schema. A database holds one Awa installation: the `awa` control schema records a single active queue-storage schema, every producer path (Rust and Python inserts, `awa.insert_job_compat` and the other SQL compatibility functions, cron, follow-up enqueues, retries, the DLQ and admin operations) writes to that schema, and a runtime configured with a `queue_storage_schema` other than the active one refuses to start. A [custom queue-storage schema](queue-storage-substrate.md#default-and-custom-schemas) replaces the default as the one active substrate; it does not run beside it.
 
 Each database has its own:
 

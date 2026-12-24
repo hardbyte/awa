@@ -2,7 +2,7 @@
 
 An operator can halt maintenance pruning for a whole database without stopping its workers. The durable `maintenance.prune` control stops runtimes from starting reclamation and housekeeping. Enqueue, dispatch, handlers, cron, promotion, rescue and admin batches continue. `maintenance.prune` with mode `drain` is the only control so far.
 
-A halt lets storage grow: rings stop rotating, nothing is moved to [parked slots](upgrade-0.6-to-0.7.md#optional-parked-slots-v071) and nothing is reclaimed until you resume. Use it to contain an incident, such as lock pressure from prune, and resume as soon as you can.
+A halt lets storage grow: rings stop rotating, nothing is moved to [parked slots](parked-slots-and-claim-routing.md#parked-slots) and nothing is reclaimed until you resume. Use it to contain an incident, such as lock pressure from prune, and resume as soon as you can.
 
 ## Install
 
@@ -79,7 +79,7 @@ Status neither certifies PostgreSQL lock settlement nor proves that a stale host
 
 | Leader work | Scope |
 | --- | --- |
-| Queue, lease and claim rotation and prune, including the [ring-authority flip](upgrade-0.6-to-0.7.md#the-v043-ring-rotation-ledger-migration) maintenance performs | maintenance.prune |
+| Queue, lease and claim rotation and prune, including the [ring-authority flip](migration-notes-0.7.md#the-v043-ring-rotation-ledger-migration) maintenance performs | maintenance.prune |
 | Terminal count rollup | maintenance.prune |
 | Completed/DLQ/batch/snapshot/descriptor cleanup | maintenance.prune |
 | Admin metadata refresh | maintenance.prune |
