@@ -250,9 +250,57 @@ async fn stored_schedules_fire_while_the_startup_sync_waits() {
     );
 }
 
+/// Schedules a job and watches it for 2 s, many times the 50 ms promotion
+/// interval. Returns the state it reached if it left `scheduled` while no
+/// session held the leader lock.
+async fn promoted_while_unled(pool: &PgPool) -> Option<JobState> {
+    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
+    let scheduled = awa::insert_with(
+        pool,
+        &IsolationProbe { overrun: false },
+        InsertOpts {
+            queue: QUEUE.into(),
+            run_at: Some(chrono::Utc::now() + chrono::Duration::milliseconds(100)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let window = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < window {
+        let lock_held: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks l
+                            WHERE l.locktype = 'advisory' AND l.granted
+                              AND l.database = (SELECT oid FROM pg_database
+                                                WHERE datname = current_database())
+                              AND ((l.classid::bigint << 32) | l.objid::bigint) = $1)",
+        )
+        .bind(LEADER_LOCK_KEY)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if lock_held {
+            // Leadership came back; fencing is no longer what is observed.
+            return None;
+        }
+        let state = store
+            .load_job(pool, scheduled.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state;
+        if state != JobState::Scheduled {
+            return Some(state);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    None
+}
+
 /// Losing the leader lock while the hygiene loop is stuck must still be
-/// noticed and must fence recovery: nothing is promoted while no session
-/// holds the lock.
+/// noticed and must fence recovery: no promotion pass starts while no session
+/// holds the lock. A pass already in flight when the lock is lost finishes
+/// (ADR-051), so it may still promote one job.
 #[tokio::test]
 async fn losing_leadership_while_hygiene_is_stuck_stops_promotion() {
     let db = TestDatabase::queue_storage().await;
@@ -282,55 +330,18 @@ async fn losing_leadership_while_hygiene_is_stuck_stops_promotion() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
-    let scheduled = awa::insert_with(
-        &pool,
-        &IsolationProbe { overrun: false },
-        InsertOpts {
-            queue: QUEUE.into(),
-            run_at: Some(chrono::Utc::now() + chrono::Duration::milliseconds(100)),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    // Promotion runs every 50 ms while leading. Watch for 2 s: whenever no
-    // session holds the lock, the job must not have left `scheduled`.
-    let window = tokio::time::Instant::now() + Duration::from_secs(2);
-    let mut promoted_while_unled = None;
-    while tokio::time::Instant::now() < window {
-        let lock_held: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_locks l
-                            WHERE l.locktype = 'advisory' AND l.granted
-                              AND l.database = (SELECT oid FROM pg_database
-                                                WHERE datname = current_database())
-                              AND ((l.classid::bigint << 32) | l.objid::bigint) = $1)",
-        )
-        .bind(LEADER_LOCK_KEY)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        let state = store
-            .load_job(&pool, scheduled.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .state;
-        if !lock_held && state != JobState::Scheduled {
-            promoted_while_unled = Some(state);
-            break;
-        }
-        if lock_held {
-            // Leadership came back; fencing is no longer what is observed.
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // A pass looks for due jobs once, so if the draining pass promotes the
+    // first job it cannot also promote one inserted afterwards.
+    let first = promoted_while_unled(&pool).await;
+    let second = match first {
+        Some(_) => promoted_while_unled(&pool).await,
+        None => None,
+    };
 
     drop(holder);
     leader.shutdown(Duration::from_secs(5)).await;
     assert_eq!(
-        promoted_while_unled, None,
-        "a job was promoted while no session held the leader lock"
+        second, None,
+        "a promotion pass started while no session held the leader lock (first job: {first:?})"
     );
 }
