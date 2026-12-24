@@ -607,7 +607,7 @@ How a pass chooses and paces its work:
 - **Retries retain their backoff.** Rescue bounds closures and retry writes per pass. Backoffs and promotion delays can make retries become due together; `rescue_pass_max_rows` does not cap the rate at which promotion admits them to the ready lanes.
 - **Exhausted attempts are dead-lettered in the same batches.** On a DLQ-enabled queue an attempt rescued on its last try goes to the DLQ in its batch's transaction (reason `heartbeat_stale`, `deadline_exceeded` or `callback_timeout`), so a drain can move many jobs to the DLQ at once. `awa.job.dlq_moved` counts them by reason.
 
-A pass holds the leader's recovery loop for up to its budget plus one batch, so promotion and the other rescues can wait about that long while a backlog drains. Cleanup, rotation and the other hygiene branches run in a separate loop alongside it ([ADR-051](adr/051-maintenance-recovery-loop.md)). Claim prune still waits for the rescue batch holding its slot. Watch a drain with `awa.maintenance.rescue.pass_size` (attempts per pass, by `awa.rescue.kind` and `awa.rescue.pass_end`: `drained`, `time_budget`, `row_limit`, `owners_unconfirmed` or `error`) and `awa.maintenance.rescue.oldest_attempt_age` (the age of the oldest attempt the latest pass rescued, `0` when it rescued nothing). An `oldest_attempt_age` far above `heartbeat_staleness` or the queue's deadline means rescue is behind.
+A pass holds the leader's recovery loop for up to its budget plus one batch, so promotion and the other rescues can wait about that long while a backlog drains. Ring upkeep and the hygiene branches run in two more loops ([ADR-051](adr/051-maintenance-recovery-loop.md)). Claim prune still waits for the rescue batch holding its slot. Watch a drain with `awa.maintenance.rescue.pass_size` (attempts per pass, by `awa.rescue.kind` and `awa.rescue.pass_end`: `drained`, `time_budget`, `row_limit`, `owners_unconfirmed` or `error`) and `awa.maintenance.rescue.oldest_attempt_age` (the age of the oldest attempt the latest pass rescued, `0` when it rescued nothing). An `oldest_attempt_age` far above `heartbeat_staleness` or the queue's deadline means rescue is behind.
 
 ### Retention and cleanup
 
@@ -924,7 +924,9 @@ Every flag has a corresponding `AWA_*` environment variable (shown in `--help`):
 
 ### Abandoned requests
 
-When a browser closes a tab or a proxy times out, the server drops the request, but Postgres keeps running its query and the pool keeps that query's connection until it ends. The statement timeout ends it, and the pool then reuses the connection. On Postgres 14 and later the pool also sets `client_connection_check_interval`, so a query stops within 5 s when its connection closes, for example when `awa serve` restarts. Raise `--statement-timeout` if a bulk action from the UI, such as purging a very large DLQ, needs longer.
+When a browser closes a tab or a proxy times out, Postgres keeps running the request's query, and holds its pool connection, until the statement timeout ends it. On Postgres 14 and later the pool also sets `client_connection_check_interval`, so a query stops within 5 s when its connection closes, for example when `awa serve` restarts. Raise `--statement-timeout` if a bulk action from the UI, such as purging a very large DLQ, needs longer.
+
+When long reads keep ring prune blocked, the leader holds back new ones, waits up to 30 s for those in progress, then prunes. If it logs `Admin reads outlasted the wait for a gated ring prune` often, set `--statement-timeout` below 30 s.
 
 ### Dashboard cache
 

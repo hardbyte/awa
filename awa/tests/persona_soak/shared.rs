@@ -119,6 +119,8 @@ pub struct Shared {
     pub violations: Mutex<Vec<Violation>>,
     /// Required oracle evidence was unavailable; the run cannot establish a pass.
     pub oracle_incomplete: AtomicBool,
+    /// How often each reason for incomplete evidence came up, by [`incomplete_reason`].
+    incomplete_reasons: Mutex<HashMap<String, u32>>,
     /// Problems that are not invariant violations (slow admin queries); reported, not fatal.
     pub findings: Mutex<Vec<Violation>>,
     pub stats: HashMap<Persona, Stats>,
@@ -158,6 +160,19 @@ pub struct Shared {
     chaos_until_ms: AtomicI64,
 }
 
+const INCOMPLETE_REPEATS_LOGGED: u32 = 50;
+
+/// The reason in an incomplete check's summary, without the ids and counts that differ between
+/// repeats: words holding a digit are left out.
+fn incomplete_reason(summary: &str) -> String {
+    summary
+        .split_whitespace()
+        .filter(|word| !word.contains(|c: char| c.is_ascii_digit()))
+        .take(16)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl Shared {
     pub fn new(config: SoakConfig, info: ServerInfo, budget: Budget) -> Arc<Self> {
         let stats = Persona::ALL
@@ -177,6 +192,7 @@ impl Shared {
             timeline: Mutex::new(Vec::new()),
             violations: Mutex::new(Vec::new()),
             oracle_incomplete: AtomicBool::new(false),
+            incomplete_reasons: Mutex::new(HashMap::new()),
             findings: Mutex::new(Vec::new()),
             stats,
             run: Stats::default(),
@@ -401,10 +417,26 @@ impl Shared {
         self.violations.lock().expect("violations").push(violation);
     }
 
+    /// Marks the evidence incomplete. The first check of each distinct reason is a violation;
+    /// repeats of a reason are logged, up to [`INCOMPLETE_REPEATS_LOGGED`] in all.
     pub fn incomplete(&self, summary: impl Into<String>, rows: Vec<String>) {
+        let summary = summary.into();
         self.run.add("oracle_incomplete_checks", 1);
-        if !self.oracle_incomplete.swap(true, Ordering::Relaxed) {
+        self.oracle_incomplete.store(true, Ordering::Relaxed);
+        let seen = {
+            let mut reasons = self.incomplete_reasons.lock().expect("incomplete reasons");
+            let seen = reasons.entry(incomplete_reason(&summary)).or_insert(0);
+            *seen += 1;
+            *seen
+        };
+        if seen == 1 {
             self.violation("oracle_incomplete", summary, rows);
+        } else if seen <= INCOMPLETE_REPEATS_LOGGED {
+            eprintln!(
+                "[{:>7.1}s] oracle_incomplete again ({seen}): {summary} {}",
+                self.now_ms() as f64 / 1000.0,
+                rows.join(" ")
+            );
         }
     }
 

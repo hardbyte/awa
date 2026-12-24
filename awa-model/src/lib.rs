@@ -77,6 +77,8 @@ pub use queue_storage::{
     RuntimeBatchCompletion, SkipReason, SpentClaimHeadAdvance, SpentClaimHeadAdvances,
     SpentClaimHeadFailure, TerminalDeltaRollupOutcome, TerminalRollupFoldOutcome,
 };
+#[doc(hidden)]
+pub use read_transaction::LongReadHold;
 pub use storage::StorageStatus;
 
 // Re-export the derive macro

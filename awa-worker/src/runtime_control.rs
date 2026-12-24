@@ -990,7 +990,8 @@ mod tests {
             .split("run_leader_term(")
             .next()
             .unwrap();
-        let (recovery, hygiene) = leader.split_once("let hygiene = async {").unwrap();
+        let (recovery, rest) = leader.split_once("let hygiene = async {").unwrap();
+        let (hygiene, rings) = rest.split_once("let rings = async {").unwrap();
         let named = |section: &str, prefix: &str| -> Vec<String> {
             section
                 .split(prefix)
@@ -1008,8 +1009,9 @@ mod tests {
         };
         let admitted = |section: &str| named(section, "self.admitted(");
         // Every timer arm goes through `admitted` with a named branch, and
-        // the only other arm in each loop ends the term.
-        for section in [recovery, hygiene] {
+        // the only other `_` arm in each loop ends the term. The ring loop's
+        // `gate` arm is admitted in `run_gated_prune`.
+        for section in [recovery, hygiene, rings] {
             let arms = section
                 .lines()
                 .map(str::trim_start)
@@ -1035,11 +1037,16 @@ mod tests {
         ];
         assert_eq!(admitted(recovery), recovery_branches);
         let hygiene = admitted(hygiene);
-        assert!(hygiene.len() >= 11, "hygiene branches: {hygiene:?}");
+        assert!(hygiene.len() >= 8, "hygiene branches: {hygiene:?}");
+        // Ring rotation and prune run apart from the rest of hygiene, so a
+        // slow scan or cleanup cannot stop the rings.
+        let ring_branches = ["RotateQueue", "RotateLease", "RotateClaim"];
+        assert_eq!(admitted(rings), ring_branches);
         for branch in hygiene {
             assert!(
-                !recovery_branches.contains(&branch.as_str()),
-                "{branch} belongs in the recovery loop"
+                !recovery_branches.contains(&branch.as_str())
+                    && !ring_branches.contains(&branch.as_str()),
+                "{branch} belongs in the recovery or ring loop"
             );
         }
     }

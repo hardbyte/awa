@@ -51,6 +51,12 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Fixed
 
+- **Ring cleanup no longer stops under a bulk operation or a busy admin UI** ([#721](https://github.com/hardbyte/awa/issues/721)). A ring that stops turning puts all new work in one partition, which slows claims, completions and the admin UI. No schema change.
+  - Rotation and prune shared one maintenance loop with cleanup, cron sync and bulk cancel, retry, move and reprioritise scans, and waited for whichever was running. They now have a loop of their own ([ADR-051](docs/adr/051-maintenance-recovery-loop.md)), and a leader can hold one more pool connection. While it holds reads back, it uses up to three more connections outside its pool.
+  - Overlapping admin reads could keep a partition locked for as long as a dashboard was open. When prune is blocked twice in a row, new admin scans and bulk-operation scans wait while those in progress finish and prune runs. Claims, completions, heartbeats and single-job reads never wait for this.
+  - The admin read of running receipt claims looked each claim up in the closure ledger. It now collects a slot's closed receipts once.
+  - Queue prune's release of unique keys (#577) could compare every key with every finished job when the partition's statistics were from an earlier lap: about 20 s for 50,000 jobs, with writes to the partition held. It now makes one index probe per job, about 0.2 s in the same case.
+  - Prune's backoff counted maintenance ticks, which stretch on a busy database, so a ring could go minutes between tries. One backoff now lasts at most 32 seconds.
 - **The Prometheus alert rules load in Grafana again.** `awa-alerts-prometheus.yaml` had a duplicate key in the `awa_staged_follow_ups_discarded` rule, and Grafana refuses the whole file for that, so none of its rules were provisioned. Import the file again.
 - **Per-queue gauges no longer outlive a term of leadership.** A runtime that stopped leading but kept running went on exporting its last queue depth, lag and DLQ size, and the dashboards and alerts take the highest value of any runtime. It now sets them to 0, as it already did for due jobs, and so does the leader for a queue that is gone.
 - **The Postgres queue lag and error rate alerts read the live storage tables** instead of `awa.jobs`, once a minute each. With storage in another schema than `awa`, see the [alert guide](docs/grafana/alerts/README.md).
