@@ -20052,10 +20052,7 @@ async fn read_across_failed_row_carry<T>(
 
     let prune = async {
         wait_for_lock_waiter(pool, "deferred_jobs").await;
-        let pruned = store
-            .prune_oldest(pool, Duration::from_secs(3600))
-            .await
-            .expect("prune_oldest");
+        let pruned = prune_retrying_blocked(store, pool, Duration::from_secs(3600), 0).await;
         holder.rollback().await.expect("release deferred_jobs");
         pruned
     };
