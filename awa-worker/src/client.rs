@@ -2252,11 +2252,11 @@ impl Client {
             runtime_worker_capacity,
         );
 
-        let attempt_guard_budget = attempt_guard_budget(
-            self.heartbeat_staleness
-                .unwrap_or(crate::maintenance::DEFAULT_HEARTBEAT_STALENESS),
-            self.heartbeat_interval,
-        );
+        let heartbeat_staleness = self
+            .heartbeat_staleness
+            .unwrap_or(crate::maintenance::DEFAULT_HEARTBEAT_STALENESS);
+        let attempt_guard_budget =
+            attempt_guard_budget(heartbeat_staleness, self.heartbeat_interval);
 
         // Create executor with metrics
         let executor = Arc::new(JobExecutor::new(
@@ -2320,7 +2320,8 @@ impl Client {
             self.heartbeat_alive.clone(),
             self.service_cancel.clone(),
             self.metrics.clone(),
-        );
+        )
+        .staleness(heartbeat_staleness);
         service_handles.push(tokio::spawn(async move {
             heartbeat.run().await;
         }));

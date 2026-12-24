@@ -44,6 +44,16 @@ where
     }
 }
 
+/// How long a pass may take before it logs a warning: the interval, or half
+/// the staleness when that is shorter, so the warning comes before rescue
+/// takes a live attempt.
+fn slow_pass_threshold(
+    interval: std::time::Duration,
+    staleness: std::time::Duration,
+) -> std::time::Duration {
+    interval.min(staleness / 2)
+}
+
 /// Background heartbeat service that periodically updates heartbeat_at
 /// for all in-flight jobs, and flushes pending progress updates.
 pub struct HeartbeatService {
@@ -51,6 +61,7 @@ pub struct HeartbeatService {
     storage: RuntimeStorage,
     in_flight: InFlightMap,
     interval: std::time::Duration,
+    slow_pass: std::time::Duration,
     batch_size: usize,
     alive: Arc<AtomicBool>,
     cancel: CancellationToken,
@@ -72,6 +83,7 @@ impl HeartbeatService {
             storage,
             in_flight,
             interval,
+            slow_pass: interval,
             batch_size: 500,
             alive,
             cancel,
@@ -79,16 +91,31 @@ impl HeartbeatService {
         }
     }
 
+    /// Warn about a slow pass before `staleness` lets rescue take its
+    /// attempts.
+    pub(crate) fn staleness(mut self, staleness: std::time::Duration) -> Self {
+        self.slow_pass = slow_pass_threshold(self.interval, staleness);
+        self
+    }
+
     async fn timed_pass(&self) {
         let started = std::time::Instant::now();
-        self.heartbeat_once().await;
+        let attempts = self.heartbeat_once().await;
+        if attempts == 0 {
+            return;
+        }
         let elapsed = started.elapsed();
-        if elapsed > self.interval {
+        self.metrics
+            .heartbeat_pass_duration_seconds
+            .record(elapsed.as_secs_f64(), &[]);
+        if elapsed > self.slow_pass {
             warn!(
                 pass_ms = elapsed.as_millis() as u64,
+                threshold_ms = self.slow_pass.as_millis() as u64,
                 interval_ms = self.interval.as_millis() as u64,
-                "Heartbeat pass took longer than the heartbeat interval; attempts it covered \
-                 may be rescued as stale if this continues"
+                attempts,
+                "Heartbeat pass took longer than the heartbeat interval or half the staleness; \
+                 attempts it covered may be rescued as stale if this continues"
             );
         }
     }
@@ -110,7 +137,8 @@ impl HeartbeatService {
     }
 
     /// One heartbeat pass: refresh leases for in-flight jobs and flush any
-    /// pending progress. No-op when nothing is in flight.
+    /// pending progress. Returns how many attempts were in flight; no-op when
+    /// none were.
     // Debug-level root span, as for the dispatcher's poll (#449, #455).
     #[tracing::instrument(
         level = "debug",
@@ -119,13 +147,13 @@ impl HeartbeatService {
         skip(self),
         fields(interval_ms = self.interval.as_millis() as u64)
     )]
-    async fn heartbeat_once(&self) {
+    async fn heartbeat_once(&self) -> usize {
         let mut in_flight = self.in_flight.claim_refs();
         in_flight.sort_unstable_by_key(|(key, _)| *key);
         let all_keys: Vec<(i64, RunLease)> = in_flight.iter().map(|(key, _)| *key).collect();
 
         if all_keys.is_empty() {
-            return;
+            return 0;
         }
 
         // Snapshot pending progress updates from the in-flight registry.
@@ -171,6 +199,7 @@ impl HeartbeatService {
                 .await;
             }
         }
+        all_keys.len()
     }
 
     async fn heartbeat_once_canonical(
@@ -406,6 +435,18 @@ mod tests {
                 Duration::from_millis(delay)
             );
         }
+    }
+
+    #[test]
+    fn a_slow_pass_warns_before_rescue_can_take_its_attempts() {
+        assert_eq!(
+            super::slow_pass_threshold(30 * SECOND, 90 * SECOND),
+            30 * SECOND
+        );
+        assert_eq!(
+            super::slow_pass_threshold(30 * SECOND, 40 * SECOND),
+            20 * SECOND
+        );
     }
 
     async fn pass_starts(pass_duration: Duration, passes: usize) -> Vec<u64> {
