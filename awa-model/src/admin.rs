@@ -4469,13 +4469,12 @@ async fn queue_storage_base_kind_counts(
     store: &QueueStorage,
     heads: LaneHeads,
 ) -> Result<Vec<KindQueueCounts>, AwaError> {
-    // Finished jobs are counted one queue slot at a time. They are most of what
-    // the rings retain, and one statement over all slots would hold back prune
-    // of every one of them until it ends.
+    // Done rows are counted one queue slot at a time: one statement over all
+    // slots would hold back prune of every one of them until it ends.
     let finished = queue_storage_ready_slots(tx.as_mut(), store.schema())
         .await?
         .into_iter()
-        .flat_map(|slot| [KindCountSource::Done(slot), KindCountSource::Receipts(slot)]);
+        .map(KindCountSource::Done);
     let sources = [
         KindCountSource::Available,
         KindCountSource::Leased,
@@ -4747,14 +4746,15 @@ async fn queue_storage_running_kind_counts(
     Ok(counts)
 }
 
-/// Kind overviews read from one snapshot, and whether no ring partition was
-/// truncated while that snapshot was in use.
-async fn queue_storage_job_kind_overviews(
+/// Counts by kind and queue of the jobs in every state but completed, and of
+/// the completed jobs with a done row, read from one snapshot, and whether no
+/// ring partition was truncated while that snapshot was in use. The other
+/// completed jobs are [`queue_storage_completed_kind_counts`].
+async fn queue_storage_snapshot_kind_counts(
     store: &QueueStorage,
     pool: &PgPool,
-    sql: &str,
     guard: TruncationGuard,
-) -> Result<(Vec<JobKindOverview>, bool), AwaError> {
+) -> Result<(Vec<KindQueueCounts>, bool), AwaError> {
     let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool).await?;
     let snapshot = GuardedSnapshot::before_begin(
         &mut begin_guard.connection,
@@ -4776,8 +4776,8 @@ async fn queue_storage_job_kind_overviews(
         .await?;
     let heads = queue_storage_lane_heads(&mut tx, store).await?;
     snapshot.enter_gate(tx.as_mut(), store.schema()).await?;
-    let mut sources = queue_storage_base_kind_counts(&mut tx, store, heads.into()).await?;
-    sources.extend(
+    let mut counts = queue_storage_base_kind_counts(&mut tx, store, heads.into()).await?;
+    counts.extend(
         queue_storage_running_kind_counts(&mut tx, store)
             .await?
             .into_iter()
@@ -4793,40 +4793,64 @@ async fn queue_storage_job_kind_overviews(
                 dead_lettered: 0,
             }),
     );
-    let mut columns: [Vec<i64>; 7] = Default::default();
-    let mut kinds = Vec::with_capacity(sources.len());
-    let mut queues = Vec::with_capacity(sources.len());
-    for source in sources {
-        kinds.push(source.kind);
-        queues.push(source.queue);
-        for (column, value) in columns.iter_mut().zip([
-            source.n,
-            source.n_recent,
-            source.available,
-            source.retryable,
-            source.running,
-            source.failed,
-            source.dead_lettered,
-        ]) {
-            column.push(value);
-        }
-    }
-    let mut query = sqlx::query_as::<_, JobKindOverview>(audited_sql(sql.to_owned()))
-        .bind(kinds)
-        .bind(queues);
-    for column in columns {
-        query = query.bind(column);
-    }
-    let rows = query.fetch_all(tx.as_mut()).await?;
     tx.commit().await?;
     let untruncated = snapshot
         .untruncated(&mut begin_guard.connection, store.schema())
         .await?;
     drop(begin_guard);
-    Ok((rows, untruncated))
+    Ok((counts, untruncated))
+}
+
+/// Counts by kind and queue of the jobs the compact completions hold, which
+/// are nearly all completed jobs.
+///
+/// A completion names no kind, so this looks up the ready row of every
+/// retained completed job and is by far the longest part of a kind overview.
+/// Each queue slot is therefore read in a transaction of its own, which holds
+/// only that slot's partitions and prune's gate: a blocked prune waits for one
+/// slot's read, not for all of them, and the next slot's read then waits for
+/// the prune. A slot's completions and ready rows are truncated together, so
+/// each statement counts a slot either before or after its prune.
+async fn queue_storage_completed_kind_counts(
+    store: &QueueStorage,
+    pool: &PgPool,
+) -> Result<Vec<KindQueueCounts>, AwaError> {
+    let schema = store.schema();
+    let slots = queue_storage_ready_slots(&mut *pool.acquire().await?, schema).await?;
+    let mut counts = Vec::new();
+    for slot in slots {
+        let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool).await?;
+        let mut tx = sqlx::Connection::begin_with(
+            &mut *begin_guard.connection,
+            "BEGIN ISOLATION LEVEL READ COMMITTED, READ ONLY",
+        )
+        .await?;
+        begin_guard.begin_pending = false;
+        sqlx::query("SET LOCAL jit = off")
+            .execute(tx.as_mut())
+            .await?;
+        // At READ COMMITTED the count takes its snapshot after this wait, so a
+        // prune that held the gate has committed by then.
+        PruneGate::Shared.wait(tx.as_mut(), schema).await?;
+        counts.extend(
+            sqlx::query_as::<_, KindQueueCounts>(audited_sql(queue_storage_kind_count_source_sql(
+                schema,
+                KindCountSource::Receipts(slot),
+            )))
+            .persistent(false)
+            .fetch_all(tx.as_mut())
+            .await?,
+        );
+        tx.commit().await?;
+    }
+    Ok(counts)
 }
 
 /// Get job-kind overviews for all known kinds.
+///
+/// On queue storage the completed jobs are counted just after the others, one
+/// queue slot at a time, so a job that completes meanwhile can count both in
+/// its earlier state and as completed.
 pub async fn job_kind_overviews(pool: &PgPool) -> Result<Vec<JobKindOverview>, AwaError> {
     if let Some(store) = active_queue_storage(pool).await? {
         let sql = format!(
@@ -4887,10 +4911,35 @@ pub async fn job_kind_overviews(pool: &PgPool) -> Result<Vec<JobKindOverview>, A
             kind_counts_cte = queue_storage_kind_counts_cte()
         );
 
-        return read_until_untruncated(|guard| {
-            queue_storage_job_kind_overviews(&store, pool, &sql, guard)
-        })
-        .await;
+        let mut sources =
+            read_until_untruncated(|guard| queue_storage_snapshot_kind_counts(&store, pool, guard))
+                .await?;
+        sources.extend(queue_storage_completed_kind_counts(&store, pool).await?);
+        let mut columns: [Vec<i64>; 7] = Default::default();
+        let mut kinds = Vec::with_capacity(sources.len());
+        let mut queues = Vec::with_capacity(sources.len());
+        for source in sources {
+            kinds.push(source.kind);
+            queues.push(source.queue);
+            for (column, value) in columns.iter_mut().zip([
+                source.n,
+                source.n_recent,
+                source.available,
+                source.retryable,
+                source.running,
+                source.failed,
+                source.dead_lettered,
+            ]) {
+                column.push(value);
+            }
+        }
+        let mut query = sqlx::query_as::<_, JobKindOverview>(audited_sql(sql))
+            .bind(kinds)
+            .bind(queues);
+        for column in columns {
+            query = query.bind(column);
+        }
+        return Ok(query.fetch_all(pool).await?);
     }
 
     let rows = sqlx::query_as::<_, JobKindOverview>(

@@ -435,3 +435,94 @@ async fn distinct_names_include_a_job_that_moves_during_the_read(pool: PgPool) {
         }
     }
 }
+
+/// Looking up the kind of every completed job is the longest admin read, so it
+/// must not hold prune's gate from one queue slot to the next.
+#[sqlx::test(migrations = false)]
+async fn completed_kind_counts_let_a_blocked_prune_through_between_slots(pool: PgPool) {
+    migrations::run(&pool).await.unwrap();
+    for slot in [2, 5] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "WITH ready AS (
+                 INSERT INTO awa.ready_entries
+                     (ready_slot, ready_generation, job_id, kind, queue, priority, lane_seq)
+                 VALUES ({slot}, 0, {slot}, 'done', 'done', 2, {slot})
+             )
+             INSERT INTO awa.receipt_completion_batches
+                 (ready_slot, ready_generation, claim_slot, queue, priority, completed_count,
+                  job_ids, run_leases, lane_seqs, attempts, attempted_ats)
+             VALUES ({slot}, 0, 0, 'done', 2, 1, '{{{slot}}}', '{{1}}', '{{{slot}}}', '{{1}}',
+                     ARRAY[now()])"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Stops the read at slot 5. Nothing but the completed counts reads this
+    // table.
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE awa.receipt_completion_batches_5 IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let reading = tokio::spawn({
+        let pool = pool.clone();
+        async move { admin::job_kind_overviews(&pool).await }
+    });
+    let waits = |what: &'static str, sql: &'static str| {
+        let pool = pool.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while !sqlx::query_scalar::<_, bool>(sql)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{what}"));
+        }
+    };
+    waits(
+        "the read never reached slot 5",
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+         AND relation = 'awa.receipt_completion_batches_5'::regclass)",
+    )
+    .await;
+    let gate = tokio::spawn({
+        let pool = pool.clone();
+        let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
+        async move { store.hold_long_reads(&pool, Duration::from_secs(20)).await }
+    });
+    waits(
+        "the prune never waited for slot 5's read",
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND locktype = 'advisory'
+         AND mode = 'ExclusiveLock')",
+    )
+    .await;
+
+    // Slot 5's read ends, and the prune goes before slot 6's.
+    blocker.rollback().await.unwrap();
+    let gate = gate
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the prune waits for one slot's read only");
+    waits(
+        "the read never waited for the prune",
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND locktype = 'advisory'
+         AND mode = 'ShareLock')",
+    )
+    .await;
+    assert!(!reading.is_finished());
+    gate.release().await.unwrap();
+    let overviews = reading.await.unwrap().unwrap();
+    assert_eq!(overviews.len(), 1);
+    assert_eq!(
+        (overviews[0].job_count, overviews[0].completed_last_hour),
+        (2, 2)
+    );
+}
