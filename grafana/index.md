@@ -362,6 +362,7 @@ Published by the maintenance leader every `queue_stats_interval`.
 | Metric                  | Type    | Labels | Description       |
 | ----------------------- | ------- | ------ | ----------------- |
 | `awa.heartbeat.batches` | Counter | —      | Heartbeat updates |
+| `awa.heartbeat.pass.duration` | Histogram | — | Time to refresh every attempt a runtime holds. Rescue takes live attempts once this plus the heartbeat interval passes `heartbeat_staleness` |
 
 ### Descriptors (info-style gauges)
 
