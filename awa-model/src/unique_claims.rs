@@ -76,6 +76,23 @@ pub(crate) async fn release_pruned_claims_tx(
         receipt_batches,
         receipt_tombstones,
     } = slot;
+    // Matching every finished job to its key costs an index probe per job, and
+    // the slot's writers wait meanwhile. Most slots hold no keyed job, which
+    // reading the bodies once settles. The key claims' index settles it for a
+    // database without unique jobs before that.
+    let has_keyed_jobs: bool = sqlx::query_scalar(audited_sql(format!(
+        r#"
+        SELECT EXISTS (SELECT 1 FROM awa.job_unique_claims)
+           AND (EXISTS (SELECT 1 FROM {ready} WHERE unique_key IS NOT NULL)
+                OR EXISTS (SELECT 1 FROM {done} WHERE unique_key IS NOT NULL))
+        "#
+    )))
+    .fetch_one(tx.as_mut())
+    .await
+    .map_err(map_sqlx_error)?;
+    if !has_keyed_jobs {
+        return Ok((0, 0));
+    }
     let ready_until = unique_until_sql("ready");
     let done_until = unique_until_sql("done");
     // The slot is usually newer than any statistics, so the planner can take

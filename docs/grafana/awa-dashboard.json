@@ -4976,7 +4976,7 @@
           "id": 704,
           "type": "timeseries",
           "title": "Cleanup attempts by outcome",
-          "description": "Attempts to reclaim each ring's oldest slot, per minute. 'blocked' lost to another transaction's lock, 'skipped_active' found unfinished work, 'backed_off' is waiting after repeated skips, 'noop' and 'already_pruned' had nothing to do.",
+          "description": "Attempts to reclaim each ring's oldest slot, per minute. 'blocked' lost to another transaction's lock, 'skipped_active' found unfinished work, 'backed_off' is waiting after repeated skips, 'noop' had nothing to do, and 'already_pruned' skipped a slot that the leader has already pruned.",
           "datasource": {
             "type": "prometheus",
             "uid": "${datasource}"
