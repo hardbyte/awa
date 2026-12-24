@@ -6,7 +6,7 @@ use crate::sync::MutexExt;
 use awa_model::JobRow;
 use sqlx::PgPool;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Mutex, Notify, Semaphore};
@@ -507,6 +507,11 @@ pub struct Dispatcher {
     /// Set for a timer wake that follows an empty poll: before claiming,
     /// read the queue's ready signal and skip the claim when it is zero.
     check_ready_signal: bool,
+    /// How long the last claim took, if it got every job it asked for. A
+    /// backlog is then likely, and the next claim may wait to fill up; see
+    /// [`batch_fill_wait`].
+    last_full_claim: Option<Duration>,
+    recent_job_time: Arc<RecentJobTime>,
     /// The lanes pinning the queue ring, for aging escalation. `None` leaves
     /// claims at the configured aging interval.
     ring_pin_watch: Option<Arc<crate::ring_pin::RingPinWatch>>,
@@ -537,6 +542,40 @@ fn is_numeric_overflow(err: &awa_model::AwaError) -> bool {
 /// Two default deadline-rescue scans.
 const DEFAULT_ABANDON_GRACE: Duration =
     crate::maintenance::DEFAULT_DEADLINE_RESCUE_INTERVAL.saturating_mul(2);
+
+/// The longest a dispatcher waits for more of its workers to finish before it
+/// claims from a backlog.
+const MAX_BATCH_FILL_WAIT: Duration = Duration::from_millis(2);
+
+/// How long a dispatcher waits for more of its workers to finish before it
+/// claims from a backlog.
+///
+/// With two groups of workers that claim in turn, one group's jobs run while
+/// the other claims. Jobs that take longer than a claim fill that time, and
+/// merging the groups would only leave workers idle. Shorter jobs leave their
+/// workers waiting for the other group's claim, and one claim for all of them
+/// is quicker as long as the wait is shorter than the time it saves.
+fn batch_fill_wait(claim_time: Duration, job_time: Duration) -> Duration {
+    (claim_time.saturating_sub(job_time) / 2).min(MAX_BATCH_FILL_WAIT)
+}
+
+/// A moving average of how long a queue's jobs hold their worker.
+#[derive(Default)]
+struct RecentJobTime(AtomicU64);
+
+impl RecentJobTime {
+    /// Two jobs that end at once may lose one sample, which does not matter.
+    fn record(&self, elapsed: Duration) {
+        let sample = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX) / 8;
+        let average = self.0.load(Ordering::Relaxed);
+        self.0
+            .store(average - average / 8 + sample, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> Duration {
+        Duration::from_micros(self.0.load(Ordering::Relaxed))
+    }
+}
 
 impl Dispatcher {
     /// Create a dispatcher with a specific concurrency mode (used for weighted mode).
@@ -585,6 +624,8 @@ impl Dispatcher {
             claimer_owner_id,
             abandon_grace: DEFAULT_ABANDON_GRACE,
             check_ready_signal: false,
+            last_full_claim: None,
+            recent_job_time: Arc::default(),
             ring_pin_watch: None,
         }
     }
@@ -705,12 +746,12 @@ impl Dispatcher {
         self.alive.store(false, Ordering::SeqCst);
     }
 
-    /// Pre-acquire permits (non-blocking). Returns a vec of permits.
-    fn acquire_permits(&mut self) -> Vec<DispatchPermit> {
+    /// Acquires up to `wanted` permits without waiting.
+    fn acquire_permits(&self, wanted: usize) -> Vec<DispatchPermit> {
         let mut permits = Vec::new();
         match &self.concurrency {
             ConcurrencyMode::HardReserved { semaphore } => {
-                for _ in 0..self.config.claim_batch_size {
+                for _ in 0..wanted {
                     match semaphore.clone().try_acquire_owned() {
                         Ok(p) => permits.push(DispatchPermit::Hard(p)),
                         Err(_) => break,
@@ -723,15 +764,14 @@ impl Dispatcher {
                 queue_name,
             } => {
                 // First: local (guaranteed) permits
-                for _ in 0..self.config.claim_batch_size {
+                for _ in 0..wanted {
                     match local_semaphore.clone().try_acquire_owned() {
                         Ok(p) => permits.push(DispatchPermit::Local(p)),
                         Err(_) => break,
                     }
                 }
-                // Then: overflow permits up to the claim batch limit.
-                let overflow_wanted =
-                    (self.config.claim_batch_size.saturating_sub(permits.len())) as u32;
+                // Then: overflow permits for the rest.
+                let overflow_wanted = wanted.saturating_sub(permits.len()) as u32;
                 let granted = overflow_pool.try_acquire(queue_name, overflow_wanted);
                 for _ in 0..granted {
                     permits.push(DispatchPermit::Overflow {
@@ -742,6 +782,49 @@ impl Dispatcher {
             }
         }
         permits
+    }
+
+    /// Permits of this queue in use, those a claim in progress holds included.
+    fn permits_in_use(&self) -> usize {
+        match &self.concurrency {
+            ConcurrencyMode::HardReserved { semaphore } => {
+                (self.config.max_workers as usize).saturating_sub(semaphore.available_permits())
+            }
+            ConcurrencyMode::Weighted {
+                local_semaphore,
+                overflow_pool,
+                queue_name,
+            } => (self.config.min_workers as usize)
+                .saturating_sub(local_semaphore.available_permits())
+                .saturating_add(overflow_pool.held(queue_name) as usize),
+        }
+    }
+
+    /// Adds the permits of jobs that finish within `wait` to `permits`, until
+    /// the batch is full or no other worker of the queue is busy.
+    ///
+    /// A claim costs the database about the same for one job as for hundreds.
+    /// Jobs claimed together finish at about the same time, so without this
+    /// wait the first few to finish trigger a small claim, the rest wait for
+    /// it, and the workers stay split into groups that each claim alone.
+    async fn fill_batch(&self, permits: &mut Vec<DispatchPermit>, wait: Duration) {
+        let limit = self.config.claim_batch_size;
+        let deadline = tokio::time::Instant::now() + wait;
+        while permits.len() < limit {
+            // Read before acquiring: a job that finishes in between frees a
+            // permit and then signals, so its signal starts another round.
+            let others_busy = self.permits_in_use() > permits.len();
+            permits.extend(self.acquire_permits(limit - permits.len()));
+            if !others_busy || permits.len() == limit {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return,
+                _ = tokio::time::sleep_until(deadline) => return,
+                _ = self.capacity_wake.notified() => {}
+            }
+        }
     }
 
     /// Waits for a slot in this runtime's claim gate. Returns `None`, with the
@@ -885,9 +968,17 @@ impl Dispatcher {
         // Only the first claim of a drain is gated on the ready signal.
         let check_ready_signal = std::mem::take(&mut self.check_ready_signal);
         // Phase 1: Pre-acquire permits (non-blocking)
-        let mut permits = self.acquire_permits();
+        let mut permits = self.acquire_permits(self.config.claim_batch_size);
         if permits.is_empty() {
             return false;
+        }
+        // Kept until here: with every worker busy after a full claim, the wait
+        // belongs to the wake-up that finds the first free one.
+        if let Some(claim_time) = self.last_full_claim.take() {
+            let wait = batch_fill_wait(claim_time, self.recent_job_time.get());
+            if !wait.is_zero() {
+                self.fill_batch(&mut permits, wait).await;
+            }
         }
         if let Some((reason, woke_at)) = wake_context {
             self.metrics.record_dispatch_wake_to_claim(
@@ -914,6 +1005,7 @@ impl Dispatcher {
             }
             return false;
         }
+        let rate_limited = batch_size < permits.len();
         // Release excess permits beyond what rate limit allows
         while permits.len() > batch_size {
             permits.pop(); // Drop releases the permit
@@ -1109,8 +1201,12 @@ impl Dispatcher {
                 }
             }
         };
+        let claim_time = claim_start.elapsed();
         self.metrics
-            .record_claim_batch(&self.queue, jobs.len() as u64, claim_start.elapsed());
+            .record_claim_batch(&self.queue, jobs.len() as u64, claim_time);
+        if jobs.len() == batch_size && !rate_limited {
+            self.last_full_claim = Some(claim_time);
+        }
         tracing::Span::current().record("messaging.batch.message_count", jobs.len() as u64);
         if !jobs.is_empty() {
             // Queue-storage carries an `enqueue_shard` on every claim;
@@ -1195,8 +1291,11 @@ impl Dispatcher {
             let task = self.executor.execute_task(job, cancel_flag.clone());
             let dispatch_cancel = self.cancel.clone();
             let capacity_wake = self.capacity_wake.clone();
+            let recent_job_time = self.recent_job_time.clone();
             set.spawn(async move {
+                let started = Instant::now();
                 run_with_dispatch_cancellation(task, cancel_flag, dispatch_cancel).await;
+                recent_job_time.record(started.elapsed());
                 drop(permit);
                 capacity_wake.notify_one();
             });
@@ -1314,6 +1413,159 @@ mod tests {
             storage,
         );
         (dispatcher, capacity, cancel)
+    }
+
+    /// Longer than the real wait, because timers here have whole milliseconds.
+    const FILL_WAIT: Duration = Duration::from_millis(20);
+
+    /// A dispatcher with `workers` workers, of which `busy` run a job.
+    async fn partly_busy_dispatcher(
+        workers: u32,
+        busy: usize,
+    ) -> (Dispatcher, Vec<DispatchPermit>, CancellationToken) {
+        let (mut dispatcher, _, cancel) = blocked_dispatcher();
+        dispatcher.config.max_workers = workers;
+        dispatcher.config.claim_batch_size = 512;
+        dispatcher.concurrency = ConcurrencyMode::HardReserved {
+            semaphore: Arc::new(Semaphore::new(workers as usize)),
+        };
+        let busy = dispatcher.acquire_permits(busy);
+        (dispatcher, busy, cancel)
+    }
+
+    /// Ends one job of `busy` every `every`.
+    fn finish_jobs(dispatcher: &Dispatcher, mut busy: Vec<DispatchPermit>, every: Duration) {
+        let wake = dispatcher.capacity_wake.clone();
+        tokio::spawn(async move {
+            while !busy.is_empty() {
+                tokio::time::sleep(every).await;
+                busy.pop();
+                wake.notify_one();
+            }
+        });
+    }
+
+    /// Fills a batch from the free workers. Returns its size and the wait.
+    async fn filled_batch(dispatcher: &Dispatcher) -> (usize, Duration) {
+        let started = tokio::time::Instant::now();
+        let mut permits = dispatcher.acquire_permits(dispatcher.config.claim_batch_size);
+        dispatcher.fill_batch(&mut permits, FILL_WAIT).await;
+        (permits.len(), started.elapsed())
+    }
+
+    #[test]
+    fn a_batch_waits_only_for_jobs_shorter_than_a_claim() {
+        let ms = Duration::from_millis;
+        assert_eq!(batch_fill_wait(ms(3), ms(1)), ms(1));
+        assert_eq!(batch_fill_wait(ms(50), ms(1)), MAX_BATCH_FILL_WAIT);
+        assert_eq!(batch_fill_wait(ms(3), ms(3)), Duration::ZERO);
+        assert_eq!(batch_fill_wait(ms(3), ms(100)), Duration::ZERO);
+    }
+
+    #[test]
+    fn recent_job_time_follows_the_jobs() {
+        let recent = RecentJobTime::default();
+        for _ in 0..100 {
+            recent.record(Duration::from_millis(80));
+        }
+        assert!((70..=80).contains(&recent.get().as_millis()));
+        for _ in 0..100 {
+            recent.record(Duration::from_millis(1));
+        }
+        assert!(recent.get() < Duration::from_millis(2));
+        recent.record(Duration::MAX);
+        recent.record(Duration::MAX);
+        assert!(recent.get() > Duration::from_secs(3600));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_fills_with_the_workers_that_finish_in_time() {
+        let (dispatcher, busy, _cancel) = partly_busy_dispatcher(8, 3).await;
+        finish_jobs(&dispatcher, busy, Duration::from_millis(3));
+        let (size, waited) = filled_batch(&dispatcher).await;
+        assert_eq!(size, 8);
+        assert!(waited < FILL_WAIT, "stops once every worker is free");
+
+        let (dispatcher, busy, _cancel) = partly_busy_dispatcher(8, 3).await;
+        finish_jobs(&dispatcher, busy, Duration::from_millis(15));
+        let (size, waited) = filled_batch(&dispatcher).await;
+        assert_eq!(size, 6, "claims without the workers that are still busy");
+        assert!(waited >= FILL_WAIT && waited < FILL_WAIT * 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_takes_the_workers_that_finished_just_before_it_looked() {
+        let (dispatcher, busy, _cancel) = partly_busy_dispatcher(8, 3).await;
+        let mut permits = dispatcher.acquire_permits(512);
+        assert_eq!(permits.len(), 5);
+        drop(busy);
+        dispatcher.fill_batch(&mut permits, FILL_WAIT).await;
+        assert_eq!(permits.len(), 8);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_stops_waiting_once_it_is_full() {
+        let (mut dispatcher, mut busy, _cancel) = partly_busy_dispatcher(8, 6).await;
+        dispatcher.config.claim_batch_size = 3;
+        let first_to_finish = busy.split_off(5);
+        finish_jobs(&dispatcher, first_to_finish, Duration::from_millis(3));
+        let (size, waited) = filled_batch(&dispatcher).await;
+        assert_eq!((size, busy.len()), (3, 5));
+        assert!(waited < FILL_WAIT, "the other jobs run on");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_does_not_wait_when_it_cannot_grow() {
+        let (dispatcher, _busy, _cancel) = partly_busy_dispatcher(8, 0).await;
+        assert_eq!(filled_batch(&dispatcher).await, (8, Duration::ZERO));
+
+        let (mut dispatcher, _busy, _cancel) = partly_busy_dispatcher(8, 3).await;
+        dispatcher.config.claim_batch_size = 4;
+        assert_eq!(filled_batch(&dispatcher).await, (4, Duration::ZERO));
+
+        let (dispatcher, _busy, cancel) = partly_busy_dispatcher(8, 3).await;
+        cancel.cancel();
+        assert_eq!(filled_batch(&dispatcher).await, (5, Duration::ZERO));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_weighted_batch_fills_from_both_kinds_of_permit() {
+        let (mut dispatcher, _busy, _cancel) = partly_busy_dispatcher(0, 0).await;
+        dispatcher.config.min_workers = 2;
+        dispatcher.concurrency = ConcurrencyMode::Weighted {
+            local_semaphore: Arc::new(Semaphore::new(2)),
+            overflow_pool: Arc::new(OverflowPool::new(
+                4,
+                HashMap::from([("blocked".to_string(), 1)]),
+            )),
+            queue_name: "blocked".into(),
+        };
+        let busy = dispatcher.acquire_permits(4);
+        assert_eq!((busy.len(), dispatcher.permits_in_use()), (4, 4));
+        finish_jobs(&dispatcher, busy, Duration::from_millis(3));
+        let (size, waited) = filled_batch(&dispatcher).await;
+        assert_eq!(size, 6);
+        assert!(waited < FILL_WAIT);
+        assert_eq!(dispatcher.permits_in_use(), 0);
+    }
+
+    /// Only a claim that got all it asked for suggests a backlog. After any
+    /// other, a new job must not wait for a batch to fill.
+    #[sqlx::test(migrations = false)]
+    async fn only_a_full_claim_makes_the_next_one_wait(pool: PgPool) {
+        let mut probe = probe_runtime(&pool, "batch_fill_wait", 2).await;
+        assert!(probe.dispatcher.poll_once(None).await);
+        let claim = probe.dispatcher.last_full_claim;
+        assert!(claim.is_some());
+        drain(&probe.job_set).await;
+
+        let busy = probe.dispatcher.acquire_permits(2);
+        assert!(!probe.dispatcher.poll_once(None).await);
+        assert_eq!(probe.dispatcher.last_full_claim, claim, "kept while busy");
+        drop(busy);
+
+        assert!(!probe.dispatcher.poll_once(None).await);
+        assert_eq!(probe.dispatcher.last_full_claim, None);
     }
 
     #[tokio::test]

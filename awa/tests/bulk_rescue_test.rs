@@ -1090,7 +1090,7 @@ async fn open_first_attempt_claims(pool: &PgPool) -> i64 {
 /// are past their deadlines. Until they close, queue prune skips that queue
 /// slot and claim prune skips both claim slots, so neither ring can wrap.
 /// With default rescue intervals, rescue must close every claim and both
-/// rings must move past the pinned slots.
+/// rings must come round to the pinned slots and prune them.
 ///
 /// `AWA_DEADLINE_RESCUE_CLAIMS` sets the backlog (default 20,000);
 /// `AWA_DEADLINE_RESCUE_PASS_BUDGET_MS` and `AWA_DEADLINE_RESCUE_PASS_MAX_ROWS`
@@ -1280,16 +1280,29 @@ async fn rescue_drains_abandoned_deadline_claims_and_unpins_both_rings() {
         );
         let unpinned = wait_until(
             scaled_timeout(Duration::from_secs(120 + abandoned as u64 / 10_000)),
-            "both rings to rotate past the slots the backlog pinned",
+            "both rings to rotate round to the slots the backlog pinned, and prune them",
+            // One rotation short of a full turn makes a slot the oldest, which
+            // prune then empties. Once every slot is empty the rings rest, so
+            // the last rotation of the turn comes only if later work remains.
             || async {
-                ring_generation(&pool, "queue").await >= queue_generation + queue_slots
-                    && ring_generation(&pool, "claim").await >= claim_generation + claim_slots
+                ring_generation(&pool, "queue").await >= queue_generation + queue_slots - 1
+                    && ring_generation(&pool, "claim").await >= claim_generation + claim_slots - 1
+                    && count(
+                        &pool,
+                        format!(
+                            "SELECT (SELECT count(*) FROM awa.ready_entries
+                                      WHERE ready_generation <= {queue_generation})
+                                  + (SELECT count(*) FROM awa.lease_claim_batches
+                                      WHERE queue = '{DEADLINE_QUEUE}'
+                                        AND claimed_at < now() - interval '10 hours')"
+                        ),
+                    )
+                    .await
+                        == 0
             },
         )
         .await;
-        eprintln!(
-            "queue and claim rings rotated past the pinned slots {unpinned:?} after the drain"
-        );
+        eprintln!("queue and claim rings pruned the pinned slots {unpinned:?} after the drain");
         wait_until(
             scaled_timeout(Duration::from_secs(300 + abandoned as u64 / 500)),
             "every rescued job to run on its second attempt",
