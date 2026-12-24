@@ -6,6 +6,7 @@
 //! PRD targets:
 //!   - >5,000 jobs/sec sustained (Rust workers, single queue, no uniqueness)
 //!   - <50ms median pickup latency (LISTEN/NOTIFY enabled)
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod bench_output;
 
@@ -40,6 +41,7 @@ async fn pool_with(max_conns: u32) -> sqlx::PgPool {
 async fn setup(max_conns: u32) -> sqlx::PgPool {
     let pool = pool_with(max_conns).await;
     migrations::run(&pool).await.expect("Failed to migrate");
+    awa_testing::setup::reset_to_canonical(&pool).await;
     pool
 }
 

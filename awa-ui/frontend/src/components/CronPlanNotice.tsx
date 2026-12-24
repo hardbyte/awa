@@ -14,7 +14,7 @@ export function CronPlanNotice({
   isDisabled: boolean;
 }) {
   return (
-    <div role="status" className="space-y-2 rounded-lg border p-4">
+    <div role="status" className="space-y-2 rounded-lg border bg-bg p-4">
       <p>
         Apply {plan.action.action.replace(/_/g, " ")} to: {plan.schedules.join(", ") || "no schedules"}?
       </p>

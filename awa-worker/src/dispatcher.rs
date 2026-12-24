@@ -1,13 +1,15 @@
 use crate::executor::{DispatchedJob, JobExecutor};
 use crate::runtime::InFlightMap;
+use crate::runtime_overrides::SharedOverrides;
 use crate::storage::RuntimeStorage;
+use crate::sync::MutexExt;
 use awa_model::JobRow;
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::sync::{watch, Mutex, Notify, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -74,6 +76,17 @@ pub struct RateLimit {
     pub burst: u32,
 }
 
+impl RateLimit {
+    /// The burst, with 0 resolved to `ceil(max_rate)`, at least 1.
+    fn resolved_burst(&self) -> u32 {
+        if self.burst == 0 {
+            (self.max_rate.ceil() as u32).max(1)
+        } else {
+            self.burst
+        }
+    }
+}
+
 /// Internal token bucket state for rate limiting.
 pub(crate) struct TokenBucket {
     tokens: f64,
@@ -84,11 +97,7 @@ pub(crate) struct TokenBucket {
 
 impl TokenBucket {
     fn new(rate_limit: &RateLimit) -> Self {
-        let burst = if rate_limit.burst == 0 {
-            (rate_limit.max_rate.ceil() as u32).max(1)
-        } else {
-            rate_limit.burst
-        };
+        let burst = rate_limit.resolved_burst();
         Self {
             tokens: burst as f64,
             max_tokens: burst as f64,
@@ -115,28 +124,159 @@ impl TokenBucket {
         self.tokens = (self.tokens + n as f64).min(self.max_tokens);
     }
 
-    /// Live retune (ADR-038): change the sustained rate (and derived burst)
-    /// without resetting accumulated tokens beyond the new ceiling. All
-    /// claimers share this bucket through the Arc, so one refresh applies
-    /// queue-wide.
+    /// Live retune (ADR-038): change the sustained rate and burst without
+    /// granting tokens beyond the new ceiling, so a retune never hands out a
+    /// fresh burst.
     pub(crate) fn reconfigure(&mut self, rate_limit: &RateLimit) {
-        let burst = if rate_limit.burst == 0 {
-            (rate_limit.max_rate.ceil() as u32).max(1)
-        } else {
-            rate_limit.burst
-        };
-        self.max_tokens = burst as f64;
+        // Bank what accrued at the old rate before switching rates.
+        self.available();
+        self.max_tokens = rate_limit.resolved_burst() as f64;
         self.tokens = self.tokens.min(self.max_tokens);
         self.refill_rate = rate_limit.max_rate;
     }
 }
 
-pub(crate) fn shared_rate_limiter(config: &QueueConfig) -> Option<Arc<StdMutex<TokenBucket>>> {
-    config
-        .rate_limit
-        .as_ref()
-        .map(TokenBucket::new)
-        .map(|bucket| Arc::new(StdMutex::new(bucket)))
+/// The rate limit one runtime enforces for a queue: the lower of its runtime
+/// limit and its `share` of the fleet limit (ADR-056). A share's burst is
+/// floored at one token, or the bucket could never start a job.
+pub(crate) fn effective_rate_limit(
+    runtime: Option<&RateLimit>,
+    fleet: Option<&RateLimit>,
+    share: f64,
+) -> Option<RateLimit> {
+    let fleet_share = fleet.map(|fleet| RateLimit {
+        max_rate: fleet.max_rate * share,
+        burst: ((fleet.resolved_burst() as f64 * share).ceil() as u32).max(1),
+    });
+    let runtime = runtime.map(|runtime| RateLimit {
+        max_rate: runtime.max_rate,
+        burst: runtime.resolved_burst(),
+    });
+    match (runtime, fleet_share) {
+        (Some(runtime), Some(fleet_share)) => Some(RateLimit {
+            max_rate: runtime.max_rate.min(fleet_share.max_rate),
+            burst: runtime.burst.min(fleet_share.burst),
+        }),
+        (limit, None) | (None, limit) => limit,
+    }
+}
+
+/// A queue's rate limiting in one runtime (ADR-056), shared by its claimers
+/// and read by the runtime snapshot. The bucket is absent while the queue is
+/// unlimited, so an override can enable, retune or remove a limit live.
+pub(crate) struct QueueRateControl {
+    bucket: StdMutex<Option<TokenBucket>>,
+    applied: StdMutex<awa_model::admin::QueueRateControlSnapshot>,
+}
+
+impl QueueRateControl {
+    /// The control for a queue at startup: its builder limits, with the
+    /// whole fleet limit until the first refresh computes this runtime's
+    /// share, before any dispatcher claims.
+    pub(crate) fn new(config: &QueueConfig, weight: u32) -> Arc<Self> {
+        let effective = effective_rate_limit(
+            config.rate_limit.as_ref(),
+            config.fleet_rate_limit.as_ref(),
+            1.0,
+        );
+        Arc::new(Self {
+            bucket: StdMutex::new(effective.as_ref().map(TokenBucket::new)),
+            applied: StdMutex::new(awa_model::admin::QueueRateControlSnapshot {
+                weight,
+                applied_overrides_revision: 0,
+                fleet_share: config.fleet_rate_limit.as_ref().map(|_| 1.0),
+                effective_rate_limit: effective.as_ref().map(rate_limit_snapshot),
+            }),
+        })
+    }
+
+    /// Take up to `wanted` tokens, all of them when the queue is unlimited.
+    fn take(&self, wanted: usize) -> usize {
+        let mut bucket = self.bucket.lock_unpoisoned();
+        match bucket.as_mut() {
+            None => wanted,
+            Some(bucket) => {
+                let taken = wanted.min(bucket.available() as usize);
+                if taken > 0 {
+                    bucket.consume(taken as u32);
+                }
+                taken
+            }
+        }
+    }
+
+    fn refund(&self, n: usize) {
+        if let Some(bucket) = self.bucket.lock_unpoisoned().as_mut() {
+            bucket.refund(n as u32);
+        }
+    }
+
+    /// Install `effective` as the enforced limit and record what was applied.
+    pub(crate) fn apply(
+        &self,
+        effective: Option<RateLimit>,
+        weight: u32,
+        fleet_share: Option<f64>,
+        revision: i64,
+    ) {
+        {
+            let mut bucket = self.bucket.lock_unpoisoned();
+            match (bucket.as_mut(), effective.as_ref()) {
+                (Some(current), Some(limit)) => current.reconfigure(limit),
+                (None, Some(limit)) => *bucket = Some(TokenBucket::new(limit)),
+                (_, None) => *bucket = None,
+            }
+        }
+        *self.applied.lock_unpoisoned() = awa_model::admin::QueueRateControlSnapshot {
+            weight,
+            applied_overrides_revision: revision,
+            fleet_share,
+            effective_rate_limit: effective.as_ref().map(rate_limit_snapshot),
+        };
+    }
+
+    #[cfg(test)]
+    fn available_tokens(&self) -> Option<u32> {
+        self.bucket
+            .lock_unpoisoned()
+            .as_mut()
+            .map(TokenBucket::available)
+    }
+
+    /// What this runtime applied, for its snapshot.
+    pub(crate) fn snapshot(&self) -> awa_model::admin::QueueRateControlSnapshot {
+        self.applied.lock_unpoisoned().clone()
+    }
+}
+
+fn rate_limit_snapshot(limit: &RateLimit) -> awa_model::admin::RateLimitSnapshot {
+    awa_model::admin::RateLimitSnapshot {
+        max_rate: limit.max_rate,
+        burst: limit.resolved_burst(),
+    }
+}
+
+/// A limit with its override applied: an overridden rate replaces the
+/// builder's rate, and its burst comes from the burst override, or is derived
+/// from the overridden rate. A rate override enables a limit the builder did
+/// not configure.
+pub(crate) fn override_rate_limit(
+    base: Option<&RateLimit>,
+    rate: Option<f64>,
+    burst: Option<i32>,
+) -> Option<RateLimit> {
+    let burst_override = burst.map(|burst| burst.max(1) as u32);
+    match (rate, base) {
+        (Some(max_rate), _) => Some(RateLimit {
+            max_rate,
+            burst: burst_override.unwrap_or(0),
+        }),
+        (None, Some(base)) => Some(RateLimit {
+            max_rate: base.max_rate,
+            burst: burst_override.unwrap_or(base.burst),
+        }),
+        (None, None) => None,
+    }
 }
 
 /// Configuration for a single queue.
@@ -146,8 +286,13 @@ pub struct QueueConfig {
     pub poll_interval: Duration,
     pub deadline_duration: Duration,
     pub priority_aging_interval: Duration,
-    /// Optional rate limit for this queue. None means unlimited.
+    /// Optional rate limit for this queue in this runtime (ADR-010). None
+    /// means unlimited.
     pub rate_limit: Option<RateLimit>,
+    /// Optional rate limit across every live runtime serving this queue
+    /// (ADR-056). Each runtime enforces its share, weighted by its worker
+    /// capacity for the queue. None means no fleet limit.
+    pub fleet_rate_limit: Option<RateLimit>,
     /// Minimum guaranteed workers in weighted mode (default: 0).
     pub min_workers: u32,
     /// Weight for overflow allocation in weighted mode (default: 1).
@@ -170,6 +315,7 @@ impl Default for QueueConfig {
             deadline_duration: Duration::from_secs(300), // 5 minutes
             priority_aging_interval: Duration::from_secs(60),
             rate_limit: None,
+            fleet_rate_limit: None,
             min_workers: 0,
             weight: 1,
             claimers: 1,
@@ -259,7 +405,7 @@ impl OverflowPool {
     ///
     /// Calling with wanted=0 is valid — it clears this queue's demand signal.
     pub fn try_acquire(&self, queue: &str, wanted: u32) -> u32 {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock_unpoisoned();
 
         // Always update demand — this is the key signal for fairness
         state.demand.insert(queue.to_string(), wanted);
@@ -306,7 +452,7 @@ impl OverflowPool {
 
     /// Release `n` overflow permits back to the pool.
     pub fn release(&self, queue: &str, n: u32) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock_unpoisoned();
         if let Some(held) = state.held.get_mut(queue) {
             *held = held.saturating_sub(n);
         }
@@ -319,29 +465,12 @@ impl OverflowPool {
 
     /// Get the number of overflow permits currently held by a queue.
     pub fn held(&self, queue: &str) -> u32 {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock_unpoisoned();
         state.held.get(queue).copied().unwrap_or(0)
     }
 }
 
 /// Dispatcher polls a single queue for available jobs and dispatches them.
-/// How often dispatchers re-read `queue_meta` overrides (ADR-038). A
-/// deliberate slow cadence: tuning changes apply within seconds without
-/// adding a control query to every poll. `AWA_OVERRIDE_REFRESH_MS`
-/// shortens or lengthens it (read once per process).
-fn override_refresh_interval() -> Duration {
-    static INTERVAL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *INTERVAL.get_or_init(|| {
-        std::env::var("AWA_OVERRIDE_REFRESH_MS")
-            .ok()
-            .and_then(|raw| raw.parse::<u64>().ok())
-            // Floor at 50ms: zero would turn the poll sleep into a busy
-            // loop and make every wake refresh.
-            .map(|ms| Duration::from_millis(ms.max(50)))
-            .unwrap_or(Duration::from_secs(10))
-    })
-}
-
 pub struct Dispatcher {
     queue: String,
     runtime_instance_id: Uuid,
@@ -354,14 +483,15 @@ pub struct Dispatcher {
     alive: Arc<AtomicBool>,
     cancel: CancellationToken,
     job_set: Arc<Mutex<JoinSet<()>>>,
-    rate_limiter: Option<Arc<StdMutex<TokenBucket>>>,
+    rate_control: Arc<QueueRateControl>,
     /// Builder-configured baseline for the hot-reloadable knobs (ADR-038):
     /// a NULL override reverts to these.
     base_poll_interval: Duration,
     base_claim_batch_size: usize,
     base_deadline_duration: Duration,
-    base_rate_limit: Option<RateLimit>,
-    overrides_refreshed_at: Option<Instant>,
+    /// The runtime's reading of `queue_meta` overrides (ADR-038). `None`
+    /// keeps the configured values.
+    runtime_overrides: Option<watch::Receiver<SharedOverrides>>,
     applied_overrides: awa_model::admin::QueueRuntimeOverrides,
     storage: RuntimeStorage,
     capacity_wake: Arc<Notify>,
@@ -377,6 +507,29 @@ pub struct Dispatcher {
     /// Set for a timer wake that follows an empty poll: before claiming,
     /// read the queue's ready signal and skip the claim when it is zero.
     check_ready_signal: bool,
+    /// The lanes pinning the queue ring, for aging escalation. `None` leaves
+    /// claims at the configured aging interval.
+    ring_pin_watch: Option<Arc<crate::ring_pin::RingPinWatch>>,
+}
+
+/// Resolves when a new override reading is published. Pending without a
+/// refresher, or once it has stopped.
+async fn overrides_changed(overrides: &mut Option<watch::Receiver<SharedOverrides>>) {
+    if let Some(overrides) = overrides {
+        if overrides.changed().await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
+/// Whether `err` is the database's `numeric_value_out_of_range`.
+fn is_numeric_overflow(err: &awa_model::AwaError) -> bool {
+    matches!(
+        err,
+        awa_model::AwaError::Database(sqlx::Error::Database(db_err))
+            if db_err.code().as_deref() == Some("22003")
+    )
 }
 
 /// Two default deadline-rescue scans.
@@ -398,7 +551,7 @@ impl Dispatcher {
         cancel: CancellationToken,
         job_set: Arc<Mutex<JoinSet<()>>>,
         concurrency: ConcurrencyMode,
-        rate_limiter: Option<Arc<StdMutex<TokenBucket>>>,
+        rate_control: Arc<QueueRateControl>,
         capacity_wake: Arc<Notify>,
         notify_wake: Option<Arc<Notify>>,
         claim_gate: Arc<Semaphore>,
@@ -411,7 +564,6 @@ impl Dispatcher {
             base_poll_interval: config.poll_interval,
             base_claim_batch_size: config.claim_batch_size,
             base_deadline_duration: config.deadline_duration,
-            base_rate_limit: config.rate_limit.clone(),
             config,
             pool,
             executor,
@@ -421,8 +573,8 @@ impl Dispatcher {
             alive,
             cancel,
             job_set,
-            rate_limiter,
-            overrides_refreshed_at: None,
+            rate_control,
+            runtime_overrides: None,
             applied_overrides: awa_model::admin::QueueRuntimeOverrides::default(),
             storage,
             capacity_wake,
@@ -431,6 +583,35 @@ impl Dispatcher {
             claimer_owner_id,
             abandon_grace: DEFAULT_ABANDON_GRACE,
             check_ready_signal: false,
+            ring_pin_watch: None,
+        }
+    }
+
+    /// Escalate this queue's aging while one of its lanes is starved and pins
+    /// the queue ring.
+    pub(crate) fn ring_pin_watch(mut self, watch: Arc<crate::ring_pin::RingPinWatch>) -> Self {
+        self.ring_pin_watch = Some(watch);
+        self
+    }
+
+    /// Apply this queue's overrides as the runtime's refresher publishes them.
+    pub(crate) fn runtime_overrides(mut self, overrides: watch::Receiver<SharedOverrides>) -> Self {
+        self.runtime_overrides = Some(overrides);
+        self
+    }
+
+    /// The aging interval to claim with, and whether it is escalated: the
+    /// configured one, or a shorter one while a lane of this queue is
+    /// starved and pins the queue ring.
+    fn claim_aging_interval(&self) -> (Duration, bool) {
+        let configured = self.config.priority_aging_interval;
+        let escalated = self
+            .ring_pin_watch
+            .as_ref()
+            .and_then(|watch| watch.escalated_interval(&self.queue, configured, Instant::now()));
+        match escalated {
+            Some(interval) => (interval, true),
+            None => (configured, false),
         }
     }
 
@@ -466,13 +647,21 @@ impl Dispatcher {
 
         let notify_wake = self.notify_wake.clone();
         let mut idle_polls: u32 = 0;
+        // The first claim already honours the overrides in force.
+        let mut runtime_overrides = self.runtime_overrides.take();
+        if let Some(overrides) = &mut runtime_overrides {
+            tokio::select! {
+                _ = self.cancel.cancelled() => {}
+                _ = overrides.wait_for(Option::is_some) => {}
+            }
+            self.apply_published_overrides(overrides);
+        }
         loop {
             let sleep_for = idle_poll_sleep(
                 self.config.poll_interval,
                 Duration::from_secs(2),
                 idle_polls,
-            )
-            .min(override_refresh_interval());
+            );
             tokio::select! {
                 _ = self.cancel.cancelled() => {
                     debug!(queue = %self.queue, messaging.destination.name = %self.queue, "Dispatcher shutting down");
@@ -491,11 +680,11 @@ impl Dispatcher {
                 _ = self.capacity_wake.notified() => {
                     self.drain_ready(WakeReason::Capacity, Instant::now()).await;
                 }
-                // Cap the sleep at the override refresh cadence: overrides
-                // are re-read on wake, so a long (possibly overridden) poll
-                // interval must not delay picking up the next change
-                // (ADR-038). An idle extra wake per cadence costs one claim
-                // round-trip — what short-poll queues do constantly anyway.
+                _ = overrides_changed(&mut runtime_overrides) => {
+                    if let Some(overrides) = &mut runtime_overrides {
+                        self.apply_published_overrides(overrides);
+                    }
+                }
                 _ = tokio::time::sleep(sleep_for) => {
                     // After an empty poll, a zero ready signal ends this
                     // fallback poll without claiming.
@@ -592,43 +781,25 @@ impl Dispatcher {
         if n == 0 {
             return;
         }
-        if let Some(rate_limiter) = &self.rate_limiter {
-            let mut rate_limiter = rate_limiter.lock().expect("rate limiter lock poisoned");
-            rate_limiter.refund(n as u32);
-        }
+        self.rate_control.refund(n);
     }
 
-    /// Drain immediately available work after a wake-up until the queue is empty,
-    /// capacity is exhausted, rate limiting stops us, or shutdown is requested.
-    /// ADR-038 hot reload: apply per-queue overrides from `queue_meta` on a
-    /// slow cadence. NULL (or a missing row) reverts each knob to its
-    /// builder-configured baseline. Two guard rails: a rate-limit override
-    /// only retunes an existing limiter (enabling limiting on an unlimited
-    /// queue live is Tier 2), and a deadline override never crosses the
-    /// zero boundary — receipts-vs-legacy claim mode is chosen by
-    /// zero/non-zero deadline and must stay stable while running.
-    async fn refresh_runtime_overrides(&mut self) {
-        let due = self
-            .overrides_refreshed_at
-            .is_none_or(|at| at.elapsed() >= override_refresh_interval());
-        if !due {
-            return;
-        }
-        self.overrides_refreshed_at = Some(Instant::now());
+    /// Apply this queue's entry in the runtime's latest override reading.
+    fn apply_published_overrides(&mut self, overrides: &mut watch::Receiver<SharedOverrides>) {
+        let current = overrides
+            .borrow_and_update()
+            .as_ref()
+            .and_then(|by_queue| by_queue.get(&self.queue).cloned())
+            .unwrap_or_default();
+        self.apply_runtime_overrides(current);
+    }
 
-        let overrides =
-            match awa_model::admin::queue_runtime_overrides(&self.pool, &self.queue).await {
-                Ok(overrides) => overrides.unwrap_or_default(),
-                Err(err) => {
-                    debug!(
-                        queue = %self.queue,
-                        messaging.destination.name = %self.queue,
-                        error = %err,
-                        "Override refresh failed; keeping current values"
-                    );
-                    return;
-                }
-            };
+    /// ADR-038 hot reload. An unset override reverts its knob to the
+    /// builder-configured baseline. A deadline override never crosses the
+    /// zero boundary — receipts-vs-legacy claim mode is chosen by
+    /// zero/non-zero deadline and must stay stable while running. The
+    /// refresher applies rate limits itself (ADR-056).
+    fn apply_runtime_overrides(&mut self, overrides: awa_model::admin::QueueRuntimeOverrides) {
         if overrides == self.applied_overrides {
             return;
         }
@@ -661,39 +832,19 @@ impl Dispatcher {
             }
         }
 
-        match (&self.rate_limiter, &self.base_rate_limit) {
-            (Some(limiter), Some(base)) => {
-                let effective = RateLimit {
-                    max_rate: overrides.rate_limit.unwrap_or(base.max_rate),
-                    burst: if overrides.rate_limit.is_some() {
-                        0 // derive burst from the overridden rate
-                    } else {
-                        base.burst
-                    },
-                };
-                limiter
-                    .lock()
-                    .expect("rate limiter mutex poisoned")
-                    .reconfigure(&effective);
-            }
-            _ if overrides.rate_limit.is_some() => {
-                warn!(
-                    queue = %self.queue,
-                    messaging.destination.name = %self.queue,
-                    "Ignoring rate-limit override: queue was built without a rate \
-                     limit (enabling limiting live is Tier 2)"
-                );
-            }
-            _ => {}
-        }
-
-        info!(queue = %self.queue, messaging.destination.name = %self.queue, ?overrides, "Applied queue runtime overrides");
+        info!(
+            queue = %self.queue,
+            messaging.destination.name = %self.queue,
+            ?overrides,
+            "Applied queue runtime overrides"
+        );
         self.applied_overrides = overrides;
     }
 
+    /// Drain immediately available work after a wake-up until the queue is empty,
+    /// capacity is exhausted, rate limiting stops us, or shutdown is requested.
     /// Returns whether any job was claimed.
     async fn drain_ready(&mut self, wake_reason: WakeReason, woke_at: Instant) -> bool {
-        self.refresh_runtime_overrides().await;
         self.metrics
             .record_dispatch_wake(&self.queue, wake_reason.as_str());
         let mut first_iteration = true;
@@ -750,20 +901,9 @@ impl Dispatcher {
         }
 
         // Phase 2: Apply rate limit
-        let batch_size = if let Some(rate_limiter) = &self.rate_limiter {
-            let mut rate_limiter = rate_limiter.lock().expect("rate limiter lock poisoned");
-            let rate_available = rate_limiter.available() as usize;
-            let batch_size = permits
-                .len()
-                .min(rate_available)
-                .min(self.config.claim_batch_size);
-            if batch_size > 0 {
-                rate_limiter.consume(batch_size as u32);
-            }
-            batch_size
-        } else {
-            permits.len().min(self.config.claim_batch_size)
-        };
+        let batch_size = self
+            .rate_control
+            .take(permits.len().min(self.config.claim_batch_size));
         if batch_size == 0 {
             // Drop all permits — rate limited
             if let Some((reason, _)) = wake_context {
@@ -882,31 +1022,58 @@ impl Dispatcher {
                         return false;
                     }
                 }
-                let claimed = runtime
-                    .store
-                    .claim_runtime_batch_with_aging_for_instance(
+                let (aging_interval, mut aging_escalated) = self.claim_aging_interval();
+                let claim_with = |aging_interval: Duration| {
+                    runtime.store.claim_runtime_batch_with_aging_for_instance(
                         &self.pool,
                         &self.queue,
                         batch_size as i64,
                         self.config.deadline_duration,
-                        self.config.priority_aging_interval,
+                        aging_interval,
                         self.claimer_owner_id,
                         max_claimers_per_queue().max(self.config.claimers as i16),
                         CLAIMER_LEASE_TTL,
                         CLAIMER_IDLE_THRESHOLD,
                     )
-                    .await;
+                };
+                let mut claimed = claim_with(aging_interval).await;
+                if aging_escalated && claimed.as_ref().is_err_and(is_numeric_overflow) {
+                    // A row of the claimed batch is older than the escalated
+                    // interval allows (the claim computes its priority as a
+                    // smallint), and the failed claim moved no cursor. Claim
+                    // with the configured interval instead, and leave the
+                    // queue unescalated until the pin is read again.
+                    self.metrics
+                        .record_dispatch_ring_pin_escalation_overflow(&self.queue);
+                    if let Some(watch) = &self.ring_pin_watch {
+                        watch.suppress(&self.queue, aging_interval);
+                        if watch.overflow_warn_due(&self.queue, Instant::now()) {
+                            warn!(
+                                queue = %self.queue,
+                                escalated_interval_secs = aging_interval.as_secs_f64(),
+                                "A claim with the escalated aging interval overflowed on an old row; claiming with the configured interval until the queue ring pin is read again, and escalating to a longer interval after"
+                            );
+                        }
+                    }
+                    aging_escalated = false;
+                    claimed = claim_with(self.config.priority_aging_interval).await;
+                }
                 drop(claim_slot);
                 match claimed {
-                    Ok(jobs) => jobs
-                        .into_iter()
-                        .map(|claimed| DispatchedJob {
-                            job: claimed.job,
-                            queue_storage_claim: Some(claimed.claim),
-                            queue_storage_unique_states: claimed.unique_states,
-                            abandon_after,
-                        })
-                        .collect(),
+                    Ok(jobs) => {
+                        if aging_escalated && !jobs.is_empty() {
+                            self.metrics
+                                .record_dispatch_ring_pin_escalated_claim(&self.queue);
+                        }
+                        jobs.into_iter()
+                            .map(|claimed| DispatchedJob {
+                                job: claimed.job,
+                                queue_storage_claim: Some(claimed.claim),
+                                queue_storage_unique_states: claimed.unique_states,
+                                abandon_after,
+                            })
+                            .collect()
+                    }
                     Err(err) => {
                         warn!(
                             queue = %self.queue,
@@ -1100,7 +1267,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let rate_limiter = shared_rate_limiter(&config);
+        let rate_control = QueueRateControl::new(&config, config.max_workers);
         let capacity = Arc::new(Semaphore::new(1));
         let cancel = CancellationToken::new();
         let dispatcher = Dispatcher::with_concurrency(
@@ -1117,7 +1284,7 @@ mod tests {
             ConcurrencyMode::HardReserved {
                 semaphore: capacity.clone(),
             },
-            rate_limiter,
+            rate_control,
             Arc::new(Notify::new()),
             None,
             Arc::new(Semaphore::new(0)),
@@ -1145,16 +1312,7 @@ mod tests {
                 .unwrap());
         }
         assert_eq!(capacity.available_permits(), 1);
-        assert_eq!(
-            dispatcher
-                .rate_limiter
-                .as_ref()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .available(),
-            1
-        );
+        assert_eq!(dispatcher.rate_control.available_tokens().unwrap(), 1);
         assert!(dispatcher.job_set.lock().await.is_empty());
         // Cancellation wins even if a gate permit becomes available concurrently.
         dispatcher.claim_gate.add_permits(1);
@@ -1260,16 +1418,7 @@ mod tests {
                 .unwrap());
         }
         assert_eq!(capacity.available_permits(), 1);
-        assert_eq!(
-            dispatcher
-                .rate_limiter
-                .as_ref()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .available(),
-            1
-        );
+        assert_eq!(dispatcher.rate_control.available_tokens().unwrap(), 1);
         let claimed = store
             .claim_runtime_batch(&pool, "blocked", 10, Duration::from_secs(60))
             .await
@@ -1302,16 +1451,7 @@ mod tests {
                 .unwrap());
         }
         assert_eq!(capacity.available_permits(), 1);
-        assert_eq!(
-            dispatcher
-                .rate_limiter
-                .as_ref()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .available(),
-            1
-        );
+        assert_eq!(dispatcher.rate_control.available_tokens().unwrap(), 1);
         assert_eq!(dispatcher.claim_gate.available_permits(), 0);
     }
 
@@ -1361,6 +1501,69 @@ mod tests {
         .unwrap();
         finish_tx.send(()).unwrap();
         task.await.unwrap();
+    }
+
+    fn limit(max_rate: f64, burst: u32) -> RateLimit {
+        RateLimit { max_rate, burst }
+    }
+
+    #[test]
+    fn a_fleet_share_takes_the_lower_rate_and_floors_its_burst_at_one() {
+        // A quarter of 40/s with burst 40: 10/s, burst 10.
+        let share = effective_rate_limit(None, Some(&limit(40.0, 0)), 0.25).unwrap();
+        assert_eq!((share.max_rate, share.burst), (10.0, 10));
+        // A runtime limit below the share wins, with its own burst.
+        let both = effective_rate_limit(Some(&limit(4.0, 2)), Some(&limit(40.0, 0)), 0.25).unwrap();
+        assert_eq!((both.max_rate, both.burst), (4.0, 2));
+        // A tiny share still holds one whole token.
+        let tiny = effective_rate_limit(None, Some(&limit(1.0, 1)), 0.01).unwrap();
+        assert_eq!((tiny.max_rate, tiny.burst), (0.01, 1));
+        assert!(effective_rate_limit(None, None, 0.5).is_none());
+        let runtime_only = effective_rate_limit(Some(&limit(3.0, 0)), None, 0.5).unwrap();
+        assert_eq!((runtime_only.max_rate, runtime_only.burst), (3.0, 3));
+    }
+
+    #[test]
+    fn a_rate_override_enables_retunes_and_takes_its_own_burst() {
+        // No builder limit: an override enables one, burst derived.
+        let enabled = override_rate_limit(None, Some(5.0), None).unwrap();
+        assert_eq!((enabled.max_rate, enabled.resolved_burst()), (5.0, 5));
+        // An overridden rate derives its burst unless the burst is overridden.
+        let base = limit(10.0, 30);
+        let retuned = override_rate_limit(Some(&base), Some(2.0), None).unwrap();
+        assert_eq!(retuned.resolved_burst(), 2);
+        let with_burst = override_rate_limit(Some(&base), Some(2.0), Some(8)).unwrap();
+        assert_eq!(with_burst.resolved_burst(), 8);
+        // A burst override alone keeps the builder rate.
+        let burst_only = override_rate_limit(Some(&base), None, Some(4)).unwrap();
+        assert_eq!((burst_only.max_rate, burst_only.burst), (10.0, 4));
+        assert!(override_rate_limit(None, None, Some(4)).is_none());
+    }
+
+    #[test]
+    fn rate_control_enables_retunes_without_a_fresh_burst_and_removes() {
+        let control = QueueRateControl::new(&QueueConfig::default(), 50);
+        assert_eq!(control.available_tokens(), None, "built unlimited");
+        assert_eq!(control.take(7), 7);
+
+        control.apply(Some(limit(0.001, 3)), 50, None, 1);
+        assert_eq!(
+            control.take(10),
+            3,
+            "an enabled limit starts with its burst"
+        );
+        assert_eq!(control.take(1), 0);
+
+        control.apply(Some(limit(0.001, 20)), 50, Some(0.5), 2);
+        assert_eq!(control.take(10), 0, "a retune grants no fresh burst");
+        let applied = control.snapshot();
+        assert_eq!(applied.applied_overrides_revision, 2);
+        assert_eq!(applied.fleet_share, Some(0.5));
+        assert_eq!(applied.effective_rate_limit.unwrap().burst, 20);
+
+        control.apply(None, 50, None, 3);
+        assert_eq!(control.take(9), 9, "a cleared limit is unlimited again");
+        assert!(control.snapshot().effective_rate_limit.is_none());
     }
 
     #[test]
@@ -1517,6 +1720,7 @@ mod tests {
             ..Default::default()
         };
         let job_set = Arc::new(Mutex::new(JoinSet::new()));
+        let rate_control = QueueRateControl::new(&config, config.max_workers);
         let dispatcher = Dispatcher::with_concurrency(
             queue.into(),
             Uuid::new_v4(),
@@ -1531,7 +1735,7 @@ mod tests {
             ConcurrencyMode::HardReserved {
                 semaphore: Arc::new(Semaphore::new(jobs)),
             },
-            None,
+            rate_control,
             Arc::new(Notify::new()),
             None,
             Arc::new(Semaphore::new(1)),

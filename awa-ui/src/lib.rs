@@ -171,6 +171,10 @@ pub async fn router_with_identity(
         .route("/dlq/bulk-move", post(handlers::dlq::bulk_move_failed))
         // Runtime
         .route("/runtime", get(handlers::runtime::get_runtime))
+        .route(
+            "/runtime/controls",
+            get(handlers::runtime::get_runtime_controls),
+        )
         .route("/storage", get(handlers::runtime::get_storage))
         // Callbacks (for HTTP workers and external systems)
         .route(

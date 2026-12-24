@@ -3,6 +3,7 @@ use crate::follow_ups::{FollowUps, StageError};
 use crate::output::{OutputError, OutputSlot, TypedOutputSlot};
 pub use crate::runtime::ProgressState;
 use crate::storage::RuntimeStorage;
+use crate::sync::MutexExt;
 use awa_model::{
     AttemptToken, AwaError, CallbackConfig, JobArgs, JobOutput, JobRow, JobState, QueueStorage,
 };
@@ -58,6 +59,8 @@ pub struct JobContext {
     pool: PgPool,
     /// Active runtime storage backend.
     storage: RuntimeStorage,
+    /// The claim slot that holds this attempt's receipt, if it has one.
+    claim_slot: Option<i32>,
     /// Shared progress buffer — written by handler, read by heartbeat service.
     progress: Arc<std::sync::Mutex<ProgressState>>,
     /// Follow-ups staged for this attempt's completion (ADR-046).
@@ -89,10 +92,23 @@ impl JobContext {
             state,
             pool,
             storage,
+            claim_slot: None,
             progress,
             follow_ups: FollowUps::new(),
             output: OutputSlot::new(),
         }
+    }
+
+    pub(crate) fn with_claim_slot(mut self, claim_slot: Option<i32>) -> Self {
+        self.claim_slot = claim_slot;
+        self
+    }
+
+    /// The claim slot that holds this attempt's receipt, for language bridges
+    /// that flush progress themselves.
+    #[doc(hidden)]
+    pub fn claim_slot(&self) -> Option<i32> {
+        self.claim_slot
     }
 
     #[doc(hidden)]
@@ -516,7 +532,7 @@ impl JobContext {
     ///
     /// `percent` is clamped to 0-100. For progress without a message, pass `""`.
     pub fn set_progress(&self, percent: u8, message: &str) {
-        let mut guard = self.progress.lock().expect("progress lock poisoned");
+        let mut guard = self.progress.lock_unpoisoned();
         guard.set_progress(percent, Some(message));
     }
 
@@ -529,10 +545,10 @@ impl JobContext {
             .as_object()
             .ok_or_else(|| AwaError::Validation("update_metadata requires a JSON object".into()))?;
 
-        let mut guard = self.progress.lock().expect("progress lock poisoned");
+        let mut guard = self.progress.lock_unpoisoned();
         if !guard.merge_metadata(obj) {
             return Err(AwaError::Validation(
-                "progress.metadata is not a JSON object; cannot merge".into(),
+                "progress or progress.metadata is not a JSON object; cannot merge".into(),
             ));
         }
         Ok(())
@@ -544,7 +560,7 @@ impl JobContext {
     /// or the job is no longer in running state (rescued/cancelled).
     pub async fn flush_progress(&self) -> Result<(), AwaError> {
         let (snapshot, target_generation) = {
-            let guard = self.progress.lock().expect("progress lock poisoned");
+            let guard = self.progress.lock_unpoisoned();
             match guard.pending_snapshot() {
                 Some(pair) => pair,
                 None => return Ok(()),
@@ -573,17 +589,18 @@ impl JobContext {
             RuntimeStorage::QueueStorage(runtime) => {
                 runtime
                     .store
-                    .flush_progress(
+                    .flush_progress_in_slot(
                         &self.pool,
                         self.job.id,
                         self.job.run_lease,
                         snapshot.clone(),
+                        self.claim_slot,
                     )
                     .await?;
             }
         }
 
-        let mut guard = self.progress.lock().expect("progress lock poisoned");
+        let mut guard = self.progress.lock_unpoisoned();
         guard.ack(target_generation);
 
         Ok(())

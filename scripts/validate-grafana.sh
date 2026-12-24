@@ -79,10 +79,10 @@ fi
 # ── 2. Grafana API import ────────────────────────────────────────────
 echo "── importing dashboards through the Grafana API"
 for dashboard in "$DASHBOARD_OTEL" "$DASHBOARD_QUEUE" "$DASHBOARD_PG"; do
-  payload=$(jq '{dashboard: (. | .id = null), overwrite: true}' "$dashboard")
-  status=$(curl -s -o /tmp/grafana-import-response.json -w '%{http_code}' \
+  # Piped, because a dashboard can exceed the size limit of one argument.
+  status=$(jq '{dashboard: (. | .id = null), overwrite: true}' "$dashboard" | curl -s -o /tmp/grafana-import-response.json -w '%{http_code}' \
     -u "$GRAFANA_AUTH" -H 'Content-Type: application/json' \
-    -X POST "$GRAFANA_URL/api/dashboards/db" -d "$payload")
+    -X POST "$GRAFANA_URL/api/dashboards/db" -d @-)
   if [ "$status" = "200" ]; then
     echo "  OK: $dashboard imported ($(jq -r .url /tmp/grafana-import-response.json))"
   else
@@ -99,6 +99,8 @@ count=0
 while IFS= read -r encoded; do
   sql=$(jq -rn --arg s "$encoded" '$s | @base64d')
   count=$((count + 1))
+  # Grafana fills this variable from awa.active_queue_storage_schema().
+  sql=${sql//'${awa_schema}'/awa}
   if ! psql "$DATABASE_URL" -X -q -v ON_ERROR_STOP=1 -c "EXPLAIN $sql" >/dev/null 2>/tmp/explain-err.txt; then
     echo "  FAILED panel SQL #$count:"
     sed 's/^/    /' /tmp/explain-err.txt
@@ -130,9 +132,19 @@ alert_count=0
 # PromQL or SQL body, and the rule's condition must name one of its queries.
 # Otherwise Grafana refuses the rule or the checks below skip its query.
 if ! "${yaml_python[@]}" -c 'import sys, yaml
+# Grafana refuses a whole file with a duplicate key, which PyYAML accepts.
+class Loader(yaml.SafeLoader):
+    pass
+def mapping(loader, node):
+    keys = [loader.construct_object(key) for key, _ in node.value]
+    for key in keys:
+        if keys.count(key) > 1:
+            sys.exit(f"  FAILED: duplicate key {key!r} at {node.start_mark}")
+    return loader.construct_mapping(node, deep=True)
+Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
 bad = []
 for path in sys.argv[1:]:
-    for group in yaml.safe_load(open(path))["groups"]:
+    for group in yaml.load(open(path), Loader)["groups"]:
         for rule in group["rules"]:
             refs = [query.get("refId") for query in rule["data"]]
             incomplete = any(

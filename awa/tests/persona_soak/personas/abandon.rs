@@ -14,7 +14,7 @@
 //! `max_attempts`.
 
 use super::super::abandon_oracle::{
-    epoch_ms, probe_backlog, Attempt, Kill, LiveCheck, Scope, FINISHER,
+    epoch_ms, open_ranges_cte, probe_backlog, Attempt, Kill, LiveCheck, Scope, FINISHER,
 };
 use super::super::config::{Persona, DEFAULT_HEARTBEAT_SECONDS, DEFAULT_STALENESS_SECONDS};
 use super::super::db::{connect_pool, connect_pool_with_timeout, ClientFactory};
@@ -23,6 +23,7 @@ use super::super::ledger::{expect, flag, JobRecord};
 use super::super::rng::Rng;
 use super::super::shared::Shared;
 use super::{backoff, queue, register_rows, timings, tune};
+use awa::model::queue_storage::PARKED_LEASE_SLOT;
 use awa::model::{insert_many, insert_many_copy_from_pool};
 use awa::{
     Client, InsertOpts, InsertParams, JobArgs, JobContext, JobError, JobResult, QueueConfig, Worker,
@@ -616,43 +617,18 @@ async fn sample_heartbeats(
     shared: &Arc<Shared>,
     pool: &sqlx::PgPool,
     schema: &str,
+    slot_count: i32,
     since_epoch_ms: i64,
 ) -> bool {
-    let row: Result<(i64, Option<f64>, Option<f64>, f64), _> =
-        sqlx::query_as(awa::audited_sql(format!(
-            "WITH open_claims AS (
-                SELECT b.claim_slot, i.job_id, i.run_lease, i.receipt_id
-                FROM {schema}.lease_claim_batches b
-                CROSS JOIN LATERAL unnest(b.job_ids, b.run_leases, b.receipt_ids)
-                    AS i(job_id, run_lease, receipt_id)
-                WHERE b.queue = ANY($1)
-                  AND b.claimed_at >= to_timestamp($2::float8 / 1000.0)
-                  AND NOT EXISTS (SELECT 1 FROM {schema}.lease_claim_closures cl
-                                  WHERE cl.claim_slot = b.claim_slot
-                                    AND cl.job_id = i.job_id AND cl.run_lease = i.run_lease)
-                  AND NOT EXISTS (SELECT 1 FROM {schema}.lease_claim_closure_batches cb
-                                  WHERE cb.claim_slot = b.claim_slot
-                                    AND cb.receipt_ranges @> i.receipt_id
-                                  OFFSET 0)
-            )
-            SELECT count(*)::bigint,
-                EXTRACT(EPOCH FROM min(a.heartbeat_at))::float8,
-                EXTRACT(EPOCH FROM max(a.heartbeat_at))::float8,
-                EXTRACT(EPOCH FROM clock_timestamp())::float8
-            FROM open_claims c
-            LEFT JOIN {schema}.attempt_state a ON a.job_id = c.job_id AND a.run_lease = c.run_lease"
-        )))
-        .bind(vec![QUEUE_PLAIN, QUEUE_DEADLINE])
-        .bind(since_epoch_ms as f64)
-        .fetch_one(pool)
-        .await;
-    let (rows, oldest, newest, now) = match row {
-        Ok(row) => row,
-        Err(error) => {
-            shared.incomplete(format!("heartbeat sample query failed: {error}"), vec![]);
-            return true;
-        }
-    };
+    let (rows, oldest, newest, now) =
+        match read_heartbeats(pool, schema, slot_count, since_epoch_ms).await {
+            Ok(sample) => sample,
+            Err(error) => {
+                shared.oracle_query_failed(HEARTBEAT_CHECK, &error);
+                return true;
+            }
+        };
+    shared.check_answered(HEARTBEAT_CHECK);
     if rows == 0 {
         return false;
     }
@@ -667,6 +643,81 @@ async fn sample_heartbeats(
     true
 }
 
+/// The open claims of the abandon queues taken at or after `since_epoch_ms`: how many, their
+/// oldest and newest heartbeat, and the server's clock. Includes the attempts that maintenance
+/// has parked, which have a lease instead of an open claim. Reads each claim slot's own partitions
+/// in turn, so that it holds one slot of the claim ring at a time.
+async fn read_heartbeats(
+    pool: &sqlx::PgPool,
+    schema: &str,
+    slot_count: i32,
+    since_epoch_ms: i64,
+) -> Result<(i64, Option<f64>, Option<f64>, f64), sqlx::Error> {
+    const CLAIMED_SINCE: &str =
+        "b.queue = ANY($1) AND b.claimed_at >= to_timestamp($2::float8 / 1000.0)";
+    let mut sample = (0, None::<f64>, None::<f64>, 0.0);
+    for slot in 0..slot_count {
+        let open_ranges = open_ranges_cte(schema, slot, CLAIMED_SINCE);
+        let (rows, oldest, newest, now): (i64, Option<f64>, Option<f64>, f64) =
+            sqlx::query_as(awa::audited_sql(format!(
+                "WITH {open_ranges},
+                open_claims AS (
+                    SELECT i.job_id, i.run_lease
+                    FROM {schema}.lease_claim_batches_{slot} b
+                    CROSS JOIN LATERAL unnest(b.job_ids, b.run_leases, b.receipt_ids)
+                        AS i(job_id, run_lease, receipt_id)
+                    WHERE {CLAIMED_SINCE}
+                      AND b.receipt_ranges && (SELECT ranges FROM open_ranges)
+                      AND (SELECT ranges FROM open_ranges) @> i.receipt_id
+                      AND NOT EXISTS (SELECT 1 FROM {schema}.lease_claim_closures_{slot} cl
+                                      WHERE cl.job_id = i.job_id AND cl.run_lease = i.run_lease)
+                )
+                SELECT count(*)::bigint,
+                    EXTRACT(EPOCH FROM min(a.heartbeat_at))::float8,
+                    EXTRACT(EPOCH FROM max(a.heartbeat_at))::float8,
+                    EXTRACT(EPOCH FROM clock_timestamp())::float8
+                FROM open_claims c
+                LEFT JOIN {schema}.attempt_state a
+                  ON a.job_id = c.job_id AND a.run_lease = c.run_lease"
+            )))
+            .bind(vec![QUEUE_PLAIN, QUEUE_DEADLINE])
+            .bind(since_epoch_ms as f64)
+            .fetch_one(pool)
+            .await?;
+        sample.0 += rows;
+        sample.1 = [sample.1, oldest].into_iter().flatten().reduce(f64::min);
+        sample.2 = [sample.2, newest].into_iter().flatten().reduce(f64::max);
+        sample.3 = now;
+    }
+    // Parking an attempt closes its claim and moves its lease out of the lease ring.
+    let (rows, oldest, newest): (i64, Option<f64>, Option<f64>) =
+        sqlx::query_as(awa::audited_sql(format!(
+            "SELECT count(*)::bigint,
+                EXTRACT(EPOCH FROM min(a.heartbeat_at))::float8,
+                EXTRACT(EPOCH FROM max(a.heartbeat_at))::float8
+            FROM {schema}.leases l
+            LEFT JOIN {schema}.attempt_state a
+              ON a.job_id = l.job_id AND a.run_lease = l.run_lease
+            WHERE l.lease_slot = {PARKED_LEASE_SLOT}
+              AND l.queue = ANY($1)
+              AND l.attempted_at >= to_timestamp($2::float8 / 1000.0)"
+        )))
+        .bind(vec![QUEUE_PLAIN, QUEUE_DEADLINE])
+        .bind(since_epoch_ms as f64)
+        .fetch_one(pool)
+        .await?;
+    sample.0 += rows;
+    sample.1 = [sample.1, oldest].into_iter().flatten().reduce(f64::min);
+    sample.2 = [sample.2, newest].into_iter().flatten().reduce(f64::max);
+    Ok(sample)
+}
+
+/// The monitor's queries, as the evidence tracking names them.
+const HEARTBEAT_CHECK: &str = "abandon heartbeat";
+const CLAIM_RING_CHECK: &str = "abandon claim ring";
+const CLAIM_SLOT_CHECK: &str = "abandon claim slot";
+const BACKLOG_CHECK: &str = "abandon backlog";
+
 /// Probes the backlog every few seconds and the claim ring every second, until the
 /// run is over.
 async fn monitor(shared: Arc<Shared>, queues: Vec<String>) {
@@ -675,11 +726,25 @@ async fn monitor(shared: Arc<Shared>, queues: Vec<String>) {
         .queue_storage_schema
         .clone()
         .unwrap_or_else(|| "awa".to_string());
-    let Ok(pool) = connect_pool_with_timeout(
+    // A probe holds a claim slot's partitions, and the terminal tables', while it runs, which
+    // holds off prune. The bound leaves an overloaded server time to answer some of them.
+    let timeouts = super::super::db::SamplerTimeouts {
+        statement: Duration::from_secs(5),
+        lock: shared.config.checks.sampler_lock_timeout,
+    };
+    shared.samplers.register_pool(
+        "soak_abandon_monitor (claim backlog and ring probes, lock capture)",
+        format!(
+            "statement_timeout {} ms, lock_timeout {} ms",
+            timeouts.statement.as_millis(),
+            timeouts.lock.as_millis()
+        ),
+    );
+    let Ok(pool) = super::super::db::connect_sampler_pool(
         &shared.config.database_url,
         "soak_abandon_monitor",
         2,
-        Some(Duration::from_secs(60)),
+        timeouts,
     )
     .await
     else {
@@ -717,13 +782,15 @@ async fn monitor(shared: Arc<Shared>, queues: Vec<String>) {
         let (slot, ring_generation, slot_count) = match ring {
             Ok(ring) => ring,
             Err(error) => {
-                shared.incomplete(format!("claim-ring monitor query failed: {error}"), vec![]);
+                shared.oracle_query_failed(CLAIM_RING_CHECK, &error);
                 continue;
             }
         };
+        shared.check_answered(CLAIM_RING_CHECK);
         if let Some((generation, spawned)) = shared.abandon.live() {
             let holding = shared.abandon.child_active.load(Ordering::Relaxed);
-            if sample_heartbeats(&shared, &pool, &schema, spawned).await || holding <= 0 {
+            if sample_heartbeats(&shared, &pool, &schema, slot_count, spawned).await || holding <= 0
+            {
                 empty_samples = 0;
             } else {
                 empty_samples += 1;
@@ -738,10 +805,12 @@ async fn monitor(shared: Arc<Shared>, queues: Vec<String>) {
             }
         } else {
             empty_samples = 0;
+            shared.evidence.not_due(HEARTBEAT_CHECK, shared.now_ms());
         }
         // While the ring is still, look at the slot it has to enter next: live claims
-        // there explain the stall.
-        let next_slot = if shared.abandon.ring_stalled() && tick.is_multiple_of(2) {
+        // there explain the stall. The slot of a stalled ring keeps growing, so this read is
+        // the monitor's longest, and it is only needed well within `abandon_bound`.
+        let next_slot = if shared.abandon.ring_stalled() && tick.is_multiple_of(10) {
             probe_backlog(
                 &pool,
                 &schema,
@@ -750,12 +819,16 @@ async fn monitor(shared: Arc<Shared>, queues: Vec<String>) {
                 0,
             )
             .await
-            .map(|probe| (probe.open - probe.expired, probe.expired))
-            .map_err(|error| {
-                shared.incomplete(format!("claim-slot monitor query failed: {error}"), vec![])
+            .map(|probe| {
+                shared.check_answered(CLAIM_SLOT_CHECK);
+                (probe.open - probe.expired, probe.expired)
             })
+            .map_err(|error| shared.oracle_query_failed(CLAIM_SLOT_CHECK, &error))
             .ok()
         } else {
+            if !shared.abandon.ring_stalled() {
+                shared.evidence.not_due(CLAIM_SLOT_CHECK, shared.now_ms());
+            }
             None
         };
         shared
@@ -788,18 +861,18 @@ async fn monitor(shared: Arc<Shared>, queues: Vec<String>) {
             )
             .await
             {
-                Ok(probe) => shared.abandon.observe(
-                    &shared,
-                    &probe,
-                    live_check,
-                    ring_generation,
-                    started.elapsed().as_millis() as i64,
-                ),
+                Ok(probe) => {
+                    shared.check_answered(BACKLOG_CHECK);
+                    shared.abandon.observe(
+                        &shared,
+                        &probe,
+                        live_check,
+                        ring_generation,
+                        started.elapsed().as_millis() as i64,
+                    )
+                }
                 Err(error) => {
-                    shared.incomplete(
-                        format!("abandoned-claim backlog query failed: {error}"),
-                        vec![],
-                    );
+                    shared.oracle_query_failed(BACKLOG_CHECK, &error);
                     shared.stats(Persona::ClaimAbandon).add("probe_errors", 1);
                     if shared.stats(Persona::ClaimAbandon).get("probe_errors") <= 3 {
                         shared.note("abandon", format!("backlog probe failed: {error}"));

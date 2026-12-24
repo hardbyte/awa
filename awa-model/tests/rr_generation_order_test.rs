@@ -12,6 +12,7 @@
 //! and prune never reclaims an unclaimed one. A producer may instead fail with
 //! a retryable serialization failure (SQLSTATE 40001), which the test retries
 //! the way an application retry loop would.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use awa_model::{
     audited_sql, insert, migrations, storage, AwaError, InsertOpts, InsertParams, QueueStorage,
@@ -68,6 +69,14 @@ fn config() -> QueueStorageConfig {
 /// write into it.
 async fn setup(pool: &PgPool) -> Result<QueueStorage, Box<dyn std::error::Error>> {
     migrations::run(pool).await?;
+    // Migrating leaves a new database on queue storage; this test stages the
+    // transition itself.
+    sqlx::query("UPDATE awa.storage_transition_state SET current_engine = 'canonical', state = 'canonical', details = '{}'::jsonb, finalized_at = NULL")
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM awa.runtime_storage_backends")
+        .execute(pool)
+        .await?;
     let store = QueueStorage::new(config())?;
     store.prepare_schema(pool).await?;
     store.reset(pool).await?;

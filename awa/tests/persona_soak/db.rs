@@ -27,9 +27,62 @@ pub async fn connect_pool_with_timeout(
     max_connections: u32,
     statement_timeout: Option<Duration>,
 ) -> Result<PgPool, sqlx::Error> {
+    connect_pool_with_timeouts(
+        url,
+        application_name,
+        max_connections,
+        statement_timeout,
+        None,
+    )
+    .await
+}
+
+/// A pool for the oracle and the samplers: every session has a `statement_timeout` and a
+/// `lock_timeout`, so a measurement can neither hold a lock prune waits for beyond the
+/// statement bound nor queue behind one.
+pub async fn connect_sampler_pool(
+    url: &str,
+    application_name: &str,
+    max_connections: u32,
+    timeouts: SamplerTimeouts,
+) -> Result<PgPool, sqlx::Error> {
+    connect_pool_with_timeouts(
+        url,
+        application_name,
+        max_connections,
+        Some(timeouts.statement),
+        Some(timeouts.lock),
+    )
+    .await
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SamplerTimeouts {
+    pub statement: Duration,
+    pub lock: Duration,
+}
+
+async fn connect_pool_with_timeouts(
+    url: &str,
+    application_name: &str,
+    max_connections: u32,
+    statement_timeout: Option<Duration>,
+    lock_timeout: Option<Duration>,
+) -> Result<PgPool, sqlx::Error> {
     let mut options = PgConnectOptions::from_str(url)?.application_name(application_name);
+    let mut settings = Vec::new();
     if let Some(timeout) = statement_timeout {
-        options = options.options([("statement_timeout", timeout.as_millis().to_string())]);
+        settings.push(("statement_timeout", timeout.as_millis().to_string()));
+    }
+    if let Some(timeout) = lock_timeout {
+        settings.push(("lock_timeout", timeout.as_millis().to_string()));
+        // Sampler pools only. The planner overestimates reads across a ring's partitions far
+        // enough to JIT-compile lookups that take milliseconds, and the compile time is spent
+        // holding every partition's lock.
+        settings.push(("jit", "off".to_string()));
+    }
+    if !settings.is_empty() {
+        options = options.options(settings);
     }
     PgPoolOptions::new()
         .max_connections(max_connections)
@@ -84,6 +137,23 @@ pub async fn recreate_database(config: &SoakConfig) -> Result<(), String> {
         .await
         .map_err(|error| format!("migrate: {error}"))?;
     awa_testing::setup::activate_queue_storage(&pool).await;
+    for (enabled, statement) in [
+        (
+            config.ring_parking,
+            "SELECT awa.configure_ring_parking('awa', true)",
+        ),
+        (
+            config.claim_routes,
+            "SELECT awa.configure_claim_routes('awa', true)",
+        ),
+    ] {
+        if enabled {
+            sqlx::query(statement)
+                .execute(&pool)
+                .await
+                .map_err(|error| format!("{statement}: {error}"))?;
+        }
+    }
     pool.close().await;
     if restricted_roles {
         let superuser = connect_pool(&config.database_url, "awa_soak_setup_grants", 1)
@@ -290,6 +360,13 @@ impl ClientHost {
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// The host's own tokio runtime, to run work on its pool's connections.
+    pub fn handle(&self) -> Option<tokio::runtime::Handle> {
+        self.runtime
+            .as_ref()
+            .map(|runtime| runtime.handle().clone())
     }
 
     /// Graceful stop: stop claiming, drain in-flight jobs, then close the pool.

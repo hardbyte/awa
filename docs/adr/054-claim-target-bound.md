@@ -33,7 +33,7 @@ At worst the bound turns a silent loss into a short or empty claim: the next cla
 
 ### Optional compact routing
 
-With [v066 compact routing](../upgrade-0.6-to-0.7.md#optional-compact-claim-routing-v066),
+With [v066 compact routing](../parked-slots-and-claim-routing.md#compact-claim-routing),
 the claim applies the same argument separately to each candidate child.
 A slot can be excluded only if its summary is complete and its lane has
 no segment ending past the cursor. Slots without a summary, including the
@@ -60,7 +60,7 @@ The cursor does not move in the claim's own step. It moves after the claim commi
 - **Not split a multi-row segment** unless it rewrites both halves' segments, and the evidence and tombstones of the rows in them, in the same transaction. A claim that straddles the split would otherwise record evidence under one slot for rows that now belong to the other.
 - **Act on the current cursor.** A mover working from a cursor read before a concurrent claim committed can relocate rows that claim has taken.
 
-`AwaClaimTargetBound` models none of these (its cursor moves in the claim's own step, and it has no evidence). They are covered by the obligations above and by `claim_target_bound_test` only for the layouts it builds, not by a proof.
+`AwaClaimTargetBound` models none of these (its cursor moves in the claim's own step, and it has no evidence). They are covered by the obligations above and by `claim_target_bound_test` only for the layouts it builds. The mover in [ADR-058](058-parked-slots.md) meets them. `AwaParkedSlots` models its row positions, claim evidence and cursor; it has no segments, so `ring_parking_test` covers the second obligation.
 
 ## Alternatives considered
 

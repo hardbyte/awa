@@ -1,13 +1,12 @@
 use crate::completion::CompletionBatcher;
-use crate::dispatcher::{
-    shared_rate_limiter, ConcurrencyMode, Dispatcher, OverflowPool, QueueConfig,
-};
+use crate::dispatcher::{ConcurrencyMode, Dispatcher, OverflowPool, QueueConfig, QueueRateControl};
 use crate::events::{BoxedUntypedEventHandler, JobEvent, UntypedJobEvent};
 use crate::executor::{BoxedWorker, DlqPolicy, JobError, JobExecutor, JobResult, Worker};
 use crate::health_server::{self, HealthProbe};
 use crate::heartbeat::HeartbeatService;
 use crate::maintenance::{MaintenanceService, RetentionPolicy};
 use crate::runtime::{InFlightMap, InFlightRegistry};
+use crate::runtime_control::{MaintenanceBranch, PruneControl};
 use crate::storage::{QueueStorageRuntime, RuntimeStorage};
 use awa_model::admin::{
     self, JobKindDescriptor, NamedJobKindDescriptor, NamedQueueDescriptor, QueueDescriptor,
@@ -179,6 +178,7 @@ pub struct ClientBuilder {
     global_max_workers: Option<u32>,
     leader_election_interval: Option<Duration>,
     leader_check_interval: Option<Duration>,
+    maintenance_leader: bool,
     priority_aging_interval: Option<Duration>,
     terminal_count_rollup_interval: Option<Duration>,
     completed_retention: Option<Duration>,
@@ -196,6 +196,7 @@ pub struct ClientBuilder {
     dlq_retention: Option<Duration>,
     dlq_cleanup_batch_size: Option<i64>,
     dlq_overrides: HashMap<String, bool>,
+    ring_pin_aging_escalation_overrides: HashMap<String, bool>,
     storage: RuntimeStorage,
     ring_rotation_cadence: RingRotationCadence,
     claim_rotate_interval: Option<Duration>,
@@ -247,6 +248,7 @@ impl ClientBuilder {
             global_max_workers: None,
             leader_election_interval: None,
             leader_check_interval: None,
+            maintenance_leader: true,
             priority_aging_interval: None,
             terminal_count_rollup_interval: None,
             completed_retention: None,
@@ -264,6 +266,7 @@ impl ClientBuilder {
             dlq_retention: None,
             dlq_cleanup_batch_size: None,
             dlq_overrides: HashMap::new(),
+            ring_pin_aging_escalation_overrides: HashMap::new(),
             storage,
             ring_rotation_cadence: RingRotationCadence::DEFAULT,
             claim_rotate_interval: None,
@@ -871,9 +874,33 @@ impl ClientBuilder {
         self
     }
 
-    /// Set the leader connection health-check interval (default: 30s).
+    /// Set how long the leader goes without a successful read on its lock
+    /// session before it probes the session (default: 30s).
+    ///
+    /// The leader reads the prune control there about every second, so a
+    /// closed connection ends leadership without waiting for this interval.
     pub fn leader_check_interval(mut self, interval: Duration) -> Self {
         self.leader_check_interval = Some(interval);
+        self
+    }
+
+    /// Set whether this runtime contends for maintenance leadership
+    /// (default: true).
+    ///
+    /// With `false` the runtime never takes the maintenance advisory lock, so
+    /// it never promotes, rescues, rotates or cleans up for the fleet. It
+    /// still claims and executes jobs, heartbeats them, publishes runtime
+    /// snapshots and reports runtime-control observations, and it keeps its
+    /// own periodic job declarations synced so whichever runtime leads
+    /// evaluates them. Maintenance settings on this builder, such as
+    /// retention and rescue intervals, only take effect on a runtime that
+    /// leads, so configure them on the runtimes that may lead.
+    ///
+    /// At least one live runtime must keep the default, or no maintenance
+    /// runs. An opted-out runtime logs a warning and records
+    /// `awa.maintenance.leader_eligible_runtimes = 0` while it sees none.
+    pub fn maintenance_leader(mut self, eligible: bool) -> Self {
+        self.maintenance_leader = eligible;
         self
     }
 
@@ -1004,6 +1031,25 @@ impl ClientBuilder {
     /// Override DLQ routing for a single queue.
     pub fn queue_dlq_enabled(mut self, queue: impl Into<String>, enabled: bool) -> Self {
         self.dlq_overrides.insert(queue.into(), enabled);
+        self
+    }
+
+    /// Turn escalated priority aging on or off for a single queue; it is on
+    /// for every queue by default.
+    ///
+    /// On queue storage, while a lane of the queue keeps queue prune from
+    /// reclaiming the oldest sealed ring slot and no claim reaches it, the
+    /// queue claims with an aging interval short enough for that lane's rows
+    /// in the slot to reach priority 1. With `enabled` false the queue always
+    /// claims with its `priority_aging_interval`. See the configuration guide
+    /// for when escalation starts and stops.
+    pub fn queue_ring_pin_aging_escalation(
+        mut self,
+        queue: impl Into<String>,
+        enabled: bool,
+    ) -> Self {
+        self.ring_pin_aging_escalation_overrides
+            .insert(queue.into(), enabled);
         self
     }
 
@@ -1212,7 +1258,10 @@ impl ClientBuilder {
 
         // Validate rate limits and weights
         for (_, config) in &self.queues {
-            if let Some(rl) = &config.rate_limit {
+            for rl in [&config.rate_limit, &config.fleet_rate_limit]
+                .into_iter()
+                .flatten()
+            {
                 if rl.max_rate <= 0.0 {
                     return Err(BuildError::InvalidRateLimit);
                 }
@@ -1301,6 +1350,15 @@ impl ClientBuilder {
                 .map(|(name, _)| (name.clone(), Arc::new(AtomicBool::new(false))))
                 .collect(),
         );
+        let queue_rate_controls = Arc::new(
+            self.queues
+                .iter()
+                .map(|(name, config)| {
+                    let weight = queue_worker_capacity(config, overflow_pool.as_deref());
+                    (name.clone(), QueueRateControl::new(config, weight))
+                })
+                .collect(),
+        );
         let dlq_policy = DlqPolicy::new(self.dlq_enabled_by_default, self.dlq_overrides)
             .with_queue_stripe_count(
                 self.storage
@@ -1348,6 +1406,8 @@ impl ClientBuilder {
             periodic_jobs: Arc::new(self.periodic_jobs),
             periodic_reconciliation: self.periodic_reconciliation,
             periodic_manifest,
+            ring_pin_aging_escalation_overrides: self.ring_pin_aging_escalation_overrides,
+            ring_pin_watch: Arc::new(crate::ring_pin::RingPinWatch::default()),
             dispatch_cancel: CancellationToken::new(),
             service_cancel: CancellationToken::new(),
             dispatcher_handles: RwLock::new(Vec::new()),
@@ -1357,6 +1417,7 @@ impl ClientBuilder {
             in_flight: Arc::new(InFlightRegistry::default()),
             queue_in_flight,
             dispatcher_alive,
+            queue_rate_controls,
             heartbeat_alive: Arc::new(AtomicBool::new(false)),
             maintenance_alive: Arc::new(AtomicBool::new(false)),
             leader: Arc::new(AtomicBool::new(false)),
@@ -1364,6 +1425,8 @@ impl ClientBuilder {
             metrics,
             leader_election_interval: self.leader_election_interval,
             leader_check_interval: self.leader_check_interval,
+            maintenance_leader: self.maintenance_leader,
+            leader_visibility: Arc::new(LeaderVisibility::default()),
             priority_aging_interval: self.priority_aging_interval,
             terminal_count_rollup_interval: self.terminal_count_rollup_interval,
             completed_retention: self.completed_retention,
@@ -1384,6 +1447,7 @@ impl ClientBuilder {
             global_max_workers: self.global_max_workers,
             runtime_snapshot_interval: self.runtime_snapshot_interval,
             runtime_instance_id: Uuid::new_v4(),
+            runtime_control: Arc::new(PruneControl::default()),
             runtime_started_at: Utc::now(),
             runtime_hostname: std::env::var("HOSTNAME").ok(),
             runtime_pid: std::process::id() as i32,
@@ -1451,6 +1515,10 @@ pub struct Client {
     periodic_jobs: Arc<Vec<PeriodicJob>>,
     periodic_reconciliation: Option<awa_model::PeriodicReconciliation>,
     periodic_manifest: Option<Arc<awa_model::cron_reconciliation::PeriodicManifest>>,
+    /// Queues with escalated priority aging switched on or off; the rest have it on.
+    ring_pin_aging_escalation_overrides: HashMap<String, bool>,
+    /// The lanes pinning the queue ring, shared by dispatchers for aging escalation.
+    ring_pin_watch: Arc<crate::ring_pin::RingPinWatch>,
     /// Cancellation token for dispatchers only — stops claiming new jobs.
     dispatch_cancel: CancellationToken,
     /// Cancellation token for heartbeat + maintenance — kept alive during drain.
@@ -1465,6 +1533,9 @@ pub struct Client {
     in_flight: InFlightMap,
     queue_in_flight: Arc<HashMap<String, Arc<AtomicU32>>>,
     dispatcher_alive: Arc<HashMap<String, Arc<AtomicBool>>>,
+    /// Each queue's rate limiting (ADR-056), shared by its claimers and
+    /// read by the runtime snapshot.
+    queue_rate_controls: Arc<HashMap<String, Arc<QueueRateControl>>>,
     heartbeat_alive: Arc<AtomicBool>,
     maintenance_alive: Arc<AtomicBool>,
     leader: Arc<AtomicBool>,
@@ -1473,6 +1544,8 @@ pub struct Client {
     metrics: crate::metrics::AwaMetrics,
     leader_election_interval: Option<Duration>,
     leader_check_interval: Option<Duration>,
+    maintenance_leader: bool,
+    leader_visibility: Arc<LeaderVisibility>,
     priority_aging_interval: Option<Duration>,
     terminal_count_rollup_interval: Option<Duration>,
     completed_retention: Option<Duration>,
@@ -1493,6 +1566,7 @@ pub struct Client {
     global_max_workers: Option<u32>,
     runtime_snapshot_interval: Duration,
     runtime_instance_id: Uuid,
+    runtime_control: Arc<PruneControl>,
     runtime_started_at: DateTime<Utc>,
     runtime_hostname: Option<String>,
     runtime_pid: i32,
@@ -1516,6 +1590,9 @@ struct RuntimeReporterState {
     worker_kinds: Vec<String>,
     queue_in_flight: Arc<HashMap<String, Arc<AtomicU32>>>,
     dispatcher_alive: Arc<HashMap<String, Arc<AtomicBool>>>,
+    /// Each queue's rate limiting (ADR-056), shared by its claimers and
+    /// read by the runtime snapshot.
+    queue_rate_controls: Arc<HashMap<String, Arc<QueueRateControl>>>,
     heartbeat_alive: Arc<AtomicBool>,
     maintenance_alive: Arc<AtomicBool>,
     leader: Arc<AtomicBool>,
@@ -1534,6 +1611,24 @@ struct RuntimeReporterState {
     queue_storage_capable: bool,
     transition_role: TransitionWorkerRole,
     metrics: crate::metrics::AwaMetrics,
+    runtime_control: Arc<PruneControl>,
+    maintenance_leader: bool,
+    leader_visibility: Arc<LeaderVisibility>,
+}
+
+/// What an opted-out runtime last saw of the runtimes that may lead, so it
+/// warns when that count reaches zero rather than on every snapshot.
+struct LeaderVisibility {
+    /// Eligible runtimes seen by the previous check; -1 before the first.
+    last_eligible: std::sync::atomic::AtomicI64,
+}
+
+impl Default for LeaderVisibility {
+    fn default() -> Self {
+        Self {
+            last_eligible: std::sync::atomic::AtomicI64::new(-1),
+        }
+    }
 }
 
 /// Best-effort extraction of the most recent error message from a job's
@@ -1553,6 +1648,13 @@ impl Client {
     /// Create a new builder.
     pub fn builder(pool: PgPool) -> ClientBuilder {
         ClientBuilder::new(pool)
+    }
+
+    fn ring_pin_aging_escalation_enabled(&self, queue: &str) -> bool {
+        self.ring_pin_aging_escalation_overrides
+            .get(queue)
+            .copied()
+            .unwrap_or(true)
     }
 
     fn expected_queue_storage_schema(
@@ -1614,7 +1716,23 @@ impl Client {
             return Ok(RuntimeStorage::Canonical);
         };
 
-        let status = transition::status(&self.pool).await?;
+        let mut status = transition::status(&self.pool).await?;
+        let configured_schema = runtime.store.schema();
+        if configured_schema != "awa"
+            && status.state == "active"
+            && status.details["auto_finalized"] == true
+            && status.details["schema"] == "awa"
+            && transition::default_schema_unused(&self.pool).await?
+        {
+            // `awa migrate` put this new database on the default schema. Take
+            // it over if nothing has used it; otherwise the mismatch below
+            // refuses to start.
+            if !transition::queue_storage_schema_ready(&self.pool, configured_schema).await? {
+                runtime.store.prepare_schema(&self.pool).await?;
+            }
+            transition::adopt_custom_schema_if_unused(&self.pool, configured_schema).await?;
+            status = transition::status(&self.pool).await?;
+        }
         let expected_schema = Self::expected_queue_storage_schema(&status)?;
         let mut prepared_schema_ready = if let Some(schema) = expected_schema.as_deref() {
             if runtime.store.schema() != schema {
@@ -1770,6 +1888,7 @@ impl Client {
             worker_kinds: self.workers.keys().cloned().collect(),
             queue_in_flight: self.queue_in_flight.clone(),
             dispatcher_alive: self.dispatcher_alive.clone(),
+            queue_rate_controls: self.queue_rate_controls.clone(),
             heartbeat_alive: self.heartbeat_alive.clone(),
             maintenance_alive: self.maintenance_alive.clone(),
             leader: self.leader.clone(),
@@ -1778,6 +1897,7 @@ impl Client {
             global_max_workers: self.global_max_workers,
             dlq_policy: self.dlq_policy.clone(),
             instance_id: self.runtime_instance_id,
+            runtime_control: self.runtime_control.clone(),
             started_at: self.runtime_started_at,
             hostname: self.runtime_hostname.clone(),
             pid: self.runtime_pid,
@@ -1788,12 +1908,32 @@ impl Client {
             queue_storage_capable: self.storage.queue_storage().is_some(),
             transition_role: self.transition_role,
             metrics: self.metrics.clone(),
+            maintenance_leader: self.maintenance_leader,
+            leader_visibility: self.leader_visibility.clone(),
         }
     }
 
     async fn publish_runtime_snapshot(&self) {
         let reporter = self.runtime_reporter_state();
         reporter.publish_snapshot().await;
+    }
+
+    async fn warn_on_unreported_leader_opt_out(&self) {
+        if self.maintenance_leader {
+            return;
+        }
+        match admin::maintenance_eligibility_reportable(&self.pool).await {
+            Ok(true) => {}
+            Ok(false) => warn!(
+                "This runtime does not contend for maintenance leadership, but status reports it as \
+                 eligible: apply migration v067 (awa migrate) and \
+                 grant this role SELECT, INSERT and DELETE on awa.runtime_maintenance_eligibility"
+            ),
+            Err(err) => warn!(
+                error = %err,
+                "Could not check whether this runtime's maintenance leadership opt-out is reported"
+            ),
+        }
     }
 
     async fn warn_on_unsafe_prune_lock_timeout(&self) {
@@ -1918,6 +2058,9 @@ impl Client {
             "Starting Awa worker runtime"
         );
 
+        if let Err(err) = self.runtime_control.observe_pool(&self.pool).await {
+            warn!(error = %err, "Initial prune control read unavailable; reclamation stays closed");
+        }
         let effective_storage = self.resolve_effective_storage().await?;
         {
             let mut guard = self.effective_storage.write().await;
@@ -1928,19 +2071,27 @@ impl Client {
             .await?;
         self.warn_on_unsafe_prune_lock_timeout().await;
         self.warn_on_default_isolation_above_read_committed().await;
+        self.warn_on_unreported_leader_opt_out().await;
 
-        admin::sync_queue_descriptors(
-            &self.pool,
-            &self.declared_queue_descriptors(),
-            self.runtime_snapshot_interval,
-        )
-        .await?;
-        admin::sync_job_kind_descriptors(
-            &self.pool,
-            &self.declared_job_kind_descriptors(),
-            self.runtime_snapshot_interval,
-        )
-        .await?;
+        if let Some(admission) = self.runtime_control.admit(MaintenanceBranch::Descriptors) {
+            admission
+                .run_result(async {
+                    admin::sync_queue_descriptors(
+                        &self.pool,
+                        &self.declared_queue_descriptors(),
+                        self.runtime_snapshot_interval,
+                    )
+                    .await?;
+                    admin::sync_job_kind_descriptors(
+                        &self.pool,
+                        &self.declared_job_kind_descriptors(),
+                        self.runtime_snapshot_interval,
+                    )
+                    .await?;
+                    Ok::<(), awa_model::AwaError>(())
+                })
+                .await?;
+        }
 
         // Health/readiness listener (#368): bind BEFORE any background
         // service is spawned, so an in-use address fails start() without
@@ -2093,6 +2244,8 @@ impl Client {
             },
         )
         .instance_id(self.runtime_instance_id)
+        .runtime_control(self.runtime_control.clone())
+        .ring_pin_watch(self.ring_pin_watch.clone())
         .promote_interval(self.promote_interval);
         if let Some(interval) = self.heartbeat_rescue_interval {
             maintenance = maintenance.heartbeat_rescue_interval(interval);
@@ -2118,6 +2271,7 @@ impl Client {
         if let Some(interval) = self.leader_check_interval {
             maintenance = maintenance.leader_check_interval(interval);
         }
+        maintenance = maintenance.leader_eligible(self.maintenance_leader);
         if let Some(interval) = self.priority_aging_interval {
             maintenance = maintenance.priority_aging_interval(interval);
         }
@@ -2183,6 +2337,34 @@ impl Client {
             }
             None => false,
         };
+        let rate_control = |queue: &str, config: &QueueConfig| {
+            let weight = queue_worker_capacity(config, self.overflow_pool.as_deref());
+            let control = self
+                .queue_rate_controls
+                .get(queue)
+                .cloned()
+                .unwrap_or_else(|| QueueRateControl::new(config, weight));
+            (control, weight)
+        };
+        let (overrides_tx, overrides) = tokio::sync::watch::channel(None);
+        if !self.queues.is_empty() {
+            let rates = self
+                .queues
+                .iter()
+                .map(|(queue, config)| {
+                    let (control, weight) = rate_control(queue, config);
+                    let rates = crate::runtime_overrides::QueueRates::new(config, weight, control);
+                    (queue.clone(), rates)
+                })
+                .collect();
+            dispatcher_handles.push(tokio::spawn(crate::runtime_overrides::run_refresher(
+                self.pool.clone(),
+                self.runtime_instance_id,
+                rates,
+                overrides_tx,
+                self.dispatch_cancel.clone(),
+            )));
+        }
         for (queue_name, config) in &self.queues {
             let notify_wake = notify_available
                 .then(|| notify_wakes.get(queue_name).cloned())
@@ -2194,7 +2376,7 @@ impl Client {
                 .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
             let claimers = usize::from(config.claimers.max(1));
             let capacity_wake = Arc::new(tokio::sync::Notify::new());
-            let rate_limiter = shared_rate_limiter(config);
+            let (rate_control, _) = rate_control(queue_name, config);
 
             let hard_reserved = self
                 .overflow_pool
@@ -2206,6 +2388,10 @@ impl Client {
                 .map(|_| Arc::new(tokio::sync::Semaphore::new(config.min_workers as usize)));
 
             for claimer_idx in 0..claimers {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "weighted_local exists exactly when the overflow pool does, and hard_reserved otherwise"
+                )]
                 let concurrency = if let Some(overflow_pool) = &self.overflow_pool {
                     ConcurrencyMode::Weighted {
                         local_semaphore: weighted_local
@@ -2231,7 +2417,7 @@ impl Client {
                     // so they can hold separate bounded-claimer slots.
                     Uuid::new_v4()
                 };
-                let dispatcher = Dispatcher::with_concurrency(
+                let mut dispatcher = Dispatcher::with_concurrency(
                     queue_name.clone(),
                     self.runtime_instance_id,
                     config.clone(),
@@ -2243,7 +2429,7 @@ impl Client {
                     self.dispatch_cancel.clone(),
                     self.job_set.clone(),
                     concurrency,
-                    rate_limiter.clone(),
+                    rate_control.clone(),
                     capacity_wake.clone(),
                     notify_wake.clone(),
                     claim_gate.clone(),
@@ -2254,10 +2440,36 @@ impl Client {
                     2 * self
                         .deadline_rescue_interval
                         .unwrap_or(crate::maintenance::DEFAULT_DEADLINE_RESCUE_INTERVAL),
-                );
+                )
+                .runtime_overrides(overrides.clone());
+                if self.ring_pin_aging_escalation_enabled(queue_name) {
+                    dispatcher = dispatcher.ring_pin_watch(self.ring_pin_watch.clone());
+                }
                 dispatcher_handles.push(tokio::spawn(async move {
                     dispatcher.run().await;
                 }));
+            }
+        }
+
+        if let RuntimeStorage::QueueStorage(runtime) = &effective_storage {
+            if self
+                .queues
+                .iter()
+                .any(|(queue, _)| self.ring_pin_aging_escalation_enabled(queue))
+            {
+                // Spread runtimes across the refresh interval.
+                let start_offset = Duration::from_millis(
+                    (self.runtime_instance_id.as_u128()
+                        % crate::ring_pin::RING_PIN_REFRESH_INTERVAL.as_millis())
+                        as u64,
+                );
+                dispatcher_handles.push(tokio::spawn(crate::ring_pin::run_refresher(
+                    self.ring_pin_watch.clone(),
+                    runtime.clone(),
+                    self.pool.clone(),
+                    self.dispatch_cancel.clone(),
+                    start_offset,
+                )));
             }
         }
 
@@ -2750,8 +2962,12 @@ impl RuntimeReporterState {
         let snapshot = self.snapshot_input().await;
         let mut tx = self.pool.begin_read_committed().await?;
         awa_model::cron_reconciliation::lock(&mut tx).await?;
-        admin::upsert_runtime_snapshot(&mut *tx, &snapshot).await?;
+        admin::upsert_runtime_snapshot_on(&mut tx, &snapshot).await?;
         if let Some(config) = &self.periodic_reconciliation {
+            #[expect(
+                clippy::expect_used,
+                reason = "the manifest is prepared whenever periodic reconciliation is configured"
+            )]
             awa_model::cron_reconciliation::publish(
                 &mut tx,
                 self.instance_id,
@@ -2772,6 +2988,42 @@ impl RuntimeReporterState {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Count the other live runtimes that may take maintenance leadership,
+    /// and warn when there are none: with this runtime opted out, nothing
+    /// visible would promote, rescue or clean up.
+    async fn check_eligible_leaders(&self) {
+        let instances = match admin::list_runtime_instances(&self.pool).await {
+            Ok(instances) => instances,
+            Err(err) => {
+                warn!(error = %err, "Could not read runtime snapshots to find eligible maintenance leaders");
+                return;
+            }
+        };
+        let eligible = instances
+            .iter()
+            .filter(|instance| {
+                instance.instance_id != self.instance_id && instance.can_take_leadership()
+            })
+            .count() as i64;
+        self.metrics
+            .record_maintenance_leader_eligible_runtimes(eligible);
+        let previous = self
+            .leader_visibility
+            .last_eligible
+            .swap(eligible, Ordering::SeqCst);
+        if eligible == 0 && previous != 0 {
+            warn!(
+                "This runtime does not contend for maintenance leadership and no live runtime that \
+                 may lead is visible; promotion, rescue and cleanup stop until one starts"
+            );
+        } else if eligible > 0 && previous == 0 {
+            info!(
+                eligible_runtimes = eligible,
+                "A runtime that may take maintenance leadership is visible again"
+            );
+        }
     }
 
     async fn storage_capability(&self) -> StorageCapability {
@@ -2902,7 +3154,18 @@ impl RuntimeReporterState {
                 heartbeat_interval_ms: Some(
                     u64::try_from(self.heartbeat_interval.as_millis()).unwrap_or(u64::MAX),
                 ),
+                fleet_rate_limit: config
+                    .fleet_rate_limit
+                    .as_ref()
+                    .map(|rl| RateLimitSnapshot {
+                        max_rate: rl.max_rate,
+                        burst: rl.burst,
+                    }),
             },
+            rate_control: self
+                .queue_rate_controls
+                .get(queue)
+                .map(|control| control.snapshot()),
         }
     }
 
@@ -2944,6 +3207,7 @@ impl RuntimeReporterState {
             maintenance_alive,
             shutting_down,
             leader,
+            maintenance_leader: self.maintenance_leader,
             global_max_workers: self.global_max_workers,
             queues,
             queue_descriptor_hashes: self.queue_descriptor_hashes(),
@@ -2964,22 +3228,40 @@ impl RuntimeReporterState {
         }
     }
 
-    async fn publish_snapshot(&self) {
-        self.record_queue_worker_metrics();
-        let queue_descriptors = self.declared_queue_descriptors();
-        let kind_descriptors = self.declared_job_kind_descriptors();
-
+    async fn sync_descriptors(
+        &self,
+        queues: &[NamedQueueDescriptor],
+        kinds: &[NamedJobKindDescriptor],
+    ) {
         if let Err(err) =
-            admin::sync_queue_descriptors(&self.pool, &queue_descriptors, self.snapshot_interval)
-                .await
+            admin::sync_queue_descriptors(&self.pool, queues, self.snapshot_interval).await
         {
             warn!(error = %err, "Failed to sync queue descriptors");
         }
         if let Err(err) =
-            admin::sync_job_kind_descriptors(&self.pool, &kind_descriptors, self.snapshot_interval)
-                .await
+            admin::sync_job_kind_descriptors(&self.pool, kinds, self.snapshot_interval).await
         {
             warn!(error = %err, "Failed to sync job kind descriptors");
+        }
+    }
+
+    async fn publish_snapshot(&self) {
+        self.record_queue_worker_metrics();
+        if !self.leader.load(Ordering::SeqCst) {
+            match self.runtime_control.observe_pool(&self.pool).await {
+                Err(err) if !crate::runtime_control::missing_control_row(&err) => {
+                    warn!(error = %err, "Reporter control read failed");
+                }
+                _ => {}
+            }
+        }
+        let queue_descriptors = self.declared_queue_descriptors();
+        let kind_descriptors = self.declared_job_kind_descriptors();
+
+        if let Some(admission) = self.runtime_control.admit(MaintenanceBranch::Descriptors) {
+            admission
+                .run(self.sync_descriptors(&queue_descriptors, &kind_descriptors))
+                .await;
         }
 
         // Emit OTel info gauges for every declared descriptor. One series per
@@ -3014,6 +3296,23 @@ impl RuntimeReporterState {
             Some(&self.instance_id.to_string()),
             self.leader.load(Ordering::SeqCst),
         );
+        self.metrics.record_maintenance_leader_eligible(
+            &self.instance_id.to_string(),
+            self.maintenance_leader,
+        );
+        if !self.maintenance_leader {
+            self.check_eligible_leaders().await;
+        }
+
+        if !self.leader.load(Ordering::SeqCst) {
+            if let Err(err) = self
+                .runtime_control
+                .publish_pool(&self.pool, self.instance_id)
+                .await
+            {
+                warn!(error = %err, "Failed to publish prune control observation");
+            }
+        }
 
         if self.queue_storage_capable {
             match transition::status_report(&self.pool).await {
@@ -3718,9 +4017,7 @@ mod tests {
         let pool = setup_pool(4).await;
         let queue_storage_schema = "awa_cutover_target_requires_prepare";
         reset_schema(&pool).await;
-        migrations::run(&pool)
-            .await
-            .expect("fresh 0.6 schema install should succeed");
+        crate::test_support::migrate_to_canonical(&pool).await;
         drop_queue_storage_schema(&pool, queue_storage_schema).await;
 
         storage::prepare(
@@ -3975,9 +4272,7 @@ mod tests {
         let _guard = test_mutex().lock().await;
         let pool = setup_pool(4).await;
         reset_schema(&pool).await;
-        migrations::run(&pool)
-            .await
-            .expect("fresh 0.6 schema install should succeed");
+        crate::test_support::migrate_to_canonical(&pool).await;
 
         sqlx::raw_sql(
             r#"
@@ -4369,9 +4664,7 @@ mod tests {
         let pool = setup_pool(8).await;
         let queue_storage_schema = "awa_cutover_target_runtime";
         reset_schema(&pool).await;
-        migrations::run(&pool)
-            .await
-            .expect("fresh 0.6 schema install should succeed");
+        crate::test_support::migrate_to_canonical(&pool).await;
         drop_queue_storage_schema(&pool, queue_storage_schema).await;
 
         let canonical_seen = Arc::new(AtomicUsize::new(0));

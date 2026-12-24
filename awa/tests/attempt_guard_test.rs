@@ -2,11 +2,13 @@
 //!
 //! Set DATABASE_URL=postgres://postgres:test@localhost:15432/awa_test
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use awa::audited_sql;
-use awa::model::insert;
 use awa::model::queue_storage::{
     ClaimedRuntimeJob, QueueStorage, QueueStorageConfig, RescueBatchOptions,
 };
+use awa::model::{insert, AttemptParkOutcome};
 use awa::{InsertOpts, JobArgs};
 use awa_testing::setup::TestDatabase;
 use serde::{Deserialize, Serialize};
@@ -524,4 +526,120 @@ async fn the_budget_bounds_a_transaction_that_already_has_a_timeout() {
             .is_ok(),
         "a guard within its budget completes"
     );
+}
+
+/// The tables and partitions of `schema` that `tx` holds a lock on.
+async fn locked_tables(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema: &str,
+) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT class.relname::text
+         FROM pg_locks AS locks
+         JOIN pg_class AS class ON class.oid = locks.relation
+         WHERE locks.pid = pg_backend_pid()
+           AND locks.locktype = 'relation'
+           AND class.relkind IN ('r', 'p')
+           AND class.relnamespace = to_regnamespace($1)
+         ORDER BY 1",
+    )
+    .bind(schema)
+    .fetch_all(tx.as_mut())
+    .await
+    .unwrap()
+}
+
+/// Prune truncates ring partitions, and the application decides how long the
+/// guard's transaction stays open. So it may keep only the lease partition
+/// that its own attempt already holds in the ring.
+#[tokio::test]
+async fn an_open_guard_locks_no_partition_but_its_own_lease() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool();
+    for (schema, receipts) in [
+        ("guard_locks_receipts", true),
+        ("guard_locks_leases", false),
+    ] {
+        let store = store(pool, schema, receipts).await;
+        let claimed = claim_one(pool, &store).await;
+        let mut held = pool.begin().await.unwrap();
+        assert_eq!(
+            guard(&mut held, &store, &claimed, None).await,
+            Ok("running".into()),
+            "{schema}"
+        );
+        let expected = if receipts {
+            vec![]
+        } else {
+            let partition: String = sqlx::query_scalar(audited_sql(format!(
+                "SELECT class.relname::text FROM {schema}.leases AS lease
+                 JOIN pg_class AS class ON class.oid = lease.tableoid WHERE lease.job_id = $1"
+            )))
+            .bind(claimed.job.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            vec![partition]
+        };
+        assert_eq!(locked_tables(&mut held, schema).await, expected, "{schema}");
+        held.rollback().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_guard_holds_up_parking_of_its_own_attempt_only() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool();
+    let store = store(pool, "guard_parking", true).await;
+    store.configure_ring_parking(pool, true).await.unwrap();
+    let guarded = claim_one(pool, &store).await;
+    let other = claim_one(pool, &store).await;
+    let one = AttemptParkOutcome::Parked {
+        attempts: 1,
+        more: false,
+    };
+    let park = || async {
+        // The first call may only move the lane's claim cursor.
+        let mut outcome = store.park_attempts(pool, Duration::ZERO).await.unwrap();
+        if outcome == AttemptParkOutcome::Blocked {
+            outcome = store.park_attempts(pool, Duration::ZERO).await.unwrap();
+        }
+        outcome
+    };
+
+    let mut held = pool.begin().await.unwrap();
+    assert_eq!(
+        guard(&mut held, &store, &guarded, None).await,
+        Ok("running".into())
+    );
+    assert_eq!(park().await, one, "the other attempt parks");
+    held.commit().await.unwrap();
+    assert_eq!(park().await, one, "the guarded attempt parks afterwards");
+
+    // A parked attempt's claim is closed, and the token still names the claim.
+    for claimed in [&guarded, &other] {
+        let mut held = pool.begin().await.unwrap();
+        assert_eq!(
+            guard(&mut held, &store, claimed, None).await,
+            Ok("running".into())
+        );
+        assert_eq!(
+            locked_tables(&mut held, "guard_parking").await,
+            ["leases_1000"]
+        );
+        let completion = store
+            .complete_runtime_batch_isolating(pool, std::slice::from_ref(claimed))
+            .await
+            .unwrap();
+        assert_eq!(completion.contended.len(), 1);
+        held.commit().await.unwrap();
+        store
+            .complete_runtime_batch(pool, std::slice::from_ref(claimed))
+            .await
+            .unwrap();
+        assert_eq!(
+            guard_once(pool, &store, claimed, None).await,
+            Err("WA001".into())
+        );
+    }
 }

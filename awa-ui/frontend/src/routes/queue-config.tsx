@@ -60,7 +60,7 @@ export function QueueConfigTab() {
                     href={queue.docs_url}
                     target="_blank"
                     rel="noreferrer"
-                    className="text-primary no-underline hover:underline"
+                    className="text-link no-underline hover:underline"
                   >
                     {queue.docs_url}
                   </a>

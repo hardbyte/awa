@@ -75,3 +75,7 @@ Domain separator bytes (`\x00`) between fields prevent ambiguous concatenation (
 - **Additional dependency:** The `blake3` crate is added to `awa-model`. However, it has no transitive dependencies of concern and is widely used.
 - **Not a standard cryptographic commitment:** BLAKE3 truncated to 128 bits is not suitable for adversarial collision resistance (an attacker with ~2^64 work could find a collision). This is irrelevant for Awa -- uniqueness keys are not security-critical, and the input space (job kind + args) is not adversarially controlled.
 - **Truncation discards bits:** Using the full 256-bit output would be "safer," but the 16 extra bytes per row and per index entry are wasted storage for no practical benefit.
+
+## Relationship to ADR-057
+
+[ADR-057](057-unique-claim-lifetime.md) decides how long a key stays claimed.

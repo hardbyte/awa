@@ -1,6 +1,7 @@
 //! Integration tests for CEL callback expressions.
 //!
 //! Set DATABASE_URL=postgres://postgres:test@localhost:15432/awa_test
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use awa::model::admin::{self, CallbackConfig, DefaultAction};
 use awa::model::migrations;
@@ -17,6 +18,7 @@ fn database_url() -> String {
 
 async fn mixed_callback(pool: &sqlx::PgPool) -> (i64, uuid::Uuid) {
     migrations::run(pool).await.unwrap();
+    awa_testing::setup::reset_to_canonical(pool).await;
     let job = awa::insert_with(
         pool,
         &WebhookPayment { order_id: 462 },

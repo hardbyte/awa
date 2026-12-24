@@ -8,6 +8,7 @@
 //! advisory lock keeps the tests in this file from racing each other.
 //!
 //! Set DATABASE_URL=postgres://postgres:test@localhost:15432/awa_test
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::str::FromStr;
 use std::sync::OnceLock;
@@ -213,6 +214,31 @@ async fn migrate_is_idempotent_across_repeated_runs() {
     );
 
     pool.close().await;
+}
+
+/// Runtimes stop pruning while the control row is missing, so `--pending` must
+/// repair it on an up-to-date database, as a plain `awa migrate` does.
+#[tokio::test]
+async fn migrate_pending_restores_a_deleted_prune_control() {
+    let _guard = acquire_guard().await;
+    let pool = pool().await;
+    reset_schema(&pool).await;
+    run_cli(&["migrate"]).assert().success();
+    sqlx::query("DELETE FROM awa.runtime_controls")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let output = run_cli(&["migrate", "--pending"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Schema is up to date"), "{stdout}");
+
+    let scopes: Vec<String> = sqlx::query_scalar("SELECT scope FROM awa.runtime_controls")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(scopes, ["maintenance.prune"]);
 }
 
 /// A failure part-way through `awa migrate` must leave nothing behind: the

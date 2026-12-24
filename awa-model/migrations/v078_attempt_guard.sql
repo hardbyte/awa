@@ -1,4 +1,4 @@
--- v069: install <schema>.assert_attempt, the attempt guard of ADR-042.
+-- v078: install <schema>.assert_attempt, the attempt guard of ADR-042.
 -- Tracking: https://github.com/hardbyte/awa/issues/920
 -- Design: docs/adr/042-caller-owned-finalization-transactions.md (Amendment: attempt guard)
 --
@@ -11,7 +11,7 @@
 -- Live load: function creation and grants only; no table DDL, scans or table
 -- locks beyond the catalog. Expected wall time is milliseconds per schema.
 --
--- External runners apply the complete `awa migrate --sql --from 68 --to 69`
+-- External runners apply the complete `awa migrate --sql --from 77 --to 78`
 -- bundle, which refreshes trusted queue-storage discovery and
 -- awa.refresh_attempt_guard_helper before this block. Run it as the owner of
 -- the queue-storage tables, or as a migrator that can SET ROLE to it.
@@ -36,5 +36,5 @@ END;
 $$;
 
 INSERT INTO awa.schema_version (version, description)
-VALUES (69, 'Attempt guard: <schema>.assert_attempt')
+VALUES (78, 'Attempt guard: <schema>.assert_attempt')
 ON CONFLICT (version) DO NOTHING;

@@ -38,7 +38,7 @@ fn terminal_cte(schema: &str) -> String {
 
 /// Jobs the lane cursors still consider claimable: at or after the claim cursor and
 /// not tombstoned.
-fn available_cte(schema: &str) -> String {
+pub fn available_cte(schema: &str) -> String {
     format!(
         "heads AS MATERIALIZED (
             SELECT queue, priority, enqueue_shard, {schema}.sequence_next_value(seq_name) AS claim_seq
@@ -59,6 +59,9 @@ fn available_cte(schema: &str) -> String {
     )
 }
 
+/// queue, priority, enqueue shard, backlog, claim cursor.
+type LaneCursorRow = (String, i16, i16, i64, i64);
+
 #[derive(Default)]
 struct StallTracker {
     /// queue -> (claim cursor, millis when the cursor last moved, already reported)
@@ -74,6 +77,9 @@ pub struct Oracle {
     reported_duplicates: std::collections::HashSet<(i64, i64)>,
     reported_cancel: std::collections::HashSet<i64>,
     initial_stats_reset: std::sync::Mutex<Option<Option<String>>>,
+    /// Set for the final reconciliation, where a failed query always leaves the oracle
+    /// incomplete instead of skipping a sample.
+    final_phase: bool,
 }
 
 impl Oracle {
@@ -87,6 +93,22 @@ impl Oracle {
             reported_duplicates: Default::default(),
             reported_cancel: Default::default(),
             initial_stats_reset: Default::default(),
+            final_phase: false,
+        }
+    }
+
+    /// Switches to the final reconciliation's pool, whose statement timeout is longer.
+    pub fn begin_final_phase(&mut self, pool: PgPool) {
+        self.pool = pool;
+        self.final_phase = true;
+    }
+
+    fn query_failed(&self, check: &str, error: &sqlx::Error) {
+        if self.final_phase {
+            self.shared
+                .incomplete(format!("{check} query failed: {error}"), vec![]);
+        } else {
+            self.shared.oracle_query_failed(check, error);
         }
     }
 
@@ -175,6 +197,7 @@ impl Oracle {
         let schema = schema(&self.shared);
         let terminal = terminal_cte(&schema);
         let started = std::time::Instant::now();
+        let mut answered = true;
 
         let duplicates: Result<Vec<(i64, i64, Vec<String>)>, _> =
             sqlx::query_as(awa::audited_sql(format!(
@@ -206,9 +229,10 @@ impl Oracle {
                     );
                 }
             }
-            Err(error) => self
-                .shared
-                .incomplete(format!("terminal uniqueness query failed: {error}"), vec![]),
+            Err(error) => {
+                answered = false;
+                self.query_failed("terminal_uniqueness", &error);
+            }
         }
 
         let available = available_cte(&schema);
@@ -244,10 +268,8 @@ impl Oracle {
                 let confirmed: std::collections::HashSet<i64> = match still {
                     Ok(rows) => rows.into_iter().map(|row| row.0).collect(),
                     Err(error) => {
-                        self.shared.incomplete(
-                            format!("terminal/live confirmation failed: {error}"),
-                            vec![],
-                        );
+                        answered = false;
+                        self.query_failed("terminal_uniqueness", &error);
                         Default::default()
                     }
                 };
@@ -271,9 +293,13 @@ impl Oracle {
                 }
             }
             Ok(_) => {}
-            Err(error) => self
-                .shared
-                .incomplete(format!("terminal/live query failed: {error}"), vec![]),
+            Err(error) => {
+                answered = false;
+                self.query_failed("terminal_uniqueness", &error);
+            }
+        }
+        if answered {
+            self.shared.check_answered("terminal_uniqueness");
         }
         self.shared.run.observe(
             "oracle_terminal_check_ms",
@@ -294,12 +320,15 @@ impl Oracle {
         .bind(((scan_started_ms - since_ms) as f64 / 1000.0 + 15.0).max(20.0))
         .fetch_all(&self.pool)
         .await;
-        self.last_cancel_scan_ms = scan_started_ms;
         let rows = match rows {
-            Ok(rows) => rows,
+            Ok(rows) => {
+                // A skipped scan leaves its rows to the next one.
+                self.last_cancel_scan_ms = scan_started_ms;
+                self.shared.check_answered("unexplained_cancels");
+                rows
+            }
             Err(error) => {
-                self.shared
-                    .incomplete(format!("invariant query failed: {error}"), vec![]);
+                self.query_failed("unexplained_cancels", &error);
                 return;
             }
         };
@@ -374,12 +403,12 @@ impl Oracle {
         let rows = match rows {
             Ok(rows) => rows,
             Err(error) => {
-                self.shared
-                    .incomplete(format!("invariant query failed: {error}"), vec![]);
+                self.query_failed("promotion", &error);
                 return;
             }
         };
         if rows.is_empty() {
+            self.shared.check_answered("promotion");
             return;
         }
         // Re-read so that a job promoted a moment ago is not reported.
@@ -394,11 +423,11 @@ impl Oracle {
         let still = match still {
             Ok(still) => still,
             Err(error) => {
-                self.shared
-                    .incomplete(format!("promotion confirmation failed: {error}"), vec![]);
+                self.query_failed("promotion", &error);
                 return;
             }
         };
+        self.shared.check_answered("promotion");
         let stuck: Vec<_> = rows.iter().filter(|row| still.contains(&row.0)).collect();
         if stuck.is_empty() {
             return;
@@ -427,32 +456,45 @@ impl Oracle {
 
     async fn check_stall(&mut self) {
         let schema = schema(&self.shared);
-        let rows: Result<Vec<(String, i64, i64)>, _> = sqlx::query_as(awa::audited_sql(format!(
-            "SELECT c.queue,
-                    COALESCE(sum({schema}.sequence_next_value(e.seq_name) - {schema}.sequence_next_value(c.seq_name)), 0)::bigint,
-                    COALESCE(sum({schema}.sequence_next_value(c.seq_name)), 0)::bigint
-             FROM {schema}.queue_claim_heads c
-             JOIN {schema}.queue_enqueue_heads e
-               ON e.queue = c.queue AND e.priority = c.priority AND e.enqueue_shard = c.enqueue_shard
-             GROUP BY c.queue"
+        let rows: Result<Vec<LaneCursorRow>, _> = sqlx::query_as(awa::audited_sql(format!(
+            "SELECT queue, priority, enqueue_shard, enqueue_seq - claim_seq, claim_seq
+             FROM (
+                 SELECT c.queue, c.priority, c.enqueue_shard,
+                        {schema}.sequence_next_value(e.seq_name) AS enqueue_seq,
+                        {schema}.sequence_next_value(c.seq_name) AS claim_seq
+                 FROM {schema}.queue_claim_heads c
+                 JOIN {schema}.queue_enqueue_heads e
+                   ON e.queue = c.queue AND e.priority = c.priority AND e.enqueue_shard = c.enqueue_shard
+             ) AS lanes"
         )))
         .fetch_all(&self.pool)
         .await;
         let rows = match rows {
             Ok(rows) => rows,
             Err(error) => {
-                self.shared
-                    .incomplete(format!("invariant query failed: {error}"), vec![]);
+                self.query_failed("stall", &error);
                 return;
             }
         };
         let now = self.shared.now_ms();
+        let mut queues: std::collections::BTreeMap<String, (i64, i64)> = Default::default();
+        for (queue, priority, shard, backlog, cursor) in rows {
+            let totals = queues.entry(queue.clone()).or_default();
+            totals.0 += backlog;
+            totals.1 += cursor;
+            self.shared.progress.observe(
+                super::maintenance_checks::Lane::new(queue, priority, shard),
+                cursor,
+                now,
+            );
+        }
+        let mut answered = true;
         let mut window = self.shared.config.stall_window;
         if self.shared.chaos_active() {
             window += self.shared.chaos_slack();
         }
         let mut candidates = Vec::new();
-        for (queue_name, backlog, cursor) in rows {
+        for (queue_name, (backlog, cursor)) in queues {
             let entry = self
                 .stall
                 .cursors
@@ -492,8 +534,8 @@ impl Oracle {
             let available = match exact {
                 Ok(available) => available,
                 Err(error) => {
-                    self.shared
-                        .incomplete(format!("exact claimable-row check failed: {error}"), vec![]);
+                    answered = false;
+                    self.query_failed("stall", &error);
                     continue;
                 }
             };
@@ -517,6 +559,9 @@ impl Oracle {
             } else if let Some(entry) = self.stall.cursors.get_mut(&queue_name) {
                 entry.1 = now;
             }
+        }
+        if answered {
+            self.shared.check_answered("stall");
         }
     }
 
@@ -558,17 +603,25 @@ impl Oracle {
         )
         .fetch_one(&self.pool)
         .await;
-        if let Ok(connections) = connections {
-            self.shared.run.set_max("peak_connections", connections);
-            self.shared.run.observe("connections", connections);
+        match connections {
+            Ok(connections) => {
+                self.shared.samplers.ok("oracle.connections");
+                self.shared.run.set_max("peak_connections", connections);
+                self.shared.run.observe("connections", connections);
+            }
+            Err(error) => self.shared.sample_skipped("oracle.connections", &error),
         }
         let size: Result<i64, _> =
             sqlx::query_scalar("SELECT pg_database_size(current_database())")
                 .fetch_one(&self.pool)
                 .await;
-        if let Ok(size) = size {
-            self.shared.run.set_max("peak_db_mb", size / (1024 * 1024));
-            self.shared.run.observe("db_mb", size / (1024 * 1024));
+        match size {
+            Ok(size) => {
+                self.shared.samplers.ok("oracle.database_size");
+                self.shared.run.set_max("peak_db_mb", size / (1024 * 1024));
+                self.shared.run.observe("db_mb", size / (1024 * 1024));
+            }
+            Err(error) => self.shared.sample_skipped("oracle.database_size", &error),
         }
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
             if let Some(kb) = status
@@ -905,6 +958,10 @@ impl Oracle {
                             })
                         });
                         if drained {
+                            eprintln!(
+                                "unresolved at the end, on a drained queue: {}",
+                                describe("absent")
+                            );
                             continue;
                         }
                         if !executed {

@@ -3,7 +3,7 @@
 //!
 //! Every dispatcher used to hold its own listener connection, so a runtime
 //! with N queues pinned N pool connections and N backends in `LISTEN`.
-//! The hub listens on every `awa:{queue}` channel once and signals the
+//! The hub listens on every queue's channel once and signals the
 //! queue's shared [`Notify`]; dispatchers wait on that instead of a
 //! connection of their own.
 //!
@@ -11,6 +11,7 @@
 //! dispatchers run poll-only, exactly as they did when their own `LISTEN`
 //! failed (a transaction-mode pooler makes this the expected path).
 
+use awa_model::queue_channel;
 use sqlx::postgres::PgListener;
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -20,10 +21,6 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
-
-pub(crate) fn queue_channel(queue: &str) -> String {
-    format!("awa:{queue}")
-}
 
 pub(crate) struct QueueNotifyHub {
     pool: PgPool,

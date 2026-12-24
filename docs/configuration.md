@@ -103,14 +103,24 @@ The key `QueueConfig` fields:
 | Field | Default | When you'd change it |
 | --- | --- | --- |
 | `max_workers` | `50` | Always — this is your concurrency cap per queue in each worker process |
-| `rate_limit` | `None` | External API rate limits, backpressure. The token bucket is per worker process |
+| `rate_limit` | `None` | A rate one worker process may not exceed, such as a per-host budget. The token bucket is per worker process |
+| `fleet_rate_limit` | `None` | External API rate limits across the fleet. Each worker process enforces its share, weighted by its worker capacity for the queue ([ADR-056](adr/056-fleet-rate-limits.md)) |
 | `deadline_duration` | `5m` | Hard upper bound on a single attempt. Set to `Duration::ZERO` to skip the deadline rescue path; receipts mode (the 0.6 default storage) supports both shapes — the deadline lands on the claim batch's shared `lease_claim_batches.deadline_at` and the maintenance rescue path force-closes expired claims. |
 | `poll_interval` | `200ms` | How often a claimer polls when no `NOTIFY` reaches it; with LISTEN available, empty polls back off to 2 s (see below). Wake-ups from the enqueue and retry paths awa commits itself are coalesced to at most one per queue per 50 ms from each pool; SQL-function inserts and the public `*_tx` methods still notify once per transaction ([ADR-053](adr/053-coordination-off-the-commit-path.md)). |
 | `min_workers` / `weight` | `0` / `1` | Only in weighted mode |
 | `claimers` | `1` | Hot queue-storage queues that need more than one dispatcher/claimer loop inside a single runtime. Claimers share the queue's worker permits. |
 | `claim_batch_size` | `512` | Maximum jobs each dispatcher tries to claim in one DB round-trip. Lower this for latency-sensitive small queues; benchmark before combining large batches with multiple claimers. |
 
-Each worker process applies its `QueueConfig` on its own: `max_workers` is a semaphore and `rate_limit` a token bucket inside one runtime. Three replicas each configured with `max_workers: 20` and a rate of 50 per second allow 60 concurrent jobs and 150 jobs per second across the fleet, so divide the values by the replica count when you need a fleet-wide cap.
+Each worker process applies its `QueueConfig` on its own: `max_workers` is a semaphore and `rate_limit` a token bucket inside one runtime. Three replicas each configured with `max_workers: 20` and a `rate_limit` of 50 per second allow 60 concurrent jobs and 150 jobs per second across the fleet.
+
+`fleet_rate_limit` is the fleet-wide cap. Each worker process takes a share of it, its worker capacity for the queue over the total capacity of the live processes serving the queue, recomputed on the override refresh (10 s by default). When both limits are set, each process enforces the lower of `rate_limit` and its share. Shares lag the fleet's membership:
+
+- a process that starts can push the fleet over the limit by its own share until the others see its first snapshot, up to one snapshot interval plus one refresh interval (20 s by default);
+- a process that shuts down or dies leaves the fleet under the limit until the others stop counting it, one refresh interval after a clean shutdown and up to the 30 s stale cutoff after a crash.
+
+Each process holds at least one burst token, so with more processes than burst tokens the fleet can start one job per process at once.
+
+A handler that meets an upstream 429 should return `JobResult::Snooze`, which waits without spending an attempt.
 
 Defaults intentionally favor the smallest blast radius: `enqueue_shards = 1`, `claimers = 1`, and `claim_batch_size = 512`. Raise `enqueue_shards` only when the queue can accept partitioned FIFO semantics. For a single hot queue, a larger claim batch usually helps before extra claimers: it reduces claim round-trips without adding more concurrent head coordinators. Benchmark `claimers = 2` or `4` only when a single claimer cannot keep worker permits full.
 
@@ -151,7 +161,7 @@ let opts = customer_updates.route_opts_by_key(
 
 With one partition, `PartitionedQueue::new("email", 1)` uses the plain `email` queue. With more than one partition, partition 0 remains the logical queue name and later partitions use stable suffixes: `email`, `email__p1`, `email__p2`, and so on. Key-based routing sets both the selected physical queue and `InsertOpts::ordering_key`, so related jobs keep per-key FIFO inside the selected partition even if each physical queue later raises `enqueue_shards`.
 
-`partitioned_queue` applies the `QueueConfig` to each physical queue. In hard-reserved mode, each worker process's capacity for the logical queue is roughly `partitioned_queue.partitions() * max_workers`; `rate_limit` is also per physical queue in each process. Divide those values yourself when you need a total cap across the partitioned queue, and divide again by the replica count for a fleet-wide cap. `global_max_workers` can cap total concurrency instead, but not the combined rate; divide `rate_limit` either way.
+`partitioned_queue` applies the `QueueConfig` to each physical queue. In hard-reserved mode, each worker process's capacity for the logical queue is roughly `partitioned_queue.partitions() * max_workers`; `rate_limit` and `fleet_rate_limit` are also per physical queue. Divide them by the partition count when you need a total rate across the partitioned queue. `global_max_workers` can cap total concurrency instead, but not the combined rate.
 
 Python exposes the same deterministic router through the `awa.PartitionedQueue` class:
 
@@ -324,6 +334,36 @@ The admin UI shows the priority on the current job snapshot and, when `_awa_orig
 
 Under queue storage, strict priority on a queue whose higher priorities stay backlogged leaves its lower-priority rows unclaimed, and unclaimed rows keep queue prune from reclaiming the oldest ring slot for every queue. Keep aging on for queues that mix priorities under sustained backlog; see [queue ring stops wrapping behind an unclaimed lane](troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane).
 
+#### Escalation while a lane pins the queue ring
+
+Since 0.6.21 and 0.7.0, a queue claims with a shorter aging interval while one of its lanes is starved and keeps prune from reclaiming the oldest ring slot. This is on by default. A lane that is merely backlogged, and is being claimed, is never escalated.
+
+**When it starts.** A lane is escalated once a runtime reads it as `starved` on two consecutive reads. That needs all of:
+
+- the lane has pending rows in the oldest sealed ring slot, so it is in the pin that `awa.maintenance.prune.pinned_ready_age` reports
+- the queue is not paused and a live runtime on queue storage lists it
+- the lane's claim cursor did not move between two reads of the same slot at least five seconds apart
+
+Every runtime with escalation enabled reads the pin every 10 seconds, and the maintenance leader's own reads count too, so escalation starts about 10 to 20 seconds after the pin is first seen at the defaults. A lane above priority 1 is the only kind that can be escalated. A lane whose cursor moves between two reads is `advancing` and is left alone.
+
+`starved` means only that the cursor did not move. It also covers a queue that is rate limited or out of workers, where no lane's cursor moves because nothing is claimed. Escalation then changes which lane is claimed first as capacity frees: the queue is served oldest-first across priorities, instead of strictly by priority, until the lane has drained.
+
+**What interval it uses.** How long ago the lane's last ready segment in the pinned slot was written, divided by the lane's priority minus one, rounded down to a millisecond and at least one second. No row of the lane in the slot is younger than that write: a ready row is due when written, and a row promoted from deferred keeps the older `run_at` it had then. Every row of the lane in the slot is therefore at least that old, so each reaches effective priority 1 and the slot drains in consecutive claims instead of one row per read. The age is of the write, not of the last row's `run_at`, so a retry promoted late behind younger rows does not lengthen the interval. With several escalated lanes in a queue the shortest interval applies.
+
+The interval is raised, if needed, to the age of the queue's oldest pending ready segment divided by 16,384, rounded up to a whole second. The claim computes `priority - floor(age / interval)` as a `smallint` for the first segment of every lane of the queue and for every row it claims, and it fails if that passes 32,767. The floor covers the first pending segment of each lane as of the last read, which keeps those at half of that limit. It cannot see a row far older than the rest of its lane, such as a retry promoted after a long outage, until a claim reaches it, nor a head that changes after the read.
+
+When a claim made with an escalated interval fails with `numeric_value_out_of_range`, the dispatcher makes the same claim again at once with the configured interval and leaves the queue unescalated until the pin is next read. The failed claim moved no cursor, so nothing is lost. The queue is then escalated again no shorter than twice the interval that overflowed, and each further overflow doubles that, for as long as the pin stays in the same slot, so escalation gets past an old row in a few readings, about 10 seconds apart. If the interval reaches the configured one, the queue stays unescalated. Each overflow is counted in `awa.dispatch.ring_pin_escalation_overflows`, by `awa_job_queue`, and logged as `A claim with the escalated aging interval overflowed on an old row`, at most once a minute for each queue.
+
+The escalated interval is used only when it is shorter than the configured `priority_aging_interval`, or the configured interval is zero. If the floor is at or above the configured interval, the queue is not escalated.
+
+**When it stops.** The lane is escalated until it no longer pins that slot, whether or not claims have since moved its cursor, so a slot drains once started. It also stops when the queue is paused or no runtime on queue storage lists it, when the pin moves to another slot or clears, and, on a runtime that cannot read the pin, 45 seconds after its last read. The configured interval then applies again. A lane that pins a new slot has to be read as `starved` again.
+
+**What it costs.** While escalated, rows of the queue older than the lane's last write are served oldest-first across priorities, a bounded priority inversion that strict-priority queues may not want. It helps only when the starved rows are older than the heads of the lanes above them; if a higher lane's head is older, that lane is claimed first, as under strict priority. It does nothing for a paused or unserved queue, and rate limits, permits and `max_workers` apply as before. Each runtime that serves a queue with escalation enabled reads the pin every 10 seconds. While a lane pins the ring, the read is three queries: the pin itself, which probes each lane's rows in the slot by index (about 17 ms warm for 256 lanes over 2 million ready rows), whether the pinned queues are served, and the age of each queue's oldest pending segment, an index probe per lane (about 4 ms for the same lanes). `awa.dispatch.ring_pin_escalated_claims` counts the claims that returned jobs with an escalated interval, by `awa_job_queue`.
+
+No schema change. Runtimes on 0.6 before 0.6.21, or on 0.7 before 0.7.0-alpha.2, do not escalate.
+
+To turn escalation off for a queue, call `ClientBuilder::queue_ring_pin_aging_escalation(queue, false)` (Rust), or set `"ring_pin_aging_escalation": False` in a Python queue dict or pass `ring_pin_aging_escalation=False` to `PartitionedQueue.queue_configs`. The queue then always claims with `priority_aging_interval`. See [queue ring stops wrapping behind an unclaimed lane](troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane).
+
 There is a separate top-level `ClientBuilder::priority_aging_interval` that controls the legacy canonical-storage maintenance pass that physically rewrites stored priorities. With queue storage (the 0.6 default) it is a no-op; the per-queue setting above is the one to tune.
 
 ### Changing priority after enqueue
@@ -456,9 +496,41 @@ await client.start([("email", 8)])
 
 Both surfaces must be called before `start()` / `build()`. Declaring a descriptor for a queue the client doesn't run is an error, so dead references show up at startup instead of silently producing stale rows.
 
+## Maintenance leader election { #leader-election }
+
+One runtime at a time is the maintenance leader. It promotes scheduled and retryable jobs, rescues stale heartbeats and expired deadlines and callbacks, rotates and prunes queue storage, cleans up retained rows and evaluates cron schedules. Leadership is a PostgreSQL session advisory lock: every runtime tries to take it, the one that does leads until its session ends, and the others retry.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `ClientBuilder::leader_election_interval` (Rust) / `leader_election_interval_ms` (Python) | `10s` | How often a runtime that does not lead retries the lock. Lower values fail over faster. |
+| `ClientBuilder::leader_check_interval` (Rust) | `30s` | How long the leader goes without a successful read on its lock session before it probes it. The leader reads the [prune control](runtime-controls.md) there about every second and gives up leadership at once if the connection is gone; after three failed probes it gives up too. |
+| `ClientBuilder::maintenance_leader` (Rust) / `maintenance_leader` (Python) | `true` | Whether the runtime contends for leadership at all. |
+
+The intervals change how quickly leadership moves, not where it lands: any runtime can win the lock. To keep leadership off some deployments, such as GPU or bulk workers whose pools are sized for their jobs, start them with `maintenance_leader(false)`:
+
+```rust
+let client = Client::builder(pool)
+    .queue("bulk", QueueConfig::default())
+    .register::<BulkExport, _, _>(handle_bulk_export)
+    .maintenance_leader(false)
+    .build()?;
+```
+
+```python
+await client.start([("bulk", 8)], maintenance_leader=False)
+```
+
+A runtime started this way never tries the lock, even when it is the only runtime. Everything else it does is unchanged: it claims and executes jobs, heartbeats them, publishes runtime snapshots, reports runtime-control observations and syncs its own periodic job declarations to `awa.cron_jobs`, where whichever runtime leads evaluates them.
+
+- **Keep at least one runtime that may lead.** With none live, nothing promotes scheduled or retryable jobs, rescues abandoned attempts or rotates queue storage; jobs that are already available still run. An opted-out runtime logs a warning when it sees no other live runtime that may lead, and records the count it sees as `awa.maintenance.leader_eligible_runtimes`. Every runtime records `awa.maintenance.leader_eligible` (`1` or `0`).
+- **Register rescue follow-ups on the runtimes that may lead.** Rescue runs on the leader, so `Rescued` lifecycle hooks and `Rescued` enqueue specs fire from the leader's registrations. One registered only on an opted-out runtime never fires. This already holds for any runtime that is not leading; opting out makes it permanent.
+- **Keep periodic job declarations identical across runtimes that declare the same name.** Every opted-out runtime writes its own declarations each `cron_sync_interval`, as the leader does. An unchanged declaration writes nothing, but two runtimes that declare one name differently, as during a rolling deploy that changes a schedule, overwrite each other until the old runtimes are gone.
+- **Configure maintenance on the runtimes that may lead.** Settings that only the leader uses, such as retention, rescue intervals, per-queue retention overrides and the queue-storage prune lock timeout, have no effect on an opted-out runtime.
+- **Reporting needs access to `awa.runtime_maintenance_eligibility`.** Migration v067 adds the table, which opted-out runtimes write to and `awa control status`, the admin API (`leader_eligible_instances`, and `maintenance_leader` per instance) and the admin UI read. The runtime role needs `SELECT, INSERT, DELETE` on it, which the default privileges in [Database roles](security/database-roles.md#runtime-grants) grant. Without the grants, an opted-out runtime still never leads but is shown as eligible, and it logs a warning at startup. Runtimes from before the option always contend and are shown as eligible.
+
 ## Reliability timings: heartbeat, deadline, rescue
 
-These knobs control **how fast a stuck or crashed handler is noticed and rescued**. They live on `ClientBuilder` (Rust) and `client.start()` kwargs (Python). All of them have `_ms`-suffixed kwargs on the Python side (e.g. `heartbeat_interval_ms=15000`).
+These knobs control **how fast a stuck or crashed handler is noticed and rescued**. They live on `ClientBuilder` (Rust) and `client.start()` kwargs (Python). Python kwargs end in `_ms`, e.g. `heartbeat_interval_ms=15000`.
 
 ### Heartbeat — detecting crashed workers
 
@@ -494,6 +566,8 @@ pool waits and database errors; a retry count does not prove recovery.
 Each queue has a `deadline_duration` (default `5m` on `QueueConfig`). At claim time the runtime stamps `now() + deadline_duration` onto the claim, and a maintenance scan force-closes attempts that pass it without completing. This bounds a single attempt's wall-clock time independently of heartbeats — if a handler is hanging, looping forever, or wedged in a sync wait, the deadline rescues it even if its heartbeat is fresh. A rescued attempt counts against `max_attempts` like a failed one, so a job that hangs every time ends in `failed` or the DLQ ([Poison jobs](concepts/job-lifecycle.md#poison-jobs)).
 
 A handler that ignores cancellation and is still running two `deadline_rescue_interval`s (one minute by default) past its deadline is dropped at its next `.await`, which returns its worker slot so the rescued retry can run. Code that never yields, such as a blocking call or a CPU loop on the async runtime, cannot be dropped and keeps its slot until it returns. A Python coroutine stops being awaited but keeps running on its event loop until it finishes.
+
+A retry can therefore overlap the attempt it replaces. Rescue cancels the old attempt but does not wait for it to stop, so a handler that is slow to clean up after cancellation, such as a Python `TaskGroup` waiting for its tasks, can still be running when the retry starts. The old attempt can no longer complete the job, but its external side effects still happen, so make them idempotent.
 
 | Knob | Default | What it does |
 | --- | --- | --- |
@@ -533,19 +607,21 @@ How a pass chooses and paces its work:
 - **Retries retain their backoff.** Rescue bounds closures and retry writes per pass. Backoffs and promotion delays can make retries become due together; `rescue_pass_max_rows` does not cap the rate at which promotion admits them to the ready lanes.
 - **Exhausted attempts are dead-lettered in the same batches.** On a DLQ-enabled queue an attempt rescued on its last try goes to the DLQ in its batch's transaction (reason `heartbeat_stale`, `deadline_exceeded` or `callback_timeout`), so a drain can move many jobs to the DLQ at once. `awa.job.dlq_moved` counts them by reason.
 
-A pass holds the leader's recovery loop for up to its budget plus one batch, so promotion and the other rescues can wait about that long while a backlog drains. Cleanup, rotation and the other hygiene branches run in a separate loop alongside it ([ADR-051](adr/051-maintenance-recovery-loop.md)). Claim prune still waits for the rescue batch holding its slot. Watch a drain with `awa.maintenance.rescue.pass_size` (attempts per pass, by `awa.rescue.kind` and `awa.rescue.pass_end`: `drained`, `time_budget`, `row_limit`, `owners_unconfirmed` or `error`) and `awa.maintenance.rescue.oldest_attempt_age` (the age of the oldest attempt the latest pass rescued, `0` when it rescued nothing). An `oldest_attempt_age` far above `heartbeat_staleness` or the queue's deadline means rescue is behind.
+A pass holds the leader's recovery loop for up to its budget plus one batch, so promotion and the other rescues can wait about that long while a backlog drains. Ring upkeep and the hygiene branches run in two more loops ([ADR-051](adr/051-maintenance-recovery-loop.md)). Claim prune still waits for the rescue batch holding its slot. Watch a drain with `awa.maintenance.rescue.pass_size` (attempts per pass, by `awa.rescue.kind` and `awa.rescue.pass_end`: `drained`, `time_budget`, `row_limit`, `owners_unconfirmed` or `error`) and `awa.maintenance.rescue.oldest_attempt_age` (the age of the oldest attempt the latest pass rescued, `0` when it rescued nothing). An `oldest_attempt_age` far above `heartbeat_staleness` or the queue's deadline means rescue is behind.
 
 ### Retention and cleanup
 
 Retention depends on the storage path.
 
-Queue storage is the worker engine in `0.6`: ordinary terminal history (`completed`, non-DLQ `failed`, and `cancelled`) is reclaimed by queue-ring prune after the matching ready segment is no longer live. Successful receipt completions can live in compact `receipt_completion_batches_*` rows; failed, cancelled, non-receipt, and wide terminal snapshots live in `done_entries_*`. Custom metadata, tags, errors, and unique-key state make a successful completion wide; Awa-owned provenance metadata from priority aging or queue/priority moves stays eligible for compact receipt completion. Both physical histories hydrate through `{schema}.terminal_jobs` while immutable job-body fields remain in the retained `ready_entries_*` row until queue prune reclaims the segment. Direct SQL against `done_entries` should therefore expect nullable body columns and should not assume all completed jobs are present there. Use `{schema}.terminal_jobs` for read-only SQL inspection.
+Queue storage is the worker engine: ordinary terminal history (`completed`, non-DLQ `failed`, and `cancelled`) is reclaimed by queue-ring prune after the matching ready segment is no longer live. Successful receipt completions can live in compact `receipt_completion_batches_*` rows; failed, cancelled, non-receipt, and wide terminal snapshots live in `done_entries_*`. Custom metadata, tags, errors, and unique-key state make a successful completion wide; Awa-owned provenance metadata from priority aging or queue/priority moves stays eligible for compact receipt completion. Both physical histories hydrate through `{schema}.terminal_jobs` while immutable job-body fields remain in the retained `ready_entries_*` row until queue prune reclaims the segment. Direct SQL against `done_entries` should therefore expect nullable body columns and should not assume all completed jobs are present there. Use `{schema}.terminal_jobs` for read-only SQL inspection.
 
 Ready rows are not deleted for unclaimed cancellation, priority aging, or SQL compatibility deletes through `awa.jobs`. Those paths append to `{schema}.ready_tombstones_*`; claim treats tombstoned lanes as spent evidence, exact-count queries skip the tombstone ledger, and queue prune truncates it with the matching ready/done segment.
 
 `failed_retention` is a retention floor for non-DLQ `failed` terminal rows in **both** storage engines: a failed terminal row stays retryable for at least `failed_retention` past the moment it failed. On the canonical compatibility path the floor is enforced by row cleanup leaving recent `failed` rows in place. In queue storage the floor is enforced by carry-forward at prune time: when a queue slot is reclaimed, `failed` rows still inside the floor are widened into self-contained terminal rows and re-inserted into the live segment before the old slot is truncated, so they survive rotation regardless of how fast the ring turns over. Failed rows that have aged past the floor are pruned; their count is recorded in `queue_terminal_rollups.pruned_failed_count` and surfaced as `QueueCounts.pruned_failed`, a cumulative, monotonic count of failed rows no longer retryable. See [ADR-032](adr/032-failed-terminal-retention.md). `cancelled` rows are not held by the floor — cancellation is an explicit decision and cancelled rows are reclaimed with their segment.
 
 `completed_retention` is canonical-only: it bounds how long completed jobs stay queryable on the compatibility path. Queue storage keeps ordinary completed terminal history in the rotating ring and reclaims it by queue-ring prune; use the queue-ring sizing and rotation knobs below to control how much remains queryable.
+
+Retention also decides how long a unique key stays claimed. A job holds its key while it is retained in a state its `unique_states` names, so on queue storage the default options refuse a duplicate of a completed job only until prune reclaims it, on a busy queue within seconds. To refuse duplicates for a set time, use `InsertOpts::default().unique_for_period(UniqueOpts::default(), Duration::from_secs(3600))` in Rust or `unique_opts={"period": 3600}` in Python (seconds, or a `timedelta`). The key then stays claimed until the current window ends, even after the job is pruned. Windows are fixed and count from the Unix epoch: an hour runs from one UTC hour to the next. `by_period` only puts a number of your choosing in the key and holds nothing. See [ADR-057](adr/057-unique-claim-lifetime.md).
 
 DLQ rows are different: `dlq_entries` is a separate hold table and the maintenance leader deletes rows older than `dlq_retention` in bounded cleanup passes.
 
@@ -568,7 +644,7 @@ Queue storage is the runtime engine in `0.6`, and most deployments can keep the 
 
 For bulk producers on queue storage, prefer direct queue-storage COPY: Python `enqueue_many_copy()` or Rust `QueueStorage::enqueue_params_copy()`. Those paths write straight into `ready_entries` / `deferred_jobs` and use the queue-storage enqueue heads directly. In 0.7, each ready or deferred write group uses array-backed INSERT below 2,048 rows and CSV COPY at or above that cutoff; the API and transactional enqueue semantics are unchanged.
 
-Direct-copy producers should use the same queue-storage routing config as the worker fleet. This matters most for `queue_stripe_count` / `queue_storage_queue_stripe_count`: a striped producer spreads jobs over `queue#0`, `queue#1`, etc., while an unstriped producer writes `queue`. Rust producers should construct `QueueStorage` with the same `QueueStorageConfig` used by workers. Python producers should pass the same `queue_storage_queue_stripe_count` to `enqueue_many_copy()` when the fleet uses non-default striping. Striped workers claim from `queue` as well as its stripes, so a mismatched or SQL-path producer still has its jobs claimed, but its jobs do not share the stripes' load spreading, and jobs with one `ordering_key` keep their order only when they come from producers with the same stripe count.
+`queue_stripe_count` (Python `queue_storage_queue_stripe_count`) is deprecated; [drain striped queues](concepts/scaling-a-hot-queue.md#moving-off-queue-stripes) and leave it at `1`. Until then, give direct-copy producers the workers' stripe count. Striped workers also claim from the plain queue, so jobs from a producer with another count still run, but jobs with one `ordering_key` keep their order only when every producer uses the same count.
 
 The SQL compatibility insert path (`insert`, `insert_many`, `insert_many_copy`, cron, follow-up jobs enqueued by handlers, and the Python equivalents) does not stripe: it writes the logical `queue`. Before 0.6.18 and 0.7.0-alpha.2, striped workers did not read that queue, so jobs inserted this way were never claimed when `queue_stripe_count` was above 1 ([#749](https://github.com/hardbyte/awa/issues/749)).
 
@@ -627,7 +703,7 @@ await client.start(
 | `queue_slot_count` | `16` | Number of rotating ready, claim-attempt, tombstone, and terminal queue partitions. Together with queue rotation cadence and how quickly segments become prunable, this bounds ordinary terminal-history visibility in queue storage. Ready-backed terminal rows and claim-attempt evidence rely on the matching ready partition until queue prune reclaims the segment. |
 | `lease_slot_count` | `8` | Number of rotating lease partitions |
 | `claim_slot_count` | `8` | Number of rotating ADR-023 claim-ring partitions (`lease_claims`, `lease_claim_closures`, and `lease_claim_closure_batches` children). All three tables share the same `claim_slot` so each partition's claims and closure evidence are reclaimed together by `TRUNCATE`; compact closure batches also carry ready segment metadata so prune can prove sealed segments by counts and skip conservatively when counts do not prove closure. Each slot has tiny stale-rescue and deadline-rescue cursors in `claim_ring_slots`. |
-| `queue_stripe_count` / `queue_storage_queue_stripe_count` | `1` | Number of physical stripes behind each logical queue. `1` is the normal unstriped path. Planned for deprecation in 0.7 in favour of `enqueue_shards` and `PartitionedQueue` ([#752](https://github.com/hardbyte/awa/issues/752)); do not adopt it for new deployments. A direct queue-storage enqueue puts a job with an `ordering_key` on the stripe its key hashes to, else a job with a unique key on its key's stripe, and rotates other jobs across stripes. Workers claim from every stripe and from the unstriped logical queue, which SQL compatibility inserts write. Workers with a lower count do not read the higher stripes, so drain those before lowering the count. |
+| `queue_stripe_count` / `queue_storage_queue_stripe_count` | `1` | Number of physical stripes behind each logical queue. `1` is the normal unstriped path. Deprecated in 0.7 in favour of `enqueue_shards` and `PartitionedQueue` ([#752](https://github.com/hardbyte/awa/issues/752)); a value above `1` logs a warning. A direct queue-storage enqueue picks the stripe by `ordering_key`, else by unique key, else in rotation. Workers claim from every stripe and from the plain queue. Workers with a lower count do not read the higher stripes, so drain those before lowering the count. |
 | `lease_claim_receipts` | `true` | Use the receipt-plane short path (claim writes compact attempt-emission range evidence into `ready_claim_attempt_batches` and receipt evidence into row-local `lease_claims` or compact `lease_claim_batches`; successful compact completion validates the returned receipt identity, writes `receipt_completion_batches` terminal history, and writes `lease_claim_closure_batches` closure evidence; non-success exits write explicit closures into `lease_claim_closures`; receipt tables are reclaimed by claim-ring prune, and attempt-emission evidence is reclaimed by queue-ring prune). Receipts mode supports per-claim deadlines: when `QueueConfig.deadline_duration > 0`, the claim writes `clock_timestamp() + interval` onto the batch's `lease_claim_batches.deadline_at` and the maintenance rescue path force-closes expired claims with a `'deadline_expired'` closure. Set to `false` to force every claim through the legacy `leases` materialization path. See ADR-023. |
 | `queue_rotate_interval` | `1000ms` | How often ready/terminal segments rotate |
 | `lease_rotate_interval` | `1000ms` | How often lease segments rotate |
@@ -646,7 +722,7 @@ Use the defaults unless you have a reason not to:
 - Increase `queue_slot_count` if queue partitions stay unprunable for too long because readers, active leases, or pending ready rows keep old segments live.
 - Increase `lease_slot_count` if lease churn is high enough that dead tuples in the lease ring stop collapsing promptly.
 - Increase `claim_slot_count` if the rotation cadence (`claim_rotate_interval`) plus the slot count combine to a partition retention window shorter than your longest in-flight zero-deadline short job; running out of empty slots forces `rotate_claims` to return `SkippedBusy` and the receipt-plane churn falls back onto a smaller working set of partitions.
-- Do not raise `queue_stripe_count` for new deployments. It is planned for deprecation in 0.7 ([#752](https://github.com/hardbyte/awa/issues/752)); for a hot queue, use `enqueue_shards` or `PartitionedQueue` instead (see [Scaling a hot queue](concepts/scaling-a-hot-queue.md)). Deployments already using it should keep producers and workers on the same count.
+- Leave `queue_stripe_count` at `1`. It is deprecated ([#752](https://github.com/hardbyte/awa/issues/752)); for a hot queue, use `enqueue_shards` or `PartitionedQueue` instead (see [Scaling a hot queue](concepts/scaling-a-hot-queue.md)). Deployments already using it should [drain the stripes](concepts/scaling-a-hot-queue.md#moving-off-queue-stripes).
 - Start with the default `prune_lock_timeout`. Each acquisition gets a separate timeout. Queue prune doubles the exclusive wait up to 310 ms and claim prune up to 320 ms. A longer base takes precedence. If the base is below 310 ms, queue prune can retry twice at the ceiling after a segment timeout or a busy child, with reader gaps of 310 and 450 ms. Queue prune waits only on `ready_segments` during partition locking. The other seven partitions use `NOWAIT` in both phases. A conflict during the writer freeze ends the prune. During the exclusive upgrade, a busy child consumes one attempt. Prune releases all exclusive partition locks before the gap and starts again at the segment. Increasing the timeout does not make a `NOWAIT` request wait.
 - The default queue waits are 10, 20, 40, 80, 160, 310, 310 and 310 ms. The gaps are 10, 10, 10, 20, 40, 310 and 450 ms. On one continuously contended segment this adds up to 1,240 ms waiting and 850 ms between attempts, excluding database and scheduling overhead. A reader queued behind an exclusive request can start when that request times out. The writer freeze stays in place across retries, so a writer to the sealed slot can wait through several attempts. Check claim p99 alongside successful prunes.
 - Keep the longest wait below `deadlock_timeout` and allow room under any enabled `statement_timeout`. Claim prune can wait separately for four partitions in one statement (up to 1,280 ms of lock waits by default). Startup warns if either budget reaches the corresponding PostgreSQL setting. Neither budget bounds the whole prune. Statement cancellation counts as an error.
@@ -706,7 +782,16 @@ $ awa queue overrides show email
 $ awa queue overrides clear email
 ```
 
-Overridable: `poll_interval`, `claim_batch_size`, `rate_limit` (retunes a queue built with a rate limit; enabling limiting live is not supported), and `deadline_duration` (must stay on the same side of zero — the claim mode is fixed at startup). Semantics: the builder value is the default, a set override wins, clearing reverts. `set` replaces the whole override state, so `show` first when adjusting a single knob. Workers apply changes within their refresh cadence (10s by default; `AWA_OVERRIDE_REFRESH_MS` tunes it).
+Overridable: `poll_interval`, `claim_batch_size`, `rate_limit` and its burst, `fleet_rate_limit` and its burst, and `deadline_duration` (must stay on the same side of zero — the claim mode is fixed at startup). A rate override enables a limit on a queue built without one, and clearing it removes the limit again. Retuning keeps the tokens a bucket holds, capped at the new burst, so it never grants a fresh burst. Semantics: the builder value is the default, a set override wins, clearing reverts. `set` replaces the whole override state, so `show` first when adjusting a single knob. Each worker reads the overrides of all its queues in one query every 10s (`AWA_OVERRIDE_REFRESH_MS` tunes it) and applies changes as soon as it reads them.
+
+To throttle a queue during an incident:
+
+```console
+$ awa queue overrides set email --fleet-rate-limit 50 --reason "provider 429s" --by alice
+$ awa queue overrides show email
+```
+
+Every write records who made it and why, and advances the queue's override revision. `show` prints the overrides, who last changed them, and how many of the live runtimes report the current revision applied, with each runtime's share and the rate it enforces. `--json` prints the same as JSON.
 
 ## Worker health listener
 
@@ -761,7 +846,7 @@ span, and nothing is allocated or exported. Raise your filter to `debug` for the
 dispatcher target when you want them.
 
 What you keep either way: empty and non-empty polls alike are counted by
-`awa.dispatch.empty_claim` and timed by the claim-duration histogram, which are
+`awa.dispatch.empty_claims` and timed by the claim-duration histogram, which are
 metrics and unaffected by span filtering. With no poll span at `info`, a job
 enqueued *without* trace context executes under its own root span instead of
 nesting into the poll that claimed it; a job carrying `awa:traceparent` still
@@ -839,7 +924,9 @@ Every flag has a corresponding `AWA_*` environment variable (shown in `--help`):
 
 ### Abandoned requests
 
-When a browser closes a tab or a proxy times out, the server drops the request, but Postgres keeps running its query and the pool keeps that query's connection until it ends. The statement timeout ends it, and the pool then reuses the connection. On Postgres 14 and later the pool also sets `client_connection_check_interval`, so a query stops within 5 s when its connection closes, for example when `awa serve` restarts. Raise `--statement-timeout` if a bulk action from the UI, such as purging a very large DLQ, needs longer.
+When a browser closes a tab or a proxy times out, Postgres keeps running the request's query, and holds its pool connection, until the statement timeout ends it. On Postgres 14 and later the pool also sets `client_connection_check_interval`, so a query stops within 5 s when its connection closes, for example when `awa serve` restarts. Raise `--statement-timeout` if a bulk action from the UI, such as purging a very large DLQ, needs longer.
+
+When long reads keep ring prune blocked, the leader holds back new ones, waits up to 30 s for those in progress, then prunes. If it logs `Admin reads outlasted the wait for a gated ring prune` often, set `--statement-timeout` below 30 s.
 
 ### Dashboard cache
 

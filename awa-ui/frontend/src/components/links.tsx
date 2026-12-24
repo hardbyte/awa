@@ -3,7 +3,7 @@ import { buildSearch, type SearchFilters } from "@/components/SearchBar";
 
 /** One look for every link to another object in the UI. */
 export const entityLinkClass =
-  "text-primary no-underline hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring rounded-xs";
+  "text-link no-underline hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring rounded-xs";
 
 interface Descriptor {
   display_name?: string | null;

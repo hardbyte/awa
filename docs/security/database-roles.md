@@ -34,7 +34,7 @@ This makes the `awa` schema and the tables, sequences, functions, and standalone
 
 ## Runtime grants
 
-The 0.6 runtime and current 0.7 development runtime use `SECURITY INVOKER` triggers and maintenance helpers, so their grants are intentionally broader than an application's enqueue-only privileges:
+The 0.6 and 0.7 runtimes use `SECURITY INVOKER` triggers and maintenance helpers, so their grants are intentionally broader than an application's enqueue-only privileges:
 
 ```sql
 GRANT USAGE ON SCHEMA awa TO awa_runtime;
@@ -46,11 +46,21 @@ GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA awa TO awa_runtime;
 REVOKE EXECUTE ON FUNCTION
   awa.install_queue_storage_substrate(TEXT, INT, INT, INT, BOOLEAN)
   FROM awa_runtime;
+
+-- Halting and resuming maintenance is for operators, not runtimes.
+REVOKE ALL ON awa.runtime_controls FROM awa_runtime;
+GRANT SELECT ON awa.runtime_controls TO awa_runtime;
+REVOKE EXECUTE ON FUNCTION
+  awa.halt_runtime_scope(TEXT, TEXT, TEXT),
+  awa.resume_runtime_scope(TEXT, UUID)
+  FROM awa_runtime;
 ```
+
+Run the last three statements again after any later grant on all tables or functions; see [Runtime control privileges](#runtime-control-privileges).
 
 The runtime needs `TRUNCATE` for guarded ring-partition reclamation. Compatibility COPY through `InsertOpts::copy()` also needs `TEMP` on the database; direct queue-storage COPY does not use that temporary staging table.
 
-Set matching default privileges for every role that creates objects during migrations:
+Set matching default privileges for every role that creates objects during migrations, **before** you migrate. An upgrade can add functions that running workers need at once: without these, they stop claiming jobs until you grant access.
 
 ```sql
 ALTER DEFAULT PRIVILEGES FOR ROLE awa_owner IN SCHEMA awa
@@ -65,16 +75,44 @@ If an existing installation created objects as `awa_migrator` without first sett
 
 ### Optional claim routing
 
-For [compact routing](../upgrade-0.6-to-0.7.md#optional-compact-claim-routing-v066),
+For [compact routing](../parked-slots-and-claim-routing.md#compact-claim-routing),
 keep producer-only roles off `route_ends`. The late-write trigger runs as
 the schema owner with a pinned search path and no public execute grant.
 Only maintenance needs to replace directory rows. Maintenance uses the
 schema owner's `sync_route_guards(boolean)` function for trigger DDL.
 Keep table ownership and `TRIGGER` with the owner.
 
+## Runtime control privileges
+
+From schema v067 an operator can [halt maintenance pruning](../runtime-controls.md). Only a role granted `EXECUTE` on `awa.halt_runtime_scope` and `awa.resume_runtime_scope`, the schema owner or a superuser can. The migration takes both functions, and every privilege but `SELECT` on `awa.runtime_controls`, away from `PUBLIC` and from the roles that default privileges gave them to, and it keeps grants an operator role already holds. Grant an operator role as in [Runtime controls](../runtime-controls.md#privileges).
+
+A runtime role needs these, which the default privileges above give it:
+
+| Object | Privileges | Without them |
+| --- | --- | --- |
+| `awa.runtime_controls` | `SELECT` | The runtime stops pruning and cleanup within five seconds, and logs a warning. |
+| `awa.runtime_control_observations` | `SELECT, INSERT, UPDATE, DELETE` | `awa control status` cannot confirm the runtime saw a halt. |
+| `awa.runtime_maintenance_eligibility` | `SELECT, INSERT, DELETE` | A runtime started with `maintenance_leader(false)` still never leads, but reads as eligible. |
+
+An installation without default privileges must grant them together with v067:
+
+```sql
+GRANT SELECT ON awa.runtime_controls TO awa_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE
+  ON awa.runtime_control_observations TO awa_runtime;
+GRANT SELECT, INSERT, DELETE
+  ON awa.runtime_maintenance_eligibility TO awa_runtime;
+```
+
+This protects the requested halt, not the reported confirmation. A holder of the runtime credentials can write any runtime's observation or delete its `awa.runtime_instances` row, so `halted` is not proof against a compromised runtime.
+
 ## Lane sequences
 
-Each queue lane, `(queue, priority, enqueue_shard)`, has an enqueue and a claim sequence. From schema v053 they are created by the schema owner, whichever role first enqueues into, claims from or promotes into the lane: the lane helpers call `provision_lane` and `provision_lane_sequences` in the queue-storage schema. These are `SECURITY DEFINER` functions owned by the schema owner with a pinned `search_path`. Like the other runtime-callable functions they are executable by `PUBLIC`, so schema `USAGE` is what gates them, and they only create lanes, after checking that the queue, priority and shard are set and the shard is 0–63. A runtime therefore needs neither schema `CREATE` nor default privileges to start using a new queue, priority or shard. Their inserts into `queue_lanes`, `queue_enqueue_heads` and `queue_claim_heads` fire those tables' triggers as the schema owner, so don't grant `TRIGGER` on them to any other role.
+Each queue lane, `(queue, priority, enqueue_shard)`, has an enqueue and a claim sequence. From schema v053 they are created by the schema owner, whichever role first enqueues into, claims from or promotes into the lane: the lane helpers call `provision_lane` and `provision_lane_sequences` in the queue-storage schema. These are `SECURITY DEFINER` functions owned by the schema owner with a pinned `search_path`. They only create lanes, after checking that the queue is set, the priority is 1–4 and the shard is 0–63. A runtime therefore needs neither schema `CREATE` nor default privileges to start using a new queue, priority or shard.
+
+From schema v073, only roles that may `INSERT` or `UPDATE` `queue_enqueue_heads` or `queue_claim_heads` can execute them, so a read-only role with schema `USAGE` cannot create lanes. The migration, and each later schema preparation, gives `EXECUTE` to the roles that hold those table privileges at that moment and takes it from `PUBLIC` and everyone else. For a role you add later, grant both, as the [runtime grants](#runtime-grants) do. Without `EXECUTE`, a role's first use of a new lane falls back to creating its sequences itself, which needs schema `CREATE`.
+
+Their inserts into `queue_lanes`, `queue_enqueue_heads` and `queue_claim_heads` fire those tables' triggers as the schema owner, so don't grant `TRIGGER` on them to any other role. `provision_lane` refuses to run while one of the tables has an enabled trigger whose function is neither Awa's own nor owned by the table owner or a superuser.
 
 A new lane sequence gets the privileges of the head table it backs. A role that may `INSERT` or `UPDATE` `queue_enqueue_heads` gets `USAGE, SELECT, UPDATE` on the enqueue sequences, and one that may only `SELECT` it gets `SELECT`; `queue_claim_heads` does the same for the claim sequences. Granting the runtime the table privileges above is enough, and no sequence default privileges are needed for lanes.
 
@@ -139,7 +177,7 @@ From schema v054 each queue-storage schema has `ensure_claim_batch_job_index(slo
 
 ## Attempt guard
 
-From schema v069 each queue-storage schema has `assert_attempt(...)`, the attempt guard of [ADR-042](../adr/042-caller-owned-finalization-transactions.md). It is `SECURITY DEFINER`, owned by the owner of `leases`, with a pinned `search_path` and every table it reads schema-qualified. `PUBLIC` cannot execute it. Each time the migration or installer runs, `EXECUTE` is granted to every role that then holds `UPDATE` on `leases`, which includes `awa_runtime`; grants made by hand are kept. If the owner of `leases` cannot read the receipt and closure tables, the installer warns and leaves the function out.
+From schema v078 each queue-storage schema has `assert_attempt(...)`, the attempt guard of [ADR-042](../adr/042-caller-owned-finalization-transactions.md). It is `SECURITY DEFINER`, owned by the owner of `leases`, with a pinned `search_path` and every table it reads schema-qualified. `PUBLIC` cannot execute it. Each time the migration or installer runs, `EXECUTE` is granted to every role that then holds `UPDATE` on `leases`, which includes `awa_runtime`; grants made by hand are kept. If the owner of `leases` cannot read the receipt and closure tables, the installer warns and leaves the function out.
 
 A handler calls the guard on its worker's pool, so the runtime role needs nothing more. A separate application role that guards attempts from its own connections needs `EXECUTE` on the function in each queue-storage schema it guards (the default is `awa`):
 
@@ -158,7 +196,7 @@ Repeat the schema, table, sequence, function, and default-privilege grants for a
 
 Runtime triggers maintain queue counts, descriptors, uniqueness claims, and other metadata as the invoking role. The elected maintenance task promotes and rescues jobs, refreshes metadata, and reclaims eligible ring slots. Consequently a login holding `awa_runtime` is trusted Awa infrastructure: do not grant it to a producer-only application or a public callback service.
 
-[ADR-042](../adr/042-caller-owned-finalization-transactions.md) and [ADR-043](../adr/043-postgresql-capability-functions.md) describe accepted/proposed boundaries for a narrower application finalizer and capability-specific runtime roles. They are not implemented by the current 0.6 or 0.7 development runtime.
+[ADR-042](../adr/042-caller-owned-finalization-transactions.md) and [ADR-043](../adr/043-postgresql-capability-functions.md) describe accepted/proposed boundaries for a narrower application finalizer and capability-specific runtime roles. Neither 0.6 nor 0.7 implements them.
 
 ## Verify the split
 

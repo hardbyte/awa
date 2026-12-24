@@ -7,6 +7,7 @@
 //! enqueue a live job on that lane and one on a lower priority of the same
 //! queue. Both must be claimed, and at most one claim call may come back
 //! empty: the one that moves the lane's cursor over the spent run.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use awa_model::{
     admin, audited_sql, insert, migrations, storage, InsertOpts, InsertParams, QueueStorage,
@@ -48,6 +49,14 @@ enum Layout {
 
 async fn setup(pool: &PgPool) -> Result<QueueStorage, Box<dyn std::error::Error>> {
     migrations::run(pool).await?;
+    // Migrating leaves a new database on queue storage; this test stages the
+    // transition itself.
+    sqlx::query("UPDATE awa.storage_transition_state SET current_engine = 'canonical', state = 'canonical', details = '{}'::jsonb, finalized_at = NULL")
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM awa.runtime_storage_backends")
+        .execute(pool)
+        .await?;
     let store = QueueStorage::new(QueueStorageConfig {
         schema: SCHEMA.to_string(),
         queue_slot_count: 4,
@@ -245,13 +254,13 @@ async fn the_released_spent_prefix_costs_an_empty_claim_per_gap(pool: PgPool) ->
     let store = setup(&pool).await?;
     let current = claim_function(&pool).await?;
     let start = current
-        .find("count(*) FILTER (WHERE NOT selected_with_spent.attempt_spent)")
+        .find("-- bool_and, not a count compared with zero")
         .ok_or("no v061 prefix")?;
     let end = current[start..]
-        .find("WHERE unspent_through = 0;")
+        .find("WHERE spent_through;")
         .ok_or("no v061 prefix end")?
         + start
-        + "WHERE unspent_through = 0;".len();
+        + "WHERE spent_through;".len();
     let line_start = current[..start].rfind('\n').ok_or("no line start")? + 1;
     let old = format!(
         "{}{}{}",

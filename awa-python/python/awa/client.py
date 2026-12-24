@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 
 import datetime as dt
+import warnings
 from typing import Any, Awaitable, Callable, Literal, TypedDict, TypeVar
 
 from awa._awa import (
@@ -91,6 +92,17 @@ class JobCount(TypedDict):
 
     count: int
     exact: bool
+
+
+def _warn_queue_stripes(count: int) -> None:
+    if count > 1:
+        warnings.warn(
+            "queue_storage_queue_stripe_count is deprecated and will be removed in "
+            "0.8; use enqueue shards or PartitionedQueue, and drain "
+            "the striped queues first (see the 0.6 to 0.7 upgrade guide)",
+            DeprecationWarning,
+            stacklevel=3,
+        )
 
 
 def _merge_filter(filter: JobFilter | None, fields: dict[str, Any]) -> JobFilter | None:
@@ -305,7 +317,11 @@ class AsyncClient:
 
         Batch-level keyword arguments are defaults. ``opts`` can override
         ``queue`` and ``ordering_key`` per job.
+
+        ``queue_storage_queue_stripe_count`` is deprecated. Leave it at 1 and
+        use enqueue shards for a hot queue.
         """
+        _warn_queue_stripes(queue_storage_queue_stripe_count)
         return await self._raw.enqueue_many_copy(
             jobs,
             kind=kind,
@@ -469,6 +485,61 @@ class AsyncClient:
     async def delete_cron_job(self, name: str) -> bool:
         """Delete a cron schedule by name. Returns ``True`` if it existed."""
         return await self._raw.delete_cron_job(name)
+
+    async def upsert_cron_job(
+        self,
+        name: str,
+        cron_expr: str,
+        args: Any,
+        *,
+        kind: str | None = None,
+        timezone: str = "UTC",
+        queue: str = "default",
+        priority: int = 2,
+        max_attempts: int = 25,
+        tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        missed_fire_policy: str = "coalesce",
+    ) -> None:
+        """Create or update a cron schedule while the application runs.
+
+        Unlike :py:meth:`periodic`, the row is written to ``awa.cron_jobs``
+        immediately and the maintenance leader evaluates it without a
+        restart. ``args`` is a dataclass, pydantic model or dict; the job
+        kind comes from its class name as in :py:meth:`insert`, or from
+        ``kind``. Idempotent by ``name``. The row has no owner, so owner
+        reconciliation never retires it, and it cannot replace a schedule
+        owned by an authoritative owner (raises ``ValidationError``).
+        """
+        return await self._raw.upsert_cron_job(
+            name,
+            cron_expr,
+            args,
+            kind=kind,
+            timezone=timezone,
+            queue=queue,
+            priority=priority,
+            max_attempts=max_attempts,
+            tags=tags if tags is not None else [],
+            metadata=metadata,
+            missed_fire_policy=missed_fire_policy,
+        )
+
+    async def pause_cron_job(self, name: str, *, paused_by: str | None = None) -> bool:
+        """Pause a cron schedule. Returns ``True`` if it existed."""
+        return await self._raw.pause_cron_job(name, paused_by=paused_by)
+
+    async def resume_cron_job(self, name: str) -> bool:
+        """Resume a paused cron schedule. Returns ``True`` if it existed."""
+        return await self._raw.resume_cron_job(name)
+
+    async def trigger_cron_job(self, name: str) -> Job:
+        """Enqueue one job from a schedule now, without moving its next fire.
+
+        Works on paused schedules. Raises ``ValidationError`` if the
+        schedule does not exist.
+        """
+        return await self._raw.trigger_cron_job(name)
 
     async def queue_stats(self) -> list[QueueStat]:
         """Per-queue statistics."""
@@ -779,6 +850,16 @@ class AsyncClient:
     async def shutdown(self, timeout_ms: int = 2000) -> None:
         """Graceful shutdown: stop workers and drain in-flight jobs.
 
+        Running jobs first observe ``job.is_cancelled()``. When the timeout
+        expires, abandoned Python handlers receive an asyncio cancellation
+        request. Use ``finally`` for resource cleanup and allow
+        ``asyncio.CancelledError`` to propagate. Cancellation is cooperative;
+        it cannot stop blocking code, threads, or separately spawned tasks.
+        After the worker timeout, shutdown allows up to one additional second
+        for Python cancellation cleanup. It warns and returns if handlers
+        still have not finished. Cancelling the shutdown waiter does not stop
+        the accepted shutdown or its cleanup.
+
         The connection pool remains open so you can still query the
         database after shutdown (e.g. to verify final state). Call
         :meth:`close` when you're done to release all connections.
@@ -868,6 +949,13 @@ class AsyncClient:
         with its JSON Schema when it is a pydantic model or pydantic is
         installed. Read it back with ``job.output_as(output)``.
 
+        Handlers can check ``job.is_cancelled()`` for graceful cancellation.
+        If an attempt outlives its deadline grace, or shutdown aborts it after
+        its timeout, Awa also requests asyncio task cancellation. Release
+        resources in ``finally`` and propagate ``asyncio.CancelledError``.
+        This is cooperative: blocking code, spawned threads and child tasks
+        require their own lifetime management.
+
         Example::
 
             @client.task(SendEmail, queue="email", output=Delivery)
@@ -893,7 +981,6 @@ class AsyncClient:
         queue: str = "default",
     ) -> Callable[[Callable[[Job[T]], Awaitable[Any]]], Callable[[Job[T]], Awaitable[Any]]]:
         """Deprecated: use ``task()`` instead."""
-        import warnings
         warnings.warn(
             "client.worker() is deprecated, use client.task() instead",
             DeprecationWarning,
@@ -1030,6 +1117,7 @@ class AsyncClient:
         descriptor_retention_days: float | None = None,
         cleanup_batch_size: int | None = None,
         leader_election_interval_ms: int | None = None,
+        maintenance_leader: bool = True,
         heartbeat_interval_ms: int | None = None,
         promote_interval_ms: int | None = None,
         heartbeat_rescue_interval_ms: int | None = None,
@@ -1103,11 +1191,30 @@ class AsyncClient:
         ``deadlock_timeout`` or the statement's lock waits can reach
         ``statement_timeout``. Neither limit bounds the entire prune.
 
+        ``maintenance_leader=False`` keeps this runtime from ever contending
+        for maintenance leadership. It still claims and runs jobs, heartbeats,
+        publishes runtime snapshots and keeps its own periodic job
+        declarations synced, but never promotes, rescues or cleans up for the
+        fleet, and maintenance settings passed here only apply on a runtime
+        that leads. At least one live runtime must keep the default ``True``;
+        an opted-out runtime logs a warning while it sees none.
+
         Queue dicts also accept ``claimers`` and ``claim_batch_size`` for hot
         queue-storage queues. ``claimers`` adds dispatcher/claimer loops that
         share the queue's worker permits; benchmark ``2`` or ``4`` before
         raising it further.
+
+        Queue dicts also accept ``ring_pin_aging_escalation`` (default
+        ``True``). While a lane of the queue is starved and keeps queue prune
+        from reclaiming the oldest sealed ring slot, the queue claims with a
+        shorter priority-aging interval so that the lane's rows in that slot
+        are served; ``False`` always claims with
+        ``priority_aging_interval_ms``.
+
+        ``queue_storage_queue_stripe_count`` is deprecated. Leave it at 1 and
+        use enqueue shards or ``PartitionedQueue`` for a hot queue.
         """
+        _warn_queue_stripes(queue_storage_queue_stripe_count)
         return await self._raw.start(
             queues,
             poll_interval_ms=poll_interval_ms,
@@ -1117,6 +1224,7 @@ class AsyncClient:
             descriptor_retention_days=descriptor_retention_days,
             cleanup_batch_size=cleanup_batch_size,
             leader_election_interval_ms=leader_election_interval_ms,
+            maintenance_leader=maintenance_leader,
             heartbeat_interval_ms=heartbeat_interval_ms,
             promote_interval_ms=promote_interval_ms,
             heartbeat_rescue_interval_ms=heartbeat_rescue_interval_ms,
@@ -1281,7 +1389,11 @@ class Client:
 
         Batch-level keyword arguments are defaults. ``opts`` can override
         ``queue`` and ``ordering_key`` per job.
+
+        ``queue_storage_queue_stripe_count`` is deprecated. Leave it at 1 and
+        use enqueue shards for a hot queue.
         """
+        _warn_queue_stripes(queue_storage_queue_stripe_count)
         return self._raw.enqueue_many_copy_sync(
             jobs,
             kind=kind,
@@ -1412,6 +1524,61 @@ class Client:
     def delete_cron_job(self, name: str) -> bool:
         """Delete a cron schedule by name. Returns ``True`` if it existed."""
         return self._raw.delete_cron_job_sync(name)
+
+    def upsert_cron_job(
+        self,
+        name: str,
+        cron_expr: str,
+        args: Any,
+        *,
+        kind: str | None = None,
+        timezone: str = "UTC",
+        queue: str = "default",
+        priority: int = 2,
+        max_attempts: int = 25,
+        tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        missed_fire_policy: str = "coalesce",
+    ) -> None:
+        """Create or update a cron schedule while the application runs.
+
+        Unlike :py:meth:`periodic`, the row is written to ``awa.cron_jobs``
+        immediately and the maintenance leader evaluates it without a
+        restart. ``args`` is a dataclass, pydantic model or dict; the job
+        kind comes from its class name as in :py:meth:`insert`, or from
+        ``kind``. Idempotent by ``name``. The row has no owner, so owner
+        reconciliation never retires it, and it cannot replace a schedule
+        owned by an authoritative owner (raises ``ValidationError``).
+        """
+        return self._raw.upsert_cron_job_sync(
+            name,
+            cron_expr,
+            args,
+            kind=kind,
+            timezone=timezone,
+            queue=queue,
+            priority=priority,
+            max_attempts=max_attempts,
+            tags=tags if tags is not None else [],
+            metadata=metadata,
+            missed_fire_policy=missed_fire_policy,
+        )
+
+    def pause_cron_job(self, name: str, *, paused_by: str | None = None) -> bool:
+        """Pause a cron schedule. Returns ``True`` if it existed."""
+        return self._raw.pause_cron_job_sync(name, paused_by=paused_by)
+
+    def resume_cron_job(self, name: str) -> bool:
+        """Resume a paused cron schedule. Returns ``True`` if it existed."""
+        return self._raw.resume_cron_job_sync(name)
+
+    def trigger_cron_job(self, name: str) -> Job:
+        """Enqueue one job from a schedule now, without moving its next fire.
+
+        Works on paused schedules. Raises ``ValidationError`` if the
+        schedule does not exist.
+        """
+        return self._raw.trigger_cron_job_sync(name)
 
     def queue_stats(self) -> list[QueueStat]:
         """Per-queue statistics."""

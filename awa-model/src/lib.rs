@@ -20,14 +20,19 @@ pub mod partitioned_queue;
 pub mod queue_storage;
 mod read_transaction;
 pub mod reschedule;
+pub mod runtime_control;
 pub mod storage;
 mod storage_footprint_sql;
+pub(crate) mod sync;
 pub mod tag_index;
 pub mod trace;
 pub mod unique;
+pub mod unique_claims;
 mod wakeup;
 
 pub use wakeup::flush_wakeups;
+#[doc(hidden)]
+pub use wakeup::queue_channel;
 
 // Re-exports for ergonomics
 pub use adapter::postgres::{prepare_job_insert, prepare_raw_job_insert, PreparedJobInsert};
@@ -64,12 +69,16 @@ pub use partitioned_queue::{
     partition_for_ordering_key, partition_hash64, PartitionedQueue, PartitionedQueueError,
 };
 pub use queue_storage::{
-    AttemptToken, ClaimedEntry, ClaimedRuntimeJob, PendingReadyLane, PromoteOutcome, PromotionLane,
-    PruneDurations, PruneOutcome, QueueCounts, QueueRingPin, QueueStorage, QueueStorageConfig,
-    RescueBatch, RescueBatchOptions, RescueScanCursor, RescueScanProgress, RescueSlotOrder,
-    RingLedgerFoldOutcome, RingRotationCadence, RotateOutcome, RuntimeBatchCompletion, SkipReason,
-    TerminalDeltaRollupOutcome, TerminalRollupFoldOutcome,
+    AttemptParkOutcome, AttemptToken, ClaimedEntry, ClaimedRuntimeJob, LaneParkOutcome,
+    ParkedSlots, ParkedSlotsOutcome, ParkedSlotsUsage, PendingReadyLane, PromoteOutcome,
+    PromotionLane, PruneDurations, PruneOutcome, QueueCounts, QueueRingPin, QueueServingState,
+    QueueStorage, QueueStorageConfig, RescueBatch, RescueBatchOptions, RescueScanCursor,
+    RescueScanProgress, RescueSlotOrder, RingLedgerFoldOutcome, RingRotationCadence, RotateOutcome,
+    RuntimeBatchCompletion, SkipReason, SpentClaimHeadAdvance, SpentClaimHeadAdvances,
+    SpentClaimHeadFailure, TerminalDeltaRollupOutcome, TerminalRollupFoldOutcome,
 };
+#[doc(hidden)]
+pub use read_transaction::LongReadHold;
 pub use storage::StorageStatus;
 
 // Re-export the derive macro

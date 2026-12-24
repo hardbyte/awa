@@ -4,46 +4,35 @@
 CREATE OR REPLACE FUNCTION awa.claim_routes_min_version() RETURNS text
 LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$ SELECT '0.7.0'::text $$;
 
-CREATE OR REPLACE FUNCTION awa.configure_claim_routes(p_schema text, p_enabled boolean)
+-- Install or refresh the compact directory of a schema whose installer lock
+-- the caller holds. It covers the queue ring and, where they exist, the parked
+-- slots (ADR-058). A new slot starts uncovered, so claims probe it.
+CREATE OR REPLACE FUNCTION awa.install_claim_routes(p_schema text)
 RETURNS void LANGUAGE plpgsql SECURITY INVOKER
 SET search_path = pg_catalog, pg_temp
 SET quote_all_identifiers = off
-AS $configure$
+AS $install$
 DECLARE
     slots integer;
     slots_match boolean;
+    all_slots integer[];
+    parked integer[] := '{}';
 BEGIN
-    IF p_enabled IS NULL OR current_setting('transaction_isolation') <> 'read committed' THEN
-        RAISE EXCEPTION 'configure_claim_routes requires a mode and READ COMMITTED';
-    END IF;
-    PERFORM pg_advisory_xact_lock(hashtextextended(format('awa.queue_storage.install:%I', p_schema), 0));
-    IF p_schema !~ '^[a-z_][a-z0-9_]*$' OR NOT EXISTS (
-        SELECT FROM awa.queue_storage_schemas() AS discovered WHERE schema_name = p_schema
-    ) THEN
-        RAISE EXCEPTION 'untrusted or missing queue storage schema %', p_schema;
-    END IF;
-    IF position('INSERT INTO ' || quote_ident(p_schema) || '.lease_claim_batches' IN
-        pg_get_functiondef(format('%I.claim_ready_runtime(text,bigint,double precision,double precision)',
-                                  p_schema)::regprocedure)) = 0 THEN
-        RAISE EXCEPTION 'compact routing requires receipt mode';
+    IF p_schema !~ '^[a-z_][a-z0-9_]*$' THEN
+        RAISE EXCEPTION 'invalid queue storage schema %', p_schema;
     END IF;
     EXECUTE format('SELECT slot_count FROM %I.queue_ring_state WHERE singleton', p_schema)
         INTO STRICT slots;
-    IF NOT p_enabled THEN
-        IF to_regclass(format('%I.claim_route_state', p_schema)) IS NOT NULL THEN
-            PERFORM awa.install_claim_functions(p_schema, slots, true, false);
-            EXECUTE format('UPDATE %I.claim_route_state SET enabled = false', p_schema);
-            PERFORM awa.pin_function_search_paths(p_schema);
-        END IF;
-        RETURN;
-    END IF;
-
     EXECUTE format('SELECT count(*) = $1 AND min(slot) = 0 AND max(slot) = $1 - 1
                     FROM %I.queue_ring_slots', p_schema)
         INTO slots_match USING slots;
     IF slots_match IS NOT TRUE THEN
         RAISE EXCEPTION 'queue ring slots do not match the queue slot count';
     END IF;
+    IF to_regclass(format('%I.parked_slots', p_schema)) IS NOT NULL THEN
+        EXECUTE format('SELECT array_agg(slot ORDER BY slot) FROM %I.parked_slots', p_schema) INTO parked;
+    END IF;
+    all_slots := ARRAY(SELECT generate_series(0, slots - 1)) || parked;
     IF to_regclass(format('%I.claim_route_state', p_schema)) IS NULL THEN
         EXECUTE format($ddl$
             CREATE TABLE IF NOT EXISTS %1$I.claim_route_state (
@@ -64,14 +53,28 @@ BEGIN
                 priority smallint NOT NULL,
                 enqueue_shard smallint NOT NULL,
                 next_lane_seq bigint NOT NULL,
-                ready_slot integer NOT NULL CHECK (ready_slot >= 0 AND ready_slot < %2$s)
+                ready_slot integer NOT NULL,
+                CONSTRAINT route_ends_ready_slot_check
+                    CHECK (ready_slot >= 0 AND ready_slot < %2$s OR ready_slot IN (1000, 1001))
             );
             ALTER TABLE %1$I.route_ends REPLICA IDENTITY FULL;
             CREATE INDEX IF NOT EXISTS route_ends_lane ON %1$I.route_ends
                 (queue, priority, enqueue_shard, next_lane_seq, ready_slot);
             CREATE INDEX IF NOT EXISTS route_ends_slot ON %1$I.route_ends (ready_slot);
         $ddl$, p_schema, slots);
+    ELSIF parked <> '{}' AND EXISTS (
+        SELECT FROM pg_constraint
+        WHERE conrelid = format('%I.route_ends', p_schema)::regclass
+          AND conname = 'route_ends_ready_slot_check'
+          AND pg_get_constraintdef(oid) !~ '1001'
+    ) THEN
+        -- A directory from before it covered parked slots.
+        EXECUTE format('ALTER TABLE %I.route_ends DROP CONSTRAINT route_ends_ready_slot_check,
+            ADD CONSTRAINT route_ends_ready_slot_check
+            CHECK (ready_slot >= 0 AND ready_slot < %s OR ready_slot IN (1000, 1001))', p_schema, slots);
     END IF;
+    EXECUTE format('INSERT INTO %I.route_slots(slot) SELECT unnest($1) ON CONFLICT DO NOTHING', p_schema)
+        USING parked;
 
     EXECUTE format($ddl$
         -- A transaction can select its target before rotation and write after
@@ -174,7 +177,7 @@ BEGIN
             candidate record;
         BEGIN
             FOR v_target_slot IN
-                SELECT possible.slot FROM generate_series(0, %2$s - 1) AS possible(slot)
+                SELECT possible.slot FROM unnest(%2$L::integer[]) AS possible(slot)
                 LEFT JOIN %1$I.route_slots s USING (slot) WHERE s.covered IS NOT TRUE
                 UNION
                 SELECT e.ready_slot FROM %1$I.route_ends e
@@ -200,7 +203,7 @@ BEGIN
                 ) near
                 WHERE (near.ready_slot, near.ready_generation) IS DISTINCT FROM (target, generation)
                 ORDER BY near.next_lane_seq LIMIT 1;
-                $probe$, slots) || $ddl$
+                $probe$, all_slots) || $ddl$
                 IF candidate.first_lane_seq IS NOT NULL AND
                    (start_pos IS NULL OR candidate.first_lane_seq < start_pos) THEN
                     ready_slot := candidate.ready_slot;
@@ -214,8 +217,47 @@ BEGIN
             END IF;
         END
         $$;
-    $ddl$, p_schema, slots);
+    $ddl$, p_schema, all_slots);
 
+END
+$install$;
+
+REVOKE EXECUTE ON FUNCTION awa.install_claim_routes(text) FROM PUBLIC;
+
+CREATE OR REPLACE FUNCTION awa.configure_claim_routes(p_schema text, p_enabled boolean)
+RETURNS void LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+SET quote_all_identifiers = off
+AS $configure$
+DECLARE
+    slots integer;
+BEGIN
+    IF p_enabled IS NULL OR current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'configure_claim_routes requires a mode and READ COMMITTED';
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtextextended(format('awa.queue_storage.install:%I', p_schema), 0));
+    IF p_schema !~ '^[a-z_][a-z0-9_]*$' OR NOT EXISTS (
+        SELECT FROM awa.queue_storage_schemas() AS discovered WHERE schema_name = p_schema
+    ) THEN
+        RAISE EXCEPTION 'untrusted or missing queue storage schema %', p_schema;
+    END IF;
+    IF position('INSERT INTO ' || quote_ident(p_schema) || '.lease_claim_batches' IN
+        pg_get_functiondef(format('%I.claim_ready_runtime(text,bigint,double precision,double precision)',
+                                  p_schema)::regprocedure)) = 0 THEN
+        RAISE EXCEPTION 'compact routing requires receipt mode';
+    END IF;
+    EXECUTE format('SELECT slot_count FROM %I.queue_ring_state WHERE singleton', p_schema)
+        INTO STRICT slots;
+    IF NOT p_enabled THEN
+        IF to_regclass(format('%I.claim_route_state', p_schema)) IS NOT NULL THEN
+            PERFORM awa.install_claim_functions(p_schema, slots, true, false);
+            EXECUTE format('UPDATE %I.claim_route_state SET enabled = false', p_schema);
+            PERFORM awa.pin_function_search_paths(p_schema);
+        END IF;
+        RETURN;
+    END IF;
+
+    PERFORM awa.install_claim_routes(p_schema);
     PERFORM awa.install_claim_functions(p_schema, slots, true, true);
     PERFORM awa.pin_function_search_paths(p_schema);
     LOCK TABLE awa.runtime_instances IN SHARE MODE NOWAIT;

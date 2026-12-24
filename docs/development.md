@@ -17,7 +17,7 @@ This page is a short orientation for contributors building Awa locally. Release 
 
 ## Local checks
 
-Start a supported PostgreSQL instance and provide its URL to the test suite:
+Start a PostgreSQL 15 or newer instance and provide its URL to the test suite:
 
 ```bash
 docker run -d --name awa-pg \

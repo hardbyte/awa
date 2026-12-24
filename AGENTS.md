@@ -29,12 +29,24 @@ DATABASE_URL=postgres://postgres:test@localhost:15432/awa_test uv run pytest tes
 Read the redirected log and check the real exit status; do not trust a green
 exit code from a piped or backgrounded command.
 
+### Lint policy
+
+Production code must not use `unwrap`, `expect`, `panic!` or `unsafe`
+(`[workspace.lints]`; `awa-python` repeats the table). A call that cannot
+fail keeps its `expect` under `#[expect(clippy::expect_used, reason = "…")]` on
+the smallest enclosing statement. Std `Mutex`/`RwLock` guards go through the
+`lock_unpoisoned` / `read_unpoisoned` / `write_unpoisoned` helpers in each
+crate's `sync` module. Integration test roots (`*/tests/*.rs`) carry
+`#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]`.
+
 ### Version matrix
 
 CI runs the sharded Rust suite and the queue-storage leg against **Postgres 17,
-18 and 19** — every major runs the whole suite, because the schema, its
-partitioning, and the planner behaviour the claim path depends on are all
-version-sensitive.
+18 and 19** — every one of those majors runs the whole suite, because the
+schema, its partitioning, and the planner behaviour the claim path depends on
+are all version-sensitive. PostgreSQL 15 is the oldest supported version. CI runs
+only the `heavy` shard on 16 and nothing on 15, so run the claim tests on 15
+locally when changing claim SQL.
 
 The Python suite runs on the **newest two CPython releases**. The support
 window is whatever `requires-python` says (3.10+), and the `abi3-py310` wheel
@@ -126,6 +138,8 @@ Checklist for any new `awa-model/migrations/vNNN_*.sql`:
 
 - [ ] Keep every object used by N−1 binaries compatible: no drops, type changes, or tightened constraints; make new objects and columns additive.
 - [ ] Make the migration safe to re-run: `IF NOT EXISTS` on `CREATE TABLE` / `SEQUENCE` / `INDEX`, `CREATE OR REPLACE` for functions and views, `DROP TRIGGER IF EXISTS` before each `CREATE TRIGGER`, guarded `DO` blocks for anything with no `IF NOT EXISTS` form (`CREATE TYPE`), and `ON CONFLICT (version) DO NOTHING` on the `awa.schema_version` row. `migrations::tests::every_migration_guards_its_ddl` enforces the top-level cases; `test_every_migration_is_individually_re_runnable` proves it against a real database.
+- [ ] Apply per-slot DDL on a queue-ring table to the parked slots too (`parked_slots`, numbered 1000 and 1001, present where `awa.configure_ring_parking` ran). A loop over `queue_ring_state.slot_count` misses them. `a_parked_partition_matches_a_ring_partition` compares the two after a fresh enable.
+- [ ] In `awa.install_queue_storage_substrate` (v023), run DDL on an existing table through `awa.install_ddl`, or inside an `IF` that finds the change missing. `IF NOT EXISTS` still takes the table's lock, and `prepare_schema` runs the installer beside live fleets. `install_live_fleet_test` enforces this.
 - [ ] Keep every step transaction-safe — the runner applies the whole pending range in one transaction, so no `CREATE INDEX CONCURRENTLY`, `VACUUM`, or statement-level `BEGIN` / `COMMIT` / `ROLLBACK` / `SAVEPOINT`. `migrations::tests::every_migration_step_is_transaction_safe` enforces this.
 - [ ] In the header, link the issue and state how N−1 binaries operate against the migrated schema.
 - [ ] Safe under live load: no long `ACCESS EXCLUSIVE` holds on hot tables; note the expected wall time on realistic data volumes.

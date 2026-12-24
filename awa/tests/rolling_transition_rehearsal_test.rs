@@ -55,6 +55,7 @@
 //!   cargo test -p awa --test rolling_transition_rehearsal_test \
 //!     -- --ignored --nocapture
 //! ```
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod ci_timing;
 
@@ -374,6 +375,7 @@ async fn test_rolling_transition_with_live_producers_rust_and_python() {
     let pool = pool().await;
     reset_schema(&pool, &qs_schema).await;
     migrations::run(&pool).await.expect("migrations");
+    awa_testing::setup::reset_to_canonical(&pool).await;
     eprintln!(
         "[rehearsal] setup done; storage: {}",
         storage_state_summary(&pool).await

@@ -1,0 +1,177 @@
+//! `awa migrate` puts a new database on queue storage (v075), whether or not
+//! a worker has started, and leaves one with work on the old engine alone.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use awa::{Client, JobArgs, JobResult, QueueConfig, QueueStorageConfig};
+use awa_model::{insert_with, migrations, storage, InsertOpts};
+use awa_testing::setup::{reset_to_canonical, TestDatabase};
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+const QUEUE: &str = "new_database";
+const CUSTOM: &str = "new_database_custom";
+
+#[derive(Debug, Serialize, Deserialize, JobArgs)]
+struct NewDatabaseJob {
+    n: i64,
+}
+
+fn client(pool: &PgPool, schema: &str) -> (Client, mpsc::UnboundedReceiver<i64>) {
+    let (seen, runs) = mpsc::unbounded_channel();
+    let client = Client::builder(pool.clone())
+        .queue(
+            QUEUE,
+            QueueConfig {
+                poll_interval: Duration::from_millis(50),
+                ..QueueConfig::default()
+            },
+        )
+        .queue_storage(
+            QueueStorageConfig {
+                schema: schema.into(),
+                ..Default::default()
+            },
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .register::<NewDatabaseJob, _, _>(move |args: NewDatabaseJob, _ctx| {
+            let seen = seen.clone();
+            async move {
+                let _ = seen.send(args.n);
+                Ok(JobResult::Completed)
+            }
+        })
+        .build()
+        .expect("client should build");
+    (client, runs)
+}
+
+async fn insert(pool: &PgPool, n: i64) {
+    insert_with(
+        pool,
+        &NewDatabaseJob { n },
+        InsertOpts {
+            queue: QUEUE.into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("insert");
+}
+
+async fn active_schema(pool: &PgPool) -> Option<String> {
+    sqlx::query_scalar("SELECT awa.active_queue_storage_schema()")
+        .fetch_one(pool)
+        .await
+        .expect("active schema")
+}
+
+async fn replay_v075(pool: &PgPool) {
+    for (_, _, sql) in migrations::migration_sql_range(74, 75) {
+        sqlx::raw_sql(awa_model::audited_sql(sql))
+            .execute(pool)
+            .await
+            .expect("replay v075");
+    }
+}
+
+async fn expect_run(runs: &mut mpsc::UnboundedReceiver<i64>, n: i64) {
+    let ran = tokio::time::timeout(Duration::from_secs(20), runs.recv())
+        .await
+        .expect("the job should run");
+    assert_eq!(ran, Some(n));
+}
+
+/// The case of #935: jobs enqueued before the first worker starts.
+#[tokio::test]
+async fn jobs_enqueued_before_the_first_worker_use_queue_storage() {
+    let db = TestDatabase::empty().await;
+    let pool = db.pool().clone();
+    migrations::run(&pool).await.expect("migrate");
+    assert_eq!(active_schema(&pool).await.as_deref(), Some("awa"));
+
+    insert(&pool, 1).await;
+    let canonical: i64 = sqlx::query_scalar("SELECT count(*) FROM awa.jobs_hot")
+        .fetch_one(&pool)
+        .await
+        .expect("canonical rows");
+    assert_eq!(canonical, 0);
+
+    let (client, mut runs) = client(&pool, "awa");
+    client.start().await.expect("start");
+    expect_run(&mut runs, 1).await;
+    client.shutdown(Duration::from_secs(5)).await;
+
+    let before = storage::status(&pool).await.expect("status");
+    replay_v075(&pool).await;
+    migrations::run(&pool).await.expect("migrate again");
+    let after = storage::status(&pool).await.expect("status");
+    assert_eq!(before.transition_epoch, after.transition_epoch);
+}
+
+#[tokio::test]
+async fn a_database_with_canonical_jobs_or_a_staged_transition_is_left_alone() {
+    let db = TestDatabase::empty().await;
+    let pool = db.pool().clone();
+    migrations::run(&pool).await.expect("migrate");
+    reset_to_canonical(&pool).await;
+    insert(&pool, 1).await;
+    replay_v075(&pool).await;
+    assert_eq!(
+        storage::status(&pool).await.expect("status").state,
+        "canonical"
+    );
+    assert_eq!(active_schema(&pool).await, None);
+
+    sqlx::query("DELETE FROM awa.jobs_hot")
+        .execute(&pool)
+        .await
+        .expect("drain");
+    storage::prepare(&pool, "queue_storage", serde_json::json!({"schema": "awa"}))
+        .await
+        .expect("prepare");
+    replay_v075(&pool).await;
+    assert_eq!(
+        storage::status(&pool).await.expect("status").state,
+        "prepared"
+    );
+}
+
+#[tokio::test]
+async fn a_custom_schema_worker_takes_over_an_unused_new_database() {
+    let db = TestDatabase::empty().await;
+    let pool = db.pool().clone();
+    migrations::run(&pool).await.expect("migrate");
+
+    let (first, mut runs) = client(&pool, CUSTOM);
+    first.start().await.expect("start on the custom schema");
+    assert_eq!(active_schema(&pool).await.as_deref(), Some(CUSTOM));
+    insert(&pool, 1).await;
+    expect_run(&mut runs, 1).await;
+
+    let (other, _runs) = client(&pool, "awa");
+    let err = other.start().await.expect_err("the schemas differ");
+    assert!(err.to_string().contains(CUSTOM), "{err}");
+    first.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn a_custom_schema_worker_refuses_a_database_the_default_schema_has_used() {
+    let db = TestDatabase::empty().await;
+    let pool = db.pool().clone();
+    migrations::run(&pool).await.expect("migrate");
+    insert(&pool, 1).await;
+
+    let (custom, _runs) = client(&pool, CUSTOM);
+    let err = custom
+        .start()
+        .await
+        .expect_err("the default schema holds a job");
+    assert!(
+        err.to_string().contains("transition state requires"),
+        "{err}"
+    );
+    assert_eq!(active_schema(&pool).await.as_deref(), Some("awa"));
+}

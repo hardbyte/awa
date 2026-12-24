@@ -7,6 +7,8 @@ use sqlx::PgPool;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use crate::sync::MutexExt;
+
 /// Python representation of a callback token.
 #[pyclass(frozen, name = "CallbackToken", skip_from_py_object)]
 #[derive(Debug, Clone)]
@@ -103,6 +105,8 @@ pub struct PyJob {
     pool: Option<PgPool>,
     /// Active queue-storage backend (only set during queue-storage dispatch).
     queue_storage: Option<Arc<QueueStorage>>,
+    /// The claim slot of the attempt's receipt (only set during queue-storage dispatch).
+    claim_slot: Option<i32>,
     /// Shared progress buffer for in-flight reporting (only set during dispatch).
     progress_buffer: Option<Arc<std::sync::Mutex<ProgressState>>>,
     /// The attempt's follow-up staging buffer (ADR-046; only set during dispatch).
@@ -145,6 +149,7 @@ impl Clone for PyJob {
             cancelled: self.cancelled.clone(),
             pool: self.pool.clone(),
             queue_storage: self.queue_storage.clone(),
+            claim_slot: self.claim_slot,
             progress_buffer: self.progress_buffer.clone(),
             follow_ups: self.follow_ups.clone(),
             output_slot: self.output_slot.clone(),
@@ -247,6 +252,15 @@ impl PyJob {
                     args_bound.get_type().as_any(),
                 )?),
             };
+            let mut metadata = metadata
+                .as_ref()
+                .map(|value| py_to_json(py, value.bind(py)))
+                .transpose()?
+                .unwrap_or(serde_json::json!({}));
+            let unique = unique_opts
+                .as_ref()
+                .map(|value| crate::transaction::parse_unique_opts(value.bind(py), &mut metadata))
+                .transpose()?;
             let opts = InsertOpts {
                 queue: queue
                     .map(|value| value.extract::<String>(py))
@@ -268,15 +282,8 @@ impl PyJob {
                     .as_ref()
                     .map(|value| crate::transaction::parse_run_at(py, value.bind(py)))
                     .transpose()?,
-                metadata: metadata
-                    .as_ref()
-                    .map(|value| py_to_json(py, value.bind(py)))
-                    .transpose()?
-                    .unwrap_or(serde_json::json!({})),
-                unique: unique_opts
-                    .as_ref()
-                    .map(|value| crate::transaction::parse_unique_opts(py, value.bind(py)))
-                    .transpose()?,
+                metadata,
+                unique,
                 ordering_key: ordering_key
                     .as_ref()
                     .map(|value| crate::transaction::parse_ordering_key(py, value.bind(py)))
@@ -409,7 +416,7 @@ impl PyJob {
     fn progress(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         // During dispatch, read from the live buffer
         if let Some(ref buffer) = self.progress_buffer {
-            let guard = buffer.lock().expect("progress lock poisoned");
+            let guard = buffer.lock_unpoisoned();
             match guard.latest() {
                 Some(value) => return json_to_py(py, value),
                 None => return Ok(py.None()),
@@ -431,7 +438,7 @@ impl PyJob {
             )
         })?;
 
-        let mut guard = buffer.lock().expect("progress lock poisoned");
+        let mut guard = buffer.lock_unpoisoned();
         guard.set_progress(percent, message.as_deref());
         Ok(())
     }
@@ -449,7 +456,7 @@ impl PyJob {
             pyo3::exceptions::PyValueError::new_err("update_metadata requires a dict")
         })?;
 
-        let mut guard = buffer.lock().expect("progress lock poisoned");
+        let mut guard = buffer.lock_unpoisoned();
         if !guard.merge_metadata(obj) {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(
                 "progress.metadata is not a JSON object; cannot merge",
@@ -474,10 +481,11 @@ impl PyJob {
         let job_id = self.id;
         let run_lease = self.run_lease;
         let queue_storage = self.queue_storage.clone();
+        let claim_slot = self.claim_slot;
 
         crate::async_bridge::future_into_py(py, async move {
             let (snapshot, target_generation) = {
-                let guard = buffer.lock().expect("progress lock poisoned");
+                let guard = buffer.lock_unpoisoned();
                 match guard.pending_snapshot() {
                     Some(pair) => pair,
                     None => return Ok(()),
@@ -486,7 +494,7 @@ impl PyJob {
 
             if let Some(store) = queue_storage {
                 store
-                    .flush_progress(&pool, job_id, run_lease, snapshot.clone())
+                    .flush_progress_in_slot(&pool, job_id, run_lease, snapshot.clone(), claim_slot)
                     .await
                     .map_err(map_awa_error)?;
             } else if let Some(schema) = QueueStorage::active_schema(&pool)
@@ -519,7 +527,7 @@ impl PyJob {
                 }
             }
 
-            let mut guard = buffer.lock().expect("progress lock poisoned");
+            let mut guard = buffer.lock_unpoisoned();
             guard.ack(target_generation);
 
             Ok(())
@@ -542,11 +550,12 @@ impl PyJob {
         let job_id = self.id;
         let run_lease = self.run_lease;
         let queue_storage = self.queue_storage.clone();
+        let claim_slot = self.claim_slot;
 
         py.detach(|| {
             pyo3_async_runtimes::tokio::get_runtime().block_on(async {
                 let (snapshot, target_generation) = {
-                    let guard = buffer.lock().expect("progress lock poisoned");
+                    let guard = buffer.lock_unpoisoned();
                     match guard.pending_snapshot() {
                         Some(pair) => pair,
                         None => return Ok(()),
@@ -555,7 +564,13 @@ impl PyJob {
 
                 if let Some(store) = queue_storage {
                     store
-                        .flush_progress(&pool, job_id, run_lease, snapshot.clone())
+                        .flush_progress_in_slot(
+                            &pool,
+                            job_id,
+                            run_lease,
+                            snapshot.clone(),
+                            claim_slot,
+                        )
                         .await
                         .map_err(map_awa_error)?;
                 } else if let Some(schema) = QueueStorage::active_schema(&pool)
@@ -587,7 +602,7 @@ impl PyJob {
                     }
                 }
 
-                let mut guard = buffer.lock().expect("progress lock poisoned");
+                let mut guard = buffer.lock_unpoisoned();
                 guard.ack(target_generation);
 
                 Ok(())
@@ -859,6 +874,7 @@ impl From<JobRow> for PyJob {
             cancelled: None,
             pool: None,
             queue_storage: None,
+            claim_slot: None,
             progress_buffer: None,
             follow_ups: None,
             output_slot: None,
@@ -884,6 +900,7 @@ impl PyJob {
         cancelled: Arc<AtomicBool>,
         pool: PgPool,
         queue_storage: Option<Arc<QueueStorage>>,
+        claim_slot: Option<i32>,
         progress_buffer: Arc<std::sync::Mutex<ProgressState>>,
         follow_ups: FollowUps,
         output_slot: OutputSlot,
@@ -898,6 +915,7 @@ impl PyJob {
         job.cancelled = Some(cancelled);
         job.pool = Some(pool);
         job.queue_storage = queue_storage;
+        job.claim_slot = claim_slot;
         job.progress_buffer = Some(progress_buffer);
         job.follow_ups = Some(follow_ups);
         job.output_slot = Some(output_slot);
@@ -1209,6 +1227,14 @@ fn py_to_json_inner(
         Ok(serde_json::Value::Bool(b))
     } else if let Ok(i) = obj.extract::<i64>() {
         Ok(serde_json::json!(i))
+    } else if obj.is_instance_of::<pyo3::types::PyInt>() {
+        obj.extract::<u64>()
+            .map(serde_json::Value::from)
+            .map_err(|_| {
+                crate::errors::validation_error(
+                    "JSON integer outside the range -2**63 to 2**64 - 1",
+                )
+            })
     } else if let Ok(f) = obj.extract::<f64>() {
         Ok(serde_json::json!(f))
     } else if let Ok(s) = obj.extract::<String>() {

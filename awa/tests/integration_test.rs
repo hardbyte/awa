@@ -1,6 +1,7 @@
 //! Integration tests for Awa — requires a running Postgres instance.
 //!
 //! Set DATABASE_URL=postgres://postgres:test@localhost:15432/awa_test
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use awa::model::{
     admin, batch_operations, insert_many, insert_with, migrations, BatchOperationFilter,
@@ -2081,6 +2082,7 @@ async fn test_cleanup_runtime_snapshots_preserves_fresh() {
         maintenance_alive: true,
         shutting_down: false,
         leader: false,
+        maintenance_leader: true,
         global_max_workers: None,
         queues: vec![],
         queue_descriptor_hashes: std::collections::HashMap::new(),

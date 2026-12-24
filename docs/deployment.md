@@ -8,7 +8,7 @@ Awa workers are stateless. Queue state lives in Postgres. A worker process typic
 
 - one dispatcher per configured queue
 - one heartbeat loop
-- the maintenance service: on the leader, a recovery loop (promotion and rescue) and a hygiene loop (cleanup, cron sync, rotation and the rest)
+- the maintenance service: on the leader, a recovery loop (promotion and rescue), a ring loop (rotation and prune) and a hygiene loop (cleanup, cron sync, batch operations and the rest)
 - one elected leader per database for rescue, promotion, cleanup, and cron evaluation
 
 That means you scale by running more worker processes, not by adding local state.
@@ -19,7 +19,7 @@ In production, treat these as separate concerns:
 
 - application worker: your Rust or Python service embedding Awa and calling `Client::start()` or `client.start()`
 - migration/admin/UI process: `awa` CLI for `migrate`, `storage`, `job`, `queue`, `cron`, and `serve`
-- PostgreSQL: the only required external dependency
+- PostgreSQL 15 or newer: the only required external dependency
 
 `awa serve` is an operator UI and admin API. It is not the worker runtime.
 
@@ -109,7 +109,7 @@ Recommended practice:
 - monitor `pg_stat_user_tables` on the active queue-storage schema; ready, tombstone, done, and terminal-delta segments should stay near zero dead tuples, lease segments may spike within the rotation window but should collapse after prune, and `attempt_state` should roughly track live long-running attempts
 - tune autovacuum for the database if the lease tables churn heavily
 - monitor `increase(awa_maintenance_prune_attempts_total{awa_ring_outcome=~"blocked|error"}[15m])` for contention or failures, alongside successful `pruned` outcomes, ring generations and accumulated rows. A positive increase can persist while recycling succeeds. If recycling has stalled, inspect long transactions and conflicting locks; for short readers, consider [`prune_lock_timeout`](configuration.md#what-the-knobs-mean) and its effect on waiting queries
-- alert when `awa_maintenance_prune_pinned_ready_age_seconds` stays above an hour: a paused, unserved or strictly starved lane is keeping the queue ring from being reclaimed. See [queue ring stops wrapping behind an unclaimed lane](troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane)
+- alert when `awa_maintenance_prune_pinned_ready_age_seconds` stays above an hour: a paused, unserved or strictly starved lane is keeping the queue ring from being reclaimed (a lane starved by strict priority is claimed on its own once a runtime has read it as starved twice, so a lane that stays old is more likely paused, unserved or rate limited; the warning's `cause` says which). See [queue ring stops wrapping behind an unclaimed lane](troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane)
 
 Queue-storage depth metrics are designed for high-cadence monitoring. The worker records `available` from lane-head cursor differences and probes queue lag from the next claimable row per lane, instead of running the exact `queue_counts` ready-row scan on every metrics tick. Use the admin API or CLI when you need exact queue counts for an operator action.
 
@@ -259,7 +259,7 @@ schema migrated for this binary, and fleet heartbeat counts:
 $ awa health --database-url "$DATABASE_URL"
 ready:              yes
 postgres:           connected
-schema version:     39 (binary expects >= 39)
+schema version:     77 (binary expects >= 77)
 storage:            active (queue_storage)
 live runtimes:      3 (0 unhealthy)
 ```
@@ -292,9 +292,9 @@ Separate deployments isolate worker capacity and handler failures, but not stora
 
 ### Storage Isolation
 
-On queue storage, all queues in a database share one set of rings. A queue that stops being claimed while it holds ready jobs, such as a paused queue, a queue with no running workers, or a lower priority starved under strict priority, stops [queue-ring reclamation for every queue](troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane) in that database until it is claimed again. [Claims that starve ring prune](troubleshooting.md#ring-prune-stays-blocked-under-claim-load) are also per ring: every runtime that claims from the database adds to the overlap that keeps prune from its lock. To keep workloads with different risk profiles from stalling each other's reclamation, for example long-paused, batch or strictly prioritised queues apart from latency-sensitive ones, give each its own database.
+On queue storage, all queues in a database share one set of rings. A queue that stops being claimed while it holds ready jobs, such as a paused queue, a queue with no running workers, or a lower priority starved under strict priority, stops [queue-ring reclamation for every queue](troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane) in that database until it is claimed again. [An attempt that runs, or waits on a callback, for longer than a trip round the ring](troubleshooting.md#ring-stops-wrapping-behind-a-long-running-attempt) does the same until it ends. [Parked slots](parked-slots-and-claim-routing.md#parked-slots) (0.7, opt-in) contain both. [Claims that starve ring prune](troubleshooting.md#ring-prune-stays-blocked-under-claim-load) are also per ring: every runtime that claims from the database adds to the overlap that keeps prune from its lock. To keep workloads with different risk profiles from stalling each other's reclamation, for example long-paused, long-running, batch or strictly prioritised queues apart from latency-sensitive ones, give each its own database.
 
-The boundary is the database, not the queue-storage schema. A database holds one Awa installation: the `awa` control schema records a single active queue-storage schema, every producer path (Rust and Python inserts, `awa.insert_job` and the other SQL compatibility functions, cron, follow-up enqueues, retries, the DLQ and admin operations) writes to that schema, and a runtime configured with a `queue_storage_schema` other than the active one refuses to start. A [custom queue-storage schema](queue-storage-substrate.md#default-and-custom-schemas) replaces the default as the one active substrate; it does not run beside it.
+The boundary is the database, not the queue-storage schema. A database holds one Awa installation: the `awa` control schema records a single active queue-storage schema, every producer path (Rust and Python inserts, `awa.insert_job_compat` and the other SQL compatibility functions, cron, follow-up enqueues, retries, the DLQ and admin operations) writes to that schema, and a runtime configured with a `queue_storage_schema` other than the active one refuses to start. A [custom queue-storage schema](queue-storage-substrate.md#default-and-custom-schemas) replaces the default as the one active substrate; it does not run beside it.
 
 Each database has its own:
 
@@ -320,7 +320,7 @@ Costs:
 - no transaction spans databases: a handler or a producer transaction can enqueue atomically only into its own database, unique keys deduplicate only within one database, and a job cannot be moved between databases with `move_queue`
 - Awa's metrics carry no database attribute, so the domains can be told apart only by the resource attributes of the processes that serve them: run each database's workers in processes of their own if you need per-database metrics
 
-When not to bother: if every queue is claimed continuously, queues that mix priorities under a sustained backlog have a non-zero `priority_aging_interval`, queues are not left paused or unserved with jobs waiting, and you alert on `awa.maintenance.prune.pinned_ready_age`, on prune attempts with outcome `blocked`, and on `awa.ring.generation` that stops advancing, one database is simpler and a stall is caught before it costs much storage. `pinned_ready_age` catches a lane pinning the ring; it does not report [overlapping claims that keep prune blocked](troubleshooting.md#ring-prune-stays-blocked-under-claim-load), which only the `blocked` count and a flat ring generation show.
+When not to bother: if every queue is claimed continuously, queues that mix priorities under a sustained backlog have a non-zero `priority_aging_interval`, queues are not left paused or unserved with jobs waiting, attempts finish within about a minute, and you alert on `awa.maintenance.prune.pinned_ready_age`, on prune attempts with outcome `blocked`, and on `awa.ring.generation` that stops advancing, one database is simpler and a stall is caught before it costs much storage. `pinned_ready_age` catches a lane pinning the ring; it does not report [overlapping claims that keep prune blocked](troubleshooting.md#ring-prune-stays-blocked-under-claim-load), which only the `blocked` count and a flat ring generation show.
 
 ## Web UI Deployment
 

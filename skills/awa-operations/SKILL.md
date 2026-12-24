@@ -85,14 +85,19 @@ For a pending range crossing v045, acquire `LOCK TABLE awa.cron_jobs IN ACCESS
 EXCLUSIVE MODE` before the first pending DDL in that transaction if the table
 already exists. The Rust migrator does this automatically. Cron evaluation
 pauses until commit; the lock prevents a released enqueue from deadlocking with
-earlier storage DDL. See the 0.6→0.7 upgrade guide for the rollout boundary.
+earlier storage DDL. See the [0.7 migration notes](../../docs/migration-notes-0.7.md#external-migration-tools).
 
 Leave v066 compact claim routing off during rolling upgrades. Activation
 is a separate owner operation for receipt-mode schemas. Check the fleet
-gate and grants in the 0.6→0.7 upgrade guide. Run guard installation and
+gate and grants in [compact claim routing](../../docs/parked-slots-and-claim-routing.md#compact-claim-routing). Run guard installation and
 summary refresh in separate transactions after activation. Watch uncovered
 slots, rotation latency and vacuum progress on `route_ends`. Switching
 readers back leaves maintenance active for in-flight claims.
+
+From v067 a runtime role that cannot read `awa.runtime_controls` stops pruning.
+If the deployment has no default privileges for new `awa` tables, apply the
+[runtime control grants](../../docs/security/database-roles.md#runtime-control-privileges)
+with the migration, then check `awa control status`.
 
 Do not skip a major version. 0.5 → 0.7 is unsupported; step through 0.6.
 
@@ -114,24 +119,29 @@ specific, so follow the matching upgrade doc. The 0.6 → 0.7 upgrade is the
 current worked example and its shape generalizes:
 
 1. **Stepping stone first.** Roll the entire fleet to 0.6.2 or later before
-   applying the 0.7 (v043) ring-rotation migration; 0.6.19 is recommended, as
-   the release gate rehearses the upgrade from it. 0.6.0/0.6.1 misclassify a
-   newer schema destructively (#392).
+   applying the 0.7 (v043) ring-rotation migration; go to 0.6.20 or later.
+   0.6.0/0.6.1 misclassify a newer schema destructively (#392).
 2. **Finalize storage.** A 0.7 binary refuses `awa migrate` unless the storage
    transition is finalized (`storage status` shows `state=active`,
    `current_engine=queue_storage`) or the install is fresh.
-3. **Roll binaries and migrate in either order.** Mixed 0.6.2/0.7 is safe in
-   compatibility mode. If binaries roll first, a 0.7 worker refuses to start on
-   the old schema and crash-loops harmlessly until the migration commits.
-4. **Promote ring authority only after the fleet is fully 0.7.** Use
+3. **Set default privileges.** With a separate runtime role, running 0.6 workers
+   stop claiming when the migration commits (`permission denied for function`)
+   unless default privileges cover the new tables and functions.
+4. **Migrate, then roll binaries.** Mixed 0.6/0.7 is safe in compatibility mode.
+   A 0.7 worker refuses to start on the old schema. A 0.6 process that calls
+   `migrate()` at startup fails on the new one, so move that call to a deploy
+   step first.
+5. **Promote ring authority only after the fleet is fully 0.7.** Use
    `awa storage flip-ring-authority`, or let maintenance auto-flip once every
-   worker has been 0.7 for a stable period.
+   worker has been 0.7 for 10 minutes. No setting turns the auto-flip off, but
+   a live 0.6 worker holds it back.
 
 Crash-safety facts to respect:
 
 - After the flip, roll back only to another 0.7 build. The flip poisons the
   compatibility cursor fields and a database trigger rejects old-style cursor
-  advances, so a returning pre-flip binary fails loudly.
+  advances, so 0.6.18 and older fail loudly. 0.6.19 and later 0.6 workers start and
+  process jobs, but cannot rotate the rings: storage grows while one leads.
 - While a v043 fleet is still all-0.6 on 0.6.12 or older, deadline-based
   rescue resumes only once a 0.7 runtime takes maintenance leadership. From
   0.6.13 the released fleet drops the overdue handler and its heartbeat rescue
@@ -156,6 +166,20 @@ neither other queues' promotion nor rescue
 (`awa_maintenance_promote_lane_contention_total` counts the hand-offs). Every
 worker dispatches and heartbeats its own attempts. There is no `pg_cron` or
 external scheduler.
+
+To contain lock pressure or an incident in reclamation without stopping the
+fleet, `awa control halt --reason '..'` stops rotation, prune, rollups and
+cleanup while dispatch, promotion and rescue continue. Check `awa control
+status`: only `halted` means every live runtime has observed it and drained;
+`unconfirmed` or `degraded` names the runtimes that have not. Storage grows
+during a halt, so lift it soon with `awa control resume --halt <halt_id>`.
+Halt and resume need the operator grants in
+[runtime controls](../../docs/runtime-controls.md).
+
+`maintenance_leader(false)` (Python `maintenance_leader=False`) keeps a runtime
+out of leader election. Keep at least one live runtime without it, or
+promotion, rescue and prune stop: `leader_eligible_runtimes` in `awa control
+status` must be above 0.
 
 Late completions from a rescued attempt lose against the newer attempt via the
 `run_lease` guard, so rescue never double-commits. Set `heartbeat_staleness`
@@ -218,7 +242,7 @@ Health signals:
   [sizing workers from utilization](../../docs/configuration.md#sizing-workers-from-utilization).
   For a queue short of lanes rather than workers, follow
   [scaling a hot queue](../../docs/concepts/scaling-a-hot-queue.md); do not
-  adopt `queue_stripe_count` for new deployments (deprecation planned, #752).
+  raise `queue_stripe_count` above 1, which is deprecated (#752).
 
 On Kubernetes, set `terminationGracePeriodSeconds` above the shutdown drain
 timeout (e.g. 40s for a 30s drain) so a leader finishes draining before SIGKILL.
@@ -264,7 +288,7 @@ awa dlq purge --kind SendEmail --wait    # wait for the batch operation to finis
 - A DLQ row whose unique key's states include `failed` holds that key, so a new
   job with the same key is refused as a duplicate while the row exists. Purging
   the row, by `purge`, by ID or through DLQ retention, releases the key in the
-  same transaction. 0.6 before 0.6.19 and 0.7 up to 0.7.0-alpha.2 left the key
+  same transaction. 0.6 before 0.6.19 and 0.7 before 0.7.0-alpha.2 left the key
   claimed after a purge.
 - Enabling `dlq_enabled` does not retroactively move existing `failed` rows.
   Move them explicitly with `awa dlq move --reason ... [--all]`.
@@ -402,7 +426,11 @@ Rings rotate only when active — a frozen generation on an idle queue is health
 The condition to alert on is a frozen generation *with* accumulating rows
 (`skipped_busy`): a pinned ring, almost always caused by a long-held snapshot.
 
-A lane nobody claims also pins the queue ring: queue prune skips the oldest sealed slot with reason `queue.pending_ready` while any lane has ready rows there past its claim cursor, so a paused queue, a queue with no workers, or a lower priority starved under strict priority (`priority_aging_interval` of zero) stops reclamation for every queue. `awa.maintenance.prune.pinned_ready_age` (by `awa.job.queue`, `awa.job.priority`, `awa.queue.enqueue_shard`) and a leader warning name the lane and the age of its oldest pending row; alert when it stays above an hour. Only a claim on that lane releases it: turn priority aging on, resume the queue, or run workers for it. Moving or reprioritising the jobs leaves them pinning the slot, and so does cancelling them out of lane order; `drain_queue` or one `bulk_cancel` of the lane releases it. See [queue ring stops wrapping behind an unclaimed lane](../../docs/troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane).
+A lane nobody claims also pins the queue ring: queue prune skips the oldest sealed slot with reason `queue.pending_ready` while any lane has ready rows there past its claim cursor, so a paused queue, a queue with no workers, or a lower priority starved under strict priority (`priority_aging_interval` of zero) stops reclamation for every queue. `awa.maintenance.prune.pinned_ready_age` (by `awa.job.queue`, `awa.job.priority`, `awa.queue.enqueue_shard`) and a leader warning name the lane and the age of its oldest pending row; alert when it stays above an hour. Without parked slots (below), only a claim on that lane releases it: turn priority aging on, resume the queue, or run workers for it. Moving or reprioritising the jobs leaves them pinning the slot, and so does cancelling them out of lane order; `drain_queue` or one `bulk_cancel` of the lane releases it. See [queue ring stops wrapping behind an unclaimed lane](../../docs/troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane).
+
+An attempt that runs, or waits on a callback, for longer than a trip round a ring (about 80 seconds under load) pins it too: prune reports `queue.active_leases`, `queue.unclosed_claim_refs` or `claim.open`. Without parked slots, only its end releases the ring. See [ring stops wrapping behind a long-running attempt](../../docs/troubleshooting.md#ring-stops-wrapping-behind-a-long-running-attempt).
+
+From v071, parked slots contain both. They are off by default. Once every live runtime is on 0.7.0 or later (prereleases are refused), the schema owner enables them in a `READ COMMITTED` transaction with `SELECT awa.configure_ring_parking('awa', true)`; pass `false` to stop further moves. They need receipt mode, and from v076 work with v066 compact claim routing on or off. When a ring is full, the leader moves a lane that has stood still for a minute, and attempts older than a minute, out of it. Jobs keep their order and attempts go on running. `awa.maintenance.prune.parked_rows` and `awa.maintenance.prune.parked_attempts` count the moves. Halting `maintenance.prune` stops them. Roles granted access after enabling also need it on the `_1000` and `_1001` partitions, `parked_slots` and `ring_parking_state`. See [optional parked slots](../../docs/parked-slots-and-claim-routing.md#parked-slots).
 
 ## Prune Lock Timeout
 
@@ -548,6 +576,16 @@ on `/api/queues`). Failed counts differ by view: a queue's `failed` includes
 its dead letters, so the UI subtracts the DLQ depth and shows "—" while that
 depth is unknown; a kind's `failed` on `/api/kinds` already excludes them and
 `dead_lettered` is reported beside it.
+
+Available counts are exact up to 5,000 unclaimed jobs per lane (queue, priority
+and enqueue shard). A deeper lane reports its head-sequence depth, which also
+counts jobs cancelled or moved out of it. `available_is_estimate` is then true
+on `/api/queues`, the UI shows `≈N` and `awa queue stats` shows `~N`;
+`total_queued` includes the estimate, and `lag_seconds` is a lower bound.
+`GET /api/stats` returns `{"counts": {<state>: n}, "available_is_estimate":
+bool}`; 0.6.16 and earlier, and 0.7.0-alpha.2, return the bare state map, so
+scripts must read `.counts`. Don't alert on small changes in an estimated count.
+
 See [admin observation](../../docs/admin-observation.md) for cache metadata and
 the remaining strict-read/server-deadline validation requirements.
 

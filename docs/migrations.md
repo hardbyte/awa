@@ -1,34 +1,19 @@
-# Migration Guide
+# Migration guide
 
-This guide explains how to install and upgrade the Awa schema, integrate an external migration runner, and plan rollback. Release-specific prerequisites and transition procedures live in the relevant upgrade guide.
+How to install the Awa schema, upgrade it, and run its SQL with your own migration tool.
 
-## Migration Contract
+Upgrading between releases? Follow the steps in the guide for your release instead, and come back here for the background:
 
-Awa schema migrations are forward-only, atomic, and idempotent:
-
-- **Atomic.** One `awa migrate` (or `migrations::run`) applies the whole pending range inside a single transaction guarded by a transaction-scoped advisory lock. A failed, cancelled, or interrupted run commits nothing — there is no half-applied schema to reconcile, and concurrent runners on the same database serialize and converge on one application. Every migration is transaction-safe by policy (no `CREATE INDEX CONCURRENTLY`, `VACUUM`, or explicit transaction control), which is what makes the single-transaction guarantee possible; a unit test enforces it.
-- **Idempotent.** Every migration is re-runnable: DDL is guarded (`IF NOT EXISTS`, `CREATE OR REPLACE`, `DROP TRIGGER IF EXISTS` before `CREATE TRIGGER`), and each records its own version with `ON CONFLICT (version) DO NOTHING`. Applying the set again — in whole or file by file — converges on a byte-identical schema rather than erroring. Tests apply every migration twice and compare the resulting catalog against a clean install.
-
-The runner applies only migrations newer than the recorded version, so a repeat run is normally a no-op regardless.
-
-Migration behavior fails closed:
-
-- a binary refuses a schema newer than it understands;
-- missing or unparseable runtime capability does not satisfy a migration gate;
-- an expand migration may require a minimum compatible runtime patch; and
-- a migration that cannot be made rolling-compatible may require an explicitly documented exclusive window.
-
-Representation changes follow [ADR-041](adr/041-rolling-upgrade-policy.md): expand the schema while the old representation remains authoritative, flip authority only after the fleet proves capability, and remove the old representation in a later release. The release upgrade guide defines supported ordering, capability gates, and the rollback boundary for each change.
-
-The default queue-storage substrate in `awa.*` is migration-owned. Custom queue-storage schemas are installed through the same SQL helper; see [Queue-storage substrate](queue-storage-substrate.md) for ownership and configuration details.
+- [Upgrade 0.6 to 0.7](upgrade-0.6-to-0.7.md)
+- [Upgrade 0.5 to 0.6](upgrade-0.5-to-0.6.md)
 
 ## Fresh Install (No Prior Canonical Data)
 
-### CLI
+=== "CLI"
 
-```bash
-awa --database-url "$DATABASE_URL" migrate
-```
+    ```bash
+    awa --database-url "$DATABASE_URL" migrate
+    ```
 
 === "Rust"
 
@@ -40,115 +25,77 @@ awa --database-url "$DATABASE_URL" migrate
 
     ```python
     await client.migrate()
-    ```
 
-    Or migrate without constructing a client:
-
-    ```python
+    # or, without a client
     await awa.migrate(database_url)
     ```
 
+You can enqueue jobs as soon as it finishes; no worker has to start first. To use a schema other than `awa` for storage, see [Queue-storage substrate](queue-storage-substrate.md#default-and-custom-schemas).
+
 ## Upgrade an Existing Database
 
-Read the release-specific guide before applying migrations:
+1. Read the guide for your release, above. It says what to check first, in which order to migrate and deploy, and how far you can roll back.
+2. If your workers use their own database role, set [default privileges](security/database-roles.md#runtime-grants) before you migrate. Otherwise running workers can lose access to what the migration adds and stop claiming jobs.
+3. Run `awa migrate` with the new CLI, as the schema owner. It applies every pending migration, and does nothing if there are none.
 
-- [Upgrade 0.5 to 0.6](upgrade-0.5-to-0.6.md)
-- [Upgrade 0.6 to 0.7](upgrade-0.6-to-0.7.md)
+**Migrate in a deploy step, not when your application starts.** An older binary refuses to migrate a newer schema. If your application calls `migrate()` at startup, old processes that restart during a rolling deploy fail.
 
-Then run the migration command at the point specified by that guide:
+## What a migration guarantees
 
-```bash
-awa --database-url "$DATABASE_URL" migrate
-```
+- **All or nothing.** One run applies the whole pending range in a single transaction, under an advisory lock. If it fails or is cancelled, nothing has changed. Runs that overlap wait for each other.
+- **Safe to repeat.** Applying a migration again, or all of them, gives the same schema.
+- **Refuses when unsure.** `awa migrate` stops without changes if the schema is newer than the binary, if a live worker is too old or reports no version, or if a storage transition is unfinished. A release that needs all workers stopped says so in its guide.
+- **Forward only.** There are no down migrations.
 
-Do not assume that every release requires schema-first deployment. A guide may require a compatibility patch before migration, permit migration and binary rollout in either order, or define a capability-gated flip after the binaries have rolled.
-
-Use the storage status command when an upgrade includes a storage transition:
-
-```bash
-awa --database-url "$DATABASE_URL" storage status
-```
-
-The [queue-storage substrate guide](queue-storage-substrate.md) documents preparation of custom schemas and non-default slot counts.
+A change of storage layout is spread over releases: the schema grows first, the new layout takes over once every worker supports it, and a later release removes the old one. See [ADR-041](adr/041-rolling-upgrade-policy.md).
 
 ## External Migration Tooling
 
-To manage Awa SQL with Flyway, Liquibase, dbmate, or another runner, extract the bundled migrations:
+You can apply Awa's SQL with `psql`, Flyway, Liquibase, dbmate or another tool. For an upgrade to 0.7, use the [recipe in the 0.7 notes](migration-notes-0.7.md#external-migration-tools), which takes an extra lock first.
 
-```bash
-awa --database-url "$DATABASE_URL" migrate --extract-to ./sql/awa
-```
+**The SQL does not run the checks that `awa migrate` makes.** Check worker versions and the storage state yourself, as the guide for your release describes. Commands such as `awa storage prepare` and `awa storage finalize` are not migrations; don't add them to your migration files.
 
-Use `awa migrate --sql` to print the same migration set to standard output. That output is wrapped in a single transaction that takes the runner's advisory lock, so piping it into `psql` is atomic and serialized exactly like `awa migrate`:
+### With psql
 
 ```bash
 awa migrate --sql | psql -v ON_ERROR_STOP=1 "$DATABASE_URL"
 ```
 
-`ON_ERROR_STOP=1` is required to *detect* a failure, not to be safe from one. Plain `psql` reports the error, fails every following statement, turns the trailing `COMMIT` into a rollback — and still exits `0`, so a deploy script that gates on the exit status reads a fully rolled-back migration as success.
+The output is one transaction that takes the same advisory lock as `awa migrate`. Keep `ON_ERROR_STOP=1`: without it, `psql` exits with `0` even though everything was rolled back.
 
-The rendered SQL looks like this:
+### With a tool that manages files
 
-```sql
-BEGIN;
-SELECT pg_advisory_xact_lock(4708303813013489490);
--- Migration V1: ...
-COMMIT;
+```bash
+awa --database-url "$DATABASE_URL" migrate --extract-to ./sql/awa
 ```
 
-Pass `--no-transaction` to omit the wrapper when the consuming runner opens its own transaction per migration — Flyway, Liquibase, and dbmate all do. The per-version files written by `--extract-to` are never wrapped, for the same reason.
+This writes one file per version, without `BEGIN` and `COMMIT`, because these tools open a transaction themselves. Each file is safe to run again. If your tool doesn't open one, a failure can leave the schema half migrated. `--sql --no-transaction` prints the SQL in the same form.
 
-Applying unwrapped SQL through a runner that does **not** wrap it (piping into `psql`, which is autocommit) is not atomic: a failure part-way leaves the schema half-migrated. Either keep the wrapper or make sure the runner supplies one.
+When you upgrade, extract only what is new with `--pending`, and leave files that are already applied as they are.
 
-Each extracted file is individually re-runnable, so a runner that crashes between applying a file and recording it can safely retry that file.
+### Choosing versions
 
-0.7 changes two things about the extracted set, both one-time. Migration v001 gained the re-runnability guards the rest of the set already had, so its file content changed; if your runner validates checksums of applied migrations, re-extract and clear the recorded checksum for V1 (the applied schema is unaffected — only the stored checksum is stale). Filenames are unchanged except `V17` and `V21`, whose descriptions contain `/` and which no earlier extraction could write at all.
+`--pending`, `--from`, `--to` and `--version` choose what to print or extract. They work only with `--sql` or `--extract-to`: applying always goes to the newest version.
 
-`--from` / `--to` / `--version` select a range to *render*; they are only valid with `--sql` or `--extract-to`. Applying always brings the database to the current version, so `awa migrate` rejects them rather than silently applying a wider range.
-
-`python -m awa migrate --sql` renders the identical output, wrapper included, and takes the same `--no-transaction` flag.
-
-The same SQL is available programmatically:
-
-- Rust: `awa::migrations::migration_sql()`, with the runner's advisory-lock key as `awa::migrations::MIGRATION_LOCK_KEY`
-- Python: `awa.migrations()`, with the key as `awa.migration_lock_key()`
-
-Extracted SQL does not execute Rust preflights such as runtime version floors or exclusive-window checks. The external rollout must enforce the release guide's binary prerequisites and preserve the documented lock or ordering boundary before applying the SQL.
-
-Operational storage commands such as `storage prepare`, `storage enter-mixed-transition`, and `storage finalize` are not migration DDL. Run them only where the applicable upgrade guide instructs; do not append them to the extracted migration files.
+`python -m awa migrate --sql` prints the same SQL. From code, use `awa::migrations::migration_sql()` in Rust or `awa.migrations()` in Python; the key of the advisory lock is `awa::migrations::MIGRATION_LOCK_KEY` or `awa.migration_lock_key()`.
 
 ## Check Schema Version
 
-From SQL:
+`awa health` prints the schema version and the one the binary expects. From SQL:
 
 ```sql
-SELECT MAX(version) AS schema_version
-FROM awa.schema_version;
+SELECT max(version) FROM awa.schema_version;
 ```
 
-From Rust:
-
-```rust
-let version = awa::migrations::current_version(&pool).await?;
-```
-
-Schema versions increase monotonically. Application code should call `awa migrate` rather than depend on a particular numeric version.
+From Rust, use `awa::migrations::current_version(&pool)`. The number only goes up. Don't make your application depend on a particular one.
 
 ## Rollback
 
-Awa does not ship down migrations. Use a database backup, snapshot, or reverse SQL owned by your external migration system if the schema itself must be restored.
+You can usually go back to the previous release's binaries and leave the migrated schema in place, but only up to a point that the guide for your release names. To restore the schema itself, use a backup.
 
-Application rollback depends on the release phase:
-
-- before an authority flip, the additive expanded schema normally remains compatible with the documented previous release;
-- after a flip, pre-flip binaries are fenced and rollback is limited to flip-aware releases; and
-- after a contract migration, follow that release's separately documented compatibility boundary.
-
-Do not infer rollback support from the presence of old tables or columns. Follow the release upgrade guide, which identifies the last reversible step and any required operator action.
-
-## Related Guides
+## Related guides
 
 - [Queue-storage substrate](queue-storage-substrate.md)
 - [Deployment](deployment.md)
-- [PostgreSQL roles and privileges](security.md)
+- [Database roles and privileges](security/database-roles.md)
 - [Troubleshooting](troubleshooting.md)

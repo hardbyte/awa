@@ -1,6 +1,8 @@
 // Shared by the physical probe and the SQL block-size regression model.
-// PostgreSQL 17 to 19 FSM_TREE_DEPTH uses four levels below 4096-byte BLCKSZ,
+// PostgreSQL 15 to 19 FSM_TREE_DEPTH uses four levels below 4096-byte BLCKSZ,
 // three otherwise. The initial leaf allocation therefore spans that many pages.
+// https://github.com/postgres/postgres/blob/REL_15_STABLE/src/backend/storage/freespace/freespace.c
+// https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/storage/freespace/freespace.c
 // https://github.com/postgres/postgres/blob/REL_17_STABLE/src/backend/storage/freespace/freespace.c
 // https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/storage/freespace/freespace.c
 // https://github.com/postgres/postgres/blob/REL_19_STABLE/src/backend/storage/freespace/freespace.c

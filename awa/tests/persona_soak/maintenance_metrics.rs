@@ -1,5 +1,5 @@
-//! Captures the maintenance leader's OpenTelemetry metrics of every in-process runtime
-//! and the ring generation gauge, and writes them to `maintenance-metrics.jsonl`, one
+//! Captures the maintenance leader's OpenTelemetry metrics, the due-work gauges it
+//! publishes and the ring generation gauge of every in-process runtime, and writes them to `maintenance-metrics.jsonl`, one
 //! cumulative data point per line. Runtimes in their own process (the python and
 //! claim-and-abandon personas) are not covered; when one of those leads, its maintenance
 //! activity is missing from the file.
@@ -16,12 +16,12 @@ use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const PREFIX: &str = "awa.maintenance.";
+const PREFIXES: [&str; 2] = ["awa.maintenance.", "awa.queue.due."];
 const RING_GENERATION: &str = "awa.ring.generation";
 const PRUNE_ATTEMPTS: &str = "awa.maintenance.prune.attempts";
 const ROTATE_ATTEMPTS: &str = "awa.maintenance.rotate.attempts";
@@ -82,6 +82,7 @@ impl PushMetricExporter for StreamingExporter {
 }
 
 pub struct Capture {
+    dir: PathBuf,
     sink: Arc<Mutex<Sink>>,
     provider: SdkMeterProvider,
 }
@@ -105,7 +106,11 @@ fn capture(dir: &Path) -> std::io::Result<Capture> {
         .with_interval(EXPORT_EVERY)
         .build();
     let provider = SdkMeterProvider::builder().with_reader(reader).build();
-    Ok(Capture { sink, provider })
+    Ok(Capture {
+        dir: dir.to_path_buf(),
+        sink,
+        provider,
+    })
 }
 
 fn epoch_ms(time: SystemTime) -> u64 {
@@ -172,7 +177,7 @@ fn selected_rows(metrics: &ResourceMetrics) -> Vec<Value> {
     for scope in metrics.scope_metrics() {
         for metric in scope.metrics() {
             let name = metric.name();
-            if !name.starts_with(PREFIX) && name != RING_GENERATION {
+            if !PREFIXES.iter().any(|prefix| name.starts_with(prefix)) && name != RING_GENERATION {
                 continue;
             }
             match metric.data() {
@@ -198,6 +203,20 @@ impl Capture {
             Some(error) => Err(format!("could not write {FILE_NAME}: {error}")),
             None => Ok(sink.summary.summary()),
         }
+    }
+
+    /// Every row of the completed file. Call once the memory gate has been judged: the
+    /// rows of a long run are large.
+    pub fn rows(&self) -> Result<Vec<Value>, String> {
+        let read = |error: &dyn std::fmt::Display| format!("could not read {FILE_NAME}: {error}");
+        let file = std::fs::File::open(self.dir.join(FILE_NAME)).map_err(|error| read(&error))?;
+        BufReader::new(file)
+            .lines()
+            .map(|line| {
+                serde_json::from_str(&line.map_err(|error| read(&error))?)
+                    .map_err(|error| read(&error))
+            })
+            .collect()
     }
 }
 
@@ -405,11 +424,7 @@ mod tests {
             summary.prune_attempts,
             BTreeMap::from([("queue/pruned".to_string(), 6)])
         );
-        let file = std::fs::read_to_string(dir.join(FILE_NAME)).expect("read the file");
-        let rows: Vec<Value> = file
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("JSON row"))
-            .collect();
+        let rows = capture.rows().expect("read the file");
         assert!(rows.len() >= 3, "one row per export: {rows:?}");
         assert!(rows.iter().all(|row| row["name"] == PRUNE_ATTEMPTS));
         assert_eq!(rows.last().expect("a row")["value"], 6);

@@ -15,6 +15,7 @@ import {
   fetchQueueRuntime,
   fetchQueues,
   fetchRuntime,
+  fetchRuntimeControls,
   fetchStats,
   type AttentionCounts,
   type CronJobRow,
@@ -22,6 +23,7 @@ import {
   type JobRow,
   type QueueOverview,
   type QueueRuntimeSummary,
+  type RuntimeControls,
   type RuntimeOverview,
   type StateCounts,
 } from "@/lib/api";
@@ -44,7 +46,8 @@ import {
   OVERVIEW_RUNNING_SAMPLE,
 } from "@/lib/constants";
 import { formatDuration, formatRelative } from "@/lib/time";
-import { formatNumber, formatPercent, plural } from "@/lib/number";
+import { formatCount, formatNumber, formatPercent, plural } from "@/lib/number";
+import { AvailableCount } from "@/components/AvailableCount";
 import { Page, PageHeader } from "@/components/Page";
 import { Card, CardAction, CardContent, CardHeader } from "@/components/ui/card";
 import {
@@ -74,6 +77,7 @@ interface TileProps {
   label: string;
   /** The figure; undefined while loading. */
   value: number | undefined;
+  isEstimate?: boolean;
   error?: Error | null;
   tone?: Tone;
   link: LinkProps;
@@ -82,7 +86,7 @@ interface TileProps {
 }
 
 /** One figure of the health strip, linking to the jobs behind it. */
-function HealthTile({ label, value, error, tone = "neutral", link, testId, children }: TileProps) {
+function HealthTile({ label, value, isEstimate, error, tone = "neutral", link, testId, children }: TileProps) {
   return (
     <Link
       {...link}
@@ -102,11 +106,11 @@ function HealthTile({ label, value, error, tone = "neutral", link, testId, child
         ) : value === undefined ? (
           <span className="inline-block h-8 w-14 animate-pulse rounded bg-muted" aria-label="Loading" />
         ) : (
-          formatNumber(value)
+          formatCount(value, isEstimate)
         )}
       </div>
       <div className="mt-1 min-h-5 text-xs text-muted-fg">
-        {error ? <span role="alert">Failed to load: {error.message}</span> : children}
+        {error ? <span role="alert">Failed to load: {error.message}</span> : value !== undefined && children}
       </div>
     </Link>
   );
@@ -134,7 +138,7 @@ const SEVERITY_ICON: Record<AttentionSeverity, { Icon: typeof XCircleIcon; class
 function AttentionRow({ item }: { item: AttentionItem }) {
   const { Icon, className, label } = SEVERITY_ICON[item.severity];
   return (
-    <li className="flex gap-3 px-(--gutter) py-3" data-testid="attention-item" data-severity={item.severity} data-id={item.id}>
+    <li className="flex gap-3 px-(--gutter) py-2" data-testid="attention-item" data-severity={item.severity} data-id={item.id}>
       <Icon className={`mt-1 size-4 shrink-0 ${className}`} aria-label={label} role="img" />
       <div className="min-w-0">
         <Link {...(item.target as LinkProps)} className={`${entityLinkClass} font-medium`}>
@@ -159,6 +163,10 @@ export function DashboardPage() {
     queryFn: fetchQueueRuntime,
   });
   const runtimeQuery = useManagedQuery<RuntimeOverview>({ queryKey: ["runtime"], queryFn: fetchRuntime });
+  const controlsQuery = useManagedQuery<RuntimeControls | null>({
+    queryKey: ["runtime-controls"],
+    queryFn: fetchRuntimeControls,
+  });
   const dlqQuery = useManagedQuery(dlqDepthQuery);
   const batchQuery = useManagedQuery(batchOpsQuery);
   const cronQuery = useManagedQuery<CronJobRow[]>({ queryKey: ["cron"], queryFn: fetchCronJobs });
@@ -188,6 +196,7 @@ export function DashboardPage() {
     queues: queuesQuery.data,
     queueRuntime: queueRuntimeQuery.data,
     runtime: runtimeQuery.data,
+    controls: controlsQuery.data,
     dlqDepth: dlqQuery.data,
     batchOps: batchQuery.data,
     cron: cronQuery.data,
@@ -203,6 +212,7 @@ export function DashboardPage() {
     ["queues", queuesQuery],
     ["queue configs", queueRuntimeQuery],
     ["fleet", runtimeQuery],
+    ["pruning", controlsQuery],
     ["dead letters", dlqQuery],
     ["bulk operations", batchQuery],
     ["schedules", cronQuery],
@@ -214,7 +224,7 @@ export function DashboardPage() {
   const loadingChecks = checks.some(([, q]) => q.isLoading);
   const checkedAt = Math.max(queuesQuery.dataUpdatedAt, runtimeQuery.dataUpdatedAt, failedQuery.dataUpdatedAt);
 
-  const stats = statsQuery.data;
+  const stats = statsQuery.data?.counts;
   const runtime = runtimeQuery.data;
   const leader = runtime?.instances.find((i) => i.leader && !i.stale);
   const nextFire = (cronQuery.data ?? [])
@@ -236,14 +246,15 @@ export function DashboardPage() {
     stats && dlqQuery.data ? liveFailedCount(stats.failed ?? 0, dlqQuery.data.total) : undefined;
 
   return (
-    <Page>
+    <Page className="space-y-4">
       <PageHeader title="Overview" />
 
       <section aria-label="Health" className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
         <HealthTile
           label="Ready"
           testId="tile-ready"
-          value={figures.ready ?? undefined}
+          value={figures.ready?.jobs}
+          isEstimate={figures.ready?.isEstimate}
           error={queuesQuery.isError ? queuesQuery.error : null}
           link={{ to: "/jobs", search: { state: "available" } }}
         >
@@ -252,7 +263,7 @@ export function DashboardPage() {
             : "nothing waiting"}
           {figures.pausedReady && figures.pausedReady.jobs > 0 && (
             <div>
-              +{formatNumber(figures.pausedReady.jobs)} held in {plural(figures.pausedReady.queues, "paused queue")}
+              +{formatCount(figures.pausedReady.jobs, figures.pausedReady.isEstimate)} held in {plural(figures.pausedReady.queues, "paused queue")}
             </div>
           )}
         </HealthTile>
@@ -371,8 +382,12 @@ export function DashboardPage() {
         </p>
       </div>
 
-      <Card className="[--gutter:--spacing(4)] sm:[--gutter:--spacing(6)]">
-        <CardHeader title="Needs attention" description={items.length > 0 ? plural(items.length, "item") : undefined} />
+      <div className="grid items-start gap-4 min-[1800px]:grid-cols-2">
+      <Card className="min-w-0">
+        <CardHeader title="Needs attention" description={
+            items.length > 0 ? `${plural(items.length, "item")}${loadingChecks ? ", still checking" : ""}` : undefined
+          }
+        />
         <CardContent className="px-0">
           {items.length > 0 ? (
             <ul className="divide-y border-t" aria-label="Needs attention">
@@ -412,7 +427,7 @@ export function DashboardPage() {
         </CardContent>
       </Card>
 
-      <Card className="[--gutter:--spacing(4)] sm:[--gutter:--spacing(6)]">
+      <Card className="min-w-0">
         <CardHeader title="Queues needing attention">
           <CardAction>
             <Link to="/queues" className={`${entityLinkClass} text-sm`}>
@@ -442,7 +457,7 @@ export function DashboardPage() {
                     </div>
                     <div className="mt-1 text-sm text-muted-fg">
                       {[
-                        q.available > 0 && `${formatNumber(q.available)} ready`,
+                        q.available > 0 && `${formatCount(q.available, q.available_is_estimate)} ready`,
                         q.retryable > 0 && `${formatNumber(q.retryable)} retrying`,
                         q.liveFailed === null
                           ? q.failed > 0 && "failed: —"
@@ -473,7 +488,7 @@ export function DashboardPage() {
                           {q.paused && <PausedBadge queue={q} />}
                         </span>
                       </TableCell>
-                      <TableCell className="text-right tabular-nums">{formatNumber(q.available)}</TableCell>
+                      <TableCell className="text-right tabular-nums"><AvailableCount count={q.available} isEstimate={q.available_is_estimate} /></TableCell>
                       <TableCell className="text-right tabular-nums">
                         {q.available > 0 && q.lag_seconds !== null ? formatDuration(q.lag_seconds) : "—"}
                       </TableCell>
@@ -503,6 +518,7 @@ export function DashboardPage() {
           )}
         </CardContent>
       </Card>
+      </div>
     </Page>
   );
 }
