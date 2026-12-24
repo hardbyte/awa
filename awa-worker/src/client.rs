@@ -3363,6 +3363,8 @@ impl RuntimeReporterState {
         if let Err(err) = self.publish_evidence().await {
             warn!(error = %err, "Failed to publish runtime snapshot");
         }
+        self.metrics
+            .record_runtime_info(&self.instance_id.to_string(), self.version);
         self.metrics.record_maintenance_leader(
             Some(&self.instance_id.to_string()),
             self.leader.load(Ordering::SeqCst),

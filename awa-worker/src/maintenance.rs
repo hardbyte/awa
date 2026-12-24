@@ -583,6 +583,8 @@ struct MaintenanceBranchState {
     /// Body duration of the previous run of this branch. `None` until the
     /// branch has run at least once.
     last_duration: Option<Duration>,
+    /// When the run in progress started. `None` between runs.
+    running_since: Option<Instant>,
     /// True when we've emitted the on-time -> delayed warning/counter
     /// for the current overrun episode. Cleared on the recovery
     /// transition.
@@ -647,6 +649,13 @@ const BRANCH_COOLDOWN_BODY_MULTIPLE: u32 = 2;
 /// every rescue and cleanup branch, so at default settings the cooldown has
 /// expired by the next tick.
 const BRANCH_COOLDOWN_MAX: Duration = Duration::from_secs(5);
+
+/// How often the leader records the age of its branches in progress.
+const BRANCH_AGE_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The branch label of a prune pass that runs while new long reads are held
+/// back. It covers every ring, so it is not a run of any one ring's branch.
+const GATED_PRUNE_BRANCH: &str = "gated_prune";
 
 /// Interval for one branch of the leader loop. A tick that is serviced late
 /// (the loop was busy with another branch, or the runtime was starved)
@@ -730,8 +739,7 @@ impl BranchError for sqlx::Error {
 
 /// Mark the maintenance branch body running on this task as failed, so its
 /// `awa.maintenance.branch.duration` sample carries `error.type`. The first
-/// failure of a run names it. Outside a branch body, such as the sync a new
-/// leader runs before its loops start, it does nothing.
+/// failure of a run names it. Outside a branch body it does nothing.
 fn branch_failed(err: &impl BranchError) {
     let error_type = err.branch_error_type();
     let _ = BRANCH_FAILURE.try_with(|failure| {
@@ -887,13 +895,30 @@ impl MaintenanceBranchTracker {
                 // explicit no-op that kills the 49ms-vs-51ms flap.
             }
         }
+        let started_at = Instant::now();
+        state.running_since = Some(started_at);
         drop(branches);
         Some(BranchTimer {
             tracker: self,
             branch,
             metrics,
-            started_at: Instant::now(),
+            started_at,
         })
+    }
+
+    /// Every branch that has run on this tracker, with how long its run in
+    /// progress has taken at `now`: zero for a branch between runs.
+    fn running_ages(&self, now: Instant) -> Vec<(&'static str, Duration)> {
+        self.branches
+            .lock_unpoisoned()
+            .iter()
+            .map(|(branch, state)| {
+                let age = state
+                    .running_since
+                    .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+                (*branch, age)
+            })
+            .collect()
     }
 
     /// Internal — called by [`BranchTimer::finish`] to stash the body's
@@ -903,6 +928,7 @@ impl MaintenanceBranchTracker {
         let mut branches = self.branches.lock_unpoisoned();
         let state = branches.entry(branch).or_default();
         state.last_duration = Some(duration);
+        state.running_since = None;
     }
 
     /// Test helper — read the current state for one branch. Not used in
@@ -2238,6 +2264,55 @@ impl MaintenanceService {
             .record_maintenance_leader(instance_id.as_deref(), leader);
     }
 
+    fn record_branch_age(&self, branch: &'static str, age: Duration) {
+        let instance_id = self.instance_id.map(|id| id.to_string());
+        self.metrics
+            .record_maintenance_branch_running_age(instance_id.as_deref(), branch, age);
+    }
+
+    /// Record the age of the leader's branches in progress until dropped. A
+    /// branch's duration is recorded only when it ends, so without this a
+    /// stuck branch, or one whose leader dies, would leave no trace.
+    async fn sample_branch_ages(&self, tracker: &MaintenanceBranchTracker) {
+        let mut timer = leader_loop_interval(BRANCH_AGE_SAMPLE_INTERVAL);
+        loop {
+            timer.tick().await;
+            for (branch, age) in tracker.running_ages(Instant::now()) {
+                self.record_branch_age(branch, age);
+            }
+        }
+    }
+
+    /// The cron sync a new leader runs before its hygiene loop starts. It is
+    /// timed like the later ones, so that a sync waiting on a locked cron row,
+    /// which holds that whole loop back, can be seen.
+    async fn initial_cron_sync(&self, tracker: &MaintenanceBranchTracker) {
+        if let Some(timer) = tracker.try_begin(
+            MaintenanceBranch::CronSync.classification().0,
+            self.cron_sync_interval,
+            &self.metrics,
+        ) {
+            timer.run(Box::pin(self.sync_periodic_jobs_to_db())).await;
+        }
+    }
+
+    /// [`Self::run_gated_prune`], timed. It holds up the whole ring loop, so a
+    /// slow one has to be visible under a name of its own.
+    async fn timed_gated_prune(
+        &self,
+        pass: GatedPass,
+        prune_tracker: &PruneBackoffTracker,
+        tracker: &MaintenanceBranchTracker,
+    ) {
+        if let Some(timer) = tracker.try_begin_without_cooldown(
+            GATED_PRUNE_BRANCH,
+            GATED_PRUNE_BUDGET,
+            &self.metrics,
+        ) {
+            timer.run(self.run_gated_prune(pass, prune_tracker)).await;
+        }
+    }
+
     /// Run the maintenance loop. Attempts leader election first.
     pub async fn run(&self) {
         info!("Maintenance service starting");
@@ -2440,6 +2515,7 @@ impl MaintenanceService {
             let cron_eval_cancel = term.child_token();
             let cron_eval_task = tokio::spawn(Self::run_cron_evaluator(
                 self.pool.clone(),
+                self.metrics.clone(),
                 cron_eval_cancel.clone(),
                 self.cron_eval_interval,
             ));
@@ -2487,7 +2563,7 @@ impl MaintenanceService {
 
             let hygiene = async {
                 // Do an initial sync immediately on becoming leader
-                self.sync_periodic_jobs_to_db().await;
+                self.initial_cron_sync(&branch_tracker).await;
                 loop {
                     tokio::select! {
                         _ = term.cancelled() => return,
@@ -2593,7 +2669,7 @@ impl MaintenanceService {
                             if term_over() { return; }
                             gate_wait = None;
                             match gate {
-                                Some(pass) => self.run_gated_prune(pass, &prune_tracker).await,
+                                Some(pass) => self.timed_gated_prune(pass, &prune_tracker, &branch_tracker).await,
                                 // The reads held back meanwhile get as long to
                                 // run before the next wait holds new ones back.
                                 None => next_gate_wait = Instant::now() + GATED_PRUNE_READ_WAIT,
@@ -2671,12 +2747,21 @@ impl MaintenanceService {
             // relinquishes leadership, not after the branch in flight drains.
             // The queue gauges are cleared again below, in case the draining
             // branch recorded them once more.
-            run_leader_term(observer, &self.cancel, work, || {
+            let term_work = run_leader_term(observer, &self.cancel, work, || {
                 self.record_leader_metric(false);
                 self.clear_queue_gauges();
                 cron_eval_cancel.cancel();
-            })
-            .await;
+            });
+            // Sampled beside the term rather than in it, so that a branch
+            // still draining after leadership was lost keeps its age.
+            tokio::select! {
+                () = term_work => {}
+                () = self.sample_branch_ages(&branch_tracker) => {}
+            }
+            // Dropping the term ended any branch it had not drained.
+            for (branch, _) in branch_tracker.running_ages(Instant::now()) {
+                self.record_branch_age(branch, Duration::ZERO);
+            }
             self.record_leader_metric(false);
             self.clear_queue_gauges();
             self.clear_queue_ring_pin(Instant::now());
@@ -2760,7 +2845,12 @@ impl MaintenanceService {
         }
     }
 
-    async fn run_cron_evaluator(pool: PgPool, cancel: CancellationToken, interval: Duration) {
+    async fn run_cron_evaluator(
+        pool: PgPool,
+        metrics: crate::metrics::AwaMetrics,
+        cancel: CancellationToken,
+        interval: Duration,
+    ) {
         let mut timer = tokio::time::interval(interval);
         timer.tick().await;
 
@@ -2768,7 +2858,7 @@ impl MaintenanceService {
             tokio::select! {
                 _ = cancel.cancelled() => return,
                 _ = timer.tick() => {
-                    Self::evaluate_cron_schedules(&pool).await;
+                    Self::evaluate_cron_schedules(&pool, &metrics).await;
                 }
             }
         }
@@ -3121,8 +3211,8 @@ impl MaintenanceService {
     /// `last_enqueued_at`. If fires are due, executes the atomic CTE for each
     /// fire in order so delayed evaluation catches up instead of collapsing
     /// intermediate fires.
-    #[tracing::instrument(skip(pool), name = "maintenance.cron_eval")]
-    async fn evaluate_cron_schedules(pool: &PgPool) {
+    #[tracing::instrument(skip(pool, metrics), name = "maintenance.cron_eval")]
+    async fn evaluate_cron_schedules(pool: &PgPool, metrics: &crate::metrics::AwaMetrics) {
         let cron_rows = match list_cron_jobs(pool).await {
             Ok(rows) => rows,
             Err(err) => {
@@ -3156,7 +3246,18 @@ impl MaintenanceService {
 
             let mut previous_enqueued_at = row.last_enqueued_at;
             for fire_time in fire_times {
-                match atomic_enqueue_evaluated(pool, row, fire_time, previous_enqueued_at).await {
+                let enqueued =
+                    atomic_enqueue_evaluated(pool, row, fire_time, previous_enqueued_at).await;
+                // Another leader's fire is that leader's to record.
+                if !matches!(enqueued, Ok(None)) {
+                    metrics.record_cron_fire_delay(
+                        &row.queue,
+                        &row.kind,
+                        (Utc::now() - fire_time).to_std().unwrap_or_default(),
+                        enqueued.as_ref().err().map(BranchError::branch_error_type),
+                    );
+                }
+                match enqueued {
                     Ok(Some(job)) => {
                         previous_enqueued_at = Some(fire_time);
                         info!(
@@ -7817,6 +7918,29 @@ mod tests {
         assert!(
             !is_delayed,
             "first tick has no prior duration → not delayed"
+        );
+    }
+
+    #[test]
+    fn branch_tracker_ages_a_run_until_it_finishes() {
+        let tracker = MaintenanceBranchTracker::new();
+        let metrics = metrics_for_test();
+        assert!(tracker.running_ages(Instant::now()).is_empty());
+
+        let timer = tracker
+            .try_begin("cleanup", Duration::from_secs(60), &metrics)
+            .expect("first tick should not be skipped");
+        let later = timer.started_at + Duration::from_secs(90);
+        assert_eq!(
+            tracker.running_ages(later),
+            vec![("cleanup", Duration::from_secs(90))]
+        );
+
+        timer.finish();
+        assert_eq!(
+            tracker.running_ages(later),
+            vec![("cleanup", Duration::ZERO)],
+            "a finished run has to read zero, or the gauge would keep its last age"
         );
     }
 

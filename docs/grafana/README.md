@@ -121,7 +121,7 @@ A [partitioned queue](../configuration.md#partitioned-queues) is several physica
 - **Paused queues.** No metric reports them, so a paused queue looks like one without workers. The Postgres dashboard and awa-ui show them.
 - **Waits over 60 s in the wait time histogram.** Use *Oldest job* for those.
 - **All running jobs in `awa.queue.depth`.** Its `running` state counts only jobs with a materialised lease, which on queue storage is a small part. The dashboards use `awa.job.in_flight` instead.
-- **Runtime versions.** No metric reports the awa version a runtime runs. The Postgres dashboard lists them.
+- **Runtime versions.** No panel shows them. `count by (awa_version) (awa_runtime_info)` does, from 0.7, and the Postgres dashboard lists them.
 
 ## Postgres dashboard
 
@@ -314,6 +314,7 @@ In Prometheus they appear under the OpenTelemetry [OTLP-to-Prometheus translatio
 | `awa.maintenance.promote_batch_size` | Histogram | state | Jobs promoted |
 | `awa.maintenance.promote_duration` | Histogram (s) | state, error.type | Promotion time. A batch that failed is recorded with `error.type`; the batch counter and size count successful batches only |
 | `awa.maintenance.branch.duration` | Histogram (s) | branch, error.type | Wall-clock time of each run of a maintenance leader branch (`promote_scheduled`, `rescue_heartbeat`, `rotate_claim`, …). A run that hit an error carries `error.type`, so a branch failing on every tick is `rate(awa_maintenance_branch_duration_seconds_count{error_type!=""}[5m]) > 0`, whichever runtime leads |
+| `awa.maintenance.branch.running_age` | Gauge (s) | branch, `awa.runtime.instance_id` | How long the leader's run in progress of each branch has taken, sampled every second; `0` between runs. The duration histogram only sees runs that end, so this is where a branch stuck on a lock shows up. When a leader is killed, its last exported value names the branch it was in |
 | `awa.maintenance.promote.lane_contention` | Counter | state, queue, outcome | Promotion lanes whose lock was busy: `handed_off` to a dedicated waiter, `waiter_limit` when every waiter was busy, `waiter_timed_out` when a waiter's 30 s wait ran out |
 | `awa.maintenance.rescues` | Counter | rescue_kind | Jobs rescued |
 | `awa.maintenance.prune.attempts` | Counter | ring, outcome, reason | Ring prune outcomes, including destructive `pruned` and no-DDL `already_pruned` |
@@ -328,6 +329,8 @@ In Prometheus they appear under the OpenTelemetry [OTLP-to-Prometheus translatio
 | `awa.maintenance.rescue.pass_size` | Histogram | rescue_kind, rescue_pass_end | Attempts rescued per queue-storage rescue pass, and why the pass stopped (`drained`, `time_budget`, `row_limit`, `owners_unconfirmed`, `error`) |
 | `awa.maintenance.rescue.oldest_attempt_age` | Gauge (s) | rescue_kind | Age of the oldest attempt the latest queue-storage rescue pass on this process rescued; `0` when it rescued none. A former leader retains its last value until it runs another pass; filter to the current leader |
 | `awa.maintenance.leader` | Gauge | runtime.instance_id | `1` on the runtime holding the maintenance leader lock, `0` on every other runtime, one series per runtime even when several clients share a process. Summed over a fleet it is `1`: `0` means nothing promotes, rescues or prunes, and more than `1` past a handover means two leaders |
+| `awa.runtime.info` | Gauge | `awa.runtime.instance_id`, `awa.version` | Always `1`, one series per runtime. `count by (awa_version) (awa_runtime_info)` shows a rolling upgrade: how many runtimes are on each version. Recorded every `runtime_snapshot_interval` |
+| `awa.cron.fire.delay` | Histogram (s) | queue, kind, error.type | Time from a periodic job's scheduled fire time to its enqueue. An attempt that failed carries `error.type` and is tried again, so one late fire can record several. A fire that catches up after an outage records its whole delay |
 | `awa.maintenance.leader_eligible` | Gauge | `awa.runtime.instance_id` | `1` when this runtime contends for maintenance leadership, `0` when it was started with `maintenance_leader(false)` |
 | `awa.maintenance.leader_eligible_runtimes` | Gauge | — | Recorded only by runtimes started with `maintenance_leader(false)`: how many other live runtimes may take leadership. `0` means none will |
 

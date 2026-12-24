@@ -20,6 +20,7 @@ Two rule sets, pick whichever matches your observability stack:
 | `awa_ring_rotation_stalled` _(Prom only)_ | warning | a ring skipped every rotation as busy for 15m, for 5m | the ring rotates |
 | `awa_ring_prune_blocked` _(Prom only)_ | warning | every prune of a ring in 30m was blocked by a lock and none succeeded, for 5m | a prune succeeds |
 | `awa_maintenance_branch_overrunning` _(Prom only)_ | info | a maintenance branch overran its interval in every 10m window, for 15m | no overruns for 10m |
+| `awa_maintenance_branch_stuck` _(Prom only)_ | warning | one run of a maintenance branch has taken more than 5m, for 2m | the run ends |
 | `awa_dlq_growing` _(Prom only)_ | info | a queue's DLQ depth rose over the last hour, for 30m | depth stops rising |
 | `awa_pg_long_transaction` _(Postgres only)_ | warning | the oldest open transaction on the database is older than 5m, for 2m | it commits or aborts |
 | `awa_maintenance_branch_failing` _(Prom only)_ | critical | a maintenance branch's runs carry `error.type` for 5m | the branch runs cleanly |

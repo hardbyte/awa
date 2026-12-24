@@ -733,6 +733,59 @@ groups:
                   reducer: { type: last, params: [] }
                   evaluator: { type: gt, params: [0] }
 
+      - uid: awa_maintenance_branch_stuck
+        title: "awa maintenance branch stuck for 5 minutes"
+        condition: "C"
+        for: 2m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: warning
+          owner: awa
+        annotations:
+          summary: "One run of maintenance branch {{ $labels.awa_maintenance_branch }} has taken over 5 minutes"
+          description: |
+            The leader has been in one run of the {{ $labels.awa_maintenance_branch }}
+            maintenance branch for more than 5 minutes. Branches in the same loop
+            wait for it, which can stop promotion, rescue or ring rotation. It is
+            usually waiting on a lock: look for a blocked query and what blocks it
+            under open transactions on the Awa Postgres dashboard.
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: DS_PROMETHEUS
+            model:
+              refId: A
+              datasource: { type: prometheus, uid: DS_PROMETHEUS }
+              expr: "max by (awa_maintenance_branch) (awa_maintenance_branch_running_age_seconds)"
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            relativeTimeRange: { from: 0, to: 0 }
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: A
+              reducer: last
+              settings: { mode: dropNN }
+          - refId: C
+            relativeTimeRange: { from: 0, to: 0 }
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: B
+              conditions:
+                - type: query
+                  operator: { type: and }
+                  query: { params: [C] }
+                  reducer: { type: last, params: [] }
+                  evaluator: { type: gt, params: [300] }
+
       - uid: awa_dlq_growing
         title: "awa DLQ growing for an hour"
         condition: "C"
