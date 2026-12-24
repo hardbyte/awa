@@ -12,6 +12,12 @@ use std::time::Duration;
 
 const MAX_ROWS: usize = 25;
 
+/// The terminal checks read every slot of the queue ring in one snapshot, so prune waits for
+/// them. They run this often while they are quick, and take at most a tenth of the time once
+/// a ring that does not turn retains enough rows to slow them down.
+const TERMINAL_CHECK_MIN_GAP: Duration = Duration::from_secs(10);
+const TERMINAL_CHECK_MAX_GAP: Duration = Duration::from_secs(45);
+
 /// count, min and max job id, min and max lane sequence.
 type ForensicRow = (i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
 
@@ -115,6 +121,7 @@ impl Oracle {
     /// Runs the periodic checks until `stop`.
     pub async fn run(mut self, stop: Stop) -> Self {
         let mut tick = 0u64;
+        let mut terminal_check_due = std::time::Instant::now() + TERMINAL_CHECK_MIN_GAP;
         loop {
             if stop.sleep(Duration::from_secs(5)).await {
                 return self;
@@ -123,8 +130,17 @@ impl Oracle {
             self.probe_server().await;
             self.check_stall().await;
             self.check_promotion().await;
+            if std::time::Instant::now() >= terminal_check_due {
+                let started = std::time::Instant::now();
+                let answered = self.check_terminal_uniqueness().await;
+                let gap = if answered {
+                    (started.elapsed() * 10).clamp(TERMINAL_CHECK_MIN_GAP, TERMINAL_CHECK_MAX_GAP)
+                } else {
+                    TERMINAL_CHECK_MIN_GAP
+                };
+                terminal_check_due = started + gap;
+            }
             if tick.is_multiple_of(2) {
-                self.check_terminal_uniqueness().await;
                 self.check_unexplained_cancels().await;
             }
             if tick.is_multiple_of(3) {
@@ -192,7 +208,8 @@ impl Oracle {
         );
     }
 
-    async fn check_terminal_uniqueness(&mut self) {
+    /// Returns whether every query answered.
+    async fn check_terminal_uniqueness(&mut self) -> bool {
         super::gate_proof::check_lease_duplicates(&self.shared).await;
         let schema = schema(&self.shared);
         let terminal = terminal_cte(&schema);
@@ -305,6 +322,7 @@ impl Oracle {
             "oracle_terminal_check_ms",
             started.elapsed().as_millis() as i64,
         );
+        answered
     }
 
     /// A `cancelled` terminal row nobody asked for: no operator cancel, drain or purge
@@ -1530,11 +1548,39 @@ mod tests {
             .complete_runtime_batch(&run.pool, std::slice::from_ref(&run.claim))
             .await
             .expect("commit completion");
-        sqlx::query("ALTER TABLE awa.receipt_completion_batches RENAME TO receipt_completion_batches_unavailable")
+        sqlx::query("ALTER TABLE awa.receipt_completion_batches_0 RENAME TO receipt_completion_batches_unavailable")
             .execute(&run.pool).await.expect("inject observer query failure");
         super::super::terminal_proof::observe(&run.shared, &run.pool).await;
         assert!(run.shared.oracle_incomplete.load(Ordering::Relaxed));
         assert!(!run
+            .shared
+            .ledger
+            .get(run.claim.job.id)
+            .expect("record")
+            .has_durable_terminal());
+        run.drop().await;
+    }
+
+    /// Attempts can end in a parked slot, which is not one of the ring's.
+    #[tokio::test]
+    async fn eventful_terminal_in_a_parked_slot_is_observed() {
+        let run =
+            TestRun::create_configured(false, false, |config| config.ring_parking = true).await;
+        run.store
+            .complete_runtime_batch(&run.pool, std::slice::from_ref(&run.claim))
+            .await
+            .expect("commit completion");
+        let moved = sqlx::query(
+            "WITH moved AS (DELETE FROM awa.receipt_completion_batches AS batch RETURNING batch)
+             INSERT INTO awa.receipt_completion_batches
+             SELECT (jsonb_populate_record(batch, '{\"ready_slot\": 1000}')).* FROM moved",
+        )
+        .execute(&run.pool)
+        .await
+        .expect("move the completion to a parked slot");
+        assert_eq!(moved.rows_affected(), 1);
+        super::super::terminal_proof::observe(&run.shared, &run.pool).await;
+        assert!(run
             .shared
             .ledger
             .get(run.claim.job.id)

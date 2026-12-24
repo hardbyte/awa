@@ -298,6 +298,19 @@ If a bulk-level invariant becomes interesting — e.g., "a retry-bulk that sees 
 
 The Rust `retry_from_dlq` contract says: if a replacement owns the unique-claim slot, the retry returns `UniqueConflict` and leaves the DLQ row intact (tested in `awa/tests/queue_storage_runtime_test.rs:: test_queue_storage_retry_from_dlq_surfaces_unique_conflict`). The spec has no unique keys, so it simply allows `RetryFromDlq(j)` whenever `j \in dlqEntries`. A refinement adding `uniqueKey: Jobs -> UniqueKeys` and a `uniqueClaim: UniqueKeys -> Jobs \cup {NoJob}` variable could check the invariant directly.
 
+`AwaUniqueClaimLifetime` models the key itself, for one key.
+
+| Model | Code |
+| --- | --- |
+| `Enqueue`, `Retry` | `sync_enqueue_unique_claims`; `apply_unique_claim_changes_tx`, which refuses a retry, from the DLQ too, whose key another job holds |
+| `MoveToDlq`, `PurgeDlq` | the moves into `dlq_entries`; `finish_deleted_dlq_rows_tx` |
+| `Finish` | the release when a job leaves its `unique_states`; `keeps` says whether they include `completed` |
+| `Prune` | `release_pruned_claims_tx` in the queue prune transaction, which carries failed jobs forward (ADR-032); `Held` is the negative `job_id` |
+| `SweepLook`, `SweepDelete` | the snapshot and the delete of `release_stale_unique_claims`; `TableLock` is its `ACCESS SHARE` lock on the job tables |
+| `Leaked` | a claim left by a release before 0.6.21 |
+
+Not modelled: several schemas, cancelled jobs and DLQ purge, which release the key like `Finish`, and an older leader that prunes without a hold. `unique_claim_lifetime_test` covers the first two.
+
 ## ADR-023 receipt-plane coverage
 
 The TLA+ specs cover the ADR-023 claim-ring shape end-to-end. In both the base spec and the race / lock specs:
@@ -352,6 +365,20 @@ Model checking results:
 `queue_storage_runtime_test` (103 tests) covers the lifecycle: partition routing, rotation isolation, partition migration on schema upgrade, the rotate / prune busy-and-safety predicates, admin cancel of running attempts, the open-receipt-claims absence invariant, the full short-job lifecycle, and the rescue paths for heartbeat / deadline / receipt-only attempts.
 
 `receipt_plane_chaos_test` (4 `#[ignore]`-d nightly tests) covers flood / concurrency / lock-order scenarios: rescue throughput under overload, prune-skips-active under concurrent traffic, the bounded `ACCESS EXCLUSIVE` barrier between TRUNCATE and concurrent inserts, and admin-cancel-during-materialize orphan-lease cleanup.
+
+## Claim closure and the count proof (#983, #987)
+
+`AwaClaimSlotClosure` models the closures that `claim_prune_has_open_claims_tx` counts.
+
+| Model | Code |
+| --- | --- |
+| `Begin`, `Snap`, `Close` by `complete` | `complete_receipt_runtime_batch_fast`: `lock_receipt_attempt_keys_tx`, then the statement on the claim slot's own child tables. `JoinClaim` is its join to `lease_claim_batches` by batch and index |
+| The same by `rescue` | `rescue_stale_receipt_claims_for_slot_tx`, which locks in one statement and decides in the next, and `close_open_receipt_claim_tx` for cancel and failure |
+| `TakeLease`, `EndLease` | the lease `DELETE` of any ending, then `close_receipt_pairs_in_slot_tx`; `CheckEvidence` is its test for earlier closures |
+| `Materialize`, `Park` | `ensure_running_leases_from_receipts_tx`; `park_attempts`, which closes the claim |
+| `Prune` | the claim-ring prune after `claim_prune_has_open_claims_tx`; its `ACCESS EXCLUSIVE` lock waits for `snapped` |
+
+Queue prune compares the same counts by ready slot (`queue_prune_has_unclosed_claim_refs_tx`), so the same exactness protects it. Not modelled: claims with a row of their own in `lease_claims`, which the same lock and checks protect, batches of more than one claim, and heartbeats.
 
 ## Finalize replay after reconnect (#521)
 
@@ -457,11 +484,48 @@ ADR-054 states the obligations these leave on a mover, and `AwaParkedSlots` chec
 | Model | Code |
 | --- | --- |
 | `Park` | `QueueStorage::park_attempts`, and `park_standby_attempts` when the parked slots swap; `TableLock` is its `EXCLUSIVE` lock on `leases` |
-| `Look`, `Act` | the snapshot and the row lock of a lease `DELETE`; `complete` is the batch completion, `take` is cancel, rescue and the callback calls. `ByIdentity` is the completion's match on `job_id` and `run_lease` |
+| `Look`, `Act` | the snapshot and the row lock of a lease `DELETE`; `complete` is the batch completion, `take` is cancel, rescue and the callback calls. `ByIdentity` is the completion's match on `job_id` and `run_lease`, and `ByPriority` the match on the lane's priority that caused #969 |
 | `BeatLook`, `BeatWrite` | the heartbeat paths; `BeatParked` and `LockLease` are `heartbeat_parked_attempts_tx` |
 | `PruneQueue`, `PruneClaims` | queue prune and `compact_parked_slots`; claim prune |
 
-`EndsOnce`, `NeverMissed`, `KeepsBody`, `CanBeat` and `NoOrphanState` hold with all four guards; removing any one breaks the invariant its configuration names. Not modelled: the lease ring's own prune, `attempt_state` content, more than one attempt, and the retry's new ready row. `ring_parking_test` covers those.
+`EndsOnce`, `NeverMissed`, `KeepsBody`, `CanBeat` and `NoOrphanState` hold with all four guards and without `ByPriority`; changing any one breaks the invariant its configuration names. Not modelled: the lease ring's own prune, `attempt_state` content, more than one attempt, and the retry's new ready row. `ring_parking_test` covers those.
+
+## Bounded lock waits (ADR-057, ADR-058)
+
+`AwaBoundedLockWaits` writes each transaction as a list of locks with its PostgreSQL mode and one of three kinds of wait: `Try` for `NOWAIT`, `SKIP LOCKED` and `pg_try_advisory_xact_lock`, `Timed` for a wait under the transaction's `lock_timeout`, and `Wait` for the rest. `park_lane` is `QueueStorage::park_lane`, `park_attempts` is `QueueStorage::park_attempts`, and `sweep` is `release_stale_unique_claims`. A plan names one row of each table, so two transactions always want the same one. `AwaStorageLockOrder` keeps the plans that follow the global order.
+
+## Ring maintenance (ADR-051)
+
+`AwaRingMaintenance` models the leader's loops in `awa-worker/src/maintenance.rs`, with recovery left out because it shares nothing here.
+
+| Model | Code |
+| --- | --- |
+| `hygiene`, `ring`, `OwnLoop` | the hygiene and ring loops; one loop before #981 |
+| `RingTakeRow`, `RingPrune` | the `queue_ring_state` row that rotation and prune lock first, then prune's bounded request for the partitions |
+| `Gate*`, `SameConn` | `run_gated_prune`: the exclusive advisory lock, and the prune on the connection that holds it |
+| `Read*` | an admin read takes the lock shared and lets go, then tries it again in its own transaction; `slips` counts reads that find it closed there |
+| `LeaderChange`, `GateOrphanEnds` | a dropped gate request, which the server keeps until its `lock_timeout` |
+
+The gate here waits beside the ring loop and takes its connection from the runtime's pool, as on the 0.6 line. Main waits inside the ring loop, with ring ticks beside it, on a pool of its own, so it competes for fewer connections than the model. Not modelled: the lease and claim rings, real durations, and what rotation changes.
+
+## Ready body joins
+
+`AwaReadyBodyJoins` keeps one ring slot, generation, queue and shard, which every join compares, and varies the rest.
+
+| Model | Code |
+| --- | --- |
+| `LeaseRows` | the lease joins of `load_job`, the admin reads and `load_ready_snapshot_candidates_tx` |
+| `DoneRows` | `done_ready_join_from`; `own`, `ran` and `lane` are its order of preference |
+| `Move` | `move_ready_batch_fields_tx` |
+| `Again` | a retryable failure or rescue, promoted again |
+| `Retry` | `take_terminal_retry_row_tx` and `tombstone_done_ready_bodies_tx` |
+| `OldWriter` | terminal rows that hold the claimed priority, as older releases could write them |
+
+Not modelled: claims joined in the ledger, moves between queues or shards, and prune.
+
+## Fleet rate shares (ADR-056)
+
+`AwaFleetRateShares` models `runtime_overrides::refresh_rates`. `Counted` is `live_queue_rate_weights` plus the runtime itself, `Publish` the snapshot in `awa.runtime_instances`, and `Stale` its cutoff of three intervals. Not modelled: weights, bursts, the token bucket, a failed read, which keeps the last share, and changes to the limit.
 
 ## Experimental route publication (#721)
 

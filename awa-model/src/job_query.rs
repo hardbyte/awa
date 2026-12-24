@@ -576,35 +576,23 @@ fn queue_storage_branches(schema: &str, filter: &JobFilter) -> Vec<Branch> {
         cron_name: Some(cron_name_of("r.payload")),
         dlq_reason: None,
     });
-    let mut batch_conditions = vec![
-        // Skips, before unnesting, a batch whose receipts closure batches
-        // have all closed: most retained batches, once their jobs finish.
-        format!(
-            "NOT (b.receipt_ranges <@ COALESCE(( \
-               SELECT range_agg(closed) \
-               FROM {schema}.lease_claim_closure_batches AS cb \
-               CROSS JOIN LATERAL unnest(cb.receipt_ranges) AS closed \
-               WHERE cb.claim_slot = b.claim_slot \
-                 AND cb.receipt_ranges && b.receipt_ranges), '{{}}'::int8multirange))"
-        ),
-        format!(
-            "NOT EXISTS (SELECT 1 FROM {schema}.lease_claim_closures AS cx \
+    let mut batch_conditions = vec![format!(
+        "NOT EXISTS (SELECT 1 FROM {schema}.lease_claim_closures AS cx \
              WHERE cx.claim_slot = b.claim_slot AND cx.job_id = i.job_id \
                AND cx.run_lease = i.run_lease)"
-        ),
-        format!(
-            "NOT EXISTS (SELECT 1 FROM {schema}.lease_claim_closure_batches AS cb \
-             WHERE cb.claim_slot = b.claim_slot AND cb.receipt_ranges @> i.receipt_id)"
-        ),
-    ];
+    )];
     batch_conditions.extend(open_receipt_conditions(schema, "i.job_id", "i.run_lease"));
     branches.push(Branch {
         states: &[Running],
         dead_lettered: false,
         from: format!(
-            "{schema}.lease_claim_batches AS b \
-             CROSS JOIN LATERAL unnest(b.job_ids, b.run_leases, b.receipt_ids, b.lane_seqs) \
-               AS i(job_id, run_lease, receipt_id, lane_seq) {}",
+            "{} AS b \
+             CROSS JOIN LATERAL ( \
+               SELECT * FROM unnest(b.job_ids, b.run_leases, b.receipt_ids, b.lane_seqs) \
+                 AS items(job_id, run_lease, receipt_id, lane_seq) \
+               WHERE (b.closed_ranges @> items.receipt_id) IS NOT TRUE \
+               OFFSET 0) AS i {}",
+            crate::queue_storage::batches_with_closed_receipts_sql(schema),
             ready_join(schema, "b", "i.job_id", "i.run_lease", "i.lane_seq")
         ),
         conditions: batch_conditions,
@@ -692,12 +680,15 @@ fn queue_storage_branches(schema: &str, filter: &JobFilter) -> Vec<Branch> {
                 "{schema}.receipt_completion_batches AS b \
                  CROSS JOIN LATERAL unnest(b.job_ids, b.run_leases, b.lane_seqs) \
                    AS i(job_id, run_lease, lane_seq) \
-                 JOIN {schema}.ready_entries AS r \
-                   ON r.ready_slot = b.ready_slot \
-                  AND r.ready_generation = b.ready_generation \
-                  AND r.queue = b.queue AND r.priority = b.priority \
-                  AND r.enqueue_shard = b.enqueue_shard \
-                  AND r.lane_seq = i.lane_seq AND r.job_id = i.job_id"
+                 CROSS JOIN LATERAL ( \
+                   SELECT * FROM {schema}.ready_entries AS rp \
+                   WHERE rp.job_id = i.job_id \
+                     AND rp.ready_slot = b.ready_slot \
+                     AND rp.ready_generation = b.ready_generation \
+                     AND rp.queue = b.queue AND rp.priority = b.priority \
+                     AND rp.enqueue_shard = b.enqueue_shard \
+                     AND rp.lane_seq = i.lane_seq \
+                   OFFSET 0) AS r"
             ),
             conditions: vec![format!(
                 "NOT EXISTS (SELECT 1 FROM {schema}.receipt_completion_tombstones AS tomb \

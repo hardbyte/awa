@@ -30,6 +30,7 @@ jobs:
       python: ${{ steps.filter.outputs.python }}
       frontend: ${{ steps.filter.outputs.frontend }}
       skills: ${{ steps.filter.outputs.skills }}
+      tla: ${{ steps.filter.outputs.tla }}
       keys: ${{ steps.keys.outputs.keys }}
       found: ${{ steps.passed.outputs.found }}
       passed: ${{ steps.passed.outputs.passed }}
@@ -67,6 +68,9 @@ jobs:
               - '.github/workflows/ci.yml'
             skills:
               - 'skills/**'
+              - '.github/workflows/ci.yml'
+            tla:
+              - 'correctness/**'
               - '.github/workflows/ci.yml'
       # Pass markers. A job that succeeds records its key in the Actions cache
       # (see `pass-markers`), and a later pull-request run whose inputs hash
@@ -160,7 +164,7 @@ jobs:
   tla-storage:
     name: TLA+ storage model checking
     needs: [changes]
-    if: needs.changes.outputs.full == 'true' && !fromJSON(needs.changes.outputs.passed)['tla-storage']
+    if: (needs.changes.outputs.full == 'true' || needs.changes.outputs.tla == 'true') && !fromJSON(needs.changes.outputs.passed)['tla-storage']
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

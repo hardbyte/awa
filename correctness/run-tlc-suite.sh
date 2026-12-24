@@ -11,6 +11,11 @@
 #
 # Add a model by appending a line to the table below. Fields are separated
 # by ';;' so grep alternation ('|') stays available inside patterns.
+# A model outside storage/ names its directory; its config is in the same one.
+# Two sets are too slow to run here: the cron models, which
+# scripts/check-cron-models.sh runs in the weekly workflow and the release gate,
+# and protocol/AwaExtended.cfg, which does not finish and is split into the
+# four AwaExtended configs below.
 # Everything runs; failures are collected and reported together.
 set -u
 
@@ -54,6 +59,22 @@ AwaParkedAttempts.tla          ;; AwaParkedAttemptsNoTableLock.cfg       ;; Neve
 AwaParkedAttempts.tla          ;; AwaParkedAttemptsBySlot.cfg            ;; NeverMissed is violated ;; a completion looks for the lease in the slot it claimed from
 AwaParkedAttempts.tla          ;; AwaParkedAttemptsNoParkedBeat.cfg      ;; CanBeat is violated ;; a moved attempt can no longer be heartbeaten
 AwaParkedAttempts.tla          ;; AwaParkedAttemptsUnlockedBeat.cfg      ;; NoOrphanState is violated ;; a heartbeat writes state after the attempt ended
+AwaParkedAttempts.tla          ;; AwaParkedAttemptsByPriority.cfg        ;; NeverMissed is violated ;; a completion looks for the lease of an aged job at the priority of its lane (#969)
+AwaClaimSlotClosure.tla        ;; -                                      ;; pass ;; one closure for each claim, in its own slot, against the counts claim prune compares
+AwaClaimSlotClosure.tla        ;; AwaClaimSlotClosureStaleSnapshot.cfg   ;; NoLostAttempt is violated ;; two closures of one claim from snapshots before the lock hide a running attempt
+AwaClaimSlotClosure.tla        ;; AwaClaimSlotClosureUnchecked.cfg       ;; NoLostAttempt is violated ;; the claim of a parked attempt closed again when the attempt ends
+AwaClaimSlotClosure.tla        ;; AwaClaimSlotClosureFromMemory.cfg      ;; NoLostAttempt is violated ;; a late completion closes a claim that is gone, in a reused slot
+AwaClaimSlotClosure.tla        ;; AwaClaimSlotClosureOtherSlot.cfg       ;; EndsOnce is violated ;; a closure written to another slot leaves the claim open
+AwaUniqueClaimLifetime.tla     ;; -                                      ;; pass ;; a unique key from enqueue to prune, its period and the sweep
+AwaUniqueClaimLifetime.tla     ;; AwaUniqueClaimLifetimeNoRelease.cfg    ;; NoStrandedKey is violated ;; a pruned job keeps its key (#577)
+AwaUniqueClaimLifetime.tla     ;; AwaUniqueClaimLifetimeNoHold.cfg       ;; OncePerPeriod is violated ;; prune ends a period early
+AwaUniqueClaimLifetime.tla     ;; AwaUniqueClaimLifetimeByKey.cfg        ;; RetainedOwnsKey is violated ;; releasing by key alone drops the claim of another job
+AwaUniqueClaimLifetime.tla     ;; AwaUniqueClaimLifetimeNoTableLock.cfg  ;; RetainedOwnsKey is violated ;; a sweep misses a failed job that prune carries forward
+AwaUniqueClaimLifetime.tla     ;; AwaUniqueClaimLifetimeThreeJobs.cfg    ;; pass ;; the same with three jobs and one sweep
+AwaUniqueClaimLifetime.tla     ;; AwaUniqueClaimLifetimeBlindRetry.cfg   ;; RetainedOwnsKey is violated ;; a retry takes a key another job holds
+AwaFleetRateShares.tla         ;; -                                      ;; pass ;; shares of a fleet rate limit as runtimes join, leave and crash
+AwaFleetRateShares.tla         ;; AwaFleetRateSharesLateSnapshot.cfg     ;; SettledWithinLimit is violated ;; a live runtime whose snapshots stop is no longer counted
+AwaFleetRateShares.tla         ;; AwaFleetRateSharesNotSelf.cfg          ;; CountsSelf is violated ;; a runtime that waits for its own snapshot counts nobody
 AwaClaimLaneScheduling.tla     ;; -                                      ;; pass ;; committed claim advances before next lane selection
 AwaClaimLaneScheduling.tla     ;; AwaClaimLaneSchedulingSkip.cfg          ;; NoEmptyWithEligibleLow is violated ;; skipped advance shadows another ready lane
 AwaAsyncClaimCursor.tla        ;; -                                      ;; pass ;; evidence-guarded async claim replay
@@ -152,6 +173,39 @@ AwaCanonicalDirtyMarks.tla     ;; -                                       ;; pas
 AwaCanonicalDirtyMarks.tla     ;; AwaCanonicalDirtyMarksOnConflict.cfg     ;; NoDeadlock is violated ;; v006 ON CONFLICT dirty-row deadlock witness
 AwaCanonicalDirtyMarks.tla     ;; AwaCanonicalDirtyMarksIncident.cfg       ;; NoDeadlock is violated ;; 2026-09-12 production re-schedule deadlock witness
 AwaCanonicalDirtyMarks.tla     ;; AwaCanonicalDirtyMarksIncidentWaitFree.cfg ;; pass ;; production interleavings under wait-free marks
+AwaPartitionedQueueRouting.tla ;; -                                       ;; pass ;; partitioned queues route within one queue and shard
+AwaPartitionedQueueRouting.tla ;; AwaPartitionedQueueRoutingBroken.cfg    ;; CorrelatedPartitionShardCoverage is (violated|equal to FALSE) ;; one hash for partition and shard leaves shards unused
+AwaShardedPrune.tla            ;; -                                       ;; pass ;; queue prune matches ready and done rows by shard
+AwaShardedPrune.tla            ;; AwaShardedPruneBroken.cfg               ;; NoPendingReadyDropped is violated ;; lane positions of two shards mistaken for one
+AwaSegmentedStorageTrace.tla   ;; AwaSegmentedStorageTraceLostClaimAdvance.cfg ;; LostClaimAdvanceTraceIncomplete is violated ;; lost-claim-advance trace consumed
+core/AwaCore.tla               ;; -                                       ;; pass ;; rescue, cancel and stale completion
+core/AwaBatcher.tla            ;; -                                       ;; pass ;; completion batcher safety
+core/AwaBatcher.tla            ;; AwaBatcherLiveness.cfg                  ;; pass ;; completion batcher resolves every request
+races/AwaCbk.tla               ;; -                                       ;; pass ;; callback completion, timeout and heartbeat rescue
+races/AwaCbk.tla               ;; AwaCbkLiveness.cfg                      ;; pass ;; a callback wait ends
+races/AwaDispatchClaim.tla     ;; AwaDispatchClaimNew.cfg                 ;; pass ;; canonical claim rechecks availability
+races/AwaDispatchClaim.tla     ;; AwaDispatchClaimOld.cfg                 ;; NoDuplicateClaim is violated ;; stale candidate claimed twice (#134)
+races/AwaViewTrigger.tla       ;; -                                       ;; pass ;; versioned delete in the awa.jobs view trigger
+races/AwaViewTrigger.tla       ;; AwaViewTriggerOld.cfg                   ;; AtMostOneStateChangePerVersion is violated ;; two callers both change one version (#132)
+AwaRingMaintenance.tla         ;; -                                      ;; pass ;; rings turn and prune runs past endless hygiene and overlapping reads, across a change of leader
+AwaRingMaintenance.tla         ;; AwaRingMaintenanceOneLoop.cfg          ;; Temporal property RingsKeepTurning was violated ;; one shared loop stops the rings
+AwaRingMaintenance.tla         ;; AwaRingMaintenanceNoGate.cfg           ;; Temporal property PruneHappens was violated ;; overlapping reads keep prune out
+AwaRingMaintenance.tla         ;; AwaRingMaintenanceSecondConn.cfg       ;; Temporal property PruneHappens was violated ;; waiting reads hold the connection prune needs
+AwaRingMaintenance.tla         ;; AwaRingMaintenanceOrphan.cfg           ;; Temporal property ReadsResume was violated ;; the request of a gone leader holds reads back
+AwaBoundedLockWaits.tla        ;; -                                      ;; pass ;; the bounded lock waits of parking and the unique-key sweep beside workers
+AwaBoundedLockWaits.tla        ;; AwaBoundedLockWaitsNoTimeout.cfg       ;; NoUnboundedCycle is violated ;; without a lock_timeout parking deadlocks with a rescue
+AwaReadyBodyJoins.tla          ;; -                                      ;; pass ;; leases and terminal rows find their own ready row after aging, moves, retries and cancels
+AwaReadyBodyJoins.tla          ;; AwaReadyBodyJoinsByPriority.cfg        ;; LeaseFindsItsBody is violated ;; matching a lease on its claimed priority (#969)
+AwaReadyBodyJoins.tla          ;; AwaReadyBodyJoinsBySeq.cfg             ;; LeaseFindsItsBody is violated ;; two lanes share a lane_seq
+AwaReadyBodyJoins.tla          ;; AwaReadyBodyJoinsTombstoned.cfg        ;; LeaseFindsItsBody is violated ;; a moved job matches the copy it left
+AwaReadyBodyJoins.tla          ;; AwaReadyBodyJoinsDoneByPriority.cfg    ;; DoneFindsItsBody is violated ;; an older writer stored the claimed priority
+AwaReadyBodyJoins.tla          ;; AwaReadyBodyJoinsLiveFirst.cfg         ;; DoneFindsItsBody is violated ;; a cancelled moved job finds the body of its first run
+protocol/AwaExtended.tla       ;; AwaExtendedFleet.cfg                   ;; pass ;; two instances on one queue: failover, rescue and abandonment
+protocol/AwaExtended.tla       ;; AwaExtendedQueues.cfg                  ;; pass ;; one instance and all three jobs: permits and overflow between queues
+protocol/AwaExtended.tla       ;; AwaExtendedDrain.cfg                   ;; pass ;; two instances and one retried job: drains end and slots come back
+protocol/AwaExtended.tla       ;; AwaExtendedOverflow.cfg                ;; pass ;; a queue that needs an overflow permit gets one
+protocol/AwaExtended.tla       ;; AwaExtendedHungHandlers.cfg             ;; pass ;; rescued hung handlers release their capacity
+protocol/AwaExtended.tla       ;; AwaExtendedHungHandlersNoDrop.cfg       ;; Temporal property RescuedSlotsReleased was violated ;; a hung handler keeps its capacity
 '
 
 failures=0
@@ -163,15 +217,19 @@ run_entry() {
     expect=$3
     desc=$4
     total=$((total + 1))
+    case "$spec" in
+        */*) dir=${spec%/*} ;;
+        *) dir=storage ;;
+    esac
 
     label="$spec"
     [ "$cfg" != "-" ] && label="$spec / $cfg"
     log=$(mktemp)
 
     if [ "$cfg" = "-" ]; then
-        "$SCRIPT_DIR/run-tlc.sh" "storage/$spec" >"$log" 2>&1
+        "$SCRIPT_DIR/run-tlc.sh" "$dir/${spec##*/}" >"$log" 2>&1
     else
-        "$SCRIPT_DIR/run-tlc.sh" "storage/$spec" "storage/$cfg" >"$log" 2>&1
+        "$SCRIPT_DIR/run-tlc.sh" "$dir/${spec##*/}" "$dir/$cfg" >"$log" 2>&1
     fi
     rc=$?
 

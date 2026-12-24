@@ -10,6 +10,7 @@ EXTENDS Naturals, FiniteSets, TLC
 \* ref     the queue slot the lease, or without one the claim, names
 \* body    the queue slot that holds the ready row, or "gone"
 \* ended   how often the attempt was ended
+\* aged    whether it was claimed at a better priority than its lane's
 \* state   whether an attempt_state row exists
 \*
 \* An ending is two steps, because its DELETE takes a snapshot and may then
@@ -22,14 +23,17 @@ EXTENDS Naturals, FiniteSets, TLC
 \*              not yet acted while it runs (production: TRUE).
 \* ByIdentity   a completion finds the lease by job_id and run_lease, not by
 \*              the queue slot it claimed from (production: TRUE).
+\* ByPriority   a completion also matches the lease on its lane's priority. The
+\*              lease holds the priority the job was claimed at, so an aged
+\*              job's completion finds nothing (production: FALSE).
 \* BeatParked   a heartbeat also finds an attempt by its parked lease
 \*              (production: TRUE).
 \* LockLease    a heartbeat locks the lease row it found before it writes
 \*              (production: TRUE).
-CONSTANTS TableLock, ByIdentity, BeatParked, LockLease
+CONSTANTS TableLock, ByIdentity, ByPriority, BeatParked, LockLease
 
-VARIABLES claim, lease, ref, body, ended, missed, state, looks, beat
-vars == <<claim, lease, ref, body, ended, missed, state, looks, beat>>
+VARIABLES claim, lease, ref, body, ended, missed, state, looks, beat, aged
+vars == <<claim, lease, ref, body, ended, missed, state, looks, beat, aged>>
 
 \* complete runs on the worker and knows the slot it claimed from. take is
 \* every other ending: cancel, rescue and the callback calls.
@@ -39,6 +43,7 @@ QueueSlots == {"src", "P1", "P2"}
 Init == /\ claim = "open" /\ lease = "none" /\ ref = "src" /\ body = "src"
         /\ ended = 0 /\ missed = FALSE /\ state = FALSE
         /\ looks = [e \in Endings |-> "idle"] /\ beat = "idle"
+        /\ aged \in BOOLEAN
 
 Running == claim = "open" \/ lease # "none"
 
@@ -52,7 +57,8 @@ Look(e) ==
     /\ looks[e] = "idle"
     /\ looks' = [looks EXCEPT ![e] =
           IF ~Running THEN "done"
-          ELSE IF e = "complete" /\ ~ByIdentity /\ lease # "none" /\ ref # "src"
+          ELSE IF /\ e = "complete" /\ lease # "none"
+                  /\ (~ByIdentity /\ ref # "src") \/ (ByPriority /\ aged)
           THEN "nothing" ELSE IF lease = "none" THEN "claim" ELSE ref]
     /\ UNCHANGED <<claim, lease, ref, body, ended, missed, state, beat>>
 
@@ -106,9 +112,10 @@ BeatWrite ==
     /\ state' = TRUE /\ beat' = "idle"
     /\ UNCHANGED <<claim, lease, ref, body, ended, missed, looks>>
 
-Next == \/ Materialize \/ Park \/ PruneClaims \/ BeatLook \/ BeatWrite
-        \/ \E e \in Endings : Look(e) \/ Act(e)
-        \/ \E s \in QueueSlots : PruneQueue(s)
+Next == /\ UNCHANGED aged
+        /\ \/ Materialize \/ Park \/ PruneClaims \/ BeatLook \/ BeatWrite
+           \/ \E e \in Endings : Look(e) \/ Act(e)
+           \/ \E s \in QueueSlots : PruneQueue(s)
 
 EndsOnce == ended <= 1
 NeverMissed == ~missed

@@ -546,6 +546,10 @@ fn ordering_hash_text(row: &PreparedRow) -> Option<String> {
 /// `awa.insert_jobs_compat_batch` (migration v055). [`insert_many_copy`]
 /// probes its connection and uses the batch function when it is installed;
 /// [`insert_many_skip_unique_conflicts`] requires it.
+///
+/// Use one of those two for thousands of jobs. The cost here is per row, and
+/// until the transaction ends the storage ring cannot reclaim the slot its
+/// rows are in.
 #[tracing::instrument(
     skip(executor, jobs),
     fields(
