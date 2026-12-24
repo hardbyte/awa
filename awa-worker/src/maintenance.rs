@@ -5435,7 +5435,10 @@ impl MaintenanceService {
         let started = Instant::now();
         let mut parked = 0;
         for (index, batch) in attempts.chunks(PARK_ATTEMPT_BATCH).enumerate() {
-            if !self.control.allowed() || (index > 0 && started.elapsed() >= PARK_ATTEMPTS_BUDGET) {
+            if self.cancel.is_cancelled()
+                || !self.control.allowed()
+                || (index > 0 && started.elapsed() >= PARK_ATTEMPTS_BUDGET)
+            {
                 break;
             }
             match runtime.store.park_attempts_found(pool, batch).await {

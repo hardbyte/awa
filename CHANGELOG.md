@@ -93,11 +93,14 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   The lease ring rotated and pruned empty slots for as long as any attempt was
   parked, and under load those prunes were reported as blocked. The idle check
   now leaves out the partition of parked attempts, and an attempt without a
-  lease gets one there directly.
-- **Parking a running attempt no longer costs it a heartbeat** (#779). A
+  lease gets one there directly. That partition is number 1,000, so a worker
+  configured with more than 1,000 lease slots (the default is 8) now refuses to
+  start.
+- **Parking a running attempt rarely costs it a heartbeat now** (#779). A
   heartbeat skipped the attempts that were being moved and came back to them
   only in the next pass. With a staleness limit of a few heartbeats and a slow
-  database, some were rescued and ran twice. The same pass now tries them again.
+  database, some were rescued and ran twice. The same pass now tries them
+  again, up to five times.
 - **Parking keeps its pace when looking for attempts is slow** (#779). The
   search counted towards the 2 seconds a tick may spend moving attempts, so once
   it took longer than that, a tick moved only 200.
