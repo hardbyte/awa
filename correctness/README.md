@@ -129,7 +129,7 @@ Expected counterexample or positive-witness configs:
 ./correctness/run-tlc.sh storage/AwaShardedPrune.tla storage/AwaShardedPruneBroken.cfg
 ```
 
-The whole suite — every config with its expected outcome (clean pass, expected counterexample, or trace witness) — runs with one command, which CI runs on pull requests and on `main`, and again every week:
+The whole suite — every config with its expected outcome (clean pass, expected counterexample, or trace witness) — runs with one command, which CI runs on `main`, on pull requests that change a model or have the `full-ci` label, and every week:
 
 ```sh
 ./correctness/run-tlc-suite.sh
