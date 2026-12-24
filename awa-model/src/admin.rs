@@ -4,7 +4,9 @@ use crate::error::AwaError;
 use crate::isolation::BeginReadCommitted;
 use crate::job::{JobRow, JobState};
 use crate::queue_storage::QueueStorage;
-use crate::read_transaction::{read_until_untruncated, GuardedSnapshot, TruncationGuard};
+use crate::read_transaction::{
+    read_until_untruncated, GuardedSnapshot, PruneGate, TruncationGuard,
+};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
@@ -1353,6 +1355,7 @@ fn queue_storage_job_id_candidates_sql(
     cursor: Option<i64>,
     limit: i64,
     source: JobCandidateSource,
+    heads: &LaneHeads,
 ) -> (String, Vec<CandidateBind>) {
     let mut binds = Vec::new();
     let mut bind = |value: CandidateBind| {
@@ -1415,25 +1418,13 @@ fn queue_storage_job_id_candidates_sql(
             ),
             None,
         );
-        let head_queue = queue
-            .as_ref()
-            .map(|param| format!("WHERE claims.queue = {param}"))
-            .unwrap_or_default();
+        let captured = CandidateBind::lane_heads(heads).map(&mut bind).join(", ");
         with = format!(
             r#"
             WITH heads AS MATERIALIZED (
-                SELECT
-                    claims.queue,
-                    claims.priority,
-                    claims.enqueue_shard,
-                    {schema}.sequence_next_value(claims.seq_name) AS claim_seq,
-                    {schema}.sequence_next_value(enqueues.seq_name) AS next_seq
-                FROM {schema}.queue_claim_heads AS claims
-                JOIN {schema}.queue_enqueue_heads AS enqueues
-                  ON enqueues.queue = claims.queue
-                 AND enqueues.priority = claims.priority
-                 AND enqueues.enqueue_shard = claims.enqueue_shard
-                {head_queue}
+                SELECT queue, priority, enqueue_shard, claim_seq, next_seq
+                FROM unnest({captured})
+                  AS captured(queue, priority, enqueue_shard, claim_seq, next_seq)
             )
             "#
         );
@@ -1641,6 +1632,23 @@ enum CandidateBind {
     State(JobState),
     Text(String),
     Int(i64),
+    Texts(Vec<String>),
+    SmallInts(Vec<i16>),
+    Ints(Vec<i64>),
+}
+
+impl CandidateBind {
+    /// The columns of `heads`, in the order of [`CAPTURED_LANE_HEADS_SQL`].
+    fn lane_heads(heads: &LaneHeads) -> [Self; 5] {
+        let heads = heads.clone();
+        [
+            Self::Texts(heads.queues),
+            Self::SmallInts(heads.priorities),
+            Self::SmallInts(heads.enqueue_shards),
+            Self::Ints(heads.claim_seqs),
+            Self::Ints(heads.next_seqs),
+        ]
+    }
 }
 
 async fn fetch_queue_storage_job_candidates(
@@ -1657,6 +1665,9 @@ async fn fetch_queue_storage_job_candidates(
             CandidateBind::State(state) => query.bind(state),
             CandidateBind::Text(text) => query.bind(text),
             CandidateBind::Int(int) => query.bind(int),
+            CandidateBind::Texts(texts) => query.bind(texts),
+            CandidateBind::SmallInts(ints) => query.bind(ints),
+            CandidateBind::Ints(ints) => query.bind(ints),
         };
     }
     let ids = query.fetch_all(tx.as_mut()).await?;
@@ -1684,8 +1695,13 @@ async fn queue_storage_job_candidate_ids(
     // Every candidate phase sees the same MVCC snapshot. Each phase
     // releases its own read locks before the next one opens more tables.
     let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool).await?;
-    let snapshot =
-        GuardedSnapshot::before_begin(&mut begin_guard.connection, store.schema(), guard).await?;
+    let snapshot = GuardedSnapshot::before_begin(
+        &mut begin_guard.connection,
+        store.schema(),
+        guard,
+        PruneGate::Shared,
+    )
+    .await?;
     let mut tx = sqlx::Connection::begin_with(
         &mut *begin_guard.connection,
         "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
@@ -1696,6 +1712,18 @@ async fn queue_storage_job_candidate_ids(
     sqlx::query("SET LOCAL jit = off")
         .execute(tx.as_mut())
         .await?;
+    // Only available jobs are found from the lane heads.
+    let heads = if filter
+        .state
+        .is_none_or(|state| state == JobState::Available)
+    {
+        queue_storage_lane_heads(&mut tx, store, filter.queue.as_deref())
+            .await?
+            .into()
+    } else {
+        LaneHeads::default()
+    };
+    snapshot.enter_gate(tx.as_mut(), store.schema()).await?;
     let states = filter.state.map_or_else(
         || {
             vec![
@@ -1721,6 +1749,7 @@ async fn queue_storage_job_candidate_ids(
             cursor,
             candidate_limit,
             JobCandidateSource::States,
+            &heads,
         );
         ids.extend(fetch_queue_storage_job_candidates(&mut tx, &sql, binds).await?);
     }
@@ -1732,6 +1761,7 @@ async fn queue_storage_job_candidate_ids(
                 cursor,
                 candidate_limit,
                 JobCandidateSource::Receipts(slot),
+                &heads,
             );
             ids.extend(fetch_queue_storage_job_candidates(&mut tx, &sql, binds).await?);
         }
@@ -3797,6 +3827,22 @@ where
 /// For exact cached counts in tests without a running maintenance
 /// leader, call `flush_dirty_admin_metadata()` first.
 pub async fn queue_overviews(pool: &PgPool) -> Result<Vec<QueueOverview>, AwaError> {
+    queue_overviews_with(pool, PruneGate::Shared).await
+}
+
+/// [`queue_overviews`] for the maintenance leader, whose own prune may be the
+/// one holding long reads back: it must not wait for itself.
+#[doc(hidden)]
+pub async fn queue_overviews_for_maintenance(
+    pool: &PgPool,
+) -> Result<Vec<QueueOverview>, AwaError> {
+    queue_overviews_with(pool, PruneGate::Unused).await
+}
+
+async fn queue_overviews_with(
+    pool: &PgPool,
+    gate: PruneGate,
+) -> Result<Vec<QueueOverview>, AwaError> {
     if let Some(store) = active_queue_storage(pool).await? {
         // `queue_state_counts` isn't maintained on queue storage, and the
         // `current_jobs` view expands every retained completion, so counts
@@ -3864,7 +3910,7 @@ pub async fn queue_overviews(pool: &PgPool) -> Result<Vec<QueueOverview>, AwaErr
             signals_cte = queue_storage_signals_cte(store.schema())
         );
 
-        let rows = queue_storage_read_with_open_claims(&store, pool, |conn, heads, open| {
+        let rows = queue_storage_read_with_open_claims(&store, pool, gate, |conn, heads, open| {
             let sql = sql.clone();
             let heads = heads.clone();
             let queues = open.queues.clone();
@@ -4377,7 +4423,7 @@ pub async fn state_counts(pool: &PgPool) -> Result<StateCounts, AwaError> {
         ): (i64, i64, bool, i64, i64, i64, i64, i64, i64) =
             // Open receipt claims are counted slot by slot first; see
             // `queue_storage_open_claims`.
-            queue_storage_read_with_open_claims(&store, pool, |conn, heads, open| {
+            queue_storage_read_with_open_claims(&store, pool, PruneGate::Shared, |conn, heads, open| {
                 let sql = sql.clone();
                 let heads = heads.clone();
                 let running_claims = open.job_ids.len() as i64;
@@ -4451,11 +4497,13 @@ struct LaneHead {
     next_seq: i64,
 }
 
-/// Each lane's claim and enqueue head sequences, read as the first statement
-/// of a snapshot read; see [`CAPTURED_LANE_HEADS_SQL`].
+/// The claim and enqueue head sequences of each lane, or of each of `queue`'s
+/// lanes, read as the first statement of a snapshot read; see
+/// [`CAPTURED_LANE_HEADS_SQL`].
 async fn queue_storage_lane_heads(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     store: &QueueStorage,
+    queue: Option<&str>,
 ) -> Result<Vec<LaneHead>, sqlx::Error> {
     let schema = store.schema();
     sqlx::query("SAVEPOINT awa_kind_heads")
@@ -4474,8 +4522,10 @@ async fn queue_storage_lane_heads(
               ON enqueues.queue = claims.queue
              AND enqueues.priority = claims.priority
              AND enqueues.enqueue_shard = claims.enqueue_shard
+            WHERE $1::text IS NULL OR claims.queue = $1
     "#
     ))
+    .bind(queue)
     .fetch_all(tx.as_mut())
     .await?;
     sqlx::query("ROLLBACK TO SAVEPOINT awa_kind_heads")
@@ -4663,6 +4713,7 @@ type OpenClaimsRead<'t, T> =
 async fn queue_storage_read_with_open_claims<T, F>(
     store: &QueueStorage,
     pool: &PgPool,
+    gate: PruneGate,
     read: F,
 ) -> Result<T, AwaError>
 where
@@ -4676,7 +4727,7 @@ where
     read_until_untruncated(|guard| async move {
         let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool).await?;
         let snapshot =
-            GuardedSnapshot::before_begin(&mut begin_guard.connection, store.schema(), guard)
+            GuardedSnapshot::before_begin(&mut begin_guard.connection, store.schema(), guard, gate)
                 .await?;
         let mut tx = sqlx::Connection::begin_with(
             &mut *begin_guard.connection,
@@ -4689,7 +4740,8 @@ where
         sqlx::query("SET LOCAL jit = off")
             .execute(tx.as_mut())
             .await?;
-        let heads = LaneHeads::from(queue_storage_lane_heads(&mut tx, store).await?);
+        let heads = LaneHeads::from(queue_storage_lane_heads(&mut tx, store, None).await?);
+        snapshot.enter_gate(tx.as_mut(), store.schema()).await?;
         let open = queue_storage_open_claims(&mut tx, store).await?;
         let value = read(tx.as_mut(), &heads, &open).await?;
         tx.commit().await?;
@@ -4763,8 +4815,13 @@ async fn queue_storage_job_kind_overviews(
     guard: TruncationGuard,
 ) -> Result<(Vec<JobKindOverview>, bool), AwaError> {
     let mut begin_guard = crate::read_transaction::BeginGuard::acquire(pool).await?;
-    let snapshot =
-        GuardedSnapshot::before_begin(&mut begin_guard.connection, store.schema(), guard).await?;
+    let snapshot = GuardedSnapshot::before_begin(
+        &mut begin_guard.connection,
+        store.schema(),
+        guard,
+        PruneGate::Shared,
+    )
+    .await?;
     let mut tx = sqlx::Connection::begin_with(
         &mut *begin_guard.connection,
         "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
@@ -4776,7 +4833,8 @@ async fn queue_storage_job_kind_overviews(
     sqlx::query("SET LOCAL jit = off")
         .execute(tx.as_mut())
         .await?;
-    let heads = queue_storage_lane_heads(&mut tx, store).await?;
+    let heads = queue_storage_lane_heads(&mut tx, store, None).await?;
+    snapshot.enter_gate(tx.as_mut(), store.schema()).await?;
     let mut sources = queue_storage_base_kind_counts(&mut tx, store, heads.into()).await?;
     sources.extend(
         queue_storage_running_kind_counts(&mut tx, store)
@@ -4985,21 +5043,26 @@ pub async fn distinct_kinds(pool: &PgPool) -> Result<Vec<String>, AwaError> {
             ),
             open_claims_with_kind_sql(store.schema()),
         );
-        return queue_storage_read_with_open_claims(&store, pool, |conn, heads, open| {
-            let sql = sql.clone();
-            let heads = heads.clone();
-            let job_ids = open.job_ids.clone();
-            let run_leases = open.run_leases.clone();
-            let queues = open.queues.clone();
-            Box::pin(async move {
-                Ok(bind_lane_heads!(sqlx::query_scalar(&sql), heads)
-                    .bind(job_ids)
-                    .bind(run_leases)
-                    .bind(queues)
-                    .fetch_all(conn)
-                    .await?)
-            })
-        })
+        return queue_storage_read_with_open_claims(
+            &store,
+            pool,
+            PruneGate::Shared,
+            |conn, heads, open| {
+                let sql = sql.clone();
+                let heads = heads.clone();
+                let job_ids = open.job_ids.clone();
+                let run_leases = open.run_leases.clone();
+                let queues = open.queues.clone();
+                Box::pin(async move {
+                    Ok(bind_lane_heads!(sqlx::query_scalar(&sql), heads)
+                        .bind(job_ids)
+                        .bind(run_leases)
+                        .bind(queues)
+                        .fetch_all(conn)
+                        .await?)
+                })
+            },
+        )
         .await;
     }
 
@@ -5063,21 +5126,26 @@ pub async fn distinct_queues(pool: &PgPool) -> Result<Vec<String>, AwaError> {
             ),
             open_claims_with_kind_sql(store.schema()),
         );
-        return queue_storage_read_with_open_claims(&store, pool, |conn, heads, open| {
-            let sql = sql.clone();
-            let heads = heads.clone();
-            let job_ids = open.job_ids.clone();
-            let run_leases = open.run_leases.clone();
-            let queues = open.queues.clone();
-            Box::pin(async move {
-                Ok(bind_lane_heads!(sqlx::query_scalar(&sql), heads)
-                    .bind(job_ids)
-                    .bind(run_leases)
-                    .bind(queues)
-                    .fetch_all(conn)
-                    .await?)
-            })
-        })
+        return queue_storage_read_with_open_claims(
+            &store,
+            pool,
+            PruneGate::Shared,
+            |conn, heads, open| {
+                let sql = sql.clone();
+                let heads = heads.clone();
+                let job_ids = open.job_ids.clone();
+                let run_leases = open.run_leases.clone();
+                let queues = open.queues.clone();
+                Box::pin(async move {
+                    Ok(bind_lane_heads!(sqlx::query_scalar(&sql), heads)
+                        .bind(job_ids)
+                        .bind(run_leases)
+                        .bind(queues)
+                        .fetch_all(conn)
+                        .await?)
+                })
+            },
+        )
         .await;
     }
 
@@ -5720,30 +5788,35 @@ pub async fn state_timeseries(
              ORDER BY bucket",
             queue_storage_recent_jobs_cte(store.schema(), "$6")
         );
-        let rows = queue_storage_read_with_open_claims(&store, pool, |conn, heads, open| {
-            let sql = sql.clone();
-            let heads = heads.clone();
-            let job_ids = open.job_ids.clone();
-            Box::pin(async move {
-                // The window is measured on the database's clock, as on the
-                // canonical engine, but bound as a value: Postgres won't push
-                // an expression like `clock_timestamp()` into a bound on
-                // `finalized_at`.
-                let since: chrono::DateTime<chrono::Utc> =
-                    sqlx::query_scalar("SELECT clock_timestamp() - make_interval(mins => $1)")
-                        .bind(minutes)
-                        .fetch_one(&mut *conn)
-                        .await?;
-                Ok(bind_lane_heads!(
-                    sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, JobState, i64)>(&sql),
-                    heads
-                )
-                .bind(since)
-                .bind(job_ids)
-                .fetch_all(&mut *conn)
-                .await?)
-            })
-        })
+        let rows = queue_storage_read_with_open_claims(
+            &store,
+            pool,
+            PruneGate::Shared,
+            |conn, heads, open| {
+                let sql = sql.clone();
+                let heads = heads.clone();
+                let job_ids = open.job_ids.clone();
+                Box::pin(async move {
+                    // The window is measured on the database's clock, as on the
+                    // canonical engine, but bound as a value: Postgres won't push
+                    // an expression like `clock_timestamp()` into a bound on
+                    // `finalized_at`.
+                    let since: chrono::DateTime<chrono::Utc> =
+                        sqlx::query_scalar("SELECT clock_timestamp() - make_interval(mins => $1)")
+                            .bind(minutes)
+                            .fetch_one(&mut *conn)
+                            .await?;
+                    Ok(bind_lane_heads!(
+                        sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, JobState, i64)>(&sql),
+                        heads
+                    )
+                    .bind(since)
+                    .bind(job_ids)
+                    .fetch_all(&mut *conn)
+                    .await?)
+                })
+            },
+        )
         .await?;
 
         return Ok(rows
@@ -7045,6 +7118,73 @@ mod tests {
         Ok(())
     }
 
+    /// The read of one claim slot collects the slot's closed receipts once,
+    /// and the read over the ring looks each receipt up. Both must report the
+    /// same claims open.
+    #[sqlx::test(migrations = false)]
+    async fn a_claim_slot_read_agrees_with_the_ring_read(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        migrations::run(&pool).await?;
+        let schema = "open_claim_reads";
+        let store = QueueStorage::new(QueueStorageConfig {
+            schema: schema.into(),
+            claim_slot_count: 2,
+            ..Default::default()
+        })?;
+        store.install(&pool).await?;
+        // Batches of ten: 1-10 is open, 11-20 closed by two batches, 21-30
+        // half closed. Of the row claims 31 to 33, a closure batch closes 33.
+        sqlx::raw_sql(&format!(
+            "INSERT INTO {schema}.lease_claim_batches
+                 (claim_slot, ready_slot, ready_generation, queue, priority, claimed_count,
+                  job_ids, run_leases, receipt_ids, receipt_ranges, lane_seqs, attempts, max_attempts)
+             SELECT 0, 0, 0, 'reads', 2, 10, array_agg(id), array_agg(1::bigint), array_agg(id),
+                    range_agg(int8range(id, id, '[]')), array_agg(id),
+                    array_agg(1::smallint), array_agg(5::smallint)
+             FROM generate_series(1, 30) AS id GROUP BY (id - 1) / 10;
+             INSERT INTO {schema}.lease_claims
+                 (claim_slot, job_id, run_lease, ready_slot, ready_generation, queue, priority,
+                  attempt, max_attempts, lane_seq, receipt_id)
+             SELECT 0, id, 1, 0, 0, 'reads', 2, 1, 5, id, id
+             FROM generate_series(31, 33) AS id;
+             INSERT INTO {schema}.lease_claim_closure_batches
+                 (claim_slot, outcome, closed_count, receipt_ids, receipt_ranges)
+             SELECT 0, 'completed', count(*), array_agg(id), range_agg(int8range(id, id, '[]'))
+             FROM (SELECT id FROM generate_series(11, 20) AS id
+                   UNION ALL SELECT id FROM generate_series(21, 30, 2) AS id
+                   UNION ALL SELECT 33) AS closed
+             GROUP BY id % 3;"
+        ))
+        .execute(&pool)
+        .await?;
+
+        let ids = |sql: String| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(&format!("SELECT job_id FROM ({sql}) AS o ORDER BY 1"))
+                    .fetch_all(&pool)
+                    .await
+            }
+        };
+        let slot_read =
+            ids(crate::queue_storage::open_receipt_running_claims_sql_in_slot(schema, 0)).await?;
+        let ring_read = ids(crate::queue_storage::open_receipt_running_claims_sql(
+            schema,
+        ))
+        .await?;
+        let open: Vec<i64> = (1..=10).chain([22, 24, 26, 28, 30, 31, 32]).collect();
+        assert_eq!(slot_read, open);
+        assert_eq!(ring_read, open);
+        let other_slot =
+            ids(crate::queue_storage::open_receipt_running_claims_sql_in_slot(schema, 1)).await?;
+        assert!(
+            other_slot.is_empty(),
+            "slot 1 has no claims: {other_slot:?}"
+        );
+        Ok(())
+    }
+
     /// Only claim slots whose claims the closure ledgers do not all close are
     /// projected for open claims. A sealed slot whose claims have all
     /// completed costs a reader one count, not the anti-joins over every
@@ -7131,8 +7271,11 @@ mod tests {
             queue_storage_available_by_queue_sql(schema)
         );
         let leased_sql = format!("SELECT count(*)::bigint FROM {schema}.leases");
-        let (captured, live, leased, open) =
-            queue_storage_read_with_open_claims(&store, &pool, |conn, heads, open| {
+        let (captured, live, leased, open) = queue_storage_read_with_open_claims(
+            &store,
+            &pool,
+            PruneGate::Shared,
+            |conn, heads, open| {
                 let (pool, store) = (pool.clone(), store.clone());
                 let (captured_sql, live_sql, leased_sql) =
                     (captured_sql.clone(), live_sql.clone(), leased_sql.clone());
@@ -7152,8 +7295,9 @@ mod tests {
                         .await?;
                     Ok((captured, live, leased, open))
                 })
-            })
-            .await?;
+            },
+        )
+        .await?;
         assert_eq!(
             (open, leased),
             (1, 0),

@@ -1255,6 +1255,7 @@ fn receipt_closed_evidence_sql(
         closure_batch_rel,
         claims_alias,
         ReceiptEvidence::Closed,
+        None,
     )
 }
 
@@ -1264,6 +1265,7 @@ fn receipt_evidence_sql(
     closure_batch_rel: &str,
     claims_alias: &str,
     evidence: ReceiptEvidence,
+    closed_ranges: Option<&str>,
 ) -> String {
     let (null_test, join, exists, range_fence) = match evidence {
         ReceiptEvidence::Closed => ("NOT NULL", "OR", "EXISTS", ""),
@@ -1275,6 +1277,17 @@ fn receipt_evidence_sql(
                 -- Keep receipt membership correlated while the other closure
                 -- exclusions can use full-identity anti joins.
                 OFFSET 0",
+        ),
+    };
+    let closure_batch_evidence = match closed_ranges {
+        Some(ranges) => format!("{exists} (SELECT 1 WHERE {ranges} @> {claims_alias}.receipt_id)"),
+        None => format!(
+            "{exists} (
+                SELECT 1
+                FROM {closure_batch_rel} AS closure_batches
+                WHERE closure_batches.claim_slot = {claims_alias}.claim_slot
+                  AND closure_batches.receipt_ranges @> {claims_alias}.receipt_id{range_fence}
+            )"
         ),
     };
     // `receipt_id` is allocated from a global sequence and identifies a claim.
@@ -1291,12 +1304,7 @@ fn receipt_evidence_sql(
                   AND closures.job_id = {claims_alias}.job_id
                   AND closures.run_lease = {claims_alias}.run_lease
             )
-            {join} {exists} (
-                SELECT 1
-                FROM {closure_batch_rel} AS closure_batches
-                WHERE closure_batches.claim_slot = {claims_alias}.claim_slot
-                  AND closure_batches.receipt_ranges @> {claims_alias}.receipt_id{range_fence}
-            )
+            {join} {closure_batch_evidence}
             {join} {exists} (
                 SELECT 1 FROM {schema}.done_entries AS done
                 WHERE done.job_id = {claims_alias}.job_id
@@ -1376,13 +1384,57 @@ fn open_receipt_running_claims_sql_from(
             format!("{schema}.lease_claim_closure_batches"),
         ),
     };
+    // One slot has one set of closed receipts, so a read of the whole slot
+    // builds it once. Looking each receipt up in the closure batches took 6 s
+    // for 200,000 receipts and 7,000 closure batches, and this takes 0.2 s.
+    let (prelude, closed_ranges) = match slot {
+        Some(_) => (
+            format!(
+                "WITH closed_receipts AS MATERIALIZED (
+            SELECT COALESCE(range_agg(closed), '{{}}'::int8multirange) AS ranges
+            FROM {closure_batch_rel} AS closure_batches
+            CROSS JOIN LATERAL unnest(closure_batches.receipt_ranges) AS closed
+        )"
+            ),
+            Some("(SELECT ranges FROM closed_receipts)"),
+        ),
+        None => (String::new(), None),
+    };
     let row_open = receipt_evidence_sql(
         schema,
         &closure_rel,
         &closure_batch_rel,
         "claims",
         ReceiptEvidence::Open,
+        closed_ranges,
     );
+    let (batch_closed, item_closed) = match closed_ranges {
+        Some(ranges) => (
+            format!("batches.receipt_ranges <@ {ranges}"),
+            format!("NOT ({ranges} @> items.receipt_id)"),
+        ),
+        None => (
+            format!(
+                "batches.receipt_ranges <@ COALESCE((
+                      SELECT range_agg(closed)
+                      FROM {closure_batch_rel} AS closure_batches
+                      CROSS JOIN LATERAL unnest(closure_batches.receipt_ranges) AS closed
+                      WHERE closure_batches.claim_slot = batches.claim_slot
+                        AND closure_batches.receipt_ranges && batches.receipt_ranges
+                  ), '{{}}'::int8multirange)"
+            ),
+            format!(
+                "NOT EXISTS (
+                  SELECT 1 FROM {closure_batch_rel} AS closure_batches
+                  WHERE closure_batches.claim_slot = batches.claim_slot
+                    AND closure_batches.receipt_ranges @> items.receipt_id
+                  -- Keep the range lookup correlated: joining on claim_slot can
+                  -- multiply receipt members by retained closure batches.
+                  OFFSET 0
+              )"
+            ),
+        ),
+    };
     let (row_filter, batch_filter) = match job_ids {
         Some(ids) => (
             format!("claims.job_id = ANY({ids}) AND "),
@@ -1392,6 +1444,7 @@ fn open_receipt_running_claims_sql_from(
     };
     format!(
         r#"
+        {prelude}
         SELECT claims.job_id, claims.run_lease, claims.queue
         FROM {claims_rel} AS claims
         WHERE {row_filter}{row_open}
@@ -1410,29 +1463,14 @@ fn open_receipt_running_claims_sql_from(
         ) AS items(job_id, run_lease, receipt_id)
         -- Skips, before unnesting, a batch whose receipts closure batches
         -- have all closed: most retained batches, once their jobs finish.
-        WHERE {batch_filter}NOT (
-                  batches.receipt_ranges <@ COALESCE((
-                      SELECT range_agg(closed)
-                      FROM {closure_batch_rel} AS closure_batches
-                      CROSS JOIN LATERAL unnest(closure_batches.receipt_ranges) AS closed
-                      WHERE closure_batches.claim_slot = batches.claim_slot
-                        AND closure_batches.receipt_ranges && batches.receipt_ranges
-                  ), '{{}}'::int8multirange)
-              )
+        WHERE {batch_filter}NOT ({batch_closed})
           AND NOT EXISTS (
                   SELECT 1 FROM {closure_rel} AS closures
                   WHERE closures.claim_slot = batches.claim_slot
                     AND closures.job_id = items.job_id
                     AND closures.run_lease = items.run_lease
               )
-          AND NOT EXISTS (
-                  SELECT 1 FROM {closure_batch_rel} AS closure_batches
-                  WHERE closure_batches.claim_slot = batches.claim_slot
-                    AND closure_batches.receipt_ranges @> items.receipt_id
-                  -- Keep the range lookup correlated: joining on claim_slot can
-                  -- multiply receipt members by retained closure batches.
-                  OFFSET 0
-              )
+          AND {item_closed}
           AND NOT EXISTS (
                   SELECT 1 FROM {schema}.leases AS lease
                   WHERE lease.job_id = items.job_id
@@ -15487,6 +15525,7 @@ impl QueueStorage {
             &mut begin_guard.connection,
             schema,
             guard,
+            crate::read_transaction::PruneGate::Unused,
         )
         .await
         .map_err(map_sqlx_error)?;
@@ -21130,6 +21169,23 @@ impl QueueStorage {
         settle_prune_tx(tx, locked, TerminalDeltaSlotRollup::Blocked).await
     }
 
+    /// Hold back new long snapshot reads (the admin overviews and job lists)
+    /// and wait up to `limit` for those in progress, so that
+    /// [`Self::prune_oldest_holding_reads`] can lock the slot they would keep
+    /// locked.
+    /// `None` when a read outlasts `limit`. Release the lock after pruning;
+    /// reads wait until then. Claims, completions and heartbeats never wait
+    /// for it.
+    pub async fn hold_long_reads(
+        &self,
+        pool: &PgPool,
+        limit: Duration,
+    ) -> Result<Option<crate::advisory::SessionAdvisoryLock>, AwaError> {
+        crate::read_transaction::close_prune_gate(pool, self.schema(), limit)
+            .await
+            .map_err(map_sqlx_error)
+    }
+
     /// Prune the oldest sealed queue ring slot.
     ///
     /// `failed_retention` is the floor for `failed` terminal rows: rows
@@ -21139,14 +21195,37 @@ impl QueueStorage {
     /// prunes every terminal row. Granularity is whole seconds,
     /// matching DLQ retention. The floor applies to `failed` only —
     /// `cancelled` is an explicit operator action and is always pruned.
-    #[tracing::instrument(skip(self, pool), name = "queue_storage.prune_oldest")]
     pub async fn prune_oldest(
         &self,
         pool: &PgPool,
         failed_retention: Duration,
     ) -> Result<PruneOutcome, AwaError> {
+        let tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        self.prune_oldest_tx(tx, failed_retention).await
+    }
+
+    /// [`Self::prune_oldest`] on the connection that holds
+    /// [`Self::hold_long_reads`]. The reads waiting for that lock can hold
+    /// every other connection of the pool, so a prune that needed one of them
+    /// would wait for reads that wait for it.
+    pub async fn prune_oldest_holding_reads(
+        &self,
+        reads: &mut crate::advisory::SessionAdvisoryLock,
+        failed_retention: Duration,
+    ) -> Result<PruneOutcome, AwaError> {
+        let tx = crate::isolation::begin_read_committed_on(reads.connection())
+            .await
+            .map_err(map_sqlx_error)?;
+        self.prune_oldest_tx(tx, failed_retention).await
+    }
+
+    #[tracing::instrument(skip(self, tx), name = "queue_storage.prune_oldest")]
+    async fn prune_oldest_tx(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        failed_retention: Duration,
+    ) -> Result<PruneOutcome, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
 
         let state: (i32,) = sqlx::query_as(&format!(
             r#"

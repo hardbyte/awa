@@ -3,6 +3,7 @@ use crate::error::{map_sqlx_error, AwaError};
 use crate::isolation::BeginReadCommitted;
 use crate::job::{JobRow, JobState};
 use crate::queue_storage::QueueStorage;
+use crate::read_transaction::begin_gated_read;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgRow;
@@ -1031,16 +1032,22 @@ async fn max_matching_canonical_job_id(
     .map_err(map_sqlx_error)
 }
 
-async fn max_matching_queue_storage_job_id(
-    pool: &PgPool,
-    filter: &BatchOperationFilter,
-) -> Result<Option<i64>, AwaError> {
-    let schema = QueueStorage::active_schema(pool)
-        .await?
-        .ok_or_else(|| AwaError::Validation("queue storage is not active".to_string()))?;
-    sqlx::query_scalar(&format!(
+/// The `WITH` list naming, as `candidates`, the waiting jobs a batch operation
+/// may select. Each lane's claim cursor is read once: `sequence_next_value`
+/// runs a dynamic query, and calling it for every retained ready row made a
+/// scan of 200,000 rows take 2 s instead of 50 ms.
+fn queue_storage_candidates_ctes(schema: &str) -> String {
+    format!(
         r#"
-        WITH candidates AS (
+        WITH lane_cursors AS MATERIALIZED (
+            SELECT
+                queue,
+                priority,
+                enqueue_shard,
+                {schema}.sequence_next_value(seq_name) AS claim_seq
+            FROM {schema}.queue_claim_heads
+        ),
+        candidates AS (
             SELECT
                 ready.job_id AS id,
                 ready.kind,
@@ -1049,11 +1056,11 @@ async fn max_matching_queue_storage_job_id(
                 ready.created_at,
                 COALESCE(ready.payload, '{{}}'::jsonb) AS payload
             FROM {schema}.ready_entries AS ready
-            JOIN {schema}.queue_claim_heads AS claims
+            JOIN lane_cursors AS claims
               ON claims.queue = ready.queue
              AND claims.priority = ready.priority
              AND claims.enqueue_shard = ready.enqueue_shard
-            WHERE ready.lane_seq >= {schema}.sequence_next_value(claims.seq_name)
+            WHERE ready.lane_seq >= claims.claim_seq
               AND NOT EXISTS (
                   SELECT 1 FROM {schema}.ready_tombstones AS tomb
                   WHERE tomb.queue = ready.queue
@@ -1074,6 +1081,24 @@ async fn max_matching_queue_storage_job_id(
             FROM {schema}.deferred_jobs AS deferred
             WHERE deferred.state = 'scheduled'
         )
+        "#
+    )
+}
+
+async fn max_matching_queue_storage_job_id(
+    pool: &PgPool,
+    filter: &BatchOperationFilter,
+) -> Result<Option<i64>, AwaError> {
+    let schema = QueueStorage::active_schema(pool)
+        .await?
+        .ok_or_else(|| AwaError::Validation("queue storage is not active".to_string()))?;
+    let mut tx = begin_gated_read(pool, &schema)
+        .await
+        .map_err(map_sqlx_error)?;
+    let candidates = queue_storage_candidates_ctes(&schema);
+    sqlx::query_scalar(&format!(
+        r#"
+        {candidates}
         SELECT max(id)
         FROM candidates
         WHERE ($1::awa.job_state IS NULL OR state = $1)
@@ -1092,7 +1117,7 @@ async fn max_matching_queue_storage_job_id(
     .bind(filter.ids.as_deref())
     .bind(filter.created_at_gte)
     .bind(filter.created_at_lt)
-    .fetch_one(pool)
+    .fetch_one(tx.as_mut())
     .await
     .map_err(map_sqlx_error)
 }
@@ -1180,42 +1205,13 @@ async fn load_matching_queue_storage_job_ids(
     let schema = QueueStorage::active_schema(pool)
         .await?
         .ok_or_else(|| AwaError::Validation("queue storage is not active".to_string()))?;
+    let mut tx = begin_gated_read(pool, &schema)
+        .await
+        .map_err(map_sqlx_error)?;
+    let candidates = queue_storage_candidates_ctes(&schema);
     sqlx::query_scalar(&format!(
         r#"
-        WITH candidates AS (
-            SELECT
-                ready.job_id AS id,
-                ready.kind,
-                ready.queue,
-                'available'::awa.job_state AS state,
-                ready.created_at,
-                COALESCE(ready.payload, '{{}}'::jsonb) AS payload
-            FROM {schema}.ready_entries AS ready
-            JOIN {schema}.queue_claim_heads AS claims
-              ON claims.queue = ready.queue
-             AND claims.priority = ready.priority
-             AND claims.enqueue_shard = ready.enqueue_shard
-            WHERE ready.lane_seq >= {schema}.sequence_next_value(claims.seq_name)
-              AND NOT EXISTS (
-                  SELECT 1 FROM {schema}.ready_tombstones AS tomb
-                  WHERE tomb.queue = ready.queue
-                    AND tomb.priority = ready.priority
-                    AND tomb.enqueue_shard = ready.enqueue_shard
-                    AND tomb.lane_seq = ready.lane_seq
-                    AND tomb.ready_slot = ready.ready_slot
-                    AND tomb.ready_generation = ready.ready_generation
-              )
-            UNION ALL
-            SELECT
-                deferred.job_id AS id,
-                deferred.kind,
-                deferred.queue,
-                deferred.state,
-                deferred.created_at,
-                COALESCE(deferred.payload, '{{}}'::jsonb) AS payload
-            FROM {schema}.deferred_jobs AS deferred
-            WHERE deferred.state = 'scheduled'
-        )
+        {candidates}
         SELECT id
         FROM candidates
         WHERE ($1::awa.job_state IS NULL OR state = $1)
@@ -1241,7 +1237,7 @@ async fn load_matching_queue_storage_job_ids(
     .bind(after_job_id)
     .bind(max_job_id)
     .bind(limit.max(1))
-    .fetch_all(pool)
+    .fetch_all(tx.as_mut())
     .await
     .map_err(map_sqlx_error)
 }
@@ -1331,42 +1327,13 @@ async fn count_matching_queue_storage_jobs(
     let schema = QueueStorage::active_schema(pool)
         .await?
         .ok_or_else(|| AwaError::Validation("queue storage is not active".to_string()))?;
+    let mut tx = begin_gated_read(pool, &schema)
+        .await
+        .map_err(map_sqlx_error)?;
+    let candidates = queue_storage_candidates_ctes(&schema);
     sqlx::query_scalar(&format!(
         r#"
-        WITH candidates AS (
-            SELECT
-                ready.job_id AS id,
-                ready.kind,
-                ready.queue,
-                'available'::awa.job_state AS state,
-                ready.created_at,
-                COALESCE(ready.payload, '{{}}'::jsonb) AS payload
-            FROM {schema}.ready_entries AS ready
-            JOIN {schema}.queue_claim_heads AS claims
-              ON claims.queue = ready.queue
-             AND claims.priority = ready.priority
-             AND claims.enqueue_shard = ready.enqueue_shard
-            WHERE ready.lane_seq >= {schema}.sequence_next_value(claims.seq_name)
-              AND NOT EXISTS (
-                  SELECT 1 FROM {schema}.ready_tombstones AS tomb
-                  WHERE tomb.queue = ready.queue
-                    AND tomb.priority = ready.priority
-                    AND tomb.enqueue_shard = ready.enqueue_shard
-                    AND tomb.lane_seq = ready.lane_seq
-                    AND tomb.ready_slot = ready.ready_slot
-                    AND tomb.ready_generation = ready.ready_generation
-              )
-            UNION ALL
-            SELECT
-                deferred.job_id AS id,
-                deferred.kind,
-                deferred.queue,
-                deferred.state,
-                deferred.created_at,
-                COALESCE(deferred.payload, '{{}}'::jsonb) AS payload
-            FROM {schema}.deferred_jobs AS deferred
-            WHERE deferred.state = 'scheduled'
-        )
+        {candidates}
         SELECT count(*)::bigint
         FROM candidates
         WHERE ($1::awa.job_state IS NULL OR state = $1)
@@ -1389,7 +1356,7 @@ async fn count_matching_queue_storage_jobs(
     .bind(filter.created_at_lt)
     .bind(after_job_id)
     .bind(max_job_id)
-    .fetch_one(pool)
+    .fetch_one(tx.as_mut())
     .await
     .map_err(map_sqlx_error)
 }
@@ -1403,42 +1370,13 @@ async fn load_matching_queue_storage_jobs(
     limit: i64,
 ) -> Result<Vec<JobRow>, AwaError> {
     let schema = _store.schema();
+    let mut tx = begin_gated_read(pool, schema)
+        .await
+        .map_err(map_sqlx_error)?;
+    let candidates = queue_storage_candidates_ctes(schema);
     let ids: Vec<i64> = sqlx::query_scalar(&format!(
         r#"
-        WITH candidates AS (
-            SELECT
-                ready.job_id AS id,
-                ready.kind,
-                ready.queue,
-                'available'::awa.job_state AS state,
-                ready.created_at,
-                COALESCE(ready.payload, '{{}}'::jsonb) AS payload
-            FROM {schema}.ready_entries AS ready
-            JOIN {schema}.queue_claim_heads AS claims
-              ON claims.queue = ready.queue
-             AND claims.priority = ready.priority
-             AND claims.enqueue_shard = ready.enqueue_shard
-            WHERE ready.lane_seq >= {schema}.sequence_next_value(claims.seq_name)
-              AND NOT EXISTS (
-                  SELECT 1 FROM {schema}.ready_tombstones AS tomb
-                  WHERE tomb.queue = ready.queue
-                    AND tomb.priority = ready.priority
-                    AND tomb.enqueue_shard = ready.enqueue_shard
-                    AND tomb.lane_seq = ready.lane_seq
-                    AND tomb.ready_slot = ready.ready_slot
-                    AND tomb.ready_generation = ready.ready_generation
-              )
-            UNION ALL
-            SELECT
-                deferred.job_id AS id,
-                deferred.kind,
-                deferred.queue,
-                deferred.state,
-                deferred.created_at,
-                COALESCE(deferred.payload, '{{}}'::jsonb) AS payload
-            FROM {schema}.deferred_jobs AS deferred
-            WHERE deferred.state = 'scheduled'
-        )
+        {candidates}
         SELECT id
         FROM candidates
         WHERE ($1::awa.job_state IS NULL OR state = $1)
@@ -1464,9 +1402,12 @@ async fn load_matching_queue_storage_jobs(
     .bind(after_job_id)
     .bind(max_job_id)
     .bind(limit.max(1))
-    .fetch_all(pool)
+    .fetch_all(tx.as_mut())
     .await
     .map_err(map_sqlx_error)?;
+    // Each `load_job` below needs a connection from `pool`. Give this one back
+    // first, along with the gate it holds.
+    tx.commit().await.map_err(map_sqlx_error)?;
 
     let mut jobs = Vec::with_capacity(ids.len());
     for id in ids {
