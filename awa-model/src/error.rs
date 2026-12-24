@@ -99,6 +99,18 @@ impl AwaError {
         matches!(self, AwaError::Database(err) if pg_session_lock::is_serialization_failure(err))
     }
 
+    /// Another transaction held a lock this one would not wait for, or not
+    /// wait longer for (SQLSTATE `55P03`). Nothing the transaction did was
+    /// applied; run the whole transaction again after a short pause.
+    ///
+    /// Awa takes some locks without waiting, to avoid deadlocks. The calls
+    /// that take a pool and retry jobs or resolve callbacks try again for up
+    /// to a second before they return this. The `_in_tx` variants cannot,
+    /// because the transaction belongs to the caller.
+    pub fn is_lock_contention(&self) -> bool {
+        matches!(self, AwaError::Database(err) if pg_session_lock::is_lock_not_available(err))
+    }
+
     /// Postgres cancelled the statement at its `statement_timeout` (SQLSTATE
     /// `57014`).
     pub fn is_statement_timeout(&self) -> bool {

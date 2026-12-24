@@ -867,6 +867,16 @@ async fn test_rolling_transition_with_live_producers_rust_and_python() {
         "accepted and observed job sequences differ"
     );
 
+    // Every attempt here succeeds on a live worker. A slow runner can still
+    // have one rescued, but many repeats mean that finished or running
+    // attempts are being taken away.
+    let duplicates = raw_invocations - accepted_final.len() as i64;
+    assert!(
+        duplicates * 10 <= accepted_final.len() as i64,
+        "{duplicates} repeat runs of {} jobs",
+        accepted_final.len()
+    );
+
     let (canonical_terminal, canonical_non_completed) =
         canonical_terminal_counts(&pool, &queue).await;
     let queue_storage_counts = qs_store

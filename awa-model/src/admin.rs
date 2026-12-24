@@ -1,4 +1,5 @@
 use crate::audited_sql;
+use crate::begin_with_step;
 use crate::dlq::DlqMetadata;
 use crate::error::AwaError;
 use crate::isolation::BeginReadCommitted;
@@ -2097,6 +2098,12 @@ where
 ///
 /// On queue storage this also drains the queue's stripes: queues named
 /// `<queue>#<digits>`. Jobs enqueued after the drain starts are left alone.
+///
+/// Queue storage commits the drain in chunks. If a later chunk fails, the jobs
+/// of the earlier ones stay cancelled, and the error does not say how many
+/// they were. Draining again finishes the rest, along with any jobs enqueued
+/// since. For exact totals, use a `cancel` batch operation filtered on the
+/// queue.
 pub async fn drain_queue(pool: &PgPool, queue: &str) -> Result<u64, AwaError> {
     if let Some(store) = active_queue_storage(pool).await? {
         return store.drain_queue(pool, queue).await;
@@ -6334,8 +6341,9 @@ pub async fn complete_external(
     payload: Option<serde_json::Value>,
     run_lease: Option<i64>,
 ) -> Result<JobRow, AwaError> {
-    let mut tx = pool.begin_read_committed().await?;
-    let row = complete_external_in_tx(&mut tx, callback_id, payload, run_lease).await?;
+    let (tx, row) = begin_with_step!(pool, |tx| {
+        complete_external_in_tx(tx, callback_id, payload.clone(), run_lease).await
+    });
     tx.commit().await?;
     Ok(row)
 }
@@ -6415,8 +6423,9 @@ pub async fn complete_external_with(
     callback_id: Uuid,
     opts: ExternalCompletion,
 ) -> Result<JobRow, AwaError> {
-    let mut tx = pool.begin_read_committed().await?;
-    let row = complete_external_with_in_tx(&mut tx, callback_id, opts).await?;
+    let (tx, row) = begin_with_step!(pool, |tx| {
+        complete_external_with_in_tx(tx, callback_id, opts.clone()).await
+    });
     tx.commit().await?;
     Ok(row)
 }
@@ -6442,8 +6451,9 @@ pub async fn complete_external_reporting_output(
     callback_id: Uuid,
     opts: ExternalCompletion,
 ) -> Result<(JobRow, Option<&'static str>), AwaError> {
-    let mut tx = pool.begin_read_committed().await?;
-    let reported = complete_external_reporting_output_in_tx(&mut tx, callback_id, opts).await?;
+    let (tx, reported) = begin_with_step!(pool, |tx| {
+        complete_external_reporting_output_in_tx(tx, callback_id, opts.clone()).await
+    });
     tx.commit().await?;
     Ok(reported)
 }
@@ -6540,8 +6550,9 @@ pub async fn resume_external(
     payload: Option<serde_json::Value>,
     run_lease: Option<i64>,
 ) -> Result<JobRow, AwaError> {
-    let mut tx = pool.begin_read_committed().await?;
-    let row = resume_external_in_tx(&mut tx, callback_id, payload, run_lease).await?;
+    let (tx, row) = begin_with_step!(pool, |tx| {
+        resume_external_in_tx(tx, callback_id, payload.clone(), run_lease).await
+    });
     tx.commit().await?;
     Ok(row)
 }
@@ -6645,8 +6656,9 @@ pub async fn fail_external(
     error: &str,
     run_lease: Option<i64>,
 ) -> Result<JobRow, AwaError> {
-    let mut tx = pool.begin_read_committed().await?;
-    let row = fail_external_in_tx(&mut tx, callback_id, error, run_lease).await?;
+    let (tx, row) = begin_with_step!(pool, |tx| {
+        fail_external_in_tx(tx, callback_id, error, run_lease).await
+    });
     tx.commit().await?;
     Ok(row)
 }
@@ -6718,8 +6730,9 @@ pub async fn retry_external(
     callback_id: Uuid,
     run_lease: Option<i64>,
 ) -> Result<JobRow, AwaError> {
-    let mut tx = pool.begin_read_committed().await?;
-    let row = retry_external_in_tx(&mut tx, callback_id, run_lease).await?;
+    let (tx, row) = begin_with_step!(pool, |tx| {
+        retry_external_in_tx(tx, callback_id, run_lease).await
+    });
     tx.commit().await?;
     Ok(row)
 }
@@ -7184,9 +7197,9 @@ pub async fn resolve_callback(
     default_action: DefaultAction,
     run_lease: Option<i64>,
 ) -> Result<ResolveOutcome, AwaError> {
-    let mut tx = pool.begin_read_committed().await?;
-    let outcome =
-        resolve_callback_in_tx(&mut tx, callback_id, payload, default_action, run_lease).await?;
+    let (tx, outcome) = begin_with_step!(pool, |tx| {
+        resolve_callback_in_tx(tx, callback_id, payload.clone(), default_action, run_lease).await
+    });
     tx.commit().await?;
     Ok(outcome)
 }

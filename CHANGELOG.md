@@ -72,6 +72,9 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ### Fixed
 
+- **A completion that meets a heartbeat is no longer lost on the canonical engine.** If a heartbeat was updating a job when its completion arrived, the completion found no row to update and was taken for a stale one. The finished job stayed `running` until rescue, about 90 seconds later by default, and ran again. Queue storage was not affected. No migration.
+- **A deadline of zero means no deadline on the canonical engine too.** With `deadline_duration` set to zero, its claims set the deadline to the time of the claim. Deadline rescue then took every job still running at its next scan, and the job ran again until its attempts ran out. Queue storage was not affected, but a worker that drains canonical jobs during a storage transition was. No migration.
+- **Resolving a callback, or retrying a job that waits on one, waits out a short lock conflict** (#678, queue storage). These calls lock some lanes without waiting, to avoid deadlocks, and failed with a plain database error (`55P03`) when a claim, cancel or drain held one. This affected jobs whose priority an older version had aged. They now try again for up to a second, and `AwaError::is_lock_contention()` tells the caller when that was not enough. The HTTP API then answers `503` with `Retry-After` instead of `500`. The `_in_tx` variants still fail at once, because the transaction is the caller's. No migration.
 - **A unique job whose key was taken while it ran keeps its own outcome** (#809, queue storage). If a job's `states` leave out `running`, an identical job can be enqueued and take the key. When the first job then finished in a state that its `states` name, the write failed, and rescue later recorded the job as cancelled ("rescued as duplicate"), even if it had completed. It never reached the DLQ, and an operator could not cancel it. The job now ends as completed, failed or cancelled, or in the DLQ, and the newer job keeps the key. A retry checks the key again. The default states include `running` and were not affected. No migration.
 - **Unique jobs that hold their key only while running no longer stop their queue** (#1019, queue storage). If a job's `states` name `running` but leave out `available`, identical jobs can wait together. When a worker claimed a second one, the whole claim failed with `unique conflict`, on every attempt, so no job in that queue ran. The job that loses the key is now cancelled with `claimed as duplicate`, as promotion does, and the rest run. The worker logs it, but no `Cancelled` hook runs. A retry works once the key is free. `QueueStorage::claim_batch` now also moves unique claims (#827). No migration.
 - **A batch operation whose scan is interrupted now resumes it** (#578). The scan's position was saved only at the end, so after a leader change or a query that timed out it started again from the first job, with a new upper bound. It could then include jobs inserted later and report a `total_matched` that did not add up, and a scan that kept being interrupted never got further. Each page now commits with a checkpoint, and `total_matched` is counted from the captured jobs. No migration.
@@ -132,6 +135,12 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   lease gets one there directly. That partition is number 1,000, so a worker
   configured with more than 1,000 lease slots (the default is 8) now refuses to
   start.
+- **Heartbeats stay fast after thousands of attempts are parked at once**
+  (#779). PostgreSQL has no statistics on newly parked leases, so a pass
+  compared each of them with each heartbeat: 2,750 leases took up to four
+  seconds per 500 heartbeats on a busy server. With a low staleness limit,
+  attempts that were still running could be rescued. Each heartbeat now looks
+  up its own lease.
 - **Parking a running attempt rarely costs it a heartbeat now** (#779). A
   heartbeat skipped the attempts that were being moved and came back to them
   only in the next pass. With a staleness limit of a few heartbeats and a slow
