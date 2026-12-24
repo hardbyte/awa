@@ -45,9 +45,17 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Changed
 
+- **Redesigned Grafana dashboards.** The overview opens with the state of each storage ring's rotation and cleanup, how overdue scheduled jobs are, and a sortable table of every queue. Per-queue and per-kind charts draw the top ten series, and the diagnostic rows start collapsed. Queue detail adds up all partitions of a partitioned queue. The Postgres dashboard no longer reads `awa.jobs`, which took half a minute on an overloaded database with 240,000 retained jobs, and adds overdue jobs, runtimes, storage rings, open transactions and cron schedules. It now picks its datasource with a variable, so provisioning needs no edit. See [`docs/grafana`](docs/grafana/README.md).
+
 - **A batch of ready jobs is enqueued in three round trips instead of eight ([#522](https://github.com/hardbyte/awa/issues/522)).** `QueueStorage::enqueue_params_batch`, and `enqueue_params_copy` below its 2,048-row `COPY` threshold, now write a batch of ready jobs without uniqueness claims in one statement between `BEGIN` and `COMMIT`. It reserves the lanes, reads the ring cursor, allocates the job ids, and appends the rows and their segments. Lane order, segments and wakeups are unchanged. Batches with deferred or unique jobs, lanes not provisioned yet, and schemas before v062 take the separate statements as before. No configuration or schema change.
 
 ### Fixed
+
+- **The Prometheus alert rules load in Grafana again.** `awa-alerts-prometheus.yaml` had a duplicate key in the `awa_staged_follow_ups_discarded` rule, and Grafana refuses the whole file for that, so none of its rules were provisioned. Import the file again.
+- **Per-queue gauges no longer outlive a term of leadership.** A runtime that stopped leading but kept running went on exporting its last queue depth, lag and DLQ size, and the dashboards and alerts take the highest value of any runtime. It now sets them to 0, as it already did for due jobs, and so does the leader for a queue that is gone.
+- **The Postgres queue lag and error rate alerts read the live storage tables** instead of `awa.jobs`, once a minute each. With storage in another schema than `awa`, see the [alert guide](docs/grafana/alerts/README.md).
+- **`awa.queue.lag` falls back to 0 when a queue drains.** The maintenance leader recorded no value for a queue without available jobs, so the gauge kept exporting the last age it saw: the dashboards showed a waiting job that was gone, and the queue lag alert could keep firing.
+- **The Postgres dashboard shows the backlog on queue storage.** Its backlog and queue depth panels read `awa.queue_state_counts`, which only the canonical engine maintains, so they showed 0. The queue detail dashboard's *Running* count came from a gauge that misses most running jobs on queue storage; it now counts jobs in flight.
 
 - **A worker's heartbeats, completions, retries and failures no longer lock
   every claim-ring partition** (#721). Each locked the partitions of all claim

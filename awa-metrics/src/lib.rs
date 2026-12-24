@@ -1192,7 +1192,9 @@ impl AwaMetrics {
         self.queue_depth.record(count, &attrs);
     }
 
-    /// Record queue lag (age of oldest available job).
+    /// Record queue lag: the age of the oldest available job, 0 when there is
+    /// none. Record every known queue on each pass: the gauge exports its last
+    /// value until it gets a new one, so a drained queue would keep its old age.
     pub fn record_queue_lag(&self, queue: &str, lag_seconds: f64) {
         let attrs = [opentelemetry::KeyValue::new(
             "awa.job.queue",

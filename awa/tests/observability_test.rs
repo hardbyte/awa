@@ -1179,6 +1179,142 @@ async fn failing_promotion_emits_error_type_and_due_lag(queue_storage: bool) {
     assert_eq!(leader, Some(1.0), "the only runtime leads");
 }
 
+/// `awa.queue.lag` falls back to 0 once a queue has no available job, instead
+/// of keeping the age it had before. Lag and depth do too once the runtime
+/// stops leading, or it would report them beside the next leader.
+#[tokio::test]
+async fn test_queue_gauges_fall_back_to_zero() {
+    queue_gauges_fall_back_to_zero(false).await;
+}
+
+/// As [`test_queue_gauges_fall_back_to_zero`], on queue
+/// storage.
+#[tokio::test]
+async fn test_queue_storage_queue_gauges_fall_back_to_zero() {
+    queue_gauges_fall_back_to_zero(true).await;
+}
+
+async fn queue_gauges_fall_back_to_zero(queue_storage: bool) {
+    let _permit = test_gate()
+        .acquire_owned()
+        .await
+        .expect("test gate should be available");
+    let db = if queue_storage {
+        awa_testing::setup::TestDatabase::queue_storage().await
+    } else {
+        awa_testing::setup::TestDatabase::canonical().await
+    };
+    let pool = db.pool().clone();
+    // No runtime works this queue, so its job waits until it is cancelled.
+    let queue = "observ_lag_drains";
+    let job = insert_with(
+        &pool,
+        &ObservableJob {
+            value: "waits".into(),
+        },
+        InsertOpts {
+            queue: queue.into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("Failed to insert job");
+
+    let exporter = InMemoryMetricExporter::default();
+    let meter_provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(exporter.clone())
+        .build();
+    let client = Client::builder(pool.clone())
+        .meter_provider(&meter_provider)
+        .queue("observ_lag_other", QueueConfig::default())
+        .register::<ObservableJob, _, _>(|_args, _ctx| async { Ok(JobResult::Completed) })
+        .queue_stats_interval(Duration::from_millis(200))
+        .leader_election_interval(Duration::from_millis(100))
+        .build()
+        .expect("Failed to build client");
+    client.start().await.expect("Failed to start client");
+
+    let lag_until = async |wanted: fn(f64) -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            meter_provider
+                .force_flush()
+                .expect("Failed to flush metrics");
+            let resource_metrics = exporter
+                .get_finished_metrics()
+                .expect("Failed to get finished metrics");
+            let lag = metric_points(&resource_metrics, "awa.queue.lag")
+                .into_iter()
+                .rev()
+                .find(|(attrs, _)| attrs.get("awa.job.queue").map(String::as_str) == Some(queue))
+                .map(|(_, value)| value);
+            if lag.is_some_and(wanted) || std::time::Instant::now() > deadline {
+                break lag;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let waiting = lag_until(|lag| lag > 0.0).await;
+    awa::model::admin::cancel(&pool, job.id)
+        .await
+        .expect("Failed to cancel the job");
+    let drained = lag_until(|lag| lag == 0.0).await;
+
+    // A runtime that stops leading while a job still waits.
+    insert_with(
+        &pool,
+        &ObservableJob {
+            value: "waits for the next leader".into(),
+        },
+        InsertOpts {
+            queue: queue.into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("Failed to insert job");
+    let waiting_again = lag_until(|lag| lag > 0.0).await;
+    client.shutdown(Duration::from_secs(5)).await;
+    meter_provider
+        .force_flush()
+        .expect("Failed to flush metrics");
+    let resource_metrics = exporter
+        .get_finished_metrics()
+        .expect("Failed to get finished metrics");
+    let last_available = |name: &str| {
+        metric_points(&resource_metrics, name)
+            .into_iter()
+            .rev()
+            .find(|(attrs, _)| {
+                attrs.get("awa.job.queue").map(String::as_str) == Some(queue)
+                    && attrs
+                        .get("awa.job.state")
+                        .is_none_or(|state| state == "available")
+            })
+            .map(|(_, value)| value)
+    };
+    let after_leading = (
+        last_available("awa.queue.lag"),
+        last_available("awa.queue.depth"),
+    );
+    let _ = meter_provider.shutdown();
+
+    assert!(
+        waiting.is_some_and(|lag| lag > 0.0),
+        "the waiting job has an age: {waiting:?}"
+    );
+    assert_eq!(drained, Some(0.0), "no job is available any more");
+    assert!(
+        waiting_again.is_some_and(|lag| lag > 0.0),
+        "the second job has an age: {waiting_again:?}"
+    );
+    assert_eq!(
+        after_leading,
+        (Some(0.0), Some(0.0)),
+        "a runtime that stops leading leaves the queue's lag and depth to the next leader"
+    );
+}
+
 /// The last cumulative value of the `u64` counter `name` for `queue`.
 fn counter_for_queue(
     resource_metrics: &[opentelemetry_sdk::metrics::data::ResourceMetrics],
