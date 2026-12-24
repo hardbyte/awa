@@ -281,6 +281,10 @@ In Prometheus they appear under the OpenTelemetry [OTLP-to-Prometheus translatio
 | `awa.job.duration` | Histogram (s) | kind, queue | Execution time |
 | `awa.job.wait_duration` | Histogram (s) | kind, queue | Time from creation to claim; explicit buckets include 1ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, and 1s |
 | `awa.job.waiting_external` | Counter | kind, queue | Parked for callback |
+| `awa.job.dlq_moved` | Counter | kind, queue, `awa.dlq.reason` | Jobs moved to the DLQ. A bulk move leaves out the kind or queue it did not filter on |
+| `awa.job.dlq_retried` | Counter | queue | Jobs retried out of the DLQ; no queue label when the retry did not filter on one |
+| `awa.job.dlq_purged` | Counter | queue | DLQ rows deleted; no queue label when the purge did not filter on one |
+| `awa.job.dlq_depth` | Gauge | queue | Jobs in the DLQ |
 
 ### Dispatcher
 
@@ -289,6 +293,12 @@ In Prometheus they appear under the OpenTelemetry [OTLP-to-Prometheus translatio
 | `awa.dispatch.claim_batches`    | Counter       | queue  | Claim queries    |
 | `awa.dispatch.claim_batch_size` | Histogram     | queue  | Jobs per claim   |
 | `awa.dispatch.claim_duration`   | Histogram (s) | queue  | Claim query time |
+| `awa.dispatch.wakeups` | Counter | queue, `awa.dispatch.reason` | Dispatcher wake-ups |
+| `awa.dispatch.wake_to_claim_duration` | Histogram (s) | queue, `awa.dispatch.reason` | Time from a wake-up to its first claim query |
+| `awa.dispatch.capacity_available` | Histogram | queue, `awa.dispatch.reason` | Free worker slots when a wake-up is handled |
+| `awa.dispatch.empty_claims` | Counter | queue, `awa.dispatch.reason` | Wake-ups that had free slots and found no job |
+| `awa.dispatch.unused_permits` | Counter | queue | Worker slots taken for a claim and given back because it returned fewer jobs |
+| `awa.dispatch.rate_limited` | Counter | queue, `awa.dispatch.reason` | Wake-ups that could not claim because of a rate limit |
 
 ### Completion batcher
 
@@ -309,6 +319,9 @@ In Prometheus they appear under the OpenTelemetry [OTLP-to-Prometheus translatio
 | `awa.maintenance.promote.lane_contention` | Counter | state, queue, outcome | Promotion lanes whose lock was busy: `handed_off` to a dedicated waiter, `waiter_limit` when every waiter was busy, `waiter_timed_out` when a waiter's 30 s wait ran out |
 | `awa.maintenance.rescues` | Counter | rescue_kind | Jobs rescued |
 | `awa.maintenance.prune.attempts` | Counter | ring, outcome, reason | Ring prune outcomes, including destructive `pruned` and no-DDL `already_pruned` |
+| `awa.maintenance.prune.skipped_rows` | Histogram | ring, outcome, reason | Rows that made a prune skip its slot (`skipped_active`), by reason |
+| `awa.maintenance.rotate.attempts` | Counter | ring, outcome, blocker | Ring rotations: `rotated`, or `skipped_busy` with what the next slot still holds. One attempt counts once per blocker |
+| `awa.maintenance.rotate.skipped_rows` | Histogram | ring, outcome, blocker | Rows of that blocker in the next slot |
 | `awa.maintenance.prune.pinned_ready_age` | Gauge (s) | ring, queue, priority, enqueue_shard | Age of the first pending ready row of each lane keeping queue prune from reclaiming the oldest sealed queue ring slot (prune reason `queue.pending_ready`); `0` once the lane no longer pins it. See [queue ring stops wrapping behind an unclaimed lane](../troubleshooting/index.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane) |
 | `awa.maintenance.prune.claim_cursor_advances` | Counter | ring, outcome, queue, priority, enqueue_shard | Claim-cursor advances the maintenance leader made (`outcome` `advanced`), or failed to make (`failed`), over the moved, reprioritised, cancelled or already-claimed rows at the head of a lane pinning the oldest sealed queue ring slot; one per lane per attempt. See [queue ring stops wrapping behind an unclaimed lane](../troubleshooting/index.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane) |
 | `awa.maintenance.prune.parked_rows` | Counter | ring, queue, priority, enqueue_shard | Unclaimed ready rows the maintenance leader moved out of the oldest sealed queue ring slot so that the ring could reclaim it, when [parked slots](../adr/058-parked-slots/index.md) are enabled |
@@ -332,6 +345,17 @@ Published by the maintenance leader every `queue_stats_interval`.
 | `awa.queue.lag` | Gauge (s) | queue | Age of the oldest available job, `0` when there is none. Before 0.7 the gauge kept its last value after a queue drained, until the leader restarted |
 | `awa.queue.due.depth` | Gauge | queue, state (`scheduled`, `retryable`) | Deferred jobs whose `run_at` has passed but that are not yet promoted |
 | `awa.queue.due.lag` | Gauge (s) | queue, state (`scheduled`, `retryable`) | Age of the oldest of those, `0` when none is due: the deferred counterpart of `awa.queue.lag`. It grows when promotion stops, which `awa.queue.depth{state="scheduled"}` can't tell from work scheduled for later |
+
+### Storage
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `awa.ring.current_slot` | Gauge | ring | Slot that each ring writes to |
+| `awa.ring.generation` | Gauge | ring | Goes up by one with each rotation. Alert when it stands still while rows pile up |
+| `awa.storage.state` | Gauge | `awa.storage.state`, `awa.storage.current_engine`, `awa.storage.active_engine`, `awa.storage.prepared_engine` | Always `1`; the labels carry the state |
+| `awa.storage.transition_ready` | Gauge | `awa.storage.action` | `1` when that step of the 0.5 to 0.6 storage transition can run, `0` when something blocks it |
+| `awa.storage.live_runtime_capability` | Gauge | `awa.storage.capability` | Live runtimes, by the storage they support |
+| `awa.storage.canonical_live_backlog` | Gauge | | Unfinished jobs left on the old engine |
 
 ### Heartbeat
 

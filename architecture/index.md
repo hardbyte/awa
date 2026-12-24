@@ -46,7 +46,7 @@ While a storage transition is unfinalized, the leader promotes the deferred back
 
 ## Storage Planes
 
-Queue storage is the worker engine in 0.6. It is not one mutable jobs heap; it is split into queue, execution, and control planes so each plane carries the right kind of churn.
+Queue storage is the worker engine. It is not one mutable jobs heap; it is split into queue, execution, and control planes so each plane carries the right kind of churn.
 
 | Plane | Tables | Shape | Why it matters |
 | --- | --- | --- | --- |

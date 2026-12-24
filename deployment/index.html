@@ -1854,6 +1854,10 @@
       
         
       
+        
+      
+        
+      
     
     
     
@@ -1973,6 +1977,62 @@
     
   
     Upgrade 0.6 to 0.7
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../migration-notes-0.7/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.7 migration notes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../parked-slots-and-claim-routing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Parked slots and claim routing
   
 
     
@@ -3113,7 +3173,7 @@ schema migrated for this binary, and fleet heartbeat counts:</p>
 <div class="language-console highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="gp">$ </span>awa<span class="w"> </span>health<span class="w"> </span>--database-url<span class="w"> </span><span class="s2">"</span><span class="nv">$DATABASE_URL</span><span class="s2">"</span>
 </span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a><span class="go">ready:              yes</span>
 </span><span id="__span-11-3"><a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a><span class="go">postgres:           connected</span>
-</span><span id="__span-11-4"><a id="__codelineno-11-4" name="__codelineno-11-4" href="#__codelineno-11-4"></a><span class="go">schema version:     39 (binary expects &gt;= 39)</span>
+</span><span id="__span-11-4"><a id="__codelineno-11-4" name="__codelineno-11-4" href="#__codelineno-11-4"></a><span class="go">schema version:     77 (binary expects &gt;= 77)</span>
 </span><span id="__span-11-5"><a id="__codelineno-11-5" name="__codelineno-11-5" href="#__codelineno-11-5"></a><span class="go">storage:            active (queue_storage)</span>
 </span><span id="__span-11-6"><a id="__codelineno-11-6" name="__codelineno-11-6" href="#__codelineno-11-6"></a><span class="go">live runtimes:      3 (0 unhealthy)</span>
 </span></code></pre></div>
@@ -3138,8 +3198,8 @@ producers and migrations.</p>
 </ul>
 <p>Separate deployments isolate worker capacity and handler failures, but not storage reclamation: every queue in the database still shares one queue ring, one claim ring and one maintenance leader. To isolate those, see <a href="#storage-isolation">Storage isolation</a>.</p>
 <h3 id="storage-isolation">Storage Isolation<a class="headerlink" href="#storage-isolation" title="Permanent link">&para;</a></h3>
-<p>On queue storage, all queues in a database share one set of rings. A queue that stops being claimed while it holds ready jobs, such as a paused queue, a queue with no running workers, or a lower priority starved under strict priority, stops <a href="../troubleshooting/#queue-ring-stops-wrapping-behind-an-unclaimed-lane">queue-ring reclamation for every queue</a> in that database until it is claimed again. <a href="../troubleshooting/#ring-stops-wrapping-behind-a-long-running-attempt">An attempt that runs, or waits on a callback, for longer than a trip round the ring</a> does the same until it ends. <a href="../upgrade-0.6-to-0.7/#optional-parked-slots-v071">Parked slots</a> (0.7, opt-in) contain both. <a href="../troubleshooting/#ring-prune-stays-blocked-under-claim-load">Claims that starve ring prune</a> are also per ring: every runtime that claims from the database adds to the overlap that keeps prune from its lock. To keep workloads with different risk profiles from stalling each other's reclamation, for example long-paused, long-running, batch or strictly prioritised queues apart from latency-sensitive ones, give each its own database.</p>
-<p>The boundary is the database, not the queue-storage schema. A database holds one Awa installation: the <code>awa</code> control schema records a single active queue-storage schema, every producer path (Rust and Python inserts, <code>awa.insert_job</code> and the other SQL compatibility functions, cron, follow-up enqueues, retries, the DLQ and admin operations) writes to that schema, and a runtime configured with a <code>queue_storage_schema</code> other than the active one refuses to start. A <a href="../queue-storage-substrate/#default-and-custom-schemas">custom queue-storage schema</a> replaces the default as the one active substrate; it does not run beside it.</p>
+<p>On queue storage, all queues in a database share one set of rings. A queue that stops being claimed while it holds ready jobs, such as a paused queue, a queue with no running workers, or a lower priority starved under strict priority, stops <a href="../troubleshooting/#queue-ring-stops-wrapping-behind-an-unclaimed-lane">queue-ring reclamation for every queue</a> in that database until it is claimed again. <a href="../troubleshooting/#ring-stops-wrapping-behind-a-long-running-attempt">An attempt that runs, or waits on a callback, for longer than a trip round the ring</a> does the same until it ends. <a href="../parked-slots-and-claim-routing/#parked-slots">Parked slots</a> (0.7, opt-in) contain both. <a href="../troubleshooting/#ring-prune-stays-blocked-under-claim-load">Claims that starve ring prune</a> are also per ring: every runtime that claims from the database adds to the overlap that keeps prune from its lock. To keep workloads with different risk profiles from stalling each other's reclamation, for example long-paused, long-running, batch or strictly prioritised queues apart from latency-sensitive ones, give each its own database.</p>
+<p>The boundary is the database, not the queue-storage schema. A database holds one Awa installation: the <code>awa</code> control schema records a single active queue-storage schema, every producer path (Rust and Python inserts, <code>awa.insert_job_compat</code> and the other SQL compatibility functions, cron, follow-up enqueues, retries, the DLQ and admin operations) writes to that schema, and a runtime configured with a <code>queue_storage_schema</code> other than the active one refuses to start. A <a href="../queue-storage-substrate/#default-and-custom-schemas">custom queue-storage schema</a> replaces the default as the one active substrate; it does not run beside it.</p>
 <p>Each database has its own:</p>
 <ul>
 <li>queue, lease and claim rings, so a lane pinned in one database does not hold back reclamation in another, and claims in one database do not lock another's partitions</li>

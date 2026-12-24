@@ -1836,6 +1836,10 @@
       
         
       
+        
+      
+        
+      
     
     
     
@@ -1952,6 +1956,62 @@
     
   
     Upgrade 0.6 to 0.7
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../migration-notes-0.7/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.7 migration notes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../parked-slots-and-claim-routing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Parked slots and claim routing
   
 
     
@@ -2935,7 +2995,7 @@
 <li>Long analytical reads should run on replicas or with disciplined timeouts, because long-lived primary transactions can delay best-effort partition prune.</li>
 </ul>
 <h2 id="storage-planes">Storage Planes<a class="headerlink" href="#storage-planes" title="Permanent link">&para;</a></h2>
-<p>Queue storage is the worker engine in 0.6. It is not one mutable jobs heap; it is split into queue, execution, and control planes so each plane carries the right kind of churn.</p>
+<p>Queue storage is the worker engine. It is not one mutable jobs heap; it is split into queue, execution, and control planes so each plane carries the right kind of churn.</p>
 <table>
 <thead>
 <tr>

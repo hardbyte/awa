@@ -2275,6 +2275,10 @@
       
         
       
+        
+      
+        
+      
     
     
     
@@ -2394,6 +2398,62 @@
     
   
     Upgrade 0.6 to 0.7
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../migration-notes-0.7/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.7 migration notes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../parked-slots-and-claim-routing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Parked slots and claim routing
   
 
     
@@ -4273,7 +4333,7 @@
 <li><strong>Reporting needs access to <code>awa.runtime_maintenance_eligibility</code>.</strong> Migration v067 adds the table, which opted-out runtimes write to and <code>awa control status</code>, the admin API (<code>leader_eligible_instances</code>, and <code>maintenance_leader</code> per instance) and the admin UI read. The runtime role needs <code>SELECT, INSERT, DELETE</code> on it, which the default privileges in <a href="../security/database-roles/#runtime-grants">Database roles</a> grant. Without the grants, an opted-out runtime still never leads but is shown as eligible, and it logs a warning at startup. Runtimes from before the option always contend and are shown as eligible.</li>
 </ul>
 <h2 id="reliability-timings-heartbeat-deadline-rescue">Reliability timings: heartbeat, deadline, rescue<a class="headerlink" href="#reliability-timings-heartbeat-deadline-rescue" title="Permanent link">&para;</a></h2>
-<p>These knobs control <strong>how fast a stuck or crashed handler is noticed and rescued</strong>. They live on <code>ClientBuilder</code> (Rust) and <code>client.start()</code> kwargs (Python). All of them have <code>_ms</code>-suffixed kwargs on the Python side (e.g. <code>heartbeat_interval_ms=15000</code>).</p>
+<p>These knobs control <strong>how fast a stuck or crashed handler is noticed and rescued</strong>. They live on <code>ClientBuilder</code> (Rust) and <code>client.start()</code> kwargs (Python). Python kwargs end in <code>_ms</code>, e.g. <code>heartbeat_interval_ms=15000</code>.</p>
 <h3 id="heartbeat-detecting-crashed-workers">Heartbeat — detecting crashed workers<a class="headerlink" href="#heartbeat-detecting-crashed-workers" title="Permanent link">&para;</a></h3>
 <p>A running job updates a heartbeat row periodically while its handler is alive. If the heartbeat goes stale, the maintenance leader rescues the job. The rescued attempt counts against <code>max_attempts</code>: the job is re-enqueued while attempts remain, and otherwise fails or moves to the DLQ (<a href="../concepts/job-lifecycle/#poison-jobs">Poison jobs</a>). Three knobs participate:</p>
 <table>
@@ -4400,7 +4460,7 @@ pool waits and database errors; a retry count does not prove recovery.</p>
 <p>A pass holds the leader's recovery loop for up to its budget plus one batch, so promotion and the other rescues can wait about that long while a backlog drains. Ring upkeep and the hygiene branches run in two more loops (<a href="../adr/051-maintenance-recovery-loop/">ADR-051</a>). Claim prune still waits for the rescue batch holding its slot. Watch a drain with <code>awa.maintenance.rescue.pass_size</code> (attempts per pass, by <code>awa.rescue.kind</code> and <code>awa.rescue.pass_end</code>: <code>drained</code>, <code>time_budget</code>, <code>row_limit</code>, <code>owners_unconfirmed</code> or <code>error</code>) and <code>awa.maintenance.rescue.oldest_attempt_age</code> (the age of the oldest attempt the latest pass rescued, <code>0</code> when it rescued nothing). An <code>oldest_attempt_age</code> far above <code>heartbeat_staleness</code> or the queue's deadline means rescue is behind.</p>
 <h3 id="retention-and-cleanup">Retention and cleanup<a class="headerlink" href="#retention-and-cleanup" title="Permanent link">&para;</a></h3>
 <p>Retention depends on the storage path.</p>
-<p>Queue storage is the worker engine in <code>0.6</code>: ordinary terminal history (<code>completed</code>, non-DLQ <code>failed</code>, and <code>cancelled</code>) is reclaimed by queue-ring prune after the matching ready segment is no longer live. Successful receipt completions can live in compact <code>receipt_completion_batches_*</code> rows; failed, cancelled, non-receipt, and wide terminal snapshots live in <code>done_entries_*</code>. Custom metadata, tags, errors, and unique-key state make a successful completion wide; Awa-owned provenance metadata from priority aging or queue/priority moves stays eligible for compact receipt completion. Both physical histories hydrate through <code>{schema}.terminal_jobs</code> while immutable job-body fields remain in the retained <code>ready_entries_*</code> row until queue prune reclaims the segment. Direct SQL against <code>done_entries</code> should therefore expect nullable body columns and should not assume all completed jobs are present there. Use <code>{schema}.terminal_jobs</code> for read-only SQL inspection.</p>
+<p>Queue storage is the worker engine: ordinary terminal history (<code>completed</code>, non-DLQ <code>failed</code>, and <code>cancelled</code>) is reclaimed by queue-ring prune after the matching ready segment is no longer live. Successful receipt completions can live in compact <code>receipt_completion_batches_*</code> rows; failed, cancelled, non-receipt, and wide terminal snapshots live in <code>done_entries_*</code>. Custom metadata, tags, errors, and unique-key state make a successful completion wide; Awa-owned provenance metadata from priority aging or queue/priority moves stays eligible for compact receipt completion. Both physical histories hydrate through <code>{schema}.terminal_jobs</code> while immutable job-body fields remain in the retained <code>ready_entries_*</code> row until queue prune reclaims the segment. Direct SQL against <code>done_entries</code> should therefore expect nullable body columns and should not assume all completed jobs are present there. Use <code>{schema}.terminal_jobs</code> for read-only SQL inspection.</p>
 <p>Ready rows are not deleted for unclaimed cancellation, priority aging, or SQL compatibility deletes through <code>awa.jobs</code>. Those paths append to <code>{schema}.ready_tombstones_*</code>; claim treats tombstoned lanes as spent evidence, exact-count queries skip the tombstone ledger, and queue prune truncates it with the matching ready/done segment.</p>
 <p><code>failed_retention</code> is a retention floor for non-DLQ <code>failed</code> terminal rows in <strong>both</strong> storage engines: a failed terminal row stays retryable for at least <code>failed_retention</code> past the moment it failed. On the canonical compatibility path the floor is enforced by row cleanup leaving recent <code>failed</code> rows in place. In queue storage the floor is enforced by carry-forward at prune time: when a queue slot is reclaimed, <code>failed</code> rows still inside the floor are widened into self-contained terminal rows and re-inserted into the live segment before the old slot is truncated, so they survive rotation regardless of how fast the ring turns over. Failed rows that have aged past the floor are pruned; their count is recorded in <code>queue_terminal_rollups.pruned_failed_count</code> and surfaced as <code>QueueCounts.pruned_failed</code>, a cumulative, monotonic count of failed rows no longer retryable. See <a href="../adr/032-failed-terminal-retention/">ADR-032</a>. <code>cancelled</code> rows are not held by the floor — cancellation is an explicit decision and cancelled rows are reclaimed with their segment.</p>
 <p><code>completed_retention</code> is canonical-only: it bounds how long completed jobs stay queryable on the compatibility path. Queue storage keeps ordinary completed terminal history in the rotating ring and reclaims it by queue-ring prune; use the queue-ring sizing and rotation knobs below to control how much remains queryable.</p>
@@ -4461,7 +4521,7 @@ pool waits and database errors; a retry count does not prove recovery.</p>
 <p>Queue storage is the runtime engine in <code>0.6</code>, and most deployments can keep the defaults. Queue-storage tables live in the canonical <code>awa</code> schema; the main knobs are there for large fleets, very bursty queues, or operators who want to trade off the partition-reclaim window against rotation churn.</p>
 <h3 id="producer-path-choice">Producer path choice<a class="headerlink" href="#producer-path-choice" title="Permanent link">&para;</a></h3>
 <p>For bulk producers on queue storage, prefer direct queue-storage COPY: Python <code>enqueue_many_copy()</code> or Rust <code>QueueStorage::enqueue_params_copy()</code>. Those paths write straight into <code>ready_entries</code> / <code>deferred_jobs</code> and use the queue-storage enqueue heads directly. In 0.7, each ready or deferred write group uses array-backed INSERT below 2,048 rows and CSV COPY at or above that cutoff; the API and transactional enqueue semantics are unchanged.</p>
-<p><code>queue_stripe_count</code> (Python <code>queue_storage_queue_stripe_count</code>) is deprecated; <a href="../upgrade-0.6-to-0.7/#queue-stripes-are-deprecated">drain striped queues</a> and leave it at <code>1</code>. Until then, give direct-copy producers the workers' stripe count. Striped workers also claim from the plain queue, so jobs from a producer with another count still run, but jobs with one <code>ordering_key</code> keep their order only when every producer uses the same count.</p>
+<p><code>queue_stripe_count</code> (Python <code>queue_storage_queue_stripe_count</code>) is deprecated; <a href="../concepts/scaling-a-hot-queue/#moving-off-queue-stripes">drain striped queues</a> and leave it at <code>1</code>. Until then, give direct-copy producers the workers' stripe count. Striped workers also claim from the plain queue, so jobs from a producer with another count still run, but jobs with one <code>ordering_key</code> keep their order only when every producer uses the same count.</p>
 <p>The SQL compatibility insert path (<code>insert</code>, <code>insert_many</code>, <code>insert_many_copy</code>, cron, follow-up jobs enqueued by handlers, and the Python equivalents) does not stripe: it writes the logical <code>queue</code>. Before 0.6.18 and 0.7.0-alpha.2, striped workers did not read that queue, so jobs inserted this way were never claimed when <code>queue_stripe_count</code> was above 1 (<a href="https://github.com/hardbyte/awa/issues/749">#749</a>).</p>
 <p><code>insert_many_copy()</code> is the compatibility insert API. It is still useful when a caller needs the canonical insert surface, but in queue-storage mode it routes through the compatibility function rather than being the primary producer fast path.</p>
 <h3 id="terminal-count-rollup">Terminal count rollup<a class="headerlink" href="#terminal-count-rollup" title="Permanent link">&para;</a></h3>
@@ -4570,7 +4630,7 @@ no claim interval override, the claim ring uses the queue decision interval.</p>
 <li>Increase <code>queue_slot_count</code> if queue partitions stay unprunable for too long because readers, active leases, or pending ready rows keep old segments live.</li>
 <li>Increase <code>lease_slot_count</code> if lease churn is high enough that dead tuples in the lease ring stop collapsing promptly.</li>
 <li>Increase <code>claim_slot_count</code> if the rotation cadence (<code>claim_rotate_interval</code>) plus the slot count combine to a partition retention window shorter than your longest in-flight zero-deadline short job; running out of empty slots forces <code>rotate_claims</code> to return <code>SkippedBusy</code> and the receipt-plane churn falls back onto a smaller working set of partitions.</li>
-<li>Leave <code>queue_stripe_count</code> at <code>1</code>. It is deprecated (<a href="https://github.com/hardbyte/awa/issues/752">#752</a>); for a hot queue, use <code>enqueue_shards</code> or <code>PartitionedQueue</code> instead (see <a href="../concepts/scaling-a-hot-queue/">Scaling a hot queue</a>). Deployments already using it should <a href="../upgrade-0.6-to-0.7/#queue-stripes-are-deprecated">drain the stripes</a>.</li>
+<li>Leave <code>queue_stripe_count</code> at <code>1</code>. It is deprecated (<a href="https://github.com/hardbyte/awa/issues/752">#752</a>); for a hot queue, use <code>enqueue_shards</code> or <code>PartitionedQueue</code> instead (see <a href="../concepts/scaling-a-hot-queue/">Scaling a hot queue</a>). Deployments already using it should <a href="../concepts/scaling-a-hot-queue/#moving-off-queue-stripes">drain the stripes</a>.</li>
 <li>Start with the default <code>prune_lock_timeout</code>. Each acquisition gets a separate timeout. Queue prune doubles the exclusive wait up to 310 ms and claim prune up to 320 ms. A longer base takes precedence. If the base is below 310 ms, queue prune can retry twice at the ceiling after a segment timeout or a busy child, with reader gaps of 310 and 450 ms. Queue prune waits only on <code>ready_segments</code> during partition locking. The other seven partitions use <code>NOWAIT</code> in both phases. A conflict during the writer freeze ends the prune. During the exclusive upgrade, a busy child consumes one attempt. Prune releases all exclusive partition locks before the gap and starts again at the segment. Increasing the timeout does not make a <code>NOWAIT</code> request wait.</li>
 <li>The default queue waits are 10, 20, 40, 80, 160, 310, 310 and 310 ms. The gaps are 10, 10, 10, 20, 40, 310 and 450 ms. On one continuously contended segment this adds up to 1,240 ms waiting and 850 ms between attempts, excluding database and scheduling overhead. A reader queued behind an exclusive request can start when that request times out. The writer freeze stays in place across retries, so a writer to the sealed slot can wait through several attempts. Check claim p99 alongside successful prunes.</li>
 <li>Keep the longest wait below <code>deadlock_timeout</code> and allow room under any enabled <code>statement_timeout</code>. Claim prune can wait separately for four partitions in one statement (up to 1,280 ms of lock waits by default). Startup warns if either budget reaches the corresponding PostgreSQL setting. Neither budget bounds the whole prune. Statement cancellation counts as an error.</li>
@@ -4656,7 +4716,7 @@ A pipeline filtering at <code>info</code> — the usual production setting — c
 span, and nothing is allocated or exported. Raise your filter to <code>debug</code> for the
 dispatcher target when you want them.</p>
 <p>What you keep either way: empty and non-empty polls alike are counted by
-<code>awa.dispatch.empty_claim</code> and timed by the claim-duration histogram, which are
+<code>awa.dispatch.empty_claims</code> and timed by the claim-duration histogram, which are
 metrics and unaffected by span filtering. With no poll span at <code>info</code>, a job
 enqueued <em>without</em> trace context executes under its own root span instead of
 nesting into the poll that claimed it; a job carrying <code>awa:traceparent</code> still
