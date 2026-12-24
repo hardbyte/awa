@@ -60,6 +60,7 @@ AwaParkedAttempts.tla          ;; AwaParkedAttemptsBySlot.cfg            ;; Neve
 AwaParkedAttempts.tla          ;; AwaParkedAttemptsNoParkedBeat.cfg      ;; CanBeat is violated ;; a moved attempt can no longer be heartbeaten
 AwaParkedAttempts.tla          ;; AwaParkedAttemptsUnlockedBeat.cfg      ;; NoOrphanState is violated ;; a heartbeat writes state after the attempt ended
 AwaParkedAttempts.tla          ;; AwaParkedAttemptsByPriority.cfg        ;; NeverMissed is violated ;; a completion looks for the lease of an aged job at the priority of its lane (#969)
+AwaParkedAttempts.tla          ;; AwaParkedAttemptsOpenInPlace.cfg       ;; ParkedLeavesRing is violated ;; an attempt claimed from the active parked slot keeps its claim open
 AwaClaimSlotClosure.tla        ;; -                                      ;; pass ;; one closure for each claim, in its own slot, against the counts claim prune compares
 AwaClaimSlotClosure.tla        ;; AwaClaimSlotClosureStaleSnapshot.cfg   ;; NoLostAttempt is violated ;; two closures of one claim from snapshots before the lock hide a running attempt
 AwaClaimSlotClosure.tla        ;; AwaClaimSlotClosureUnchecked.cfg       ;; NoLostAttempt is violated ;; the claim of a parked attempt closed again when the attempt ends

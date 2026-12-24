@@ -483,12 +483,12 @@ ADR-054 states the obligations these leave on a mover, and `AwaParkedSlots` chec
 
 | Model | Code |
 | --- | --- |
-| `Park` | `QueueStorage::park_attempts_found`, and `park_standby_attempts` when the parked slots swap; `TableLock` is its `EXCLUSIVE` lock on `leases`, taken only for attempts that have a lease |
+| `Park` | `QueueStorage::park_attempts_found`, and `park_standby_attempts` when the parked slots swap; `TableLock` is its `EXCLUSIVE` lock on `leases`, taken only for attempts that have a lease, and `CloseInPlace` closes the claim of an attempt that was claimed from the active parked slot |
 | `Look`, `Act` | the snapshot and the row lock of a lease `DELETE`; `complete` is the batch completion, `take` is cancel, rescue and the callback calls. `ByIdentity` is the completion's match on `job_id` and `run_lease`, and `ByPriority` the match on the lane's priority that caused #969 |
 | `BeatLook`, `BeatWrite` | the heartbeat paths; `BeatParked` and `LockLease` are `heartbeat_parked_attempts_tx` |
 | `PruneQueue`, `PruneClaims` | queue prune and `compact_parked_slots`; claim prune |
 
-`EndsOnce`, `NeverMissed`, `KeepsBody`, `CanBeat` and `NoOrphanState` hold with all four guards and without `ByPriority`; changing any one breaks the invariant its configuration names. Not modelled: the lease ring's own prune, `attempt_state` content, more than one attempt, and the retry's new ready row. `ring_parking_test` covers those.
+`EndsOnce`, `NeverMissed`, `KeepsBody`, `CanBeat`, `NoOrphanState` and `ParkedLeavesRing` hold with all five guards and without `ByPriority`; changing any one breaks an invariant. A move is one step, so the heartbeat that skips an attempt during it, and tries again, is not visible here. Not modelled: the lease ring's own prune, `attempt_state` content, more than one attempt, and the retry's new ready row. `ring_parking_test` covers those.
 
 ## Attempt guard (ADR-042)
 
@@ -505,7 +505,7 @@ ADR-054 states the obligations these leave on a mover, and `AwaParkedSlots` chec
 
 ## Bounded lock waits (ADR-057, ADR-058)
 
-`AwaBoundedLockWaits` writes each transaction as a list of locks with its PostgreSQL mode and one of three kinds of wait: `Try` for `NOWAIT`, `SKIP LOCKED` and `pg_try_advisory_xact_lock`, `Timed` for a wait under the transaction's `lock_timeout`, and `Wait` for the rest. `park_lane` is `QueueStorage::park_lane`, `park_attempts` is `QueueStorage::park_attempts`, and `sweep` is `release_stale_unique_claims`. A plan names one row of each table, so two transactions always want the same one. `AwaStorageLockOrder` keeps the plans that follow the global order.
+`AwaBoundedLockWaits` writes each transaction as a list of locks with its PostgreSQL mode and one of three kinds of wait: `Try` for `NOWAIT`, `SKIP LOCKED` and `pg_try_advisory_xact_lock`, `Timed` for a wait under the transaction's `lock_timeout`, and `Wait` for the rest. `park_lane` is `QueueStorage::park_lane`, `park_attempts` is `QueueStorage::park_attempts` for a batch in which an attempt has a lease and `park_unleased` for one in which none has, and `sweep` is `release_stale_unique_claims`. A plan names one row of each table, so two transactions always want the same one. `AwaStorageLockOrder` keeps the plans that follow the global order.
 
 ## Ring maintenance (ADR-051)
 
