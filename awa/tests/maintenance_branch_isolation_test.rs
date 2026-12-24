@@ -18,7 +18,10 @@ use awa_testing::setup::TestDatabase;
 use ci_timing::scaled_timeout;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tracing_subscriber::layer::SubscriberExt;
 
 const QUEUE: &str = "branch_isolation";
 const CRON: &str = "branch_isolation_nightly";
@@ -250,62 +253,55 @@ async fn stored_schedules_fire_while_the_startup_sync_waits() {
     );
 }
 
-/// Schedules a job and watches it for 2 s, many times the 50 ms promotion
-/// interval. Returns the state it reached if it left `scheduled` while no
-/// session held the leader lock.
-async fn promoted_while_unled(pool: &PgPool) -> Option<JobState> {
-    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
-    let scheduled = awa::insert_with(
-        pool,
-        &IsolationProbe { overrun: false },
-        InsertOpts {
-            queue: QUEUE.into(),
-            run_at: Some(chrono::Utc::now() + chrono::Duration::milliseconds(100)),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let window = tokio::time::Instant::now() + Duration::from_secs(2);
-    while tokio::time::Instant::now() < window {
-        let lock_held: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_locks l
-                            WHERE l.locktype = 'advisory' AND l.granted
-                              AND l.database = (SELECT oid FROM pg_database
-                                                WHERE datname = current_database())
-                              AND ((l.classid::bigint << 32) | l.objid::bigint) = $1)",
-        )
-        .bind(LEADER_LOCK_KEY)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        if lock_held {
-            // Leadership came back; fencing is no longer what is observed.
-            return None;
-        }
-        let state = store
-            .load_job(pool, scheduled.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .state;
-        if state != JobState::Scheduled {
-            return Some(state);
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+/// Counts the promotion passes started on this thread. A `#[tokio::test]`
+/// runtime polls its spawned tasks on the test's own thread, so a
+/// thread-local subscriber sees this test's runtimes and no other test's.
+#[derive(Clone, Default)]
+struct PromotionStarts(Arc<AtomicUsize>);
+
+impl PromotionStarts {
+    fn count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
     }
-    None
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PromotionStarts {
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        _id: &tracing::span::Id,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if attrs.metadata().name() == "maintenance.promote" {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 /// Losing the leader lock while the hygiene loop is stuck must still be
 /// noticed and must fence recovery: no promotion pass starts while no session
 /// holds the lock. A pass already in flight when the lock is lost finishes
-/// (ADR-051), so it may still promote one job.
+/// (ADR-051), so the test counts starts rather than promoted jobs.
 #[tokio::test]
 async fn losing_leadership_while_hygiene_is_stuck_stops_promotion() {
+    let starts = PromotionStarts::default();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(starts.clone()));
     let db = TestDatabase::queue_storage().await;
     let pool = db.pool().clone();
     let (leader, holder) = leader_with_blocked_cron_sync(&pool).await;
+
+    // The count is only evidence if this leader's passes reach it.
+    let before = starts.count();
+    let deadline = tokio::time::Instant::now() + scaled_timeout(Duration::from_secs(10));
+    while starts.count() == before {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the leader never started a promotion pass"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
     let holder_pid: i32 = sqlx::query_scalar(
         "SELECT l.pid FROM pg_locks l
          WHERE l.locktype = 'advisory' AND l.granted
@@ -330,18 +326,16 @@ async fn losing_leadership_while_hygiene_is_stuck_stops_promotion() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // A pass looks for due jobs once, so if the draining pass promotes the
-    // first job it cannot also promote one inserted afterwards.
-    let first = promoted_while_unled(&pool).await;
-    let second = match first {
-        Some(_) => promoted_while_unled(&pool).await,
-        None => None,
-    };
+    // Promotion runs every 50 ms while leading, so 2 s covers many passes. The
+    // cron row stays locked, so this runtime cannot start another term.
+    let at_loss = starts.count();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let after_loss = starts.count() - at_loss;
 
     drop(holder);
     leader.shutdown(Duration::from_secs(5)).await;
     assert_eq!(
-        second, None,
-        "a promotion pass started while no session held the leader lock (first job: {first:?})"
+        after_loss, 0,
+        "promotion passes started after the runtime lost the leader lock"
     );
 }
