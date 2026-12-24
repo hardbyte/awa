@@ -22,6 +22,10 @@ A batch insert writes all its jobs in one statement, so they commit or roll back
 
 To enqueue in the same transaction as a business write, use an API that takes your transaction; see [transactional enqueue](../transactional-enqueue/index.md). The lane locks a batch takes are held until its transaction commits. A large batch in a long transaction holds every lane it touched for that long, and other producers on those lanes wait behind it. Commit large batches promptly, or split them.
 
+`insert_many` and `insert_many_skip_unique_conflicts` send the whole batch in one message, so its payloads must total less than 1 GB. A larger batch fails with a validation error before anything is sent.
+
+Memory runs out sooner than that. While the batch runs, the PostgreSQL backend needs 10 to 20 times the payload (1 to 2 GB for a 100 MB batch), and the client about four times. A PostgreSQL server that runs out of memory can restart, which breaks every connection. Keep one batch to tens of megabytes. For more, use `insert_many_copy`: with 10,000 or 100,000 rows and the same 100 MB, the backend needed under 150 MB.
+
 Direct producers must use the same queue-storage settings as the workers; see [Producer path choice](../../configuration/index.md#producer-path-choice).
 
 ## Claim: one round trip per batch
