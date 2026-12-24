@@ -46,6 +46,12 @@ Plan ==
          Try("attempt", "E"), Timed("leases", "E"), Timed("claims", "RE"),
          Timed("claim row", "E"), Timed("ready", "RE"),
          Timed("closures", "RE") >>,
+    \* A batch in which no attempt has a lease leaves the table lock out.
+    park_unleased |->
+      << Try("ring lock", "E"), Timed("parking state", "S"),
+         Try("attempt", "E"), Timed("leases", "AS"), Timed("claims", "RE"),
+         Timed("claim row", "E"), Timed("leases", "RE"), Timed("ready", "RE"),
+         Timed("closures", "RE") >>,
     sweep |->
       \* LOCK TABLE in name order, then the rows, SKIP LOCKED.
       << Timed("done", "AS"), Timed("leases", "AS"), Timed("ready", "AS"),
@@ -64,13 +70,15 @@ Plan ==
       << Try("claim head", "E"), Wait("segments", "AS"), Wait("ready", "AS"),
          Wait("claims", "RE") >>,
     complete |->
-      << Wait("attempt", "E"), Wait("claims", "RE"), Wait("claim row", "E"),
-         Wait("closures", "RE"), Wait("leases", "AS"), Wait("done", "RE"),
+      << Wait("attempt", "E"), Wait("done", "AS"), Wait("claims", "RE"),
+         Wait("claim row", "E"), Wait("closures", "RE"), Wait("leases", "AS"),
+         Wait("done", "RE"),
          Wait("unique key", "E") >>,
-    \* The lease goes first, then the attempt's lock.
+    \* The lease goes first, then the attempt's lock. Its reads of done give
+    \* their locks up at once; keeping them here is stricter.
     rescue |->
       << Wait("leases", "RE"), Try("lease row", "E"), Wait("attempt", "E"),
-         Wait("claims", "RE"), Wait("claim row", "E"), Wait("closures", "RE"),
+         Wait("done", "AS"), Wait("claims", "RE"), Wait("claim row", "E"), Wait("closures", "RE"),
          Wait("unique key", "E"), Wait("done", "RE") >>,
     cancel |->
       << Try("ready row", "E"), Wait("ready", "RS"), Wait("tombstones", "RE"),
@@ -87,8 +95,8 @@ Plan ==
 
 Txs == DOMAIN Plan
 Resources == UNION {{Plan[t][i].res : i \in 1..Len(Plan[t])} : t \in Txs}
-Maintenance == {"park_lane", "park_attempts", "sweep", "queue_prune",
-                "lease_prune"}
+Maintenance == {"park_lane", "park_attempts", "park_unleased", "sweep",
+                "queue_prune", "lease_prune"}
 
 VARIABLES
     run,        \* the transactions of this behaviour

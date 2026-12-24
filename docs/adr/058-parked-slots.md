@@ -34,9 +34,10 @@ One tick looks for such attempts once and moves them batch by batch for up to 2 
 
 - A completion, cancel or rescue that waited on a lease row would find it gone after the move and report a running attempt as lost. The table lock makes it wait before its statement takes a snapshot, so it finds the row in its new partition.
 - A heartbeat normally finds an attempt by its claim. One that finds no open claim looks in `leases_1000` and locks the row before it writes, so it cannot bring back the state of an attempt that has just ended.
-- A heartbeat does not wait for an attempt that is being moved. It skips it, and the same pass tries it again up to five times, 200 ms apart, or less when heartbeats are frequent.
+- A heartbeat does not wait for an attempt that is being moved. It skips it, and the next pass comes back to it. For compact claims, the default, the same pass already tries again, up to five times, 200 ms apart, or less when heartbeats are frequent.
 - An attempt that had no lease gets one whose heartbeat is its start time, unless `attempt_state` holds a newer one, so moving it cannot make a dead worker look alive.
-- That lease is made in `leases_1000` directly. Made in the lease ring first, each move would leave a dead row there for the ring to rotate and prune.
+- An attempt claimed from the active parked slot keeps its ready row where it is. Its lease and its claim still move out of their rings.
+- A lease made for the move is made in `leases_1000` directly. Made in the lease ring first, each move would leave a dead row there for the ring to rotate and prune.
 
 `leases_1000` is never truncated. It holds one row per long attempt and relies on autovacuum. The lease ring's idle check leaves it out; otherwise one parked attempt would keep an unused lease ring rotating and pruning.
 
@@ -44,7 +45,7 @@ One tick looks for such attempts once and moves them batch by batch for up to 2 
 
 `AwaParkedSlots` models the lane with evidence that commits before the cursor moves, two-step cancels, batched moves, slot swaps and prune. It also moves claimed rows, as the attempt mover does. No row is skipped, lost or run twice, a job reported cancelled never runs, and maintenance can always free a full ring slot without waiting for a claim. Dropping the evidence check, or the attempt mover's cursor check, runs a job twice; dropping the lock on the source partition runs a cancelled job.
 
-`AwaParkedAttempts` models one attempt against the calls that end it, its heartbeat and prune. It ends once, is never reported lost while it runs, keeps its ready row until it ends, can always be heartbeaten, and leaves no state behind. Each of the four guards (the table lock, completion by identity, the heartbeat's second look and its row lock) breaks one of these when removed.
+`AwaParkedAttempts` models one attempt against the calls that end it, its heartbeat and prune. It ends once, is never reported lost while it runs, keeps its ready row until it ends, can always be heartbeaten, leaves no state behind, and once parked holds nothing in the claim ring. It may have been claimed from a ring slot or from a parked one. Each of the five guards (the table lock, completion by identity, the heartbeat's second look, its row lock, and closing the claim of an attempt whose row is already in place) breaks one of these when removed.
 
 `AwaBoundedLockWaits` runs both movers beside claims, completions, rescues and prune. They can meet in a cycle, but a mover's 100 ms `lock_timeout` always ends it.
 
@@ -71,7 +72,7 @@ The directory covers the parked slots as it does a sealed ring slot: the insert 
 - A stalled backlog costs its own size, copied once, instead of the write rate of every queue for as long as it stalls. Copying writes WAL for each moved row and leaves dead rows in a slot that is about to be truncated.
 - Without compact routing, a claim on a schema with parking plans against two more partitions. Reads that visit every slot visit two more.
 - A migration that adds a per-slot object to a queue-ring table must also add it to slots 1000 and 1001 where `parked_slots` exists. A loop over `queue_ring_state.slot_count` misses them.
-- While up to 200 attempts move, completions, callbacks and progress writes of attempts that have a lease wait. Short jobs complete through their claim and do not.
+- While a batch moves that contains an attempt with a lease, completions, callbacks and progress writes of attempts that have a lease wait. Short jobs complete through their claim and do not.
 - A steady flow of attempts longer than a minute is written once more each, and only while a ring is full.
 
 ## Alternatives considered

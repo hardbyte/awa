@@ -304,7 +304,7 @@ It assumes that every admin read ends within the gate's 30-second wait and that 
 
 ## Bounded lock waits companion spec
 
-[`AwaBoundedLockWaits.tla`](./AwaBoundedLockWaits.tla) runs any three of twelve transactions at once: `park_lane`, `park_attempts`, the unique-key sweep, prune of the queue and lease rings, a settings change, claim, completion, rescue, cancel, retry and the attempt guard. `NoUnboundedCycle` says that a waits-for cycle always contains a wait with a `lock_timeout`, and `WorkersNeverTimeOut` that only maintenance pays for it. `NoTimeout` shows `park_attempts` and a rescue in a deadlock.
+[`AwaBoundedLockWaits.tla`](./AwaBoundedLockWaits.tla) runs any three of thirteen transactions at once: `park_lane`, `park_attempts` with and without the lock on `leases`, the unique-key sweep, prune of the queue and lease rings, a settings change, claim, completion, rescue, cancel, retry and the attempt guard. `NoUnboundedCycle` says that a waits-for cycle always contains a wait with a `lock_timeout`, and `WorkersNeverTimeOut` that only maintenance pays for it. `NoTimeout` shows `park_attempts` and a rescue in a deadlock.
 
 ## Attempt guard companion spec
 
