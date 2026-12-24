@@ -89,7 +89,7 @@ Deploy 0.7 as you would any release. 0.6.20 and 0.7 processes work side by side 
 
 Migrating first matters: a 0.7 worker refuses to start on a 0.6 schema.
 
-**Decide when to give up the way back.** About 10 minutes after the last 0.6 worker is gone, the maintenance leader switches the storage rings to their 0.7 bookkeeping. That is the point of no return: see [Roll back](#roll-back). There is no setting to turn it off, but it never happens while a 0.6 worker is live, so keep one 0.6.20 worker running for as long as you want to be able to go back. Check the state at any time:
+**Decide when to give up the way back.** About 10 minutes after the last 0.6 worker is gone, the maintenance leader switches the storage rings to their 0.7 bookkeeping. That is the point of no return: see [Roll back](#roll-back). To be able to go back for longer, start every 0.7 worker with `ring_authority_auto_flip(false)` on the client builder (Python: `client.start(ring_authority_auto_flip=False)`). The switch also never happens while a 0.6 worker is live. Check the state at any time:
 
 ```bash
 awa --database-url "$DATABASE_URL" storage flip-ring-authority --check
@@ -99,7 +99,7 @@ awa --database-url "$DATABASE_URL" storage flip-ring-authority --check
 
 ## 4. Finish
 
-1. Stop the last 0.6 worker. The switch follows by itself, or run it at once as the schema owner with `awa storage flip-ring-authority`.
+1. Stop the last 0.6 worker. The switch follows by itself, unless you turned that off. To run it at once, use `awa storage flip-ring-authority` as the schema owner.
 2. Build the indexes that make finding jobs by tag fast, as the migrator: `awa storage build-tag-index --wait`. See [Building the tag indexes](../finding-jobs/index.md#building-the-tag-indexes).
 3. Import the 0.7 [Grafana dashboards and alert rules](../grafana/index.md).
 
