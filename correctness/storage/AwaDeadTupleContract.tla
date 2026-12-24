@@ -75,8 +75,10 @@ Operations == {"Insert", "Update", "Delete", "Truncate"}
 \* ---- Per-table contract ----
 \*
 \* Source of truth for what each table commits to. When a new table
-\* is added to `prepare_schema()` in queue_storage.rs, add the
-\* corresponding row here. Get the `kind` wrong and the invariants
+\* is added to `prepare_schema()` in queue_storage.rs, or to the storage
+\* schema by a migration, add the corresponding row here. The control-plane
+\* tables of the awa schema with a row per runtime or schedule are left out;
+\* job_unique_claims is in because enqueue and prune write it. Get the `kind` wrong and the invariants
 \* fire — which is the spec doing its job.
 \*
 \* `hot` means: high mutation rate at production load (e.g. one
@@ -134,6 +136,17 @@ TableSpec == [
     dlq_entries |->
         [kind |-> "BacklogRowVacuum", hot |-> "hot",
          bounded_by |-> "dlq_retention_policy_and_operator_drain_rate"],
+
+    \* One row per claimed unique key. Enqueue inserts it, and the job's
+    \* release, queue prune (ADR-057) or the sweep deletes it.
+    job_unique_claims |->
+        [kind |-> "BacklogRowVacuum", hot |-> "hot",
+         bounded_by |-> "retained_unique_jobs_and_unique_periods"],
+    \* leases_1000, the one child of leases that is never truncated: a parked
+    \* attempt keeps its row until it ends (ADR-058).
+    leases_parked |->
+        [kind |-> "BacklogRowVacuum", hot |-> "hot",
+         bounded_by |-> "open_long_attempts_and_callback_waits"],
 
     \* ---- Warm: hot mutation rate, bounded live row count ----
     \* These tables receive UPDATEs at traffic rate but their LIVE
@@ -232,7 +245,21 @@ TableSpec == [
     queue_ring_slots       |-> [kind |-> "RowVacuum", hot |-> "cold", bounded_by |-> ""],
     lease_ring_slots       |-> [kind |-> "RowVacuum", hot |-> "cold", bounded_by |-> ""],
     claim_ring_slots       |-> [kind |-> "RowVacuum", hot |-> "cold", bounded_by |-> ""],
-    ring_cursor_authority  |-> [kind |-> "RowVacuum", hot |-> "cold", bounded_by |-> ""]
+    ring_cursor_authority  |-> [kind |-> "RowVacuum", hot |-> "cold", bounded_by |-> ""],
+
+    \* ---- Parked slots (v071, ADR-058) ----
+    \* Two slot rows and a singleton, written when a parked slot is emptied
+    \* or the two swap. The parked partitions belong to the tables above.
+    parked_slots           |-> [kind |-> "RowVacuum", hot |-> "cold", bounded_by |-> ""],
+    ring_parking_state     |-> [kind |-> "RowVacuum", hot |-> "cold", bounded_by |-> ""],
+
+    \* ---- Compact claim routing (v066, #721) ----
+    \* route_ends has a row per lane and sealed slot, rewritten when a slot
+    \* is summarized. Only a segment written to a slot after its rotation
+    \* adds one, so its write rate follows rotations, not jobs.
+    claim_route_state      |-> [kind |-> "RowVacuum", hot |-> "cold", bounded_by |-> ""],
+    route_slots            |-> [kind |-> "RowVacuum", hot |-> "cold", bounded_by |-> ""],
+    route_ends             |-> [kind |-> "RowVacuum", hot |-> "cold", bounded_by |-> ""]
 ]
 
 Tables == DOMAIN TableSpec
@@ -576,8 +603,63 @@ PruneReadyTx  == <<
     Mut("Truncate", "ready_tombstones"),
     Mut("Truncate", "queue_terminal_count_deltas"),
     Mut("Truncate", "ready_segments"),
-    Mut("Delete", "queue_terminal_live_counts")
+    Mut("Delete", "queue_terminal_live_counts"),
+    Mut("Delete", "job_unique_claims"),
+    Mut("Update", "job_unique_claims")
 >>
+
+\* The unique-claim row of an enqueued job, which commits with the job, and
+\* the two deletes outside prune: a job leaving its unique states, and
+\* release_stale_unique_claims.
+ClaimUniqueKeyTx == << Mut("Insert", "job_unique_claims") >>
+ReleaseUniqueKeyTx == << Mut("Delete", "job_unique_claims") >>
+
+\* park_lane: a batch of a stalled lane's ready rows and their segments moves
+\* from a ring slot, or the parked slot being emptied, to the active one.
+ParkLaneTx == <<
+    Mut("Delete", "ready_entries"),
+    Mut("Insert", "ready_entries"),
+    Mut("Insert", "ready_segments"),
+    Mut("Update", "ready_segments"),
+    Mut("Delete", "ready_segments"),
+    Mut("Delete", "route_ends"),
+    Mut("Insert", "route_ends")
+>>
+\* park_attempts, and park_standby_attempts for the swap: the attempt's lease
+\* and ready row move, and its claim closes.
+ParkAttemptsTx == <<
+    Mut("Delete", "leases"),
+    Mut("Delete", "leases_parked"),
+    Mut("Insert", "leases_parked"),
+    Mut("Delete", "ready_entries"),
+    Mut("Insert", "ready_entries"),
+    Mut("Insert", "ready_segments"),
+    Mut("Insert", "lease_claim_closures"),
+    Mut("Insert", "lease_claim_closure_batches"),
+    Mut("Update", "lease_claims")
+>>
+\* A parked attempt ends like a leased one; this is the part that differs.
+EndParkedAttemptTx == << Mut("Delete", "leases_parked") >>
+\* heartbeat_parked_attempts_tx locks the lease and writes attempt_state.
+HeartbeatParkedTx == <<
+    Mut("Insert", "attempt_state"),
+    Mut("Update", "attempt_state")
+>>
+\* compact_parked_slots: swap the two slots, or empty the spent one the way
+\* queue prune empties a ring slot.
+SwapParkedSlotsTx == << Mut("Update", "ring_parking_state") >>
+EmptyParkedSlotTx == PruneReadyTx \o <<
+    Mut("Update", "parked_slots"),
+    Mut("Update", "route_slots")
+>>
+
+\* sync_route_guards, summarize_routes and the late-segment trigger.
+SummarizeRoutesTx == <<
+    Mut("Update", "route_slots"),
+    Mut("Delete", "route_ends"),
+    Mut("Insert", "route_ends")
+>>
+LateSegmentTx == << Mut("Insert", "route_ends") >>
 
 TerminalDeltaRollupTx == <<
     Mut("Update", "queue_terminal_live_counts"),
@@ -683,7 +765,11 @@ Transactions == {
     TerminalRollupDeltaFoldTx, RingLedgerFoldTx, HorizonPinnedFoldTx,
     RotateClaimsTx, PruneClaimsTx,
     CompatRotateReadyTx, CompatRotateLeasesTx, CompatRotateClaimsTx,
-    FlipRingAuthorityTx
+    FlipRingAuthorityTx,
+    ClaimUniqueKeyTx, ReleaseUniqueKeyTx,
+    ParkLaneTx, ParkAttemptsTx, EndParkedAttemptTx, HeartbeatParkedTx,
+    SwapParkedSlotsTx, EmptyParkedSlotTx,
+    SummarizeRoutesTx, LateSegmentTx
 }
 
 \* ---- Invariants ----

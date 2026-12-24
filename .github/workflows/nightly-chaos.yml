@@ -29,6 +29,15 @@ jobs:
       - name: Run TLC model suite
         run: ./correctness/run-tlc-suite.sh
 
+  tla-cron:
+    name: TLA+ cron model checking
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check the cron models
+        run: scripts/check-cron-models.sh
+
   postgres-failover-smoke:
     name: Postgres failover smoke
     runs-on: ubuntu-latest
