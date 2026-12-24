@@ -717,6 +717,8 @@ Rust builder overrides for cadence, claim rotation interval and prune lock timeo
 or after `queue_storage`; reconfiguring storage preserves those overrides. With
 no claim interval override, the claim ring uses the queue decision interval.
 
+Slot counts are fixed when a schema is created, and the default `awa` schema always has 16, 8 and 8. Choose these when you [create a custom schema](queue-storage-substrate.md#default-and-custom-schemas); a runtime configured with counts that differ from the installed ones refuses to start.
+
 Use the defaults unless you have a reason not to:
 
 - Increase `queue_slot_count` if queue partitions stay unprunable for too long because readers, active leases, or pending ready rows keep old segments live.
