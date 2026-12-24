@@ -271,6 +271,51 @@ async fn queue_storage_crash_loop_without_dlq_fails() {
     client.shutdown(Duration::from_millis(200)).await;
 }
 
+/// The leader rescues for queues it does not serve, so a rescued last attempt
+/// follows the setting of the queue's own workers, not the leader's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rescue_dead_letters_by_the_setting_of_the_queues_own_workers() {
+    for worker_dlq in [true, false] {
+        let db = database(Engine::QueueStorage).await;
+        let pool = db.pool().clone();
+        let queue = "poison_crash_foreign_leader";
+        // The database's own pool is sized for one client and a reader.
+        let leader_pool = awa_testing::setup::pool_with_url(&db.url(), 5).await;
+        let leader = builder(&leader_pool, Engine::QueueStorage)
+            .queue("leader_only", queue_config(1, Duration::from_secs(300)))
+            .dlq_enabled_by_default(!worker_dlq)
+            .register::<HangJob, _, _>(|_args, _ctx| async move { Ok(awa::JobResult::Completed) })
+            .heartbeat_staleness(Duration::from_secs(1))
+            .build()
+            .expect("build leader");
+        let worker = builder(&pool, Engine::QueueStorage)
+            .queue(queue, queue_config(4, Duration::from_secs(300)))
+            .dlq_enabled_by_default(worker_dlq)
+            .maintenance_leader(false)
+            .register::<HangJob, _, _>(|_args, _ctx| async move {
+                std::future::pending::<()>().await;
+                Ok(awa::JobResult::Completed)
+            })
+            .heartbeat_interval(Duration::from_secs(600))
+            .build()
+            .expect("build worker");
+        let job = insert(&pool, &HangJob { n: 3 }, queue).await;
+        leader.start().await.expect("start leader");
+        worker.start().await.expect("start worker");
+
+        if worker_dlq {
+            let row = dead_lettered(&pool, job.id).await;
+            assert_eq!(row.reason, "heartbeat_stale");
+        } else {
+            let job = failed(&pool, job.id).await;
+            assert_eq!(job.attempt, 2);
+            assert!(dlq::get_dlq_job(&pool, job.id).await.unwrap().is_none());
+        }
+        worker.shutdown(Duration::from_millis(200)).await;
+        leader.shutdown(Duration::from_millis(200)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn canonical_crash_loop_stops_at_max_attempts() {
     let db = database(Engine::Canonical).await;

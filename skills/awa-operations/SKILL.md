@@ -252,7 +252,9 @@ timeout (e.g. 40s for a 30s drain) so a leader finishes draining before SIGKILL.
 ## Dead-Letter Queue
 
 The DLQ is a separate physical table, not a job state; a DLQ'd job cannot be
-claimed until retried out. It is per-queue opt-in (`dlq_enabled`) with a
+claimed until retried out. It is per-queue opt-in, set on the workers that serve
+the queue (Rust `dlq_enabled_by_default` / `queue_dlq_enabled`, Python
+`start(dlq_enabled_by_default=...)` or `dlq_enabled` in a queue dict), with a
 default 30-day retention pruned by the maintenance leader. `dlq_reason` is
 `max_attempts_exhausted`, `terminal_error`, `heartbeat_stale`,
 `deadline_exceeded`, `callback_timeout`, or the reason passed to `awa dlq move`.

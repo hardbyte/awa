@@ -1114,6 +1114,7 @@ class AsyncClient:
         global_max_workers: int | None = None,
         completed_retention_hours: float | None = None,
         failed_retention_hours: float | None = None,
+        dlq_enabled_by_default: bool = False,
         descriptor_retention_days: float | None = None,
         cleanup_batch_size: int | None = None,
         leader_election_interval_ms: int | None = None,
@@ -1152,6 +1153,11 @@ class AsyncClient:
         leader deletes it from ``awa.queue_descriptors`` /
         ``awa.job_kind_descriptors``. Defaults to 30 days; pass ``0`` to
         disable retention (useful if you manage the catalog externally).
+
+        ``dlq_enabled_by_default`` moves jobs that end in failure to the
+        dead-letter queue, where they wait for an operator, instead of leaving
+        them as ``failed`` rows. A ``dlq_enabled`` key in a queue dict sets it
+        for that queue. Give every worker of a queue the same setting.
 
         Workers are queue-storage-capable by default, but during a storage
         transition ``storage_transition_role`` controls how this runtime
@@ -1229,6 +1235,7 @@ class AsyncClient:
             global_max_workers=global_max_workers,
             completed_retention_hours=completed_retention_hours,
             failed_retention_hours=failed_retention_hours,
+            dlq_enabled_by_default=dlq_enabled_by_default,
             descriptor_retention_days=descriptor_retention_days,
             cleanup_batch_size=cleanup_batch_size,
             leader_election_interval_ms=leader_election_interval_ms,
