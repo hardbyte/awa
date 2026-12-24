@@ -5533,6 +5533,10 @@ impl MaintenanceService {
                                 break;
                             }
                             tokio::time::sleep(gap).await;
+                            // The sleep can overrun on a busy host.
+                            if Instant::now() >= deadline {
+                                break;
+                            }
                         }
                     }
                     // Each ring gets at least one try, and the parked slots what
