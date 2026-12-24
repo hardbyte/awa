@@ -10968,7 +10968,7 @@ async fn test_ring_rotation_ledger_fold_runs_under_transient_traffic() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_legacy_zero_deadline_claim_conversion_error_rolls_back() {
+async fn test_legacy_zero_deadline_claim_of_an_unreadable_job_leases_it_once() {
     let (_db_guard, pool) = setup_pool(4).await;
     let schema = "awa_qs_legacy_zero_deadline_claim_rollback";
     let queue = "qs_legacy_zero_deadline_claim_rollback";
@@ -10993,30 +10993,18 @@ async fn test_legacy_zero_deadline_claim_conversion_error_rolls_back() {
     .await
     .expect("corrupt ready payload");
 
-    store
-        .claim_runtime_batch(&pool, queue, 1, Duration::ZERO)
-        .await
-        .expect_err("corrupt payload should fail runtime conversion");
-    assert_eq!(
-        lease_count(&pool, &store).await,
-        0,
-        "failed conversion must not leave an unrescueable legacy zero-deadline lease"
-    );
-
-    sqlx::query(audited_sql(format!(
-        "UPDATE {schema}.ready_entries SET payload = '{{}}'::jsonb WHERE job_id = $1"
-    )))
-    .bind(job_id)
-    .execute(&pool)
-    .await
-    .expect("repair ready payload");
-
+    // The claim hands the job over, so that a worker can fail it alone.
     let claimed = store
         .claim_runtime_batch(&pool, queue, 1, Duration::ZERO)
         .await
-        .expect("claim should remain available after conversion rollback");
+        .expect("an unreadable payload should not fail the claim");
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].job.id, job_id);
+    assert!(
+        awa_model::readable::unreadable_reason(&claimed[0].job.metadata).is_some(),
+        "the claimed job should say that its metadata can't be read"
+    );
+    assert_eq!(lease_count(&pool, &store).await, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
