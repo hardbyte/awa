@@ -553,6 +553,9 @@ impl JobExecutor {
 
             let duration = start.elapsed();
 
+            // Only the text is affected, so the attempt must still settle.
+            let result = result.map(with_storable_text);
+
             // Snapshot progress for state transition
             let progress_snapshot = {
                 let guard = progress_state.lock_unpoisoned();
@@ -1223,6 +1226,23 @@ fn log_applied_outcome(job: &JobRow, result: &Result<JobResult, JobError>, termi
             tracing::Span::current().record("otel.status_code", "ERROR");
             warn!(job_id = job.id, kind = %job.kind, attempt = job.attempt, error = %error, "Job failed; retry scheduled");
         }
+    }
+}
+
+/// `result` with any NUL character in its message replaced. PostgreSQL can't
+/// store one, and refusing the write would leave the job running.
+fn with_storable_text(result: Result<JobResult, JobError>) -> Result<JobResult, JobError> {
+    use awa_model::output::without_nul;
+    match result {
+        Ok(JobResult::Cancel(reason)) => Ok(JobResult::Cancel(without_nul(&reason).into_owned())),
+        Err(JobError::Terminal(message)) => {
+            Err(JobError::Terminal(without_nul(&message).into_owned()))
+        }
+        Err(JobError::Retryable(error)) => match without_nul(&error.to_string()) {
+            std::borrow::Cow::Owned(message) => Err(JobError::retryable_msg(message)),
+            std::borrow::Cow::Borrowed(_) => Err(JobError::Retryable(error)),
+        },
+        other => other,
     }
 }
 

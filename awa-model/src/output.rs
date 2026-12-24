@@ -58,8 +58,9 @@ pub const ERROR_ENTRY_OUTPUT_KEY: &str = "output";
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum OutputError {
-    /// The value would not serialize to JSON, or contains a NUL character,
-    /// which Postgres `jsonb` cannot store.
+    /// The value would not serialize to JSON, contains a NUL character,
+    /// which Postgres `jsonb` cannot store, or nests too deeply to be read
+    /// back.
     #[error("output is not storable JSON: {0}")]
     Invalid(String),
     /// The serialized value is larger than [`MAX_OUTPUT_BYTES`].
@@ -84,6 +85,12 @@ pub fn validate_output(value: Value) -> Result<Option<Value>, OutputError> {
             "strings and keys must not contain NUL (\\u0000)".into(),
         ));
     }
+    if crate::insert::nests_deeper_than(&value, crate::insert::MAX_JSON_DEPTH) {
+        return Err(OutputError::Invalid(format!(
+            "arrays and objects must not nest more than {} levels deep",
+            crate::insert::MAX_JSON_DEPTH
+        )));
+    }
     let size_bytes = serialized_len(&value)?;
     if size_bytes > MAX_OUTPUT_BYTES {
         return Err(OutputError::TooLarge {
@@ -92,6 +99,17 @@ pub fn validate_output(value: Value) -> Result<Option<Value>, OutputError> {
         });
     }
     Ok(Some(value))
+}
+
+/// `text` with each NUL character, which PostgreSQL can't store, replaced by
+/// U+FFFD.
+#[doc(hidden)]
+pub fn without_nul(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\0') {
+        text.replace('\0', "\u{FFFD}").into()
+    } else {
+        text.into()
+    }
 }
 
 /// Bytes of compact JSON text `value` serializes to.

@@ -231,21 +231,19 @@ impl PeriodicJobBuilder {
     pub fn build_raw(self, kind: String, args: serde_json::Value) -> Result<PeriodicJob, AwaError> {
         parse_schedule(&self.cron_expr, &self.timezone)?;
 
-        // Validate priority
-        if !(1..=4).contains(&self.priority) {
-            return Err(AwaError::Validation(format!(
-                "priority must be between 1 and 4, got {}",
-                self.priority
-            )));
-        }
-
-        // Validate max_attempts
-        if !(1..=1000).contains(&self.max_attempts) {
-            return Err(AwaError::Validation(format!(
-                "max_attempts must be between 1 and 1000, got {}",
-                self.max_attempts
-            )));
-        }
+        let metadata = match self.metadata {
+            serde_json::Value::Null => serde_json::json!({}),
+            metadata => metadata,
+        };
+        crate::insert::check_job_fields(
+            &kind,
+            &self.queue,
+            &args,
+            self.priority,
+            self.max_attempts,
+            &metadata,
+            &self.tags,
+        )?;
 
         Ok(PeriodicJob {
             name: self.name,
@@ -257,7 +255,7 @@ impl PeriodicJobBuilder {
             priority: self.priority,
             max_attempts: self.max_attempts,
             tags: self.tags,
-            metadata: self.metadata,
+            metadata,
             missed_fire_policy: self.missed_fire_policy,
         })
     }

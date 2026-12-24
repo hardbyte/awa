@@ -5,6 +5,7 @@ use crate::error::AwaError;
 use crate::insert::prepare_row_raw;
 use crate::isolation::BeginReadCommitted;
 use crate::output::AttemptError;
+use crate::reschedule::MAX_DELAY;
 use crate::storage_footprint_sql::brin_fsm_empty_pages_sql;
 use crate::sync::MutexExt;
 use crate::{InsertParams, JobRow, JobState};
@@ -3649,7 +3650,14 @@ impl RuntimePayload {
         (!self.errors.is_empty()).then(|| self.errors.clone())
     }
 
-    fn push_error(&mut self, error: serde_json::Value) {
+    fn push_error(&mut self, mut error: serde_json::Value) {
+        // A job must not get stuck because the text of its error can't be
+        // stored.
+        if let Some(serde_json::Value::String(message)) = error.get_mut("error") {
+            if message.contains('\0') {
+                *message = crate::output::without_nul(message).into_owned();
+            }
+        }
         // ADR-048: at most one entry keeps an output, the latest to record
         // one. Retries copy the payload into every later ready row, so keeping
         // them all would grow retained bytes with the square of the attempt
@@ -4129,7 +4137,7 @@ fn write_copy_storage_payload(buf: &mut Vec<u8>, value: &serde_json::Value) {
 }
 
 fn write_copy_datetime(buf: &mut Vec<u8>, value: DateTime<Utc>) {
-    write_copy_field(buf, &value.to_rfc3339());
+    write_copy_field(buf, &crate::insert::pg_timestamp_text(value));
 }
 
 fn write_copy_optional_datetime(buf: &mut Vec<u8>, value: Option<DateTime<Utc>>) {
@@ -8034,8 +8042,8 @@ impl QueueStorage {
         )))
         .bind(queue)
         .bind(max_batch)
-        .bind(deadline_duration.as_secs_f64())
-        .bind(aging_interval.as_secs_f64())
+        .bind(crate::reschedule::delay_secs(deadline_duration))
+        .bind(crate::reschedule::delay_secs(aging_interval))
         .fetch_all(tx.as_mut())
         .await
         .map_err(map_sqlx_error)
@@ -20122,7 +20130,7 @@ impl QueueStorage {
         )))
         .bind(job_id)
         .bind(callback_id)
-        .bind(timeout.as_secs_f64())
+        .bind(crate::reschedule::delay_secs(timeout))
         .bind(run_lease)
         .execute(tx.as_mut())
         .await
@@ -20245,7 +20253,7 @@ impl QueueStorage {
         )))
         .bind(job_id)
         .bind(callback_id)
-        .bind(timeout.as_secs_f64())
+        .bind(crate::reschedule::delay_secs(timeout))
         .bind(run_lease)
         .execute(tx.as_mut())
         .await
@@ -21327,7 +21335,7 @@ impl QueueStorage {
             self.leases_table()
         )))
         .bind(callback_id)
-        .bind(timeout.as_secs_f64())
+        .bind(crate::reschedule::delay_secs(timeout))
         .fetch_optional(pool)
         .await
         .map_err(map_sqlx_error)?;
@@ -21874,9 +21882,7 @@ impl QueueStorage {
         }
         let deferred = moved.clone().into_deferred_row(
             JobState::Retryable,
-            now + TimeDelta::from_std(retry_after).map_err(|err| {
-                AwaError::Validation(format!("invalid retry_after duration: {err}"))
-            })?,
+            crate::reschedule::after_delay(now, retry_after),
             Some(now),
             payload,
         );
@@ -21921,8 +21927,7 @@ impl QueueStorage {
             Self::with_progress(moved.payload.clone(), progress.or(moved.progress.clone()))?;
         let mut deferred = moved.clone().into_deferred_row(
             JobState::Scheduled,
-            now + TimeDelta::from_std(snooze_for)
-                .map_err(|err| AwaError::Validation(format!("invalid snooze duration: {err}")))?,
+            crate::reschedule::after_delay(now, snooze_for),
             None,
             payload,
         );
@@ -22924,7 +22929,8 @@ impl QueueStorage {
         expiry: &DlqExpiry<'_>,
     ) -> Result<u64, AwaError> {
         let schema = self.schema();
-        let retention_secs = i64::try_from(expiry.retention.as_secs()).unwrap_or(i64::MAX);
+        let retention_secs =
+            i64::try_from(expiry.retention.min(MAX_DELAY).as_secs()).unwrap_or(i64::MAX);
         let order = if expiry.oldest_first {
             "ORDER BY dlq_at ASC, job_id ASC"
         } else {
@@ -26102,7 +26108,7 @@ impl QueueStorage {
                 });
             }
 
-            let failed_retention_secs = i64::try_from(failed_retention.as_secs()).unwrap_or(i64::MAX);
+            let failed_retention_secs = i64::try_from(failed_retention.min(MAX_DELAY).as_secs()).unwrap_or(i64::MAX);
             let retention_floor = failed_retention_secs > 0;
 
             // #337: failed terminal rows still inside the retention floor
