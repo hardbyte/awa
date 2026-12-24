@@ -152,8 +152,13 @@ def _tags_option(kwargs: dict[str, Any]) -> list[str]:
     return list(value)
 
 
-def _check_json(value: Any, name: str) -> None:
-    """Reject what the runtime's JSON conversion or jsonb would reject."""
+def _check_json(value: Any, name: str, levels: int = 100) -> None:
+    """Reject what the runtime's JSON conversion or jsonb would reject.
+
+    ``levels`` is how many more arrays and objects may nest.
+    """
+    if levels == 0 and isinstance(value, (dict, list, tuple)):
+        raise awa.StagingError(f"{name} nests more than 100 levels deep")
     if isinstance(value, str):
         if "\x00" in value:
             raise awa.StagingError(f"{name} must not contain NUL characters")
@@ -162,10 +167,10 @@ def _check_json(value: Any, name: str) -> None:
             if not isinstance(key, str):
                 raise awa.StagingError(f"{name} keys must be str, not {type(key).__name__}")
             _check_json(key, name)
-            _check_json(item, name)
+            _check_json(item, name, levels - 1)
     elif isinstance(value, (list, tuple)):
         for item in value:
-            _check_json(item, name)
+            _check_json(item, name, levels - 1)
 
 
 def _validated_size(args: Any, kwargs: dict[str, Any]) -> int:
@@ -176,9 +181,11 @@ def _validated_size(args: Any, kwargs: dict[str, Any]) -> int:
     max_attempts = _int_option(kwargs, "max_attempts", 25)
     tags = _tags_option(kwargs)
     args_json = _args_to_json(args)
-    metadata = kwargs.get("metadata") or {}
+    metadata = {} if kwargs.get("metadata") is None else kwargs["metadata"]
     _check_json(args_json, "args")
     _check_json(metadata, "metadata")
+    if not isinstance(metadata, dict):
+        raise awa.StagingError("job metadata must be a JSON object")
     if not 1 <= priority <= 4:
         raise awa.StagingError(f"priority {priority} is outside 1..=4")
     if not 1 <= max_attempts <= 1000:
