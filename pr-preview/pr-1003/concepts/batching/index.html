@@ -2695,16 +2695,10 @@
 <td>batches that commit with the business write</td>
 </tr>
 <tr>
-<td><code>insert_many</code> (Rust)</td>
+<td><code>insert_many</code> (Rust), <code>Transaction.insert_many</code> (Python)</td>
 <td>the batch insert function; a unique-key conflict fails the batch</td>
 <td>the caller's</td>
 <td>batches that must land whole</td>
-</tr>
-<tr>
-<td><code>Transaction.insert_many</code> (Python)</td>
-<td>one insert statement per job</td>
-<td>the caller's</td>
-<td>small batches inside an existing transaction</td>
 </tr>
 </tbody>
 </table>
