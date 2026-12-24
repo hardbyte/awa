@@ -42,7 +42,7 @@ Leadership and shutdown:
 - The leader check no longer waits behind a branch body, so a lost lock session is noticed within `leader_check_interval` even while both loops are inside a branch. The runtime reports itself as not leader and stops the cron evaluator at that point.
 - A branch already in flight runs to completion, as before. The term ends when the leader check and both loops have returned; then the runtime re-enters election, or on shutdown releases the leader lock.
 - Shutdown still waits for the branches in flight, as before the split. A hygiene branch stuck on a lock therefore still delays shutdown until the lock is released. Bounding that wait is separate work.
-- `maintenance_branch_isolation_test` covers the split: with the startup cron sync stuck on a locked row, it checks that a due job is promoted and an overdue attempt rescued, that a stored every-second schedule fires, and that after the lock session is killed nothing is promoted while no session holds the lock.
+- `maintenance_branch_isolation_test` covers the split: with the startup cron sync stuck on a locked row, it checks that a due job is promoted and an overdue attempt rescued, that a stored every-second schedule fires, and that after the lock session is killed no promotion pass starts once the runtime has noticed.
 
 Branch registration is unchanged. Every arm still goes through `MaintenanceBranchTracker::try_begin` or `try_begin_without_cooldown`, and the tracker is shared by both loops. A unit test asserts that the recovery loop runs exactly the four user-visible branches and the hygiene loop runs none of them.
 

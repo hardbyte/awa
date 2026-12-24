@@ -12,15 +12,17 @@
 #[path = "ci_timing.rs"]
 mod ci_timing;
 
-use awa::model::{QueueStorage, QueueStorageConfig};
-use awa::{Client, InsertOpts, JobArgs, JobResult, JobState, PeriodicJob, QueueConfig};
+use awa::model::QueueStorageConfig;
+use awa::{Client, InsertOpts, JobArgs, JobResult, PeriodicJob, QueueConfig};
 use awa_testing::setup::TestDatabase;
 use ci_timing::scaled_timeout;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tracing_subscriber::layer::SubscriberExt;
 
 const QUEUE: &str = "branch_isolation";
 const CRON: &str = "branch_isolation_nightly";
@@ -304,14 +306,61 @@ async fn stored_schedules_fire_while_the_startup_sync_waits() {
     );
 }
 
+thread_local! {
+    /// Promotion passes started on this thread. A `#[tokio::test]` runtime
+    /// polls its spawned tasks on the test's own thread, so each test counts
+    /// only its own runtimes.
+    static PROMOTION_STARTS: Cell<usize> = const { Cell::new(0) };
+}
+
+struct CountPromotionStarts;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CountPromotionStarts {
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        _id: &tracing::span::Id,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if attrs.metadata().name() == "maintenance.promote" {
+            PROMOTION_STARTS.set(PROMOTION_STARTS.get() + 1);
+        }
+    }
+}
+
+/// Installs the counter for the whole binary. With a subscriber on one thread
+/// only, a parallel test that reaches the span first caches it as disabled for
+/// every thread. The rebuild clears any such entry cached before the install.
+fn count_promotion_starts() {
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::registry().with(CountPromotionStarts),
+    )
+    .unwrap();
+    tracing::callsite::rebuild_interest_cache();
+}
+
 /// Losing the leader lock while the hygiene loop is stuck must still be
-/// noticed and must fence recovery: nothing is promoted while no session
-/// holds the lock.
+/// noticed and must fence recovery: no promotion pass starts once the runtime
+/// has seen the loss. A pass already in flight then finishes (ADR-051), so the
+/// test counts starts rather than promoted jobs.
 #[tokio::test]
 async fn losing_leadership_while_hygiene_is_stuck_stops_promotion() {
+    count_promotion_starts();
     let db = TestDatabase::queue_storage().await;
     let pool = db.pool().clone();
     let (leader, holder) = leader_with_blocked_cron_sync(&pool, Completions::default()).await;
+
+    // The count is only evidence if this leader's passes reach it.
+    let before = PROMOTION_STARTS.get();
+    let deadline = tokio::time::Instant::now() + scaled_timeout(Duration::from_secs(10));
+    while PROMOTION_STARTS.get() == before {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the leader never started a promotion pass"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
     let holder_pid: i32 = sqlx::query_scalar(
         "SELECT l.pid FROM pg_locks l
          WHERE l.locktype = 'advisory' AND l.granted
@@ -336,55 +385,16 @@ async fn losing_leadership_while_hygiene_is_stuck_stops_promotion() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
-    let scheduled = awa::insert_with(
-        &pool,
-        &IsolationProbe { overrun: false },
-        InsertOpts {
-            queue: QUEUE.into(),
-            run_at: Some(chrono::Utc::now() + chrono::Duration::milliseconds(100)),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    // Promotion runs every 50 ms while leading. Watch for 2 s: whenever no
-    // session holds the lock, the job must not have left `scheduled`.
-    let window = tokio::time::Instant::now() + Duration::from_secs(2);
-    let mut promoted_while_unled = None;
-    while tokio::time::Instant::now() < window {
-        let lock_held: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_locks l
-                            WHERE l.locktype = 'advisory' AND l.granted
-                              AND l.database = (SELECT oid FROM pg_database
-                                                WHERE datname = current_database())
-                              AND ((l.classid::bigint << 32) | l.objid::bigint) = $1)",
-        )
-        .bind(LEADER_LOCK_KEY)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        let state = store
-            .load_job(&pool, scheduled.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .state;
-        if !lock_held && state != JobState::Scheduled {
-            promoted_while_unled = Some(state);
-            break;
-        }
-        if lock_held {
-            // Leadership came back; fencing is no longer what is observed.
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // Promotion runs every 50 ms while leading, so 2 s covers many passes. The
+    // cron row stays locked, so this runtime cannot start another term.
+    let at_loss = PROMOTION_STARTS.get();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let after_loss = PROMOTION_STARTS.get() - at_loss;
 
     drop(holder);
     leader.shutdown(Duration::from_secs(5)).await;
     assert_eq!(
-        promoted_while_unled, None,
-        "a job was promoted while no session held the leader lock"
+        after_loss, 0,
+        "promotion passes started after the runtime lost the leader lock"
     );
 }
