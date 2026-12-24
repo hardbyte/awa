@@ -22458,10 +22458,11 @@ impl QueueStorage {
     /// `dlq_entries` in this transaction, as `fail_to_dlq` does for a handler
     /// error, so there is no window in which it sits `failed` outside the DLQ.
     ///
-    /// Every batch's unique claims change in one key-ordered pass. An attempt
-    /// whose outcome claims a key a newer duplicate holds is cancelled
-    /// instead: the claim holder wins, and one poisoned row must not abort
-    /// the whole rescue transaction.
+    /// Every batch's unique claims change in one key-ordered pass. If another
+    /// job holds the key an attempt's outcome claims, that job keeps it, and
+    /// one such row must not abort the whole rescue transaction. An attempt
+    /// that was to be retried is then cancelled as a duplicate. One that was
+    /// the last still fails, as in [`Self::insert_done_rows_tx`].
     async fn settle_rescued_attempts_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -22551,38 +22552,18 @@ impl QueueStorage {
 
         let mut settled = Vec::with_capacity(retries.len() + failures.len() + dead_letters.len());
         let mut duplicates: Vec<(LeaseTransitionRow, (DoneJobRow, bool))> = Vec::new();
-        let mut duplicate = |row: LeaseTransitionRow, payload: serde_json::Value| {
-            let done = duplicate_cancelled_row(
-                row.clone(),
-                payload,
-                RESCUED_DUPLICATE_ERROR,
-                finalized_at,
-            )?;
-            duplicates.push((row, done));
-            Ok::<_, AwaError>(())
-        };
         let mut kept_retries = Vec::with_capacity(retries.len());
         for (row, deferred) in retries {
             if conflicts.contains(&row.job_id) {
-                duplicate(row, deferred.payload)?;
+                let done = duplicate_cancelled_row(
+                    row.clone(),
+                    deferred.payload,
+                    RESCUED_DUPLICATE_ERROR,
+                    finalized_at,
+                )?;
+                duplicates.push((row, done));
             } else {
                 kept_retries.push((row, deferred));
-            }
-        }
-        let mut kept_failures = Vec::with_capacity(failures.len());
-        for (row, done) in failures {
-            if conflicts.contains(&row.job_id) {
-                duplicate(row, done.payload)?;
-            } else {
-                kept_failures.push((row, done));
-            }
-        }
-        let mut kept_dead_letters = Vec::with_capacity(dead_letters.len());
-        for (row, dead_letter) in dead_letters {
-            if conflicts.contains(&row.job_id) {
-                duplicate(row, dead_letter.payload)?;
-            } else {
-                kept_dead_letters.push((row, dead_letter));
             }
         }
 
@@ -22594,14 +22575,14 @@ impl QueueStorage {
         for deferred in deferred {
             settled.push(deferred.into_job_row()?);
         }
-        for (old_state, group) in group_by_previous_state(kept_failures) {
+        for (old_state, group) in group_by_previous_state(failures) {
             let done: Vec<DoneJobRow> = group.into_iter().map(|(_, done)| done).collect();
             self.write_done_rows_tx(tx, &done, Some(old_state)).await?;
             for done in done {
                 settled.push(done.into_job_row()?);
             }
         }
-        let dead_letters: Vec<DlqJobRow> = kept_dead_letters
+        let dead_letters: Vec<DlqJobRow> = dead_letters
             .into_iter()
             .map(|(_, dead_letter)| dead_letter)
             .collect();

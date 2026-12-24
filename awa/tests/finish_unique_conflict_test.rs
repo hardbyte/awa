@@ -4,7 +4,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use awa::{Client, JobArgs, JobError, JobResult, JobRow, JobState, QueueConfig, UniqueOpts};
+use awa::{
+    Client, JobArgs, JobError, JobResult, JobRow, JobState, QueueConfig, QueueStorage,
+    QueueStorageConfig, UniqueOpts,
+};
 use awa_model::{admin, dlq, insert_with, AwaError, InsertOpts};
 use awa_testing::setup::TestDatabase;
 use serde::{Deserialize, Serialize};
@@ -233,4 +236,47 @@ async fn an_operator_can_cancel_waiting_jobs() {
     let state = admin::get_job(pool, drained).await.unwrap().state;
     assert_eq!(state, JobState::Cancelled);
     assert_eq!(claim_holders(pool).await, [holder]);
+}
+
+/// Rescue ends an attempt that has no retry left as it would be ended by its
+/// worker.
+#[tokio::test]
+async fn a_rescued_last_attempt_fails_and_keeps_its_reason() {
+    for dead_letters in [false, true] {
+        let db = TestDatabase::queue_storage().await;
+        let pool = db.pool();
+        let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
+        let states = states_without(&[JobState::Running]);
+        let job = insert_unique(pool, WORKED, states, None).await;
+        let claimed = store
+            .claim_runtime_batch(pool, WORKED, 10, Duration::from_millis(1))
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        let duplicate = insert_unique(pool, PARKED, states, None).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let rescued = store
+            .rescue_expired_deadlines_with_dlq(pool, &|_| dead_letters)
+            .await
+            .unwrap();
+        assert_eq!(rescued.len(), 1);
+        let job = admin::get_job(pool, job).await.unwrap();
+        assert_eq!(job.state, JobState::Failed);
+        assert!(!last_error(&job).contains("duplicate"), "{:?}", job.errors);
+        assert_eq!(
+            dlq::get_dlq_job(pool, job.id).await.unwrap().is_some(),
+            dead_letters
+        );
+        assert_eq!(claim_holders(pool).await, [duplicate]);
+        let refused = if dead_letters {
+            dlq::retry_from_dlq(pool, job.id, &Default::default()).await
+        } else {
+            admin::retry(pool, job.id).await
+        };
+        assert!(
+            matches!(refused, Err(AwaError::UniqueConflict { .. })),
+            "{refused:?}"
+        );
+    }
 }
