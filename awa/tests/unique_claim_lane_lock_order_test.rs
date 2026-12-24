@@ -958,6 +958,15 @@ async fn claim_batch_releases_keys_in_key_order() {
 async fn rescue_releases_keys_in_key_order(to_dlq: bool) {
     let _guard = GUARD.lock().await;
     let pool = queue_storage_pool().await;
+    // One rescue takes a bounded number of jobs. Expired claims that other
+    // tests left in this database would use that up before these jobs' turn.
+    let storage = QueueStorage::new(QueueStorageConfig::default()).expect("queue storage");
+    while !storage
+        .rescue_expired_deadlines_with_dlq(&pool, &|_| false)
+        .await
+        .expect("rescue leftover claims")
+        .is_empty()
+    {}
     for round in 0..ROUNDS {
         let queue = unique_queue("claim_order_rescue");
         let max_attempts = if to_dlq { 1 } else { 25 };
