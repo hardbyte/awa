@@ -2204,6 +2204,31 @@ pub(crate) fn open_receipt_running_claim_times_sql_in_slot(schema: &str, slot: u
     open_receipt_running_claims_sql_from(schema, None, Some(slot), true)
 }
 
+/// The retained claim batches that may hold an open receipt, each with its
+/// claim slot's `closed_ranges` (`NULL` where the slot has none), as a
+/// parenthesised subquery.
+///
+/// Each slot's closed receipts are collected once. Jobs finish out of order,
+/// so a closure batch spans many claim batches, and looking up the closures of
+/// each claim batch in turn took 18 s for 400,000 retained claims. A batch
+/// whose whole span is closed, as most are, is left out before its caller
+/// unnests it.
+pub(crate) fn batches_with_closed_receipts_sql(schema: &str) -> String {
+    format!(
+        "(SELECT claim_batches.*, closed.ranges AS closed_ranges
+          FROM {schema}.lease_claim_batches AS claim_batches
+          LEFT JOIN (
+              SELECT closures.claim_slot, range_agg(receipts) AS ranges
+              FROM {schema}.lease_claim_closure_batches AS closures
+              CROSS JOIN LATERAL unnest(closures.receipt_ranges) AS receipts
+              GROUP BY closures.claim_slot
+              OFFSET 0
+          ) AS closed ON closed.claim_slot = claim_batches.claim_slot
+          WHERE (closed.ranges @> range_merge(claim_batches.receipt_ranges)) IS NOT TRUE
+          OFFSET 0)"
+    )
+}
+
 fn open_receipt_running_claims_sql_from(
     schema: &str,
     job_ids: Option<&str>,
@@ -2256,12 +2281,21 @@ fn open_receipt_running_claims_sql_from(
         ReceiptEvidence::Open,
         closed_ranges,
     );
-    let (batch_closed, item_closed) = match closed_ranges {
-        Some(ranges) => (
-            format!("batches.receipt_ranges <@ {ranges}"),
+    // Comparing a batch's whole span is a binary search in the closed ranges.
+    // Comparing its ranges with theirs reads all of them, once per batch.
+    let (batches_from, batch_closed, item_closed) = match (closed_ranges, job_ids) {
+        (Some(ranges), _) => (
+            format!("{batches_rel} AS batches"),
+            format!("{ranges} @> range_merge(batches.receipt_ranges)"),
             format!("NOT ({ranges} @> items.receipt_id)"),
         ),
-        None => (
+        (None, None) => (
+            format!("{} AS batches", batches_with_closed_receipts_sql(schema)),
+            "FALSE".to_string(),
+            "(batches.closed_ranges @> items.receipt_id) IS NOT TRUE".to_string(),
+        ),
+        (None, Some(_)) => (
+            format!("{batches_rel} AS batches"),
             format!(
                 "batches.receipt_ranges <@ COALESCE((
                       SELECT range_agg(closed)
@@ -2303,7 +2337,7 @@ fn open_receipt_running_claims_sql_from(
           )
         UNION ALL
         SELECT items.job_id, items.run_lease, batches.queue{batch_times}
-        FROM {batches_rel} AS batches
+        FROM {batches_from}
         CROSS JOIN LATERAL unnest(
             batches.job_ids,
             batches.run_leases,

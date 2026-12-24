@@ -585,27 +585,14 @@ fn queue_storage_branches(schema: &str, filter: &JobFilter) -> Vec<Branch> {
     branches.push(Branch {
         states: &[Running],
         dead_lettered: false,
-        // Each claim slot's closed receipts are collected once. Jobs finish out
-        // of order, so a closure batch spans many claim batches, and looking
-        // up the closures of each claim batch in turn took 18 s for 400,000
-        // retained claims. A batch whose whole span is closed, as most are, is
-        // skipped before it is unnested.
         from: format!(
-            "(SELECT batches.*, closed.ranges AS closed_ranges \
-              FROM {schema}.lease_claim_batches AS batches \
-              LEFT JOIN ( \
-                SELECT cb.claim_slot, range_agg(receipts) AS ranges \
-                FROM {schema}.lease_claim_closure_batches AS cb \
-                CROSS JOIN LATERAL unnest(cb.receipt_ranges) AS receipts \
-                GROUP BY cb.claim_slot \
-                OFFSET 0) AS closed ON closed.claim_slot = batches.claim_slot \
-              WHERE (closed.ranges @> range_merge(batches.receipt_ranges)) IS NOT TRUE \
-              OFFSET 0) AS b \
+            "{} AS b \
              CROSS JOIN LATERAL ( \
                SELECT * FROM unnest(b.job_ids, b.run_leases, b.receipt_ids, b.lane_seqs) \
                  AS items(job_id, run_lease, receipt_id, lane_seq) \
                WHERE (b.closed_ranges @> items.receipt_id) IS NOT TRUE \
                OFFSET 0) AS i {}",
+            crate::queue_storage::batches_with_closed_receipts_sql(schema),
             ready_join(schema, "b", "i.job_id", "i.run_lease", "i.lane_seq")
         ),
         conditions: batch_conditions,

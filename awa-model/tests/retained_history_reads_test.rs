@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use awa_model::admin::{self, ListJobsFilter};
+use awa_model::queue_storage::{QueueStorage, QueueStorageConfig};
 use awa_model::JobState;
 use sqlx::PgPool;
 use std::time::Duration;
@@ -130,6 +131,17 @@ async fn job_reads_stay_quick_over_a_large_retained_history(pool: PgPool) {
         quick("completed jobs of no kind", list(of_kind("none"))).await,
         []
     );
+    let store = QueueStorage::new(QueueStorageConfig::default()).expect("queue storage");
+    let counts = quick("queue counts", store.queue_counts(&pool, "history")).await;
+    assert_eq!(counts.running, RUNNING);
+    let states = quick("state counts", admin::state_counts(&pool)).await;
+    assert_eq!(states.counts.get(&JobState::Running), Some(&RUNNING));
+    quick("queue overviews", admin::queue_overviews(&pool)).await;
+    quick(
+        "attention counts",
+        admin::attention_counts(&pool, &Default::default()),
+    )
+    .await;
     for (what, id, state) in [
         ("a completed job", JOBS / 2, JobState::Completed),
         ("a running job", JOBS, JobState::Running),
