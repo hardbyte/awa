@@ -257,6 +257,11 @@ client.periodic("nightly-report", "0 0 * * *", ReportArgs, ReportArgs(...),
                 timezone="Pacific/Auckland", queue="reports")
 ```
 
+In Rust, `build()` rejects an invalid expression or timezone. The built job's
+`cron_expr` and `timezone` are `CronExpr` and `Timezone`, not strings: read them
+with `as_str()`, and check text early, such as from configuration, with
+`CronExpr::new(text)?`.
+
 Timezone is an IANA name (default UTC), validated eagerly. `missed_fire_policy`
 is `coalesce` (default — enqueue only the latest missed fire after a delay) or
 `catch_up` (enqueue each missed fire in order). Pause, resume, and trigger are
