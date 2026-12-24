@@ -18770,11 +18770,12 @@ impl QueueStorage {
             return Ok(Vec::new());
         }
         let schema = self.schema();
-        let output_column = if include_output && self.supports_job_output_from_pool(pool).await? {
-            ",\n                output"
-        } else {
-            ""
-        };
+        let (done_output, batch_output) =
+            if include_output && self.supports_job_output_from_pool(pool).await? {
+                (", done.output", ", batch.outputs[item.ord] AS output")
+            } else {
+                ("", "")
+            };
         let closure_rel = format!("{schema}.lease_claim_closures");
         let closure_batch_rel = format!("{schema}.lease_claim_closure_batches");
         let closed_evidence =
@@ -19179,32 +19180,102 @@ impl QueueStorage {
             }
         }
 
+        // What `terminal_jobs` holds for these jobs. Read through the view, a
+        // lookup expands every retained completion batch and hashes every
+        // retained ready row. A compact completion keeps its ready row, so
+        // the `job_id` index names the ring slots whose batches to look in.
         let done_rows: Vec<DoneJobRow> = sqlx::query_as(audited_sql(format!(
             r#"
             SELECT
-                ready_slot,
-                ready_generation,
-                job_id,
-                kind,
-                queue,
-                args,
-                state,
-                priority,
-                attempt,
-                run_lease,
-                max_attempts,
-                lane_seq,
-                enqueue_shard,
-                run_at,
-                attempted_at,
-                finalized_at,
-                created_at,
-                unique_key,
-                unique_states,
-                payload{output_column}
-            FROM {schema}.terminal_jobs AS done
+                done.ready_slot,
+                done.ready_generation,
+                done.job_id,
+                done.kind,
+                done.queue,
+                COALESCE(done.args, ready.args, '{{}}'::jsonb) AS args,
+                done.state,
+                done.priority,
+                done.attempt,
+                done.run_lease,
+                COALESCE(done.max_attempts, ready.max_attempts, 25::smallint) AS max_attempts,
+                done.lane_seq,
+                done.enqueue_shard,
+                COALESCE(done.run_at, ready.run_at, done.finalized_at) AS run_at,
+                COALESCE(done.attempted_at, ready.attempted_at) AS attempted_at,
+                done.finalized_at,
+                COALESCE(done.created_at, ready.created_at, done.finalized_at) AS created_at,
+                COALESCE(done.unique_key, ready.unique_key) AS unique_key,
+                COALESCE(done.unique_states, ready.unique_states) AS unique_states,
+                COALESCE(done.payload, ready.payload, '{{}}'::jsonb) AS payload{done_output}
+            FROM {schema}.done_entries AS done
+            LEFT JOIN LATERAL (
+                SELECT *
+                FROM {schema}.ready_entries AS ready_probe
+                WHERE ready_probe.ready_slot = done.ready_slot
+                  AND ready_probe.ready_generation = done.ready_generation
+                  AND ready_probe.queue = done.queue
+                  AND ready_probe.priority = done.priority
+                  AND ready_probe.enqueue_shard = done.enqueue_shard
+                  AND ready_probe.lane_seq = done.lane_seq
+                OFFSET 0
+            ) AS ready ON true
             WHERE done.job_id = ANY($1)
-            ORDER BY done.run_lease DESC, done.finalized_at DESC
+            UNION ALL
+            SELECT
+                batch.ready_slot,
+                batch.ready_generation,
+                item.job_id,
+                ready.kind,
+                batch.queue,
+                ready.args,
+                'completed'::awa.job_state AS state,
+                batch.priority,
+                item.attempt,
+                item.run_lease,
+                ready.max_attempts,
+                item.lane_seq,
+                batch.enqueue_shard,
+                ready.run_at,
+                item.attempted_at,
+                batch.finalized_at,
+                ready.created_at,
+                ready.unique_key,
+                ready.unique_states,
+                COALESCE(ready.payload, '{{}}'::jsonb) AS payload{batch_output}
+            FROM {schema}.receipt_completion_batches AS batch
+            CROSS JOIN LATERAL unnest(
+                batch.job_ids,
+                batch.run_leases,
+                batch.lane_seqs,
+                batch.attempts,
+                batch.attempted_ats
+            ) WITH ORDINALITY AS item(job_id, run_lease, lane_seq, attempt, attempted_at, ord)
+            CROSS JOIN LATERAL (
+                SELECT *
+                FROM {schema}.ready_entries AS ready_probe
+                WHERE ready_probe.job_id = item.job_id
+                  AND ready_probe.ready_slot = batch.ready_slot
+                  AND ready_probe.ready_generation = batch.ready_generation
+                  AND ready_probe.queue = batch.queue
+                  AND ready_probe.priority = batch.priority
+                  AND ready_probe.enqueue_shard = batch.enqueue_shard
+                  AND ready_probe.lane_seq = item.lane_seq
+                OFFSET 0
+            ) AS ready
+            WHERE batch.ready_slot = ANY(ARRAY(
+                SELECT ready_slot FROM {schema}.ready_entries WHERE job_id = ANY($1)
+            ))
+              AND batch.job_ids && $1
+              AND item.job_id = ANY($1)
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM {schema}.receipt_completion_tombstones AS tomb
+                  WHERE tomb.ready_slot = batch.ready_slot
+                    AND tomb.ready_generation = batch.ready_generation
+                    AND tomb.job_id = item.job_id
+                    AND tomb.run_lease = item.run_lease
+              )
+            ORDER BY run_lease DESC, finalized_at DESC
             "#,
         )))
         .bind(job_ids)
