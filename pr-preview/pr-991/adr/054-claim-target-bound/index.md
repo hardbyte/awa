@@ -35,7 +35,7 @@ At worst the bound turns a silent loss into a short or empty claim: the next cla
 
 ### Optional compact routing
 
-With [v066 compact routing](../../upgrade-0.6-to-0.7/index.md#optional-compact-claim-routing-v066),
+With [v066 compact routing](../../parked-slots-and-claim-routing/index.md#compact-claim-routing),
 the claim applies the same argument separately to each candidate child.
 A slot can be excluded only if its summary is complete and its lane has
 no segment ending past the cursor. Slots without a summary, including the

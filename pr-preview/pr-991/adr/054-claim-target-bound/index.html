@@ -1585,6 +1585,10 @@
       
         
       
+        
+      
+        
+      
     
     
     
@@ -1701,6 +1705,62 @@
     
   
     Upgrade 0.6 to 0.7
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../migration-notes-0.7/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.7 migration notes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../parked-slots-and-claim-routing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Parked slots and claim routing
   
 
     
@@ -2554,7 +2614,7 @@
 <p>At worst the bound turns a silent loss into a short or empty claim: the next claim re-resolves and targets the slot the cursor's row is in. A lane whose segments alternate between two slots claims one segment's rows per call. That is slower than a full batch and loses nothing; it is the cost of an interleaved layout, which the bound makes safe rather than avoids.</p>
 <p><code>AwaClaimTargetBound</code> models the claim as resolve, lock, re-resolve, head and read statements, with enqueues into either slot, movers that relocate a prefix or the whole of a lane's unclaimed rows, and prune gated on the cursor, all interleaving between any two statements. It checks that the cursor never passes an unclaimed row and that prune never removes one. The hardened claim passes with prefix moves. The current claim fails with interleaved enqueues alone, with prefix moves, and with whole-range moves. In the model the bound alone is sufficient; the re-resolve keeps the claim from starting on a target that is already stale. The model's head step scans two segments and its read <code>Limit + 1</code>, as the SQL does. It does not cover everything a mover meets; see <a href="#mover-obligations">Mover obligations</a>.</p>
 <h3 id="optional-compact-routing">Optional compact routing<a class="headerlink" href="#optional-compact-routing" title="Permanent link">&para;</a></h3>
-<p>With <a href="../../upgrade-0.6-to-0.7/#optional-compact-claim-routing-v066">v066 compact routing</a>,
+<p>With <a href="../../parked-slots-and-claim-routing/#compact-claim-routing">v066 compact routing</a>,
 the claim applies the same argument separately to each candidate child.
 A slot can be excluded only if its summary is complete and its lane has
 no segment ending past the cursor. Slots without a summary, including the

@@ -532,7 +532,7 @@ A runtime started this way never tries the lock, even when it is the only runtim
 
 ## Reliability timings: heartbeat, deadline, rescue
 
-These knobs control **how fast a stuck or crashed handler is noticed and rescued**. They live on `ClientBuilder` (Rust) and `client.start()` kwargs (Python). All of them have `_ms`-suffixed kwargs on the Python side (e.g. `heartbeat_interval_ms=15000`).
+These knobs control **how fast a stuck or crashed handler is noticed and rescued**. They live on `ClientBuilder` (Rust) and `client.start()` kwargs (Python). Python kwargs end in `_ms`, e.g. `heartbeat_interval_ms=15000`.
 
 ### Heartbeat — detecting crashed workers
 
@@ -615,7 +615,7 @@ A pass holds the leader's recovery loop for up to its budget plus one batch, so 
 
 Retention depends on the storage path.
 
-Queue storage is the worker engine in `0.6`: ordinary terminal history (`completed`, non-DLQ `failed`, and `cancelled`) is reclaimed by queue-ring prune after the matching ready segment is no longer live. Successful receipt completions can live in compact `receipt_completion_batches_*` rows; failed, cancelled, non-receipt, and wide terminal snapshots live in `done_entries_*`. Custom metadata, tags, errors, and unique-key state make a successful completion wide; Awa-owned provenance metadata from priority aging or queue/priority moves stays eligible for compact receipt completion. Both physical histories hydrate through `{schema}.terminal_jobs` while immutable job-body fields remain in the retained `ready_entries_*` row until queue prune reclaims the segment. Direct SQL against `done_entries` should therefore expect nullable body columns and should not assume all completed jobs are present there. Use `{schema}.terminal_jobs` for read-only SQL inspection.
+Queue storage is the worker engine: ordinary terminal history (`completed`, non-DLQ `failed`, and `cancelled`) is reclaimed by queue-ring prune after the matching ready segment is no longer live. Successful receipt completions can live in compact `receipt_completion_batches_*` rows; failed, cancelled, non-receipt, and wide terminal snapshots live in `done_entries_*`. Custom metadata, tags, errors, and unique-key state make a successful completion wide; Awa-owned provenance metadata from priority aging or queue/priority moves stays eligible for compact receipt completion. Both physical histories hydrate through `{schema}.terminal_jobs` while immutable job-body fields remain in the retained `ready_entries_*` row until queue prune reclaims the segment. Direct SQL against `done_entries` should therefore expect nullable body columns and should not assume all completed jobs are present there. Use `{schema}.terminal_jobs` for read-only SQL inspection.
 
 Ready rows are not deleted for unclaimed cancellation, priority aging, or SQL compatibility deletes through `awa.jobs`. Those paths append to `{schema}.ready_tombstones_*`; claim treats tombstoned lanes as spent evidence, exact-count queries skip the tombstone ledger, and queue prune truncates it with the matching ready/done segment.
 
@@ -646,7 +646,7 @@ Queue storage is the runtime engine in `0.6`, and most deployments can keep the 
 
 For bulk producers on queue storage, prefer direct queue-storage COPY: Python `enqueue_many_copy()` or Rust `QueueStorage::enqueue_params_copy()`. Those paths write straight into `ready_entries` / `deferred_jobs` and use the queue-storage enqueue heads directly. In 0.7, each ready or deferred write group uses array-backed INSERT below 2,048 rows and CSV COPY at or above that cutoff; the API and transactional enqueue semantics are unchanged.
 
-`queue_stripe_count` (Python `queue_storage_queue_stripe_count`) is deprecated; [drain striped queues](../upgrade-0.6-to-0.7/index.md#queue-stripes-are-deprecated) and leave it at `1`. Until then, give direct-copy producers the workers' stripe count. Striped workers also claim from the plain queue, so jobs from a producer with another count still run, but jobs with one `ordering_key` keep their order only when every producer uses the same count.
+`queue_stripe_count` (Python `queue_storage_queue_stripe_count`) is deprecated; [drain striped queues](../concepts/scaling-a-hot-queue/index.md#moving-off-queue-stripes) and leave it at `1`. Until then, give direct-copy producers the workers' stripe count. Striped workers also claim from the plain queue, so jobs from a producer with another count still run, but jobs with one `ordering_key` keep their order only when every producer uses the same count.
 
 The SQL compatibility insert path (`insert`, `insert_many`, `insert_many_copy`, cron, follow-up jobs enqueued by handlers, and the Python equivalents) does not stripe: it writes the logical `queue`. Before 0.6.18 and 0.7.0-alpha.2, striped workers did not read that queue, so jobs inserted this way were never claimed when `queue_stripe_count` was above 1 ([#749](https://github.com/hardbyte/awa/issues/749)).
 
@@ -724,7 +724,7 @@ Use the defaults unless you have a reason not to:
 - Increase `queue_slot_count` if queue partitions stay unprunable for too long because readers, active leases, or pending ready rows keep old segments live.
 - Increase `lease_slot_count` if lease churn is high enough that dead tuples in the lease ring stop collapsing promptly.
 - Increase `claim_slot_count` if the rotation cadence (`claim_rotate_interval`) plus the slot count combine to a partition retention window shorter than your longest in-flight zero-deadline short job; running out of empty slots forces `rotate_claims` to return `SkippedBusy` and the receipt-plane churn falls back onto a smaller working set of partitions.
-- Leave `queue_stripe_count` at `1`. It is deprecated ([#752](https://github.com/hardbyte/awa/issues/752)); for a hot queue, use `enqueue_shards` or `PartitionedQueue` instead (see [Scaling a hot queue](../concepts/scaling-a-hot-queue/index.md)). Deployments already using it should [drain the stripes](../upgrade-0.6-to-0.7/index.md#queue-stripes-are-deprecated).
+- Leave `queue_stripe_count` at `1`. It is deprecated ([#752](https://github.com/hardbyte/awa/issues/752)); for a hot queue, use `enqueue_shards` or `PartitionedQueue` instead (see [Scaling a hot queue](../concepts/scaling-a-hot-queue/index.md)). Deployments already using it should [drain the stripes](../concepts/scaling-a-hot-queue/index.md#moving-off-queue-stripes).
 - Start with the default `prune_lock_timeout`. Each acquisition gets a separate timeout. Queue prune doubles the exclusive wait up to 310 ms and claim prune up to 320 ms. A longer base takes precedence. If the base is below 310 ms, queue prune can retry twice at the ceiling after a segment timeout or a busy child, with reader gaps of 310 and 450 ms. Queue prune waits only on `ready_segments` during partition locking. The other seven partitions use `NOWAIT` in both phases. A conflict during the writer freeze ends the prune. During the exclusive upgrade, a busy child consumes one attempt. Prune releases all exclusive partition locks before the gap and starts again at the segment. Increasing the timeout does not make a `NOWAIT` request wait.
 - The default queue waits are 10, 20, 40, 80, 160, 310, 310 and 310 ms. The gaps are 10, 10, 10, 20, 40, 310 and 450 ms. On one continuously contended segment this adds up to 1,240 ms waiting and 850 ms between attempts, excluding database and scheduling overhead. A reader queued behind an exclusive request can start when that request times out. The writer freeze stays in place across retries, so a writer to the sealed slot can wait through several attempts. Check claim p99 alongside successful prunes.
 - Keep the longest wait below `deadlock_timeout` and allow room under any enabled `statement_timeout`. Claim prune can wait separately for four partitions in one statement (up to 1,280 ms of lock waits by default). Startup warns if either budget reaches the corresponding PostgreSQL setting. Neither budget bounds the whole prune. Statement cancellation counts as an error.
@@ -848,7 +848,7 @@ span, and nothing is allocated or exported. Raise your filter to `debug` for the
 dispatcher target when you want them.
 
 What you keep either way: empty and non-empty polls alike are counted by
-`awa.dispatch.empty_claim` and timed by the claim-duration histogram, which are
+`awa.dispatch.empty_claims` and timed by the claim-duration histogram, which are
 metrics and unaffected by span filtering. With no poll span at `info`, a job
 enqueued *without* trace context executes under its own root span instead of
 nesting into the poll that claimed it; a job carrying `awa:traceparent` still

@@ -1591,6 +1591,10 @@
       
         
       
+        
+      
+        
+      
     
     
     
@@ -1707,6 +1711,62 @@
     
   
     Upgrade 0.6 to 0.7
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../migration-notes-0.7/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.7 migration notes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../parked-slots-and-claim-routing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Parked slots and claim routing
   
 
     
@@ -2761,7 +2821,7 @@
 </span></code></pre></div>
 <p>This makes the <code>awa</code> schema and the tables, sequences, functions, and standalone enum/domain types created by migrations belong to the non-login owner from the outset. It also avoids relying on membership or default privileges to repair ownership later. The <code>awa_migrator</code> login must be allowed to <code>SET ROLE awa_owner</code>; on PostgreSQL 16 and newer, preserve that option when granting the membership.</p>
 <h2 id="runtime-grants">Runtime grants<a class="headerlink" href="#runtime-grants" title="Permanent link">&para;</a></h2>
-<p>The 0.6 runtime and current 0.7 development runtime use <code>SECURITY INVOKER</code> triggers and maintenance helpers, so their grants are intentionally broader than an application's enqueue-only privileges:</p>
+<p>The 0.6 and 0.7 runtimes use <code>SECURITY INVOKER</code> triggers and maintenance helpers, so their grants are intentionally broader than an application's enqueue-only privileges:</p>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="k">GRANT</span><span class="w"> </span><span class="k">USAGE</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="k">SCHEMA</span><span class="w"> </span><span class="n">awa</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="k">GRANT</span><span class="w"> </span><span class="k">SELECT</span><span class="p">,</span><span class="w"> </span><span class="k">INSERT</span><span class="p">,</span><span class="w"> </span><span class="k">UPDATE</span><span class="p">,</span><span class="w"> </span><span class="k">DELETE</span><span class="p">,</span><span class="w"> </span><span class="k">TRUNCATE</span>
 </span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="w">  </span><span class="k">ON</span><span class="w"> </span><span class="k">ALL</span><span class="w"> </span><span class="n">TABLES</span><span class="w"> </span><span class="k">IN</span><span class="w"> </span><span class="k">SCHEMA</span><span class="w"> </span><span class="n">awa</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
@@ -2782,7 +2842,7 @@
 </span></code></pre></div>
 <p>Run the last three statements again after any later grant on all tables or functions; see <a href="#runtime-control-privileges">Runtime control privileges</a>.</p>
 <p>The runtime needs <code>TRUNCATE</code> for guarded ring-partition reclamation. Compatibility COPY through <code>InsertOpts::copy()</code> also needs <code>TEMP</code> on the database; direct queue-storage COPY does not use that temporary staging table.</p>
-<p>Set matching default privileges for every role that creates objects during migrations:</p>
+<p>Set matching default privileges for every role that creates objects during migrations, <strong>before</strong> you migrate. An upgrade can add functions that running workers need at once: without these, they stop claiming jobs until you grant access.</p>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="k">ALTER</span><span class="w"> </span><span class="k">DEFAULT</span><span class="w"> </span><span class="k">PRIVILEGES</span><span class="w"> </span><span class="k">FOR</span><span class="w"> </span><span class="k">ROLE</span><span class="w"> </span><span class="n">awa_owner</span><span class="w"> </span><span class="k">IN</span><span class="w"> </span><span class="k">SCHEMA</span><span class="w"> </span><span class="n">awa</span>
 </span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="w">  </span><span class="k">GRANT</span><span class="w"> </span><span class="k">SELECT</span><span class="p">,</span><span class="w"> </span><span class="k">INSERT</span><span class="p">,</span><span class="w"> </span><span class="k">UPDATE</span><span class="p">,</span><span class="w"> </span><span class="k">DELETE</span><span class="p">,</span><span class="w"> </span><span class="k">TRUNCATE</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">TABLES</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
 </span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="k">ALTER</span><span class="w"> </span><span class="k">DEFAULT</span><span class="w"> </span><span class="k">PRIVILEGES</span><span class="w"> </span><span class="k">FOR</span><span class="w"> </span><span class="k">ROLE</span><span class="w"> </span><span class="n">awa_owner</span><span class="w"> </span><span class="k">IN</span><span class="w"> </span><span class="k">SCHEMA</span><span class="w"> </span><span class="n">awa</span>
@@ -2792,7 +2852,7 @@
 </span></code></pre></div>
 <p>If an existing installation created objects as <code>awa_migrator</code> without first setting the owner role, transfer every existing schema object to <code>awa_owner</code> before relying on owner-scoped defaults. New migrations should use the effective-role command above.</p>
 <h3 id="optional-claim-routing">Optional claim routing<a class="headerlink" href="#optional-claim-routing" title="Permanent link">&para;</a></h3>
-<p>For <a href="../../upgrade-0.6-to-0.7/#optional-compact-claim-routing-v066">compact routing</a>,
+<p>For <a href="../../parked-slots-and-claim-routing/#compact-claim-routing">compact routing</a>,
 keep producer-only roles off <code>route_ends</code>. The late-write trigger runs as
 the schema owner with a pinned search path and no public execute grant.
 Only maintenance needs to replace directory rows. Maintenance uses the
@@ -2882,7 +2942,7 @@ Keep table ownership and <code>TRIGGER</code> with the owner.</p>
 <p>Repeat the schema, table, sequence, function, and default-privilege grants for a custom queue-storage schema. Prepare custom schemas as the migrator; the runtime needs DML, sequence access, function execution, and <code>TRUNCATE</code>, but never DDL. Check lanes in a custom schema with <code>awa storage lane-sequences --schema &lt;name&gt;</code>. See <a href="../../queue-storage-substrate/">Queue storage</a>.</p>
 <h2 id="why-the-grants-are-broad">Why the grants are broad<a class="headerlink" href="#why-the-grants-are-broad" title="Permanent link">&para;</a></h2>
 <p>Runtime triggers maintain queue counts, descriptors, uniqueness claims, and other metadata as the invoking role. The elected maintenance task promotes and rescues jobs, refreshes metadata, and reclaims eligible ring slots. Consequently a login holding <code>awa_runtime</code> is trusted Awa infrastructure: do not grant it to a producer-only application or a public callback service.</p>
-<p><a href="../../adr/042-caller-owned-finalization-transactions/">ADR-042</a> and <a href="../../adr/043-postgresql-capability-functions/">ADR-043</a> describe accepted/proposed boundaries for a narrower application finalizer and capability-specific runtime roles. They are not implemented by the current 0.6 or 0.7 development runtime.</p>
+<p><a href="../../adr/042-caller-owned-finalization-transactions/">ADR-042</a> and <a href="../../adr/043-postgresql-capability-functions/">ADR-043</a> describe accepted/proposed boundaries for a narrower application finalizer and capability-specific runtime roles. Neither 0.6 nor 0.7 implements them.</p>
 <h2 id="verify-the-split">Verify the split<a class="headerlink" href="#verify-the-split" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Connect as the migrator to run <code>awa migrate</code>.</li>

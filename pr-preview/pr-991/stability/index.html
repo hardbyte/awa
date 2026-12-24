@@ -1591,6 +1591,10 @@
       
         
       
+        
+      
+        
+      
     
     
     
@@ -1707,6 +1711,62 @@
     
   
     Upgrade 0.6 to 0.7
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../migration-notes-0.7/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.7 migration notes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../parked-slots-and-claim-routing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Parked slots and claim routing
   
 
     
@@ -2830,7 +2890,7 @@ prefix are user-owned and pass through untouched.</p>
 statement, asserted nightly by <code>scripts/compat-matrix.sh</code> against <strong>pinned release
 artifacts</strong> (<a href="https://github.com/hardbyte/awa/issues/367">#367</a>):</p>
 <ul>
-<li><strong>One minor behind (0.6.2 or later binary, 0.7 schema in <code>columns</code> authority):</strong> full lifecycle supported — enqueue, claim, complete, cancel — on a finalized cluster. 0.6.2 is the required stepping-stone and recognizes this exact forward-compatible schema shape; 0.6.19 is recommended, since the release gate rehearses the rolling upgrade from it; the matrix runs the lifecycle on the pinned <code>awa-pg==0.6.2</code> and <code>awa-pg==0.6.19</code> wheels. 0.6.0/0.6.1 are not supported rolling-upgrade sources and must never invoke <code>awa migrate</code> on a 0.7 schema. After the one-way ring-authority flip, binaries before 0.7 are unsupported: their workers refuse to start, and binaries that read the ring cursor columns directly (0.6.18 and earlier) fail loudly on their next ring write, which the matrix asserts against 0.6.2. 0.6.19 reads the cursor through <code>enqueue_ring_cursor()</code>, which follows the ledger after the flip.</li>
+<li><strong>One minor behind (0.6.2 or later binary, 0.7 schema in <code>columns</code> authority):</strong> full lifecycle supported — enqueue, claim, complete, cancel — on a finalized cluster. 0.6.2 is the oldest release accepted beside 0.7; <a href="../upgrade-0.6-to-0.7/">upgrade from 0.6.20 or later</a>. An application that calls <code>migrate()</code> at startup is the exception: a 0.6 process fails there on a 0.7 schema. The matrix runs the lifecycle on the pinned <code>awa-pg==0.6.2</code> and <code>awa-pg==0.6.19</code> wheels. 0.6.0/0.6.1 are not supported rolling-upgrade sources and must never invoke <code>awa migrate</code> on a 0.7 schema. After the one-way ring-authority flip, binaries before 0.7 are unsupported. Those that read the ring cursor columns directly (0.6.18 and earlier) fail loudly on their next ring write, which the matrix asserts against 0.6.2. 0.6.19 and later 0.6 releases read the cursor through <code>enqueue_ring_cursor()</code>, which follows the ledger, so their workers start and process jobs but cannot rotate the rings: storage is not reclaimed while one of them leads maintenance.</li>
 <li><strong>Two minors behind (0.5.x binary, finalized schema):</strong> asymmetric. <em>Producers</em> keep
   working — the <code>awa.jobs</code> compatibility routing sends their inserts to the active engine.
   <em>Workers</em> are inert: they claim from the canonical hot table, which is empty on a

@@ -13,7 +13,7 @@
         <link rel="canonical" href="https://hardbyte.github.io/awa/grafana/">
       
       
-        <link rel="prev" href="../upgrade-0.6-to-0.7/">
+        <link rel="prev" href="../parked-slots-and-claim-routing/">
       
       
         <link rel="next" href="../admin-observation/">
@@ -1596,6 +1596,10 @@
       
         
       
+        
+      
+        
+      
     
     
     
@@ -1715,6 +1719,62 @@
     
   
     Upgrade 0.6 to 0.7
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../migration-notes-0.7/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.7 migration notes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../parked-slots-and-claim-routing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Parked slots and claim routing
   
 
     
@@ -2029,6 +2089,17 @@
     <span class="md-ellipsis">
       
         Queue health
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#storage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Storage
       
     </span>
   </a>
@@ -2963,6 +3034,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#storage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Storage
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#heartbeat" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3437,6 +3519,30 @@ datasource. Run the whole thing locally with <code>scripts/telemetry-e2e-local.s
 <td>kind, queue</td>
 <td>Parked for callback</td>
 </tr>
+<tr>
+<td><code>awa.job.dlq_moved</code></td>
+<td>Counter</td>
+<td>kind, queue, <code>awa.dlq.reason</code></td>
+<td>Jobs moved to the DLQ. A bulk move leaves out the kind or queue it did not filter on</td>
+</tr>
+<tr>
+<td><code>awa.job.dlq_retried</code></td>
+<td>Counter</td>
+<td>queue</td>
+<td>Jobs retried out of the DLQ; no queue label when the retry did not filter on one</td>
+</tr>
+<tr>
+<td><code>awa.job.dlq_purged</code></td>
+<td>Counter</td>
+<td>queue</td>
+<td>DLQ rows deleted; no queue label when the purge did not filter on one</td>
+</tr>
+<tr>
+<td><code>awa.job.dlq_depth</code></td>
+<td>Gauge</td>
+<td>queue</td>
+<td>Jobs in the DLQ</td>
+</tr>
 </tbody>
 </table>
 <h3 id="dispatcher">Dispatcher<a class="headerlink" href="#dispatcher" title="Permanent link">&para;</a></h3>
@@ -3467,6 +3573,42 @@ datasource. Run the whole thing locally with <code>scripts/telemetry-e2e-local.s
 <td>Histogram (s)</td>
 <td>queue</td>
 <td>Claim query time</td>
+</tr>
+<tr>
+<td><code>awa.dispatch.wakeups</code></td>
+<td>Counter</td>
+<td>queue, <code>awa.dispatch.reason</code></td>
+<td>Dispatcher wake-ups</td>
+</tr>
+<tr>
+<td><code>awa.dispatch.wake_to_claim_duration</code></td>
+<td>Histogram (s)</td>
+<td>queue, <code>awa.dispatch.reason</code></td>
+<td>Time from a wake-up to its first claim query</td>
+</tr>
+<tr>
+<td><code>awa.dispatch.capacity_available</code></td>
+<td>Histogram</td>
+<td>queue, <code>awa.dispatch.reason</code></td>
+<td>Free worker slots when a wake-up is handled</td>
+</tr>
+<tr>
+<td><code>awa.dispatch.empty_claims</code></td>
+<td>Counter</td>
+<td>queue, <code>awa.dispatch.reason</code></td>
+<td>Wake-ups that had free slots and found no job</td>
+</tr>
+<tr>
+<td><code>awa.dispatch.unused_permits</code></td>
+<td>Counter</td>
+<td>queue</td>
+<td>Worker slots taken for a claim and given back because it returned fewer jobs</td>
+</tr>
+<tr>
+<td><code>awa.dispatch.rate_limited</code></td>
+<td>Counter</td>
+<td>queue, <code>awa.dispatch.reason</code></td>
+<td>Wake-ups that could not claim because of a rate limit</td>
 </tr>
 </tbody>
 </table>
@@ -3553,6 +3695,24 @@ datasource. Run the whole thing locally with <code>scripts/telemetry-e2e-local.s
 <td>Counter</td>
 <td>ring, outcome, reason</td>
 <td>Ring prune outcomes, including destructive <code>pruned</code> and no-DDL <code>already_pruned</code></td>
+</tr>
+<tr>
+<td><code>awa.maintenance.prune.skipped_rows</code></td>
+<td>Histogram</td>
+<td>ring, outcome, reason</td>
+<td>Rows that made a prune skip its slot (<code>skipped_active</code>), by reason</td>
+</tr>
+<tr>
+<td><code>awa.maintenance.rotate.attempts</code></td>
+<td>Counter</td>
+<td>ring, outcome, blocker</td>
+<td>Ring rotations: <code>rotated</code>, or <code>skipped_busy</code> with what the next slot still holds. One attempt counts once per blocker</td>
+</tr>
+<tr>
+<td><code>awa.maintenance.rotate.skipped_rows</code></td>
+<td>Histogram</td>
+<td>ring, outcome, blocker</td>
+<td>Rows of that blocker in the next slot</td>
 </tr>
 <tr>
 <td><code>awa.maintenance.prune.pinned_ready_age</code></td>
@@ -3655,6 +3815,55 @@ datasource. Run the whole thing locally with <code>scripts/telemetry-e2e-local.s
 </tr>
 </tbody>
 </table>
+<h3 id="storage">Storage<a class="headerlink" href="#storage" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Metric</th>
+<th>Type</th>
+<th>Labels</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>awa.ring.current_slot</code></td>
+<td>Gauge</td>
+<td>ring</td>
+<td>Slot that each ring writes to</td>
+</tr>
+<tr>
+<td><code>awa.ring.generation</code></td>
+<td>Gauge</td>
+<td>ring</td>
+<td>Goes up by one with each rotation. Alert when it stands still while rows pile up</td>
+</tr>
+<tr>
+<td><code>awa.storage.state</code></td>
+<td>Gauge</td>
+<td><code>awa.storage.state</code>, <code>awa.storage.current_engine</code>, <code>awa.storage.active_engine</code>, <code>awa.storage.prepared_engine</code></td>
+<td>Always <code>1</code>; the labels carry the state</td>
+</tr>
+<tr>
+<td><code>awa.storage.transition_ready</code></td>
+<td>Gauge</td>
+<td><code>awa.storage.action</code></td>
+<td><code>1</code> when that step of the 0.5 to 0.6 storage transition can run, <code>0</code> when something blocks it</td>
+</tr>
+<tr>
+<td><code>awa.storage.live_runtime_capability</code></td>
+<td>Gauge</td>
+<td><code>awa.storage.capability</code></td>
+<td>Live runtimes, by the storage they support</td>
+</tr>
+<tr>
+<td><code>awa.storage.canonical_live_backlog</code></td>
+<td>Gauge</td>
+<td></td>
+<td>Unfinished jobs left on the old engine</td>
+</tr>
+</tbody>
+</table>
 <h3 id="heartbeat">Heartbeat<a class="headerlink" href="#heartbeat" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
@@ -3739,7 +3948,7 @@ datasource. Run the whole thing locally with <code>scripts/telemetry-e2e-local.s
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../upgrade-0.6-to-0.7/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Upgrade 0.6 to 0.7">
+          <a href="../parked-slots-and-claim-routing/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Parked slots and claim routing">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -3749,7 +3958,7 @@ datasource. Run the whole thing locally with <code>scripts/telemetry-e2e-local.s
                 Previous
               </span>
               <div class="md-ellipsis">
-                Upgrade 0.6 to 0.7
+                Parked slots and claim routing
               </div>
             </div>
           </a>
