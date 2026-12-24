@@ -105,6 +105,8 @@ pub struct PyJob {
     pool: Option<PgPool>,
     /// Active queue-storage backend (only set during queue-storage dispatch).
     queue_storage: Option<Arc<QueueStorage>>,
+    /// The claim slot of the attempt's receipt (only set during queue-storage dispatch).
+    claim_slot: Option<i32>,
     /// Shared progress buffer for in-flight reporting (only set during dispatch).
     progress_buffer: Option<Arc<std::sync::Mutex<ProgressState>>>,
     /// The attempt's follow-up staging buffer (ADR-046; only set during dispatch).
@@ -144,6 +146,7 @@ impl Clone for PyJob {
             cancelled: self.cancelled.clone(),
             pool: self.pool.clone(),
             queue_storage: self.queue_storage.clone(),
+            claim_slot: self.claim_slot,
             progress_buffer: self.progress_buffer.clone(),
             follow_ups: self.follow_ups.clone(),
             output_slot: self.output_slot.clone(),
@@ -473,6 +476,7 @@ impl PyJob {
         let job_id = self.id;
         let run_lease = self.run_lease;
         let queue_storage = self.queue_storage.clone();
+        let claim_slot = self.claim_slot;
 
         crate::async_bridge::future_into_py(py, async move {
             let (snapshot, target_generation) = {
@@ -485,7 +489,7 @@ impl PyJob {
 
             if let Some(store) = queue_storage {
                 store
-                    .flush_progress(&pool, job_id, run_lease, snapshot.clone())
+                    .flush_progress_in_slot(&pool, job_id, run_lease, snapshot.clone(), claim_slot)
                     .await
                     .map_err(map_awa_error)?;
             } else if let Some(schema) = QueueStorage::active_schema(&pool)
@@ -541,6 +545,7 @@ impl PyJob {
         let job_id = self.id;
         let run_lease = self.run_lease;
         let queue_storage = self.queue_storage.clone();
+        let claim_slot = self.claim_slot;
 
         py.detach(|| {
             pyo3_async_runtimes::tokio::get_runtime().block_on(async {
@@ -554,7 +559,13 @@ impl PyJob {
 
                 if let Some(store) = queue_storage {
                     store
-                        .flush_progress(&pool, job_id, run_lease, snapshot.clone())
+                        .flush_progress_in_slot(
+                            &pool,
+                            job_id,
+                            run_lease,
+                            snapshot.clone(),
+                            claim_slot,
+                        )
                         .await
                         .map_err(map_awa_error)?;
                 } else if let Some(schema) = QueueStorage::active_schema(&pool)
@@ -809,6 +820,7 @@ impl From<JobRow> for PyJob {
             cancelled: None,
             pool: None,
             queue_storage: None,
+            claim_slot: None,
             progress_buffer: None,
             follow_ups: None,
             output_slot: None,
@@ -832,6 +844,7 @@ impl PyJob {
         cancelled: Arc<AtomicBool>,
         pool: PgPool,
         queue_storage: Option<Arc<QueueStorage>>,
+        claim_slot: Option<i32>,
         progress_buffer: Arc<std::sync::Mutex<ProgressState>>,
         follow_ups: FollowUps,
         output_slot: OutputSlot,
@@ -842,6 +855,7 @@ impl PyJob {
         job.cancelled = Some(cancelled);
         job.pool = Some(pool);
         job.queue_storage = queue_storage;
+        job.claim_slot = claim_slot;
         job.progress_buffer = Some(progress_buffer);
         job.follow_ups = Some(follow_ups);
         job.output_slot = Some(output_slot);

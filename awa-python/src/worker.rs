@@ -149,6 +149,7 @@ fn build_dispatch_job(
         ctx.cancellation_flag(),
         ctx.pool().clone(),
         ctx.queue_storage_store(),
+        ctx.claim_slot(),
         ctx.progress_buffer(),
         ctx.follow_ups(),
         ctx.output_slot(),

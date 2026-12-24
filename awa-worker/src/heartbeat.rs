@@ -1,6 +1,7 @@
 use crate::runtime::{InFlightMap, RunLease};
 use crate::storage::{QueueStorageRuntime, RuntimeStorage};
 use sqlx::PgPool;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -136,6 +137,11 @@ impl HeartbeatService {
                     .await;
             }
             RuntimeStorage::QueueStorage(runtime) => {
+                let progress_slots: HashMap<(i64, i64), i32> = in_flight
+                    .iter()
+                    .filter(|(key, _)| progress_keys.contains(key))
+                    .filter_map(|(key, claim)| Some((*key, claim.as_ref()?.claim_slot)))
+                    .collect();
                 let (claimed, plain): (Vec<_>, Vec<_>) = in_flight
                     .iter()
                     .filter(|(key, _)| !progress_keys.contains(key))
@@ -143,8 +149,14 @@ impl HeartbeatService {
                 let claimed: Vec<awa_model::queue_storage::ClaimHeartbeatRef> =
                     claimed.into_iter().filter_map(|(_, claim)| claim).collect();
                 let plain: Vec<(i64, RunLease)> = plain.into_iter().map(|(key, _)| key).collect();
-                self.heartbeat_once_queue_storage(runtime, &claimed, &plain, &pending_progress)
-                    .await;
+                self.heartbeat_once_queue_storage(
+                    runtime,
+                    &claimed,
+                    &plain,
+                    &pending_progress,
+                    &progress_slots,
+                )
+                .await;
             }
         }
     }
@@ -270,6 +282,7 @@ impl HeartbeatService {
         claimed: &[awa_model::queue_storage::ClaimHeartbeatRef],
         heartbeat_only: &[(i64, RunLease)],
         pending_progress: &[(i64, i64, u64, serde_json::Value)],
+        progress_slots: &HashMap<(i64, i64), i32>,
     ) {
         for chunk in claimed.chunks(self.batch_size) {
             match runtime
@@ -307,7 +320,7 @@ impl HeartbeatService {
                     .collect();
                 match runtime
                     .store
-                    .heartbeat_progress_batch(&self.pool, &heartbeat_batch)
+                    .heartbeat_progress_batch_in_slots(&self.pool, &heartbeat_batch, progress_slots)
                     .await
                 {
                     Ok(updated) => {
