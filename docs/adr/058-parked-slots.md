@@ -52,7 +52,7 @@ Parking needs receipt mode.
 
 ### With compact claim routing
 
-[Compact claim routing](../upgrade-0.6-to-0.7.md#optional-compact-claim-routing-v066) keeps claims from locking every slot, which holds up prune ([#721](https://github.com/hardbyte/awa/issues/721)). Parking frees a slot that nothing else will. A busy schema can need both, and from v076 they work together, enabled in either order.
+[Compact claim routing](../parked-slots-and-claim-routing.md#compact-claim-routing) keeps claims from locking every slot, which holds up prune ([#721](https://github.com/hardbyte/awa/issues/721)). Parking frees a slot that nothing else will. A busy schema can need both, and from v076 they work together, enabled in either order.
 
 The directory covers the parked slots as it does a sealed ring slot: the insert trigger on their segments records a bound for each segment a move writes, and a refresh summarises them. They are never opened, so the trigger stays. A slot that is not summarised yet is probed by every claim, as in the ring, so enabling either feature on a live schema hides no row.
 

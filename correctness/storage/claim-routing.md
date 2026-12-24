@@ -113,7 +113,7 @@ when one lane has outstanding work across the whole ring.
 
 ### Activation and maintenance
 
-[Activation](../../docs/upgrade-0.6-to-0.7.md#optional-compact-claim-routing-v066)
+[Activation](../../docs/parked-slots-and-claim-routing.md#compact-claim-routing)
 installs the dispatcher with all slots initially uncovered. It needs no
 segment scan or segment writer lock. A snapshot from before activation
 can see no slot rows. The lookup generates the complete range of slot

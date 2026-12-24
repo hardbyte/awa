@@ -34,7 +34,7 @@ This makes the `awa` schema and the tables, sequences, functions, and standalone
 
 ## Runtime grants
 
-The 0.6 runtime and current 0.7 development runtime use `SECURITY INVOKER` triggers and maintenance helpers, so their grants are intentionally broader than an application's enqueue-only privileges:
+The 0.6 and 0.7 runtimes use `SECURITY INVOKER` triggers and maintenance helpers, so their grants are intentionally broader than an application's enqueue-only privileges:
 
 ```sql
 GRANT USAGE ON SCHEMA awa TO awa_runtime;
@@ -60,7 +60,7 @@ Run the last three statements again after any later grant on all tables or funct
 
 The runtime needs `TRUNCATE` for guarded ring-partition reclamation. Compatibility COPY through `InsertOpts::copy()` also needs `TEMP` on the database; direct queue-storage COPY does not use that temporary staging table.
 
-Set matching default privileges for every role that creates objects during migrations:
+Set matching default privileges for every role that creates objects during migrations, **before** you migrate. An upgrade can add functions that running workers need at once: without these, they stop claiming jobs until you grant access.
 
 ```sql
 ALTER DEFAULT PRIVILEGES FOR ROLE awa_owner IN SCHEMA awa
@@ -75,7 +75,7 @@ If an existing installation created objects as `awa_migrator` without first sett
 
 ### Optional claim routing
 
-For [compact routing](../upgrade-0.6-to-0.7.md#optional-compact-claim-routing-v066),
+For [compact routing](../parked-slots-and-claim-routing.md#compact-claim-routing),
 keep producer-only roles off `route_ends`. The late-write trigger runs as
 the schema owner with a pinned search path and no public execute grant.
 Only maintenance needs to replace directory rows. Maintenance uses the
@@ -185,7 +185,7 @@ Repeat the schema, table, sequence, function, and default-privilege grants for a
 
 Runtime triggers maintain queue counts, descriptors, uniqueness claims, and other metadata as the invoking role. The elected maintenance task promotes and rescues jobs, refreshes metadata, and reclaims eligible ring slots. Consequently a login holding `awa_runtime` is trusted Awa infrastructure: do not grant it to a producer-only application or a public callback service.
 
-[ADR-042](../adr/042-caller-owned-finalization-transactions.md) and [ADR-043](../adr/043-postgresql-capability-functions.md) describe accepted/proposed boundaries for a narrower application finalizer and capability-specific runtime roles. They are not implemented by the current 0.6 or 0.7 development runtime.
+[ADR-042](../adr/042-caller-owned-finalization-transactions.md) and [ADR-043](../adr/043-postgresql-capability-functions.md) describe accepted/proposed boundaries for a narrower application finalizer and capability-specific runtime roles. Neither 0.6 nor 0.7 implements them.
 
 ## Verify the split
 
