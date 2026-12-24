@@ -570,9 +570,9 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
     }
     placement.check_pending(&shared).await;
     completed_samples += u64::from(placement.sample(&shared, &queue_names, true).await);
-    // Both checks stop with the load, so the time after it is not unwatched.
+    // Both checks stop with the load: judge them now, so the time after it does not count.
     for check in [PLACEMENT_CHECK, LANE_CHECK] {
-        shared.evidence.not_due(check, shared.now_ms());
+        shared.close_check(check);
     }
     if completed_samples == 0 {
         shared.incomplete("the txn lane sampler never completed a sample", vec![]);
