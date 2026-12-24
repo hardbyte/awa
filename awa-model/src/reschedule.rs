@@ -19,13 +19,34 @@
 //! longer exists in any canonical table, so a late completion from a rescued
 //! attempt matches nothing and reports stale.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::{Acquire, PgConnection, PgPool, Postgres, Transaction};
+use std::time::Duration;
 
 use crate::error::{map_sqlx_error, AwaError};
 use crate::isolation::BeginReadCommitted;
 use crate::job::{JobRow, JobState};
 use crate::queue_storage::{QueueStorage, RETRIED_DUPLICATE_ERROR, SNOOZED_DUPLICATE_ERROR};
+
+/// The longest delay, timeout or retention awa uses, about 1,000 years.
+///
+/// "Never" is often written as `Duration::MAX`, and PostgreSQL can't add that
+/// to a timestamp. A longer time counts as this one.
+#[doc(hidden)]
+pub const MAX_DELAY: Duration = Duration::from_secs(1_000 * 365 * 24 * 60 * 60);
+
+/// `now + delay`, with the delay held to [`MAX_DELAY`].
+pub(crate) fn after_delay(now: DateTime<Utc>, delay: Duration) -> DateTime<Utc> {
+    TimeDelta::from_std(delay.min(MAX_DELAY))
+        .ok()
+        .and_then(|delay| now.checked_add_signed(delay))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+}
+
+/// `delay` in seconds for `make_interval`, held to [`MAX_DELAY`].
+pub(crate) fn delay_secs(delay: Duration) -> f64 {
+    delay.min(MAX_DELAY).as_secs_f64()
+}
 
 /// What kind of re-schedule the completing attempt requested.
 #[derive(Debug, Clone, Copy)]
@@ -63,7 +84,7 @@ impl Reschedule {
     fn delay_parameters(&self) -> (f64, bool) {
         match self {
             Reschedule::Snooze { delay_secs } | Reschedule::RetryAfter { delay_secs } => {
-                (*delay_secs, false)
+                (delay_secs.min(MAX_DELAY.as_secs_f64()), false)
             }
             Reschedule::RetryBackoff => (0.0, true),
         }
@@ -103,6 +124,7 @@ pub enum RescheduleOutcome {
 struct TakenJob {
     kind: String,
     queue: String,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     args: serde_json::Value,
     priority: i16,
     attempt: i16,
@@ -111,6 +133,7 @@ struct TakenJob {
     attempted_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     errors: Option<Vec<serde_json::Value>>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     metadata: serde_json::Value,
     tags: Vec<String>,
     unique_key: Option<Vec<u8>>,

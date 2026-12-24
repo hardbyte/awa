@@ -4,6 +4,8 @@ use crate::dlq::{ListDlqFilter, RetryFromDlqOpts};
 use crate::error::AwaError;
 use crate::insert::prepare_row_raw;
 use crate::isolation::BeginReadCommitted;
+use crate::readable::ReadableJson;
+use crate::reschedule::MAX_DELAY;
 use crate::storage_footprint_sql::brin_fsm_empty_pages_sql;
 use crate::{InsertParams, JobRow, JobState};
 use chrono::TimeDelta;
@@ -15,6 +17,11 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+/// Error entry of a job cancelled when a worker claimed it, because another
+/// job held its unique key.
+pub const CLAIMED_DUPLICATE_ERROR: &str =
+    "claimed as duplicate: another job holds this job's unique key";
 
 const DEFAULT_SCHEMA: &str = "awa";
 const DEFAULT_QUEUE_SLOT_COUNT: usize = 16;
@@ -2002,11 +2009,24 @@ impl RuntimePayload {
         if value.is_null() {
             return Ok(Self::default());
         }
-        let payload: Self = serde_json::from_value(value)?;
+        // SQL producers can store payloads of any shape. One that can't be
+        // read must not fail the statement its job came back in.
+        let mut value = value;
+        if let Some(serde_json::Value::Array(tags)) = value.get_mut("tags") {
+            tags.retain(serde_json::Value::is_string);
+        }
+        let mut payload = match crate::readable::unreadable_reason(&value) {
+            Some(_) => Self {
+                metadata: value,
+                ..Self::default()
+            },
+            None => serde_json::from_value(value).unwrap_or_else(|err| Self {
+                metadata: crate::readable::unreadable(err),
+                ..Self::default()
+            }),
+        };
         if !payload.metadata.is_object() {
-            return Err(AwaError::Validation(
-                "queue storage payload metadata must be a JSON object".to_string(),
-            ));
+            payload.metadata = crate::readable::unreadable("metadata is not a JSON object");
         }
         Ok(payload)
     }
@@ -2019,7 +2039,14 @@ impl RuntimePayload {
         (!self.errors.is_empty()).then(|| self.errors.clone())
     }
 
-    fn push_error(&mut self, error: serde_json::Value) {
+    fn push_error(&mut self, mut error: serde_json::Value) {
+        // A job must not get stuck because the text of its error can't be
+        // stored.
+        if let Some(serde_json::Value::String(message)) = error.get_mut("error") {
+            if message.contains('\0') {
+                *message = crate::readable::without_nul(message).into_owned();
+            }
+        }
         self.errors.push(error);
     }
 
@@ -2174,7 +2201,8 @@ pub(crate) const DUPLICATE_CANCEL_MASK_KEY: &str = "duplicate_unique_states";
 
 /// The messages of the error entries awa writes when it cancels a job as a
 /// duplicate. A recorded mask is trusted only on an entry with one of them.
-pub(crate) const DUPLICATE_CANCEL_ERRORS: [&str; 8] = [
+pub(crate) const DUPLICATE_CANCEL_ERRORS: [&str; 9] = [
+    CLAIMED_DUPLICATE_ERROR,
     SNOOZED_DUPLICATE_ERROR,
     RETRIED_DUPLICATE_ERROR,
     RESCUED_DUPLICATE_ERROR,
@@ -2345,8 +2373,8 @@ fn unique_claim_change<'k>(
     let old_claim = old_state.is_some_and(|state| unique_state_claims(unique_states, state));
     let new_claim = new_state.is_some_and(|state| unique_state_claims(unique_states, state));
     // A terminal row's mask can name its state while another job holds the
-    // key, as for a cancelled duplicate, so reviving it re-checks ownership
-    // through the claim upsert.
+    // key: finishing never fails on a key taken while the job ran. So
+    // reviving it re-checks ownership through the claim upsert.
     let recheck = new_claim
         && old_state.is_some_and(|state| state.is_terminal())
         && !new_state.is_some_and(|state| state.is_terminal());
@@ -2492,7 +2520,7 @@ fn write_copy_storage_payload(buf: &mut Vec<u8>, value: &serde_json::Value) {
 }
 
 fn write_copy_datetime(buf: &mut Vec<u8>, value: DateTime<Utc>) {
-    write_copy_field(buf, &value.to_rfc3339());
+    write_copy_field(buf, &crate::insert::pg_timestamp_text(value));
 }
 
 fn write_copy_optional_datetime(buf: &mut Vec<u8>, value: Option<DateTime<Utc>>) {
@@ -2632,15 +2660,18 @@ struct ReadyJobRow {
     job_id: i64,
     kind: String,
     queue: String,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     args: serde_json::Value,
     priority: i16,
     attempt: i16,
     run_lease: i64,
     max_attempts: i16,
+    #[sqlx(try_from = "crate::readable::ReadableTime")]
     run_at: DateTime<Utc>,
     attempted_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     unique_key: Option<Vec<u8>>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     payload: serde_json::Value,
 }
 
@@ -2769,6 +2800,7 @@ struct ReadyTransitionRow {
     job_id: i64,
     kind: String,
     queue: String,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     args: serde_json::Value,
     priority: i16,
     attempt: i16,
@@ -2776,11 +2808,13 @@ struct ReadyTransitionRow {
     max_attempts: i16,
     lane_seq: i64,
     enqueue_shard: i16,
+    #[sqlx(try_from = "crate::readable::ReadableTime")]
     run_at: DateTime<Utc>,
     attempted_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     unique_key: Option<Vec<u8>>,
     unique_states: Option<String>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     payload: serde_json::Value,
 }
 
@@ -2945,12 +2979,14 @@ struct ReadyJobLeaseRow {
     job_id: i64,
     kind: String,
     queue: String,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     args: serde_json::Value,
     lane_priority: i16,
     priority: i16,
     attempt: i16,
     run_lease: i64,
     max_attempts: i16,
+    #[sqlx(try_from = "crate::readable::ReadableTime")]
     run_at: DateTime<Utc>,
     heartbeat_at: Option<DateTime<Utc>>,
     deadline_at: Option<DateTime<Utc>>,
@@ -2958,6 +2994,7 @@ struct ReadyJobLeaseRow {
     created_at: DateTime<Utc>,
     unique_key: Option<Vec<u8>>,
     unique_states: Option<String>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     payload: serde_json::Value,
 }
 
@@ -3216,6 +3253,7 @@ struct DoneJobRow {
     job_id: i64,
     kind: String,
     queue: String,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     args: serde_json::Value,
     state: JobState,
     priority: i16,
@@ -3228,12 +3266,14 @@ struct DoneJobRow {
     /// the same `(ready_slot, queue, priority, lane_seq)` do not
     /// collide.
     enqueue_shard: i16,
+    #[sqlx(try_from = "crate::readable::ReadableTime")]
     run_at: DateTime<Utc>,
     attempted_at: Option<DateTime<Utc>>,
     finalized_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
     unique_key: Option<Vec<u8>>,
     unique_states: Option<String>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     payload: serde_json::Value,
 }
 
@@ -3321,18 +3361,21 @@ struct DlqJobRow {
     job_id: i64,
     kind: String,
     queue: String,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     args: serde_json::Value,
     state: JobState,
     priority: i16,
     attempt: i16,
     run_lease: i64,
     max_attempts: i16,
+    #[sqlx(try_from = "crate::readable::ReadableTime")]
     run_at: DateTime<Utc>,
     attempted_at: Option<DateTime<Utc>>,
     finalized_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
     unique_key: Option<Vec<u8>>,
     unique_states: Option<String>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     payload: serde_json::Value,
     dlq_reason: String,
     dlq_at: DateTime<Utc>,
@@ -3483,14 +3526,17 @@ struct ReadySnapshotRow {
     job_id: i64,
     kind: String,
     queue: String,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     args: serde_json::Value,
     priority: i16,
     lane_seq: i64,
     enqueue_shard: i16,
+    #[sqlx(try_from = "crate::readable::ReadableTime")]
     run_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
     unique_key: Option<Vec<u8>>,
     unique_states: Option<String>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     payload: serde_json::Value,
     run_lease: i64,
     live_body: bool,
@@ -3702,12 +3748,14 @@ struct LeaseJobRow {
     job_id: i64,
     kind: String,
     queue: String,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     args: serde_json::Value,
     state: JobState,
     priority: i16,
     attempt: i16,
     run_lease: i64,
     max_attempts: i16,
+    #[sqlx(try_from = "crate::readable::ReadableTime")]
     run_at: DateTime<Utc>,
     heartbeat_at: Option<DateTime<Utc>>,
     deadline_at: Option<DateTime<Utc>>,
@@ -3721,6 +3769,7 @@ struct LeaseJobRow {
     callback_on_complete: Option<String>,
     callback_on_fail: Option<String>,
     callback_transform: Option<String>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     payload: serde_json::Value,
     progress: Option<serde_json::Value>,
     callback_result: Option<serde_json::Value>,
@@ -3770,18 +3819,21 @@ struct DeferredJobRow {
     job_id: i64,
     kind: String,
     queue: String,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     args: serde_json::Value,
     state: JobState,
     priority: i16,
     attempt: i16,
     run_lease: i64,
     max_attempts: i16,
+    #[sqlx(try_from = "crate::readable::ReadableTime")]
     run_at: DateTime<Utc>,
     attempted_at: Option<DateTime<Utc>>,
     finalized_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     unique_key: Option<Vec<u8>>,
     unique_states: Option<String>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     payload: serde_json::Value,
 }
 
@@ -5553,8 +5605,8 @@ impl QueueStorage {
         ))
         .bind(queue)
         .bind(max_batch)
-        .bind(deadline_duration.as_secs_f64())
-        .bind(aging_interval.as_secs_f64())
+        .bind(crate::reschedule::delay_secs(deadline_duration))
+        .bind(crate::reschedule::delay_secs(aging_interval))
         .fetch_all(tx.as_mut())
         .await
         .map_err(map_sqlx_error)
@@ -6457,6 +6509,15 @@ impl QueueStorage {
         Ok(rows.len())
     }
 
+    /// Write `rows` into `done_entries` and apply the claim changes that
+    /// makes.
+    ///
+    /// A job leaving a live state always reaches its outcome. If another job
+    /// took its key while its mask left out the live state, that job keeps
+    /// the key and the row is written without a claim. Its mask is kept: a
+    /// retry checks the key again ([`unique_claim_change`]), and releasing a
+    /// claim matches the job id. A row from outside job storage (`old_state`
+    /// is `None`) must take its key, and a conflict is an error.
     async fn insert_done_rows_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
@@ -6467,7 +6528,7 @@ impl QueueStorage {
             return Ok(0);
         }
         let changes = done_claim_changes(rows, old_state).collect();
-        self.apply_unique_claim_changes_tx(tx, changes, false)
+        self.apply_unique_claim_changes_tx(tx, changes, old_state.is_some())
             .await?;
         self.write_done_rows_tx(tx, rows, old_state).await
     }
@@ -6839,7 +6900,7 @@ impl QueueStorage {
         let enqueue_shards: Vec<i16> = rows.iter().map(|row| row.enqueue_shard).collect();
         let lane_seqs: Vec<i64> = rows.iter().map(|row| row.lane_seq).collect();
 
-        let payload_rows: Vec<(i32, i64, String, i16, i16, i64, serde_json::Value)> =
+        let payload_rows: Vec<(i32, i64, String, i16, i16, i64, ReadableJson)> =
             sqlx::query_as(&format!(
                 r#"
                 WITH refs(ready_slot, ready_generation, queue, priority, enqueue_shard, lane_seq) AS (
@@ -6886,7 +6947,7 @@ impl QueueStorage {
                     enqueue_shard,
                     lane_seq,
                 ),
-                payload,
+                payload.into(),
             );
         }
 
@@ -6916,6 +6977,9 @@ impl QueueStorage {
         Ok(payloads)
     }
 
+    /// Write `rows` into `dlq_entries` and apply the claim changes that
+    /// makes. A key another job holds stays with it, as in
+    /// [`Self::insert_done_rows_tx`].
     async fn insert_dlq_rows_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
@@ -6926,7 +6990,7 @@ impl QueueStorage {
             return Ok(0);
         }
         let changes = dlq_claim_changes(rows, old_state).collect();
-        self.apply_unique_claim_changes_tx(tx, changes, false)
+        self.apply_unique_claim_changes_tx(tx, changes, old_state.is_some())
             .await?;
         self.write_dlq_rows_tx(tx, rows).await
     }
@@ -7334,6 +7398,69 @@ impl QueueStorage {
         Ok(total)
     }
 
+    /// Move the unique claims of the jobs a claim took from `available` to
+    /// `running`, and return the jobs to run.
+    ///
+    /// A mask that names `running` but not `available` lets duplicates wait
+    /// together, so another job can hold the key by now. That job keeps it,
+    /// and the claimed one is cancelled as a duplicate, as promotion does.
+    /// Failing the claim instead would stop the lane: every later claim reads
+    /// the same rows.
+    async fn sync_running_unique_claims_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        claimed: Vec<ReadyJobLeaseRow>,
+    ) -> Result<Vec<ReadyJobLeaseRow>, AwaError> {
+        let changes = claimed
+            .iter()
+            .filter_map(|row| {
+                unique_claim_change(
+                    row.job_id,
+                    row.unique_key.as_deref(),
+                    row.unique_states.as_deref(),
+                    Some(JobState::Available),
+                    Some(JobState::Running),
+                )
+            })
+            .collect();
+        let conflicts = self
+            .apply_unique_claim_changes_tx(tx, changes, true)
+            .await?;
+        if conflicts.is_empty() {
+            return Ok(claimed);
+        }
+
+        let finalized_at = Utc::now().trunc_subsecs(6);
+        let (duplicates, claimed): (Vec<_>, Vec<_>) = claimed
+            .into_iter()
+            .partition(|row| conflicts.contains(&row.job_id));
+        for duplicate in duplicates {
+            let Some(row) = self
+                .take_running_attempt_tx(tx, duplicate.job_id, duplicate.run_lease, "cancelled")
+                .await?
+            else {
+                return Err(AwaError::Validation(format!(
+                    "claimed job {} has no running attempt to cancel",
+                    duplicate.job_id
+                )));
+            };
+            let payload = row.payload.clone();
+            let (done, cleared) =
+                duplicate_cancelled_row(row, payload, CLAIMED_DUPLICATE_ERROR, finalized_at)?;
+            // A row whose mask changed is written with its own copy of it.
+            let old_state = (!cleared).then_some(JobState::Running);
+            self.write_done_rows_tx(tx, std::slice::from_ref(&done), old_state)
+                .await?;
+            tracing::info!(
+                job_id = done.job_id,
+                kind = %done.kind,
+                queue = %done.queue,
+                "Cancelled a claimed job: another job holds its unique key"
+            );
+        }
+        Ok(claimed)
+    }
+
     #[tracing::instrument(skip(self, pool), name = "queue_storage.claim_batch")]
     pub async fn claim_batch(
         &self,
@@ -7369,8 +7496,11 @@ impl QueueStorage {
                 .await?,
             );
         }
+        // The cursor passes a cancelled duplicate too.
         let claim_cursor_advances = Self::claim_cursor_advances(&claimed_rows);
-        let claimed = claimed_rows
+        let claimed = self
+            .sync_running_unique_claims_tx(&mut tx, claimed_rows)
+            .await?
             .into_iter()
             .map(|row| row.claim_ref(self.lease_claim_receipts()))
             .collect();
@@ -7481,20 +7611,9 @@ impl QueueStorage {
                 .await?,
         );
 
-        let changes = claimed
-            .iter()
-            .filter_map(|row| {
-                unique_claim_change(
-                    row.job_id,
-                    row.unique_key.as_deref(),
-                    row.unique_states.as_deref(),
-                    Some(JobState::Available),
-                    Some(JobState::Running),
-                )
-            })
-            .collect();
-        self.apply_unique_claim_changes_tx(&mut tx, changes, false)
-            .await?;
+        // The cursor passes a cancelled duplicate too.
+        let claim_cursor_advances = Self::claim_cursor_advances(&claimed);
+        let claimed = self.sync_running_unique_claims_tx(&mut tx, claimed).await?;
 
         let use_lease_claim_receipts = self.use_lease_claim_receipts_for_runtime(deadline_duration);
         if !use_lease_claim_receipts && deadline_duration.is_zero() {
@@ -7507,14 +7626,11 @@ impl QueueStorage {
                 .cloned()
                 .map(|row| row.into_claimed_runtime_job(use_lease_claim_receipts))
                 .collect::<Result<Vec<_>, _>>()?;
-            let claim_cursor_advances = Self::claim_cursor_advances(&claimed);
             tx.commit().await.map_err(map_sqlx_error)?;
             self.advance_claim_cursors(pool, &claim_cursor_advances)
                 .await;
             return Ok(converted);
         }
-
-        let claim_cursor_advances = Self::claim_cursor_advances(&claimed);
 
         // Release claim locks before doing Rust-side payload conversion; this
         // keeps the hot claim transaction focused on database state changes.
@@ -10481,7 +10597,8 @@ impl QueueStorage {
         }
     }
 
-    /// Apply the claim changes of `results` in one key-ordered pass.
+    /// Apply the claim changes of `results` in one key-ordered pass. A key
+    /// another job holds stays with it, as in [`Self::insert_done_rows_tx`].
     async fn apply_cancel_claim_changes_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
@@ -10492,7 +10609,7 @@ impl QueueStorage {
             .filter_map(|result| result.claim_change.as_ref())
             .map(|(key, claim, job_id)| (key.as_slice(), *claim, *job_id))
             .collect();
-        self.apply_unique_claim_changes_tx(tx, changes, false)
+        self.apply_unique_claim_changes_tx(tx, changes, true)
             .await?;
         Ok(())
     }
@@ -10955,7 +11072,7 @@ impl QueueStorage {
             .iter()
             .flat_map(|(old_state, rows)| done_claim_changes(rows, Some(*old_state)))
             .collect();
-        self.apply_unique_claim_changes_tx(tx, changes, false)
+        self.apply_unique_claim_changes_tx(tx, changes, true)
             .await?;
         for (old_state, rows) in &by_state {
             self.write_done_rows_tx(tx, rows, Some(*old_state)).await?;
@@ -16134,7 +16251,7 @@ impl QueueStorage {
         ))
         .bind(job_id)
         .bind(callback_id)
-        .bind(timeout.as_secs_f64())
+        .bind(crate::reschedule::delay_secs(timeout))
         .bind(run_lease)
         .execute(tx.as_mut())
         .await
@@ -16257,7 +16374,7 @@ impl QueueStorage {
         ))
         .bind(job_id)
         .bind(callback_id)
-        .bind(timeout.as_secs_f64())
+        .bind(crate::reschedule::delay_secs(timeout))
         .bind(run_lease)
         .execute(tx.as_mut())
         .await
@@ -17058,7 +17175,7 @@ impl QueueStorage {
             self.leases_table()
         ))
         .bind(callback_id)
-        .bind(timeout.as_secs_f64())
+        .bind(crate::reschedule::delay_secs(timeout))
         .fetch_optional(pool)
         .await
         .map_err(map_sqlx_error)?;
@@ -17431,9 +17548,7 @@ impl QueueStorage {
             Self::with_progress(moved.payload.clone(), progress.or(moved.progress.clone()))?;
         let deferred = moved.clone().into_deferred_row(
             JobState::Retryable,
-            now + TimeDelta::from_std(retry_after).map_err(|err| {
-                AwaError::Validation(format!("invalid retry_after duration: {err}"))
-            })?,
+            crate::reschedule::after_delay(now, retry_after),
             Some(now),
             payload,
         );
@@ -17465,8 +17580,7 @@ impl QueueStorage {
             Self::with_progress(moved.payload.clone(), progress.or(moved.progress.clone()))?;
         let mut deferred = moved.clone().into_deferred_row(
             JobState::Scheduled,
-            now + TimeDelta::from_std(snooze_for)
-                .map_err(|err| AwaError::Validation(format!("invalid snooze duration: {err}")))?,
+            crate::reschedule::after_delay(now, snooze_for),
             None,
             payload,
         );
@@ -21452,7 +21566,7 @@ impl QueueStorage {
                 });
             }
 
-            let failed_retention_secs = i64::try_from(failed_retention.as_secs()).unwrap_or(i64::MAX);
+            let failed_retention_secs = i64::try_from(failed_retention.min(MAX_DELAY).as_secs()).unwrap_or(i64::MAX);
             let retention_floor = failed_retention_secs > 0;
 
             // #337: failed terminal rows still inside the retention floor

@@ -5880,7 +5880,7 @@ pub async fn register_callback(
     }
 
     let callback_id = Uuid::new_v4();
-    let timeout_secs = timeout.as_secs_f64();
+    let timeout_secs = crate::reschedule::delay_secs(timeout);
     let result = sqlx::query(
         r#"UPDATE awa.jobs_hot
            SET callback_id = $2,
@@ -5980,6 +5980,9 @@ async fn complete_external_in_tx_inner(
     run_lease: Option<i64>,
     resume: bool,
 ) -> Result<JobRow, AwaError> {
+    if let Some(payload) = &payload {
+        crate::insert::check_storable_json("callback payload", payload)?;
+    }
     if let Some(store) = callback_queue_storage_in_tx(tx, callback_id).await? {
         return store
             .complete_external_in_tx(tx, callback_id, payload, run_lease, resume)
@@ -6076,6 +6079,7 @@ pub async fn fail_external_in_tx(
             )
             .await;
     }
+    let error = crate::readable::without_nul(error);
 
     let row = sqlx::query_as::<_, JobRow>(
         r#"
@@ -6197,7 +6201,7 @@ pub async fn heartbeat_callback(
         return store.heartbeat_callback(pool, callback_id, timeout).await;
     }
 
-    let timeout_secs = timeout.as_secs_f64();
+    let timeout_secs = crate::reschedule::delay_secs(timeout);
     let row = sqlx::query_as::<_, JobRow>(
         r#"
         UPDATE awa.jobs_hot
@@ -6539,7 +6543,7 @@ pub async fn register_callback_with_config(
     }
 
     let callback_id = Uuid::new_v4();
-    let timeout_secs = timeout.as_secs_f64();
+    let timeout_secs = crate::reschedule::delay_secs(timeout);
 
     let result = sqlx::query(
         r#"UPDATE awa.jobs_hot

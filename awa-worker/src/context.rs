@@ -354,19 +354,14 @@ impl JobContext {
     /// Shallow-merge keys into progress.metadata for checkpointing. Sync.
     ///
     /// `updates` must be a JSON object. Top-level keys overwrite; nested objects
-    /// are replaced, not deep-merged.
+    /// are replaced, not deep-merged. Refuses a value nested more than 100
+    /// levels deep or one that contains a null byte.
     pub fn update_metadata(&self, updates: serde_json::Value) -> Result<(), AwaError> {
         let obj = updates
             .as_object()
             .ok_or_else(|| AwaError::Validation("update_metadata requires a JSON object".into()))?;
 
-        let mut guard = lock_progress(&self.progress);
-        if !guard.merge_metadata(obj) {
-            return Err(AwaError::Validation(
-                "progress.metadata is not a JSON object; cannot merge".into(),
-            ));
-        }
-        Ok(())
+        lock_progress(&self.progress).merge_metadata(obj)
     }
 
     /// Force immediate flush of pending progress to DB. For critical checkpoints.

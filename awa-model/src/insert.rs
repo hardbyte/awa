@@ -4,6 +4,7 @@ use crate::job::{InsertOpts, InsertParams, JobRow, JobState};
 use crate::queue_storage::ordering_key_hash64;
 use crate::unique::compute_unique_key;
 use crate::JobArgs;
+use chrono::{Datelike, SubsecRound};
 use sqlx::postgres::PgConnection;
 use sqlx::{PgExecutor, PgPool};
 use std::collections::HashSet;
@@ -143,6 +144,48 @@ pub(crate) fn reject_null_bytes(value: &serde_json::Value) -> Result<(), AwaErro
         }
         _ => Ok(()),
     }
+}
+
+/// The most levels of arrays and objects a job's args or metadata may nest.
+///
+/// PostgreSQL stores deeper JSON, but workers can't read it back: `serde_json`
+/// stops at 128 levels, and some reads nest the value in a few of their own. A
+/// job that can't be read can't run.
+pub const MAX_JSON_DEPTH: usize = 100;
+
+pub(crate) fn nests_deeper_than(value: &serde_json::Value, levels: usize) -> bool {
+    let mut children: Box<dyn Iterator<Item = &serde_json::Value>> = match value {
+        serde_json::Value::Array(items) => Box::new(items.iter()),
+        serde_json::Value::Object(map) => Box::new(map.values()),
+        _ => return false,
+    };
+    levels == 0 || children.any(|child| nests_deeper_than(child, levels - 1))
+}
+
+/// Refuse JSON that PostgreSQL can't store or a worker can't read back.
+/// `what` names the value in the error.
+#[doc(hidden)]
+pub fn check_storable_json(what: &str, value: &serde_json::Value) -> Result<(), AwaError> {
+    if nests_deeper_than(value, MAX_JSON_DEPTH) {
+        return Err(AwaError::Validation(format!(
+            "{what} must not nest arrays and objects more than {MAX_JSON_DEPTH} levels deep"
+        )));
+    }
+    reject_null_bytes(value)
+}
+
+/// `run_at` as PostgreSQL stores it, to the microsecond. Rounding down keeps
+/// the latest time chrono can hold readable. PostgreSQL's timestamps start in
+/// 4713 BC.
+fn storable_run_at(
+    run_at: chrono::DateTime<chrono::Utc>,
+) -> Result<chrono::DateTime<chrono::Utc>, AwaError> {
+    if run_at.year() < -4711 {
+        return Err(AwaError::Validation(format!(
+            "run_at {run_at} is before the earliest time PostgreSQL can store"
+        )));
+    }
+    Ok(run_at.trunc_subsecs(6))
 }
 
 /// Pre-computed values for a single job row, ready to bind into any driver.
@@ -383,16 +426,26 @@ pub fn prepare_job_insert(
 ///
 /// Use this when building adapters for dynamic producers that do not have a
 /// Rust [`JobArgs`] implementation.
+///
+/// Returns [`AwaError::Validation`] if args or metadata contain a null byte or
+/// nest more than [`MAX_JSON_DEPTH`] levels deep, because workers couldn't read
+/// the job back. Null metadata counts as an empty object.
 pub fn prepare_raw_job_insert(
     kind: impl Into<String>,
     args: impl Into<serde_json::Value>,
-    opts: InsertOpts,
+    mut opts: InsertOpts,
 ) -> Result<PreparedJobInsert, AwaError> {
     let kind = kind.into();
     let args = args.into();
-
-    reject_null_bytes(&args)?;
-    reject_null_bytes(&opts.metadata)?;
+    if opts.metadata.is_null() {
+        opts.metadata = serde_json::json!({});
+    }
+    // Other limits are left to where the job is stored: canonical storage runs
+    // jobs whose metadata isn't an object, and direct queue-storage inserts
+    // take more tags and attempts than `awa.insert_job_compat`.
+    check_storable_json("job args", &args)?;
+    check_storable_json("job metadata", &opts.metadata)?;
+    opts.run_at = opts.run_at.map(storable_run_at).transpose()?;
 
     let state = if opts.run_at.is_some() {
         JobState::Scheduled
@@ -591,10 +644,12 @@ pub(crate) const BATCH_FUNCTION_PATCH_APPLIED_SQL: &str = "SELECT EXISTS (\
     AND p.prosrc ~ 'v_bounded_until := clock_timestamp\\(\\) \\+ 4 \\* v_wait_budget' \
     AND p.prosrc ~ 'v_caller_wait_ms BETWEEN 1 AND v_wait_ms')";
 
-/// TRUE when the connected role may call `awa.insert_jobs_compat_batch`.
-const BATCH_FUNCTION_USABLE_SQL: &str = "SELECT COALESCE(has_function_privilege(to_regprocedure(\
+/// Whether the connected role may call `awa.insert_jobs_compat_batch`,
+/// and whether the staging table holds rows.
+const BEFORE_STAGED_INSERT_SQL: &str = "SELECT COALESCE(has_function_privilege(to_regprocedure(\
     'awa.insert_jobs_compat_batch(text[],text[],jsonb[],text[],smallint[],smallint[],\
-    timestamptz[],jsonb[],jsonb[],bytea[],text[],text[],boolean)'), 'EXECUTE'), FALSE)";
+    timestamptz[],jsonb[],jsonb[],bytea[],text[],text[],boolean)'), 'EXECUTE'), FALSE), \
+    EXISTS (SELECT 1 FROM pg_temp.awa_copy_staging)";
 
 /// Insert multiple jobs in a single statement, skipping those whose unique key
 /// is already claimed.
@@ -725,7 +780,8 @@ macro_rules! staged_in_lane_order_ctes {
 /// `awa.insert_job_compat` row by row. Jobs whose unique key is already
 /// claimed are skipped and absent from the result. Accepts
 /// `&mut PgConnection` so callers can use pool connections or transactions
-/// (Transaction derefs to PgConnection). For high-volume queue-storage
+/// (Transaction derefs to PgConnection). A connection with no transaction open
+/// gets one for the batch. For high-volume queue-storage
 /// producers, prefer [`QueueStorage::enqueue_params_copy`](crate::QueueStorage::enqueue_params_copy)
 /// on a `QueueStorage` built with the same config as the worker fleet.
 #[tracing::instrument(skip(conn, jobs), fields(job.count = jobs.len()))]
@@ -738,7 +794,27 @@ pub async fn insert_many_copy(
     }
 
     let rows = precompute_rows(jobs)?;
+    if let Some(results) = copy_through_staging(conn, &rows).await? {
+        return Ok(results);
+    }
 
+    // The staged rows went when the staging statement committed, so the
+    // caller has no transaction open.
+    let mut tx = crate::isolation::begin_read_committed_on(conn).await?;
+    let results = copy_through_staging(&mut tx, &rows).await?.ok_or_else(|| {
+        AwaError::Validation("the staged jobs were gone before they could be inserted".into())
+    })?;
+    tx.commit().await?;
+    Ok(results)
+}
+
+/// Stage `rows` in a temporary table and insert them from there. Returns
+/// `None`, with nothing inserted, when no transaction is open on `conn`: the
+/// table empties at the end of each one.
+async fn copy_through_staging(
+    conn: &mut PgConnection,
+    rows: &[PreparedRow],
+) -> Result<Option<Vec<JobRow>>, AwaError> {
     // 1. Create or reuse a session-local staging table.
     //
     // Keeping the temp table structure across transactions avoids repeated
@@ -768,7 +844,7 @@ pub async fn insert_many_copy(
 
     // 2. COPY data into staging table via CSV
     let mut csv_buf = Vec::with_capacity(rows.len() * 256);
-    for row in &rows {
+    for row in rows {
         write_csv_row(&mut csv_buf, row);
     }
 
@@ -784,7 +860,11 @@ pub async fn insert_many_copy(
     // skipped in the one statement; without it, each unique row goes through
     // the per-row function in its own savepoint.
     let has_unique = rows.iter().any(|r| r.unique_key.is_some());
-    let results = if batch_function_usable(conn).await? {
+    let (batch_function_usable, staged) = probe_before_insert(conn).await?;
+    if !staged {
+        return Ok(None);
+    }
+    let results = if batch_function_usable {
         insert_staged_rows_with_batch_function(conn, has_unique).await?
     } else {
         insert_staged_rows_per_row(conn, has_unique).await?
@@ -796,14 +876,15 @@ pub async fn insert_many_copy(
         .execute(&mut *conn)
         .await?;
 
-    Ok(results)
+    Ok(Some(results))
 }
 
+/// Whether the batch function is usable, and whether the staged rows are there.
 /// Probed on every COPY call, on the caller's own connection: a process can
 /// write to databases that differ in whether they have the patch, and a role
 /// without EXECUTE on the function keeps the per-row path.
-async fn batch_function_usable(conn: &mut PgConnection) -> Result<bool, AwaError> {
-    Ok(sqlx::query_scalar(BATCH_FUNCTION_USABLE_SQL)
+async fn probe_before_insert(conn: &mut PgConnection) -> Result<(bool, bool), AwaError> {
+    Ok(sqlx::query_as(BEFORE_STAGED_INSERT_SQL)
         .fetch_one(&mut *conn)
         .await?)
 }
@@ -1105,7 +1186,7 @@ fn write_csv_row(buf: &mut Vec<u8>, row: &PreparedRow) {
     buf.push(b',');
     // run_at (TIMESTAMPTZ as RFC 3339, or the COPY null sentinel)
     match &row.run_at {
-        Some(dt) => write_csv_field(buf, &dt.to_rfc3339()),
+        Some(dt) => write_csv_field(buf, &pg_timestamp_text(*dt)),
         None => buf.extend_from_slice(COPY_NULL_SENTINEL.as_bytes()),
     }
     buf.push(b',');
@@ -1149,6 +1230,13 @@ fn write_csv_row(buf: &mut Vec<u8>, row: &PreparedRow) {
     buf.push(b'\n');
 }
 
+/// `at` in a form PostgreSQL reads. RFC 3339 puts a sign before a year past
+/// 9999, which PostgreSQL takes for a time zone.
+pub(crate) fn pg_timestamp_text(at: chrono::DateTime<chrono::Utc>) -> String {
+    let text = at.to_rfc3339();
+    text.strip_prefix('+').map(str::to_owned).unwrap_or(text)
+}
+
 /// Write a CSV field, quoting if it contains special characters.
 fn write_csv_field(buf: &mut Vec<u8>, value: &str) {
     if value.contains(',')
@@ -1186,7 +1274,7 @@ fn write_pg_text_array(buf: &mut Vec<u8>, values: &[String]) {
             || val.contains('\\')
             || val.contains('{')
             || val.contains('}')
-            || val.contains(' ')
+            || val.contains(char::is_whitespace)
             || val.eq_ignore_ascii_case("NULL")
         {
             buf.push(b'"');

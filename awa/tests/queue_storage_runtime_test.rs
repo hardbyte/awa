@@ -7984,10 +7984,10 @@ async fn test_lease_claim_rotation_isolation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_legacy_zero_deadline_claim_conversion_error_rolls_back() {
+async fn test_legacy_zero_deadline_claim_takes_a_job_with_a_corrupt_payload() {
     let (_db_guard, pool) = setup_pool(4).await;
-    let schema = "awa_qs_legacy_zero_deadline_claim_rollback";
-    let queue = "qs_legacy_zero_deadline_claim_rollback";
+    let schema = "awa_qs_legacy_zero_deadline_claim_corrupt";
+    let queue = "qs_legacy_zero_deadline_claim_corrupt";
     let store = create_store(&pool, schema).await;
 
     let job_id = enqueue_job(
@@ -8009,30 +8009,21 @@ async fn test_legacy_zero_deadline_claim_conversion_error_rolls_back() {
     .await
     .expect("corrupt ready payload");
 
-    store
-        .claim_runtime_batch(&pool, queue, 1, Duration::ZERO)
-        .await
-        .expect_err("corrupt payload should fail runtime conversion");
-    assert_eq!(
-        lease_count(&pool, &store).await,
-        0,
-        "failed conversion must not leave an unrescueable legacy zero-deadline lease"
-    );
-
-    sqlx::query(&format!(
-        "UPDATE {schema}.ready_entries SET payload = '{{}}'::jsonb WHERE job_id = $1"
-    ))
-    .bind(job_id)
-    .execute(&pool)
-    .await
-    .expect("repair ready payload");
-
     let claimed = store
         .claim_runtime_batch(&pool, queue, 1, Duration::ZERO)
         .await
-        .expect("claim should remain available after conversion rollback");
+        .expect("a corrupt payload should not fail the claim");
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].job.id, job_id);
+    assert!(
+        awa::model::readable::unreadable_reason(&claimed[0].job.metadata).is_some(),
+        "the worker needs to see that the job can't be read, to fail it"
+    );
+    assert_eq!(
+        lease_count(&pool, &store).await,
+        1,
+        "a legacy zero-deadline lease is never rescued, so only a claim that returns its job may leave one"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
