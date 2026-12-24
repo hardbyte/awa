@@ -3304,7 +3304,7 @@
 <li><strong>Paused queues.</strong> No metric reports them, so a paused queue looks like one without workers. The Postgres dashboard and awa-ui show them.</li>
 <li><strong>Waits over 60 s in the wait time histogram.</strong> Use <em>Oldest job</em> for those.</li>
 <li><strong>All running jobs in <code>awa.queue.depth</code>.</strong> Its <code>running</code> state counts only jobs with a materialised lease, which on queue storage is a small part. The dashboards use <code>awa.job.in_flight</code> instead.</li>
-<li><strong>Runtime versions.</strong> No metric reports the awa version a runtime runs. The Postgres dashboard lists them.</li>
+<li><strong>Runtime versions.</strong> No panel shows them. <code>count by (awa_version) (awa_runtime_info)</code> does, from 0.7, and the Postgres dashboard lists them.</li>
 </ul>
 <h2 id="postgres-dashboard">Postgres dashboard<a class="headerlink" href="#postgres-dashboard" title="Permanent link">&para;</a></h2>
 <p>Every tile and the <strong>Queues</strong> table share one query a minute. No panel reads the <code>awa.jobs</code> view, which visits every retained job and takes many seconds on a busy fleet; they read the live storage tables instead, as awa's own queue metrics do. The <strong>Recent work</strong> row runs its two queries only while it is open.</p>
@@ -3679,6 +3679,12 @@ datasource. Run the whole thing locally with <code>scripts/telemetry-e2e-local.s
 <td>Wall-clock time of each run of a maintenance leader branch (<code>promote_scheduled</code>, <code>rescue_heartbeat</code>, <code>rotate_claim</code>, …). A run that hit an error carries <code>error.type</code>, so a branch failing on every tick is <code>rate(awa_maintenance_branch_duration_seconds_count{error_type!=""}[5m]) &gt; 0</code>, whichever runtime leads</td>
 </tr>
 <tr>
+<td><code>awa.maintenance.branch.running_age</code></td>
+<td>Gauge (s)</td>
+<td>branch, <code>awa.runtime.instance_id</code></td>
+<td>How long the leader's run in progress of each branch has taken, sampled every second; <code>0</code> between runs. The duration histogram only sees runs that end, so this is where a branch stuck on a lock shows up. When a leader is killed, its last exported value names the branch it was in</td>
+</tr>
+<tr>
 <td><code>awa.maintenance.promote.lane_contention</code></td>
 <td>Counter</td>
 <td>state, queue, outcome</td>
@@ -3761,6 +3767,18 @@ datasource. Run the whole thing locally with <code>scripts/telemetry-e2e-local.s
 <td>Gauge</td>
 <td>runtime.instance_id</td>
 <td><code>1</code> on the runtime holding the maintenance leader lock, <code>0</code> on every other runtime, one series per runtime even when several clients share a process. Summed over a fleet it is <code>1</code>: <code>0</code> means nothing promotes, rescues or prunes, and more than <code>1</code> past a handover means two leaders</td>
+</tr>
+<tr>
+<td><code>awa.runtime.info</code></td>
+<td>Gauge</td>
+<td><code>awa.runtime.instance_id</code>, <code>awa.version</code></td>
+<td>Always <code>1</code>, one series per runtime. <code>count by (awa_version) (awa_runtime_info)</code> shows a rolling upgrade: how many runtimes are on each version. A client that shuts down while its process keeps exporting is still counted. Recorded every <code>runtime_snapshot_interval</code></td>
+</tr>
+<tr>
+<td><code>awa.cron.fire.delay</code></td>
+<td>Histogram (s)</td>
+<td>queue, kind, error.type</td>
+<td>Time from a periodic job's scheduled fire time to its enqueue. An attempt that failed carries <code>error.type</code> and is tried again, so one late fire can record several. A fire that catches up after an outage records its whole delay</td>
 </tr>
 <tr>
 <td><code>awa.maintenance.leader_eligible</code></td>
