@@ -1300,7 +1300,7 @@ fn validate_active_schema(schema: String) -> Result<String, AwaError> {
     Ok(schema)
 }
 
-fn ready_child_name(schema: &str, slot: usize) -> String {
+pub(crate) fn ready_child_name(schema: &str, slot: usize) -> String {
     format!("{schema}.ready_entries_{slot}")
 }
 
@@ -1308,7 +1308,7 @@ fn ready_claim_attempt_batch_child_name(schema: &str, slot: usize) -> String {
     format!("{schema}.ready_claim_attempt_batches_{slot}")
 }
 
-fn done_child_name(schema: &str, slot: usize) -> String {
+pub(crate) fn done_child_name(schema: &str, slot: usize) -> String {
     format!("{schema}.done_entries_{slot}")
 }
 
@@ -1320,11 +1320,11 @@ fn ready_segment_child_name(schema: &str, slot: usize) -> String {
     format!("{schema}.ready_segments_{slot}")
 }
 
-fn receipt_completion_batch_child_name(schema: &str, slot: usize) -> String {
+pub(crate) fn receipt_completion_batch_child_name(schema: &str, slot: usize) -> String {
     format!("{schema}.receipt_completion_batches_{slot}")
 }
 
-fn receipt_completion_tombstone_child_name(schema: &str, slot: usize) -> String {
+pub(crate) fn receipt_completion_tombstone_child_name(schema: &str, slot: usize) -> String {
     format!("{schema}.receipt_completion_tombstones_{slot}")
 }
 
@@ -1551,6 +1551,60 @@ pub(crate) fn claim_slot_closed_count_sql(schema: &str, slot: usize) -> String {
               + (SELECT COALESCE(sum(closed_count), 0) FROM {closure_batches})::bigint",
         closures = closure_child_name(schema, slot),
         closure_batches = claim_closure_batch_child_name(schema, slot),
+    )
+}
+
+/// The kind of every ready and done row in one queue slot.
+pub(crate) fn ready_slot_kinds_sql(schema: &str, slot: usize) -> String {
+    format!(
+        "SELECT kind FROM {ready} UNION SELECT kind FROM {done}",
+        ready = ready_child_name(schema, slot),
+        done = done_child_name(schema, slot),
+    )
+}
+
+/// The queue of every done row and every ready row still in place in one
+/// queue slot: moving a job to another queue tombstones its old row.
+///
+/// Steps from one queue to the next through the primary keys, so it costs a
+/// few index probes per queue however many rows the slot holds.
+pub(crate) fn ready_slot_queues_sql(schema: &str, slot: usize) -> String {
+    let queues_of = |name: &str, partition: &str| {
+        format!(
+            "{name} AS (
+                 (SELECT queue FROM {partition}
+                  WHERE ready_slot = {slot} ORDER BY queue LIMIT 1)
+                 UNION ALL
+                 SELECT (SELECT next.queue FROM {partition} AS next
+                         WHERE next.ready_slot = {slot} AND next.queue > {name}.queue
+                         ORDER BY next.queue LIMIT 1)
+                 FROM {name} WHERE {name}.queue IS NOT NULL
+             )"
+        )
+    };
+    let ready = ready_child_name(schema, slot);
+    format!(
+        "WITH RECURSIVE {ready_queues}, {done_queues}
+         SELECT queue FROM done_queues WHERE queue IS NOT NULL
+         UNION
+         SELECT queue FROM ready_queues
+         WHERE EXISTS (
+             SELECT 1 FROM {ready} AS ready
+             WHERE ready.ready_slot = {slot} AND ready.queue = ready_queues.queue
+               AND NOT EXISTS (
+                   SELECT 1 FROM {tombstones} AS tomb
+                   WHERE tomb.ready_slot = ready.ready_slot
+                     AND tomb.ready_generation = ready.ready_generation
+                     AND tomb.queue = ready.queue
+                     AND tomb.priority = ready.priority
+                     AND tomb.enqueue_shard = ready.enqueue_shard
+                     AND tomb.lane_seq = ready.lane_seq
+                   OFFSET 0
+               )
+         )",
+        ready_queues = queues_of("ready_queues", &ready),
+        done_queues = queues_of("done_queues", &done_child_name(schema, slot)),
+        tombstones = ready_tombstone_child_name(schema, slot),
     )
 }
 

@@ -54,8 +54,6 @@ fn gated_reads(pool: &PgPool) -> Vec<(&'static str, Read)> {
         read!("state_counts", |p| admin::state_counts(&p)),
         read!("job_kind_overviews", |p| admin::job_kind_overviews(&p)),
         read!("job_kind_overview", |p| admin::job_kind_overview(&p, "k")),
-        read!("distinct_kinds", |p| admin::distinct_kinds(&p)),
-        read!("distinct_queues", |p| admin::distinct_queues(&p)),
         read!("state_timeseries", |p| admin::state_timeseries(&p, 60)),
         read!("attention_counts", |p| admin::attention_counts(
             &p,
@@ -86,8 +84,6 @@ const GATED_NAMES: &[&str] = &[
     "state_counts",
     "job_kind_overviews",
     "job_kind_overview",
-    "distinct_kinds",
-    "distinct_queues",
     "state_timeseries",
     "attention_counts",
     "preview_batch_operation",
@@ -108,6 +104,10 @@ const UNGATED: &[(&str, &[&str])] = &[
             "dump_run",
             "check_callback_state",
         ],
+    ),
+    (
+        "read one queue slot per statement, so prune can take the others",
+        &["distinct_kinds", "distinct_queues"],
     ),
     (
         "read no ring table",
@@ -294,4 +294,61 @@ fn every_admin_function_is_placed() {
     );
     let gone: Vec<_> = placed.difference(&public).collect();
     assert!(gone.is_empty(), "{gone:?} no longer exist");
+}
+
+/// Finished jobs are most of what the queue ring retains, so reading them all
+/// in one statement held every slot back from prune for as long as it took.
+#[sqlx::test(migrations = false)]
+async fn finished_jobs_are_read_one_queue_slot_at_a_time(pool: PgPool) {
+    migrations::run(&pool).await.unwrap();
+    for name in ["distinct_kinds", "distinct_queues", "job_kind_overviews"] {
+        // The read stops at slot 5, after it has read some slots.
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE awa.done_entries_5 IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let reading = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                match name {
+                    "distinct_kinds" => admin::distinct_kinds(&pool).await.map(|_| ()),
+                    "distinct_queues" => admin::distinct_queues(&pool).await.map(|_| ()),
+                    _ => admin::job_kind_overviews(&pool).await.map(|_| ()),
+                }
+            }
+        });
+        let held = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let held: Vec<String> = sqlx::query_scalar(
+                    "SELECT held.relation::regclass::text FROM pg_locks AS waiting \
+                     JOIN pg_locks AS held ON held.pid = waiting.pid AND held.granted \
+                     WHERE NOT waiting.granted \
+                       AND waiting.relation = 'awa.done_entries_5'::regclass \
+                       AND held.locktype = 'relation'",
+                )
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                if !held.is_empty() {
+                    return held;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name} never reached slot 5"));
+        let of_ring: Vec<_> = held
+            .iter()
+            .filter(|relation| {
+                ["ready_", "done_entries", "receipt_completion_"]
+                    .iter()
+                    .any(|table| relation.contains(table))
+                    && !relation.contains("_5")
+            })
+            .collect();
+        assert!(of_ring.is_empty(), "{name} also holds {of_ring:?}");
+        blocker.rollback().await.unwrap();
+        reading.await.unwrap().unwrap();
+    }
 }
