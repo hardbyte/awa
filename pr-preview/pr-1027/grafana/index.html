@@ -3772,7 +3772,7 @@ datasource. Run the whole thing locally with <code>scripts/telemetry-e2e-local.s
 <td><code>awa.runtime.info</code></td>
 <td>Gauge</td>
 <td><code>awa.runtime.instance_id</code>, <code>awa.version</code></td>
-<td>Always <code>1</code>, one series per runtime. <code>count by (awa_version) (awa_runtime_info)</code> shows a rolling upgrade: how many runtimes are on each version. Recorded every <code>runtime_snapshot_interval</code></td>
+<td>Always <code>1</code>, one series per runtime. <code>count by (awa_version) (awa_runtime_info)</code> shows a rolling upgrade: how many runtimes are on each version. A client that shuts down while its process keeps exporting is still counted. Recorded every <code>runtime_snapshot_interval</code></td>
 </tr>
 <tr>
 <td><code>awa.cron.fire.delay</code></td>

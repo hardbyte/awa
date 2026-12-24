@@ -757,7 +757,7 @@ groups:
             model:
               refId: A
               datasource: { type: prometheus, uid: DS_PROMETHEUS }
-              expr: "max by (awa_maintenance_branch) (awa_maintenance_branch_running_age_seconds)"
+              expr: "max by (awa_maintenance_branch, awa_runtime_instance_id) (awa_maintenance_branch_running_age_seconds)"
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
