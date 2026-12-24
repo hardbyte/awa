@@ -2780,3 +2780,155 @@ async fn test_released_worker_beside_parked_slots() {
     report.phase("rescued_and_reconciled");
     report.finish();
 }
+
+/// The token of `job_id`'s first attempt, read from its claim because a
+/// released worker's job has no `attempt_token`.
+async fn first_attempt_token(pool: &sqlx::PgPool, job_id: i64) -> awa::AttemptToken {
+    let (claim_slot, receipt_id, batch_id, batch_index) = sqlx::query_as(
+        "SELECT claim_slot, receipt_id, NULL::bigint, NULL::int FROM awa.lease_claims \
+         WHERE job_id = $1 AND run_lease = 1 \
+         UNION ALL \
+         SELECT batches.claim_slot, item.receipt_id, batches.batch_id, item.index::int \
+         FROM awa.lease_claim_batches AS batches \
+         CROSS JOIN LATERAL unnest(batches.job_ids, batches.run_leases, batches.receipt_ids) \
+           WITH ORDINALITY AS item(job_id, run_lease, receipt_id, index) \
+         WHERE item.job_id = $1 AND item.run_lease = 1",
+    )
+    .bind(job_id)
+    .fetch_one(pool)
+    .await
+    .expect("find the attempt's claim");
+    let mut token = awa::AttemptToken::materialized(job_id, 1);
+    token.claim_slot = claim_slot;
+    token.receipt_id = receipt_id;
+    token.batch_id = batch_id;
+    token.batch_index = batch_index;
+    token
+}
+
+/// An attempt guard (v078, ADR-042) in a fleet with a released worker that
+/// knows nothing of it. While a guard is open, the released leader's rescue
+/// must skip that attempt and still rescue others, and the released worker's
+/// own completion of a guarded attempt must wait and then land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a released awa-pg environment"]
+async fn test_released_worker_beside_an_attempt_guard() {
+    let _guard = REHEARSAL_LOCK.lock().await;
+    let mut report = RehearsalReport::new("released_worker_attempt_guard");
+    let pool = pool().await;
+    reset_database(&pool).await;
+    migrations::run(&pool).await.unwrap();
+    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
+    let queue = format!("guard_{}", Uuid::new_v4().simple());
+    let current_queue = format!("{queue}_current");
+    // The first runtime makes queue storage active on a fresh database.
+    let first = current_client(pool.clone(), &queue, Arc::default());
+    first.start().await.unwrap();
+    first.shutdown(Duration::from_secs(5)).await;
+
+    let insert = async |queue: &str, seq: i64| {
+        let opts = InsertOpts {
+            queue: queue.to_string(),
+            ..Default::default()
+        };
+        insert_with(&pool, &SimpleChaosJob { seq }, opts)
+            .await
+            .unwrap()
+            .id
+    };
+    let state_of = async |id: i64| {
+        let job = admin::get_job(&pool, id).await.unwrap();
+        (job.state, job.attempt)
+    };
+
+    // Two attempts whose worker never heartbeats. A released leader does not
+    // rescue compact claims by deadline, so staleness is what ends them.
+    let guarded = insert(&current_queue, 0).await;
+    let other = insert(&current_queue, 1).await;
+    let claimed = store
+        .claim_runtime_batch(&pool, &current_queue, 2, Duration::from_secs(300))
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 2);
+    let token = first_attempt_token(&pool, guarded).await;
+    let mut held = pool.begin().await.unwrap();
+    let state = store
+        .assert_attempt_in_tx(&mut held, &token, None, None)
+        .await
+        .unwrap();
+    assert_eq!(state, JobState::Running);
+    report.phase("guard_open");
+
+    // The released runtime is the only one, so it leads and rescues.
+    let mut leader = spawn_released_worker_with(&queue, 1_500, None, true, None).await;
+    let rescued = wait_for_rescue(&store, &pool, other, Duration::from_secs(30))
+        .await
+        .expect("the guard must not hold up rescue of another attempt");
+    assert_eq!(
+        (rescued.state, rescued.attempt),
+        (JobState::Retryable, 1),
+        "rescued by the released leader"
+    );
+    // Many more passes of the released leader's 100 ms heartbeat rescue.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(state_of(guarded).await, (JobState::Running, 1));
+    report.phase("released_leader_skipped_guarded_attempt");
+
+    held.commit().await.unwrap();
+    let rescued = wait_for_rescue(&store, &pool, guarded, Duration::from_secs(30))
+        .await
+        .expect("rescue follows the guard");
+    assert_eq!((rescued.state, rescued.attempt), (JobState::Retryable, 1));
+    let mut late = pool.begin().await.unwrap();
+    let stale = store
+        .assert_attempt_in_tx(&mut late, &token, None, None)
+        .await;
+    assert!(
+        matches!(stale, Err(awa::AwaError::StaleAttempt { .. })),
+        "{stale:?}"
+    );
+    late.rollback().await.unwrap();
+    leader.shutdown().await;
+    report.phase("rescued_after_guard");
+
+    // Heartbeats skip a guarded attempt, so this runtime needs a staleness
+    // that the guard cannot reach.
+    let mut released = spawn_released_worker_with_env(
+        &queue,
+        1_500,
+        None,
+        true,
+        None,
+        &[("MIXED_HEARTBEAT_STALENESS_MS", "120000")],
+    )
+    .await;
+
+    let own = insert(&queue, 2).await;
+    wait_for_released_start(&released, 2, Duration::from_secs(20)).await;
+    let token = first_attempt_token(&pool, own).await;
+    let mut held = pool.begin().await.unwrap();
+    store
+        .assert_attempt_in_tx(&mut held, &token, None, None)
+        .await
+        .unwrap();
+    let start = Instant::now();
+    while !released.completed().contains(&2) {
+        assert!(start.elapsed() < Duration::from_secs(20), "handler ended");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(state_of(own).await, (JobState::Running, 1));
+    held.commit().await.unwrap();
+    let start = Instant::now();
+    while state_of(own).await != (JobState::Completed, 1) {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the released completion must land after the guard: {:?}",
+            state_of(own).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    released.shutdown().await;
+    report.phase("released_completion_waited_for_guard");
+    report.finish();
+}

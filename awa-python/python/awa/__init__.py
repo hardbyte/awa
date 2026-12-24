@@ -50,6 +50,7 @@ from awa._awa import (
     OutputError,
     DatabaseError,
     CallbackNotFound,
+    StaleAttempt,
     # Follow-up staging limits (ADR-046)
     MAX_STAGED_FOLLOW_UPS,
     MAX_STAGED_BYTES,
@@ -132,6 +133,7 @@ __all__ = [
     "MAX_OUTPUT_BYTES",
     "DatabaseError",
     "CallbackNotFound",
+    "StaleAttempt",
     # Callback receiver contract (for user-owned API layers)
     "callback_contract",
 ]

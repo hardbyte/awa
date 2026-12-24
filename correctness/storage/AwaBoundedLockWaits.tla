@@ -56,6 +56,7 @@ Plan ==
          Timed("tombstones", "SRE"), Timed("unique key", "E"),
          Timed("segments", "AE"), Try("ready", "AE"), Try("done", "AE"),
          Try("tombstones", "AE") >>,
+    lease_prune |-> << Wait("lease ring", "E"), Timed("leases", "AE") >>,
     \* ---- operator ----
     set_parking |-> << Wait("parking state", "E") >>,
     \* ---- workers and producers ----
@@ -74,6 +75,11 @@ Plan ==
     cancel |->
       << Try("ready row", "E"), Wait("ready", "RS"), Wait("tombstones", "RE"),
          Wait("done", "RE"), Wait("unique key", "E") >>,
+    \* The attempt guard of ADR-042, in an application's transaction.  It has
+    \* given up the table locks by its last step; keeping them here is stricter.
+    guard |->
+      << Wait("attempt", "E"), Wait("leases", "AS"), Wait("claims", "AS"),
+         Wait("closures", "AS"), Wait("done", "AS"), Try("lease row", "S") >>,
     \* Revives a finished job: its key before the row prune has frozen.
     retry |->
       << Wait("unique key", "E"), Wait("done", "RE"), Wait("ready", "RE"),
@@ -81,7 +87,8 @@ Plan ==
 
 Txs == DOMAIN Plan
 Resources == UNION {{Plan[t][i].res : i \in 1..Len(Plan[t])} : t \in Txs}
-Maintenance == {"park_lane", "park_attempts", "sweep", "queue_prune"}
+Maintenance == {"park_lane", "park_attempts", "sweep", "queue_prune",
+                "lease_prune"}
 
 VARIABLES
     run,        \* the transactions of this behaviour

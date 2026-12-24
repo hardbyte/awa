@@ -69,11 +69,11 @@ pub use partitioned_queue::{
     partition_for_ordering_key, partition_hash64, PartitionedQueue, PartitionedQueueError,
 };
 pub use queue_storage::{
-    AttemptParkOutcome, ClaimedEntry, ClaimedRuntimeJob, LaneParkOutcome, ParkedSlots,
-    ParkedSlotsOutcome, ParkedSlotsUsage, PendingReadyLane, PromoteOutcome, PromotionLane,
-    PruneDurations, PruneOutcome, QueueCounts, QueueRingPin, QueueServingState, QueueStorage,
-    QueueStorageConfig, RescueBatch, RescueBatchOptions, RescueScanCursor, RescueScanProgress,
-    RescueSlotOrder, RingLedgerFoldOutcome, RingRotationCadence, RotateOutcome,
+    AttemptParkOutcome, AttemptToken, ClaimedEntry, ClaimedRuntimeJob, LaneParkOutcome,
+    ParkedSlots, ParkedSlotsOutcome, ParkedSlotsUsage, PendingReadyLane, PromoteOutcome,
+    PromotionLane, PruneDurations, PruneOutcome, QueueCounts, QueueRingPin, QueueServingState,
+    QueueStorage, QueueStorageConfig, RescueBatch, RescueBatchOptions, RescueScanCursor,
+    RescueScanProgress, RescueSlotOrder, RingLedgerFoldOutcome, RingRotationCadence, RotateOutcome,
     RuntimeBatchCompletion, SkipReason, SpentClaimHeadAdvance, SpentClaimHeadAdvances,
     SpentClaimHeadFailure, TerminalDeltaRollupOutcome, TerminalRollupFoldOutcome,
 };

@@ -34,6 +34,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+/// Rescue threshold used when the client does not set `heartbeat_staleness`.
+pub(crate) const DEFAULT_HEARTBEAT_STALENESS: Duration = Duration::from_secs(90);
+
 /// Detached lifecycle hook tasks maintenance may have outstanding at once.
 const MAINTENANCE_LIFECYCLE_EVENT_CAPACITY: usize = 1024;
 /// How long shutdown waits for the maintenance branches in flight.
@@ -1993,7 +1996,7 @@ impl MaintenanceService {
             leader_election_interval: Duration::from_secs(10),
             leader_eligible: true,
             control: Arc::new(PruneControl::default()),
-            heartbeat_staleness: Duration::from_secs(90),
+            heartbeat_staleness: DEFAULT_HEARTBEAT_STALENESS,
             completed_retention: Duration::from_secs(86400), // 24h
             failed_retention: Duration::from_secs(259200),   // 72h
             cleanup_batch_size: 1000,

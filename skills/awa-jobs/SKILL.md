@@ -329,6 +329,26 @@ with `DefaultAction` when nothing matches. Only the `payload` variable is
 available; any other variable is rejected at registration rather than failing
 open at resolve time.
 
+## Writes That Depend On The Attempt
+
+A rescued handler keeps running, so a write it makes after the rescue can land
+next to the retry's. For rows that must only land while the attempt is current
+(v078+, queue storage):
+
+- Open a READ COMMITTED transaction, call `ctx.assert_attempt_in_tx(&mut tx)`
+  (Rust) / `await job.assert_attempt(tx)` or `job.assert_attempt_sync(tx)`
+  (Python), write the rows in `tx`, commit.
+- `StaleAttempt` (`AwaError::StaleAttempt`, `awa.StaleAttempt`, SQLSTATE
+  `WA001`) means the attempt was rescued, completed or superseded: write
+  nothing. `55P03` means a closer held the attempt's row: run the transaction
+  again.
+- Rolling back to a savepoint set before the guard ends the guard.
+- Keep provider calls outside the guarded transaction; it is bounded by
+  `transaction_timeout` set to `min(staleness - 2 × heartbeat_interval - 2s,
+  118s)`, 28 s with the defaults. When that is not positive the guard is
+  refused. PostgreSQL 15 and 16 lack that setting: there the limit applies to
+  each statement and each idle gap, so keep the whole transaction short.
+
 ## Progress And Lifecycle Hooks
 
 Report progress from inside a handler: `set_progress(percent, message)` and

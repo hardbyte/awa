@@ -490,6 +490,19 @@ ADR-054 states the obligations these leave on a mover, and `AwaParkedSlots` chec
 
 `EndsOnce`, `NeverMissed`, `KeepsBody`, `CanBeat` and `NoOrphanState` hold with all four guards and without `ByPriority`; changing any one breaks the invariant its configuration names. Not modelled: the lease ring's own prune, `attempt_state` content, more than one attempt, and the retry's new ready row. `ring_parking_test` covers those.
 
+## Attempt guard (ADR-042)
+
+| `AwaAttemptGuard` | Code |
+| --- | --- |
+| `TakeKey`, `Look`, `TakeRow` | `<schema>.assert_attempt`: the advisory key, the subtransaction that rolls back, and `FOR KEY SHARE NOWAIT` on the row in its partition |
+| `CompleteKey` | the closers that take the key first: `complete_runtime_batch_isolating`, `take_running_attempt_tx`, the callback calls, cancel and the receipt rescues. A closer that only tries the key is one that takes it later |
+| `CompleteRow`, `CompleteRowKey` | `complete_job_batch_by_id` and `complete_claimed_batch`, which delete the lease first |
+| `RescueRows`, `RescueCommit` | the heartbeat, deadline and callback rescues of leases: `FOR UPDATE SKIP LOCKED`, and no key |
+| `Materialize`, `Park` | `ensure_running_leases_from_receipts_tx` and `park_attempts_tx` |
+| `Rotate`, `Prune` | the lease ring; `OnPartition` and `OnParent` are the table locks a guard holds |
+
+`Receipts = FALSE` is `lease_claim_receipts` off. Not modelled: `callback_id` with `FOR SHARE`, the time bound, a savepoint around the guard whose rollback gives up its locks, closers that end several attempts in one transaction other than rescue, and the claim ring, on which a guard keeps no lock.
+
 ## Bounded lock waits (ADR-057, ADR-058)
 
 `AwaBoundedLockWaits` writes each transaction as a list of locks with its PostgreSQL mode and one of three kinds of wait: `Try` for `NOWAIT`, `SKIP LOCKED` and `pg_try_advisory_xact_lock`, `Timed` for a wait under the transaction's `lock_timeout`, and `Wait` for the rest. `park_lane` is `QueueStorage::park_lane`, `park_attempts` is `QueueStorage::park_attempts`, and `sweep` is `release_stale_unique_claims`. A plan names one row of each table, so two transactions always want the same one. `AwaStorageLockOrder` keeps the plans that follow the global order.
