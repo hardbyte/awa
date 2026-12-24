@@ -3986,8 +3986,8 @@ fn unique_claim_change<'k>(
     let old_claim = old_state.is_some_and(|state| unique_state_claims(unique_states, state));
     let new_claim = new_state.is_some_and(|state| unique_state_claims(unique_states, state));
     // A terminal row's mask can name its state while another job holds the
-    // key, as for a cancelled duplicate, so reviving it re-checks ownership
-    // through the claim upsert.
+    // key: finishing never fails on a key taken while the job ran. So
+    // reviving it re-checks ownership through the claim upsert.
     let recheck = new_claim
         && old_state.is_some_and(|state| state.is_terminal())
         && !new_state.is_some_and(|state| state.is_terminal());
@@ -9272,6 +9272,15 @@ impl QueueStorage {
         Ok(rows.len())
     }
 
+    /// Write `rows` into `done_entries` and apply the claim changes that
+    /// makes.
+    ///
+    /// A job leaving a live state always reaches its outcome. If another job
+    /// took its key while its mask left out the live state, that job keeps
+    /// the key and the row is written without a claim. Its mask is kept: a
+    /// retry checks the key again ([`unique_claim_change`]), and releasing a
+    /// claim matches the job id. A row from outside job storage (`old_state`
+    /// is `None`) must take its key, and a conflict is an error.
     async fn insert_done_rows_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
@@ -9282,7 +9291,7 @@ impl QueueStorage {
             return Ok(0);
         }
         let changes = done_claim_changes(rows, old_state).collect();
-        self.apply_unique_claim_changes_tx(tx, changes, false)
+        self.apply_unique_claim_changes_tx(tx, changes, old_state.is_some())
             .await?;
         self.write_done_rows_tx(tx, rows, old_state).await
     }
@@ -9773,6 +9782,9 @@ impl QueueStorage {
         Ok(payloads)
     }
 
+    /// Write `rows` into `dlq_entries` and apply the claim changes that
+    /// makes. A key another job holds stays with it, as in
+    /// [`Self::insert_done_rows_tx`].
     async fn insert_dlq_rows_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
@@ -9783,7 +9795,7 @@ impl QueueStorage {
             return Ok(0);
         }
         let changes = dlq_claim_changes(rows, old_state).collect();
-        self.apply_unique_claim_changes_tx(tx, changes, false)
+        self.apply_unique_claim_changes_tx(tx, changes, old_state.is_some())
             .await?;
         self.write_dlq_rows_tx(tx, rows).await
     }
@@ -13903,7 +13915,8 @@ impl QueueStorage {
         Ok(Some(result.row))
     }
 
-    /// Apply the claim changes of `results` in one key-ordered pass.
+    /// Apply the claim changes of `results` in one key-ordered pass. A key
+    /// another job holds stays with it, as in [`Self::insert_done_rows_tx`].
     async fn apply_cancel_claim_changes_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
@@ -13914,7 +13927,7 @@ impl QueueStorage {
             .filter_map(|result| result.claim_change.as_ref())
             .map(|(key, claim, job_id)| (key.as_slice(), *claim, *job_id))
             .collect();
-        self.apply_unique_claim_changes_tx(tx, changes, false)
+        self.apply_unique_claim_changes_tx(tx, changes, true)
             .await?;
         Ok(())
     }
@@ -14181,7 +14194,7 @@ impl QueueStorage {
             .iter()
             .flat_map(|(old_state, rows)| done_claim_changes(rows, Some(*old_state)))
             .collect();
-        self.apply_unique_claim_changes_tx(tx, changes, false)
+        self.apply_unique_claim_changes_tx(tx, changes, true)
             .await?;
         for (old_state, rows) in &by_state {
             self.write_done_rows_tx(tx, rows, Some(*old_state)).await?;
