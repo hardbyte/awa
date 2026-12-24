@@ -7,16 +7,17 @@ EXTENDS Integers, FiniteSets, TLC
 \*
 \* claim   the key's row in job_unique_claims: 0 without one, a job id, Leaked
 \*         for a job that an older release pruned, or Held for a period
-\* at      the slot of each job's row, or None
-\* state   "new", "live", "done", "failed" or "gone" for each job
+\* at      the slot of each job's row, Dlq, or None
+\* state   "new", "live", "done", "failed", "gone" or "purged" for each job
 \* over    whether the period in the key has ended
 \* sweep   what a sweep's snapshot saw: the claim, and in which slot each job
 \*         was. TRUNCATE empties a slot for older snapshots too, so a prune
 \*         takes its jobs out of the snapshot, and the snapshot does not find
 \*         the failed ones that the prune carried forward.
 \*
-\* keeps and period are the job's options: whether its unique states include
-\* "completed", and whether it was inserted with unique_for_period.
+\* keeps, fails and period are the job's options: whether its unique states
+\* include "completed" and "failed", and whether it was inserted with
+\* unique_for_period.
 \*
 \* ReleaseAtPrune  prune deletes the claims of the jobs it removes
 \* HoldPeriod      prune keeps such a claim until its period ends
@@ -24,19 +25,24 @@ EXTENDS Integers, FiniteSets, TLC
 \*                 the job they saw
 \* TableLock       the sweep locks the job tables before its snapshot, so no
 \*                 prune commits while it runs
-\* All four are TRUE in production.
-CONSTANTS ReleaseAtPrune, HoldPeriod, MatchOwner, TableLock
+\* RetryClaims     a retry whose key another job holds is refused, and leaves
+\*                 the job where it was
+\* All five are TRUE in production.
+\*
+\* Sweepers  the maintenance leader and the awa storage release-unique-claims
+\*           command
+CONSTANTS ReleaseAtPrune, HoldPeriod, MatchOwner, TableLock, RetryClaims,
+          JobCount, Sweepers
 
-VARIABLES claim, at, state, cur, over, sweep, keeps, period
-vars == <<claim, at, state, cur, over, sweep, keeps, period>>
+VARIABLES claim, at, state, cur, over, sweep, keeps, fails, period
+vars == <<claim, at, state, cur, over, sweep, keeps, fails, period>>
 
-Jobs == 1..3
+Jobs == 1..JobCount
 Slots == {0, 1}
 None == 2
+Dlq == 3
 Held == -1
 Leaked == 99
-\* The maintenance leader and the awa storage release-unique-claims command.
-Sweepers == {"leader", "command"}
 NoSweep == [saw |-> 0, at |-> [j \in Jobs |-> None]]
 
 Init ==
@@ -45,7 +51,7 @@ Init ==
     /\ state = [j \in Jobs |-> "new"]
     /\ cur = 0 /\ over = FALSE
     /\ sweep = [w \in Sweepers |-> NoSweep]
-    /\ keeps \in BOOLEAN /\ period \in BOOLEAN
+    /\ keeps \in BOOLEAN /\ fails \in BOOLEAN /\ period \in BOOLEAN
 
 \* The window is part of the key, so nothing asks for it once it has ended.
 \* An insert that finds the key claimed is refused and changes nothing.
@@ -56,25 +62,43 @@ Enqueue(j) ==
     /\ claim' = j
     /\ state' = [state EXCEPT ![j] = "live"]
     /\ at' = [at EXCEPT ![j] = cur]
-    /\ UNCHANGED <<cur, over, sweep, keeps, period>>
+    /\ UNCHANGED <<cur, over, sweep, keeps, fails, period>>
 
 Finish(j, result) ==
     /\ state[j] = "live"
     /\ state' = [state EXCEPT ![j] = result]
-    /\ claim' = IF result = "done" /\ ~keeps /\ claim = j THEN 0 ELSE claim
-    /\ UNCHANGED <<at, cur, over, sweep, keeps, period>>
+    /\ claim' = IF ~(IF result = "done" THEN keeps ELSE fails) /\ claim = j
+                THEN 0 ELSE claim
+    /\ UNCHANGED <<at, cur, over, sweep, keeps, fails, period>>
 
+MoveToDlq(j) ==
+    /\ state[j] = "failed" /\ at[j] \in Slots
+    /\ at' = [at EXCEPT ![j] = Dlq]
+    /\ UNCHANGED <<claim, state, cur, over, sweep, keeps, fails, period>>
+
+\* DLQ retention, or an operator. This frees the key even inside a period.
+PurgeDlq(j) ==
+    /\ at[j] = Dlq
+    /\ at' = [at EXCEPT ![j] = None]
+    /\ state' = [state EXCEPT ![j] = "purged"]
+    /\ claim' = IF claim = j THEN 0 ELSE claim
+    /\ UNCHANGED <<cur, over, sweep, keeps, fails, period>>
+
+\* From its slot or from the DLQ. Another job may have taken a key that this
+\* one gave up when it failed.
 Retry(j) ==
-    /\ state[j] = "failed" /\ claim = j
+    /\ state[j] = "failed"
+    /\ RetryClaims => claim \in {0, j}
+    /\ claim' = IF claim = 0 THEN j ELSE claim
     /\ state' = [state EXCEPT ![j] = "live"]
     /\ at' = [at EXCEPT ![j] = cur]
-    /\ UNCHANGED <<claim, cur, over, sweep, keeps, period>>
+    /\ UNCHANGED <<cur, over, sweep, keeps, fails, period>>
 
 Rotate ==
     /\ \A j \in Jobs : at[j] # 1 - cur
     /\ \E j \in Jobs : at[j] = cur
     /\ cur' = 1 - cur
-    /\ UNCHANGED <<claim, at, state, over, sweep, keeps, period>>
+    /\ UNCHANGED <<claim, at, state, over, sweep, keeps, fails, period>>
 
 \* Failed jobs move to the open slot, or go with the rest once their retention
 \* is over.
@@ -97,12 +121,12 @@ Prune(s) ==
     /\ sweep' = [w \in Sweepers |->
           [sweep[w] EXCEPT !.at = [j \in Jobs |->
               IF sweep[w].at[j] = s THEN None ELSE sweep[w].at[j]]]]
-    /\ UNCHANGED <<cur, over, keeps, period>>
+    /\ UNCHANGED <<cur, over, keeps, fails, period>>
 
 SweepLook(w) ==
     /\ sweep[w].saw = 0 /\ claim # 0
     /\ sweep' = [sweep EXCEPT ![w] = [saw |-> claim, at |-> at]]
-    /\ UNCHANGED <<claim, at, state, cur, over, keeps, period>>
+    /\ UNCHANGED <<claim, at, state, cur, over, keeps, fails, period>>
 
 SweepDelete(w) ==
     /\ sweep[w].saw # 0
@@ -112,30 +136,34 @@ SweepDelete(w) ==
                       [] OTHER -> sweep[w].at[saw] = None
        IN claim' = IF stale /\ (claim = saw \/ ~MatchOwner) THEN 0 ELSE claim
     /\ sweep' = [sweep EXCEPT ![w] = NoSweep]
-    /\ UNCHANGED <<at, state, cur, over, keeps, period>>
+    /\ UNCHANGED <<at, state, cur, over, keeps, fails, period>>
 
 PeriodEnds ==
     /\ period /\ ~over /\ over' = TRUE
-    /\ UNCHANGED <<claim, at, state, cur, sweep, keeps, period>>
+    /\ UNCHANGED <<claim, at, state, cur, sweep, keeps, fails, period>>
 
 Next ==
     \/ Rotate \/ PeriodEnds
     \/ \E s \in Slots : Prune(s)
     \/ \E w \in Sweepers : SweepLook(w) \/ SweepDelete(w)
     \/ \E j \in Jobs :
-          \/ Enqueue(j) \/ Retry(j)
+          \/ Enqueue(j) \/ Retry(j) \/ MoveToDlq(j) \/ PurgeDlq(j)
           \/ Finish(j, "done") \/ Finish(j, "failed")
 
 \* A retained job in one of its unique states owns the key, so no two jobs
 \* can share it.
 RetainedOwnsKey ==
     \A j \in Jobs :
-        state[j] \in {"live", "failed"} \/ (state[j] = "done" /\ keeps)
+        \/ state[j] = "live"
+        \/ state[j] = "done" /\ keeps
+        \/ state[j] = "failed" /\ fails
         => claim = j
-\* One job per period, even if prune removes that job first.
+\* One job per period, even if prune removes that job first, unless it failed
+\* and was purged from the DLQ.
 OncePerPeriod ==
-    period /\ keeps => Cardinality({j \in Jobs : state[j] # "new"}) <= 1
+    period /\ keeps /\ fails /\ (\A j \in Jobs : state[j] # "purged")
+    => Cardinality({j \in Jobs : state[j] # "new"}) <= 1
 \* A pruned job does not go on refusing duplicates.
-NoStrandedKey == claim \in Jobs => state[claim] # "gone"
+NoStrandedKey == claim \in Jobs => state[claim] \notin {"gone", "purged"}
 Spec == Init /\ [][Next]_vars
 ====

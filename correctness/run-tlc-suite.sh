@@ -14,7 +14,8 @@
 # A model outside storage/ names its directory; its config is in the same one.
 # Two sets are too slow to run here: the cron models, which
 # scripts/check-cron-models.sh runs in the weekly workflow and the release gate,
-# and protocol/AwaExtended.cfg, which is run by hand.
+# and protocol/AwaExtended.cfg, which does not finish and is split into the
+# four AwaExtended configs below.
 # Everything runs; failures are collected and reported together.
 set -u
 
@@ -69,6 +70,8 @@ AwaUniqueClaimLifetime.tla     ;; AwaUniqueClaimLifetimeNoRelease.cfg    ;; NoSt
 AwaUniqueClaimLifetime.tla     ;; AwaUniqueClaimLifetimeNoHold.cfg       ;; OncePerPeriod is violated ;; prune ends a period early
 AwaUniqueClaimLifetime.tla     ;; AwaUniqueClaimLifetimeByKey.cfg        ;; RetainedOwnsKey is violated ;; releasing by key alone drops the claim of another job
 AwaUniqueClaimLifetime.tla     ;; AwaUniqueClaimLifetimeNoTableLock.cfg  ;; RetainedOwnsKey is violated ;; a sweep misses a failed job that prune carries forward
+AwaUniqueClaimLifetime.tla     ;; AwaUniqueClaimLifetimeThreeJobs.cfg    ;; pass ;; the same with three jobs and one sweep
+AwaUniqueClaimLifetime.tla     ;; AwaUniqueClaimLifetimeBlindRetry.cfg   ;; RetainedOwnsKey is violated ;; a retry takes a key another job holds
 AwaFleetRateShares.tla         ;; -                                      ;; pass ;; shares of a fleet rate limit as runtimes join, leave and crash
 AwaFleetRateShares.tla         ;; AwaFleetRateSharesLateSnapshot.cfg     ;; SettledWithinLimit is violated ;; a live runtime whose snapshots stop is no longer counted
 AwaFleetRateShares.tla         ;; AwaFleetRateSharesNotSelf.cfg          ;; CountsSelf is violated ;; a runtime that waits for its own snapshot counts nobody
@@ -184,6 +187,23 @@ races/AwaDispatchClaim.tla     ;; AwaDispatchClaimNew.cfg                 ;; pas
 races/AwaDispatchClaim.tla     ;; AwaDispatchClaimOld.cfg                 ;; NoDuplicateClaim is violated ;; stale candidate claimed twice (#134)
 races/AwaViewTrigger.tla       ;; -                                       ;; pass ;; versioned delete in the awa.jobs view trigger
 races/AwaViewTrigger.tla       ;; AwaViewTriggerOld.cfg                   ;; AtMostOneStateChangePerVersion is violated ;; two callers both change one version (#132)
+AwaRingMaintenance.tla         ;; -                                      ;; pass ;; rings turn and prune runs past endless hygiene and overlapping reads, across a change of leader
+AwaRingMaintenance.tla         ;; AwaRingMaintenanceOneLoop.cfg          ;; Temporal property RingsKeepTurning was violated ;; one shared loop stops the rings
+AwaRingMaintenance.tla         ;; AwaRingMaintenanceNoGate.cfg           ;; Temporal property PruneHappens was violated ;; overlapping reads keep prune out
+AwaRingMaintenance.tla         ;; AwaRingMaintenanceSecondConn.cfg       ;; Temporal property PruneHappens was violated ;; waiting reads hold the connection prune needs
+AwaRingMaintenance.tla         ;; AwaRingMaintenanceOrphan.cfg           ;; Temporal property ReadsResume was violated ;; the request of a gone leader holds reads back
+AwaBoundedLockWaits.tla        ;; -                                      ;; pass ;; the bounded lock waits of parking and the unique-key sweep beside workers
+AwaBoundedLockWaits.tla        ;; AwaBoundedLockWaitsNoTimeout.cfg       ;; NoUnboundedCycle is violated ;; without a lock_timeout parking deadlocks with a rescue
+AwaReadyBodyJoins.tla          ;; -                                      ;; pass ;; leases and terminal rows find their own ready row after aging, moves, retries and cancels
+AwaReadyBodyJoins.tla          ;; AwaReadyBodyJoinsByPriority.cfg        ;; LeaseFindsItsBody is violated ;; matching a lease on its claimed priority (#969)
+AwaReadyBodyJoins.tla          ;; AwaReadyBodyJoinsBySeq.cfg             ;; LeaseFindsItsBody is violated ;; two lanes share a lane_seq
+AwaReadyBodyJoins.tla          ;; AwaReadyBodyJoinsTombstoned.cfg        ;; LeaseFindsItsBody is violated ;; a moved job matches the copy it left
+AwaReadyBodyJoins.tla          ;; AwaReadyBodyJoinsDoneByPriority.cfg    ;; DoneFindsItsBody is violated ;; an older writer stored the claimed priority
+AwaReadyBodyJoins.tla          ;; AwaReadyBodyJoinsLiveFirst.cfg         ;; DoneFindsItsBody is violated ;; a cancelled moved job finds the body of its first run
+protocol/AwaExtended.tla       ;; AwaExtendedFleet.cfg                   ;; pass ;; two instances on one queue: failover, rescue and abandonment
+protocol/AwaExtended.tla       ;; AwaExtendedQueues.cfg                  ;; pass ;; one instance and all three jobs: permits and overflow between queues
+protocol/AwaExtended.tla       ;; AwaExtendedDrain.cfg                   ;; pass ;; two instances and one retried job: drains end and slots come back
+protocol/AwaExtended.tla       ;; AwaExtendedOverflow.cfg                ;; pass ;; a queue that needs an overflow permit gets one
 protocol/AwaExtended.tla       ;; AwaExtendedHungHandlers.cfg             ;; pass ;; rescued hung handlers release their capacity
 protocol/AwaExtended.tla       ;; AwaExtendedHungHandlersNoDrop.cfg       ;; Temporal property RescuedSlotsReleased was violated ;; a hung handler keeps its capacity
 '

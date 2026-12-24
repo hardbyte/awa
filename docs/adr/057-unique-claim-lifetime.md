@@ -68,8 +68,9 @@ should not read, or one installed after it listed them.
 
 `AwaUniqueClaimLifetime` models one key with its jobs, prune and two sweeps. A
 retained job owns its key, a period accepts one job, and a pruned job leaves no
-claim behind. Each of the release, the hold, the match on the job id and the
-sweep's table lock breaks one of these when removed.
+claim behind. Each of the release, the hold, the match on the job id, the
+sweep's table lock and the claim check on a retry breaks one of these when
+removed. `AwaBoundedLockWaits` checks that the sweep cannot deadlock a worker.
 
 ## Consequences
 
@@ -80,6 +81,7 @@ sweep's table lock breaks one of these when removed.
 - Prune does more work: one indexed lookup and delete per unique job removed.
 - On the deprecated canonical engine, row cleanup still releases the key when it
   deletes the job, whatever the period.
+- Purging a failed job from the DLQ frees its key, even inside a period.
 - Another tool that reads `awa.job_unique_claims.job_id` must expect negative
   values.
 - Job ids are unique per schema, not per database. In a database with several

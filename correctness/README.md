@@ -63,8 +63,11 @@ What is intentionally not modeled:
 - `storage/AwaDeadTupleContract.tla` / `storage/AwaDeadTupleContract.cfg`: static architectural contract for table reclaim kinds, hot mutation surfaces, and partition-truncate wiring.
 - `storage/AwaParkedSlots.tla` and `storage/AwaParkedAttempts.tla` with their configs: ADR-058 parked slots. The first moves the unclaimed rows of one lane between ring and parked slots against claims, cancels and prune. The second moves one running attempt against the calls that end it, its heartbeat and prune; its `ByPriority` config is the counterexample of #969.
 - `storage/AwaClaimSlotClosure.tla` and its five configs: the closures of compact claims against the two counts that claim prune compares. The passing config checks that every claim is closed once, in its own slot, whichever of completion, rescue and parking gets there first. The four others close a claim twice, in another slot or after it is gone, and prune drops a running attempt or a rescue runs a finished one again.
-- `storage/AwaUniqueClaimLifetime.tla` and its five configs: ADR-057 lifetime of a unique key, from enqueue through prune, with periods, failed jobs carried forward and two concurrent sweeps.
+- `storage/AwaUniqueClaimLifetime.tla` and its seven configs: ADR-057 lifetime of a unique key, from enqueue through prune, with periods, failed jobs carried forward or moved to the DLQ, retries and two concurrent sweeps.
 - `storage/AwaFleetRateShares.tla` and its three configs: ADR-056 shares of a fleet rate limit as runtimes join, stop and crash, in ticks of the snapshot interval. The late-snapshot config shows the limit exceeded by a live runtime that has stopped publishing.
+- `storage/AwaRingMaintenance.tla` and its five configs: ADR-051 liveness of the queue ring. Rotation and prune go on while a hygiene branch never ends and admin reads overlap without a pause, across a change of leader, and reads held back by the prune gate always resume.
+- `storage/AwaBoundedLockWaits.tla` and its two configs: the locks of `park_lane`, `park_attempts` and the unique-key sweep, which follow no global order, beside the transactions they meet. A cycle may form, but only one that a `lock_timeout` ends.
+- `storage/AwaReadyBodyJoins.tla` and its six configs: the columns by which a lease and a terminal row find their job's ready row, with aged claims, priority moves, retries and cancels. `ByPriority` is #969.
 - `AwaExtended.tla` / `AwaExtended.cfg`: multi-instance model for shutdown sequencing, split permit/claim/execute stages, leader failover, weighted overflow capacity, bounded batch behavior, abstract rate limiting, and post-timeout abandonment / recovery
 - `AwaBatcher.tla` / `AwaBatcher.cfg` / `AwaBatcherLiveness.cfg`: completion batcher model verifying that the async batched completion path (handler → batcher buffer → DB flush) preserves lease-guarded finalization, at-most-once completion, and no-loss-on-shutdown, including the direct fallback path after batcher failure
 - `AwaCbk.tla` / `AwaCbk.cfg` / `AwaCbkLiveness.cfg`: external callback resolution model for the three-way race between complete/fail, timeout rescue, and heartbeat rescue with Postgres row-lock semantics
@@ -137,7 +140,7 @@ The whole suite — every config with its expected outcome (clean pass, expected
 
 Adding a model means adding one line to the table in that script. A model outside `storage/` is named with its directory.
 
-Two sets are too slow for it. `scripts/check-cron-models.sh` runs the cron models, in the weekly workflow and the release gate. `protocol/AwaExtended.cfg` is run by hand; the suite runs its smaller `AwaExtendedHungHandlers` configs.
+Two sets are too slow for it. `scripts/check-cron-models.sh` runs the cron models, in the weekly workflow and the release gate. `protocol/AwaExtended.cfg` does not finish; the suite runs the four smaller configs that split it ([protocol](protocol/README.md)) and the `AwaExtendedHungHandlers` ones.
 
 The `AwaSegmentedStorageTrace*` positive configs intentionally assert a `TraceIncomplete` invariant. A valid trace reaches the end and violates that invariant; a broken trace deadlocks at the first invalid step. The `Old`, `Broken`, `DeadlockDemo`, and `CurrentGate` configs are historical regression witnesses and should keep producing the named counterexamples.
 
@@ -151,7 +154,7 @@ docker run --rm -v "$PWD/correctness:/work" awa-tlaplus \
   /work/protocol/AwaExtended.tla
 ```
 
-The focused models above are the release-critical executable regression suite for the concrete storage, callback, cron, trigger, and transition bugs. If the full `AwaExtended` run becomes too large to close on typical developer hardware, reduce it by splitting a smaller exhaustive config rather than weakening the focused models.
+The focused models above are the release-critical executable regression suite for the concrete storage, callback, cron, trigger, and transition bugs. The full `AwaExtended` run is too large to close on typical developer hardware; `AwaExtendedFleet`, `Queues`, `Drain` and `Overflow` split it.
 
 Or directly:
 

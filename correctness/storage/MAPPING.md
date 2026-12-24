@@ -302,7 +302,8 @@ The Rust `retry_from_dlq` contract says: if a replacement owns the unique-claim 
 
 | Model | Code |
 | --- | --- |
-| `Enqueue`, `Retry` | `sync_enqueue_unique_claims`; `apply_unique_claim_changes_tx` for a job that already owns its key |
+| `Enqueue`, `Retry` | `sync_enqueue_unique_claims`; `apply_unique_claim_changes_tx`, which refuses a retry, from the DLQ too, whose key another job holds |
+| `MoveToDlq`, `PurgeDlq` | the moves into `dlq_entries`; `finish_deleted_dlq_rows_tx` |
 | `Finish` | the release when a job leaves its `unique_states`; `keeps` says whether they include `completed` |
 | `Prune` | `release_pruned_claims_tx` in the queue prune transaction, which carries failed jobs forward (ADR-032); `Held` is the negative `job_id` |
 | `SweepLook`, `SweepDelete` | the snapshot and the delete of `release_stale_unique_claims`; `TableLock` is its `ACCESS SHARE` lock on the job tables |
@@ -488,6 +489,39 @@ ADR-054 states the obligations these leave on a mover, and `AwaParkedSlots` chec
 | `PruneQueue`, `PruneClaims` | queue prune and `compact_parked_slots`; claim prune |
 
 `EndsOnce`, `NeverMissed`, `KeepsBody`, `CanBeat` and `NoOrphanState` hold with all four guards and without `ByPriority`; changing any one breaks the invariant its configuration names. Not modelled: the lease ring's own prune, `attempt_state` content, more than one attempt, and the retry's new ready row. `ring_parking_test` covers those.
+
+## Bounded lock waits (ADR-057, ADR-058)
+
+`AwaBoundedLockWaits` writes each transaction as a list of locks with its PostgreSQL mode and one of three kinds of wait: `Try` for `NOWAIT`, `SKIP LOCKED` and `pg_try_advisory_xact_lock`, `Timed` for a wait under the transaction's `lock_timeout`, and `Wait` for the rest. `park_lane` is `QueueStorage::park_lane`, `park_attempts` is `QueueStorage::park_attempts`, and `sweep` is `release_stale_unique_claims`. A plan names one row of each table, so two transactions always want the same one. `AwaStorageLockOrder` keeps the plans that follow the global order.
+
+## Ring maintenance (ADR-051)
+
+`AwaRingMaintenance` models the leader's loops in `awa-worker/src/maintenance.rs`, with recovery left out because it shares nothing here.
+
+| Model | Code |
+| --- | --- |
+| `hygiene`, `ring`, `OwnLoop` | the hygiene and ring loops; one loop before #981 |
+| `RingTakeRow`, `RingPrune` | the `queue_ring_state` row that rotation and prune lock first, then prune's bounded request for the partitions |
+| `Gate*`, `SameConn` | `run_gated_prune`: the exclusive advisory lock, and the prune on the connection that holds it |
+| `Read*` | an admin read takes the lock shared and lets go, then tries it again in its own transaction; `slips` counts reads that find it closed there |
+| `LeaderChange`, `GateOrphanEnds` | a dropped gate request, which the server keeps until its `lock_timeout` |
+
+The gate here waits beside the ring loop and takes its connection from the runtime's pool, as on the 0.6 line. Main waits inside the ring loop, with ring ticks beside it, on a pool of its own, so it competes for fewer connections than the model. Not modelled: the lease and claim rings, real durations, and what rotation changes.
+
+## Ready body joins
+
+`AwaReadyBodyJoins` keeps one ring slot, generation, queue and shard, which every join compares, and varies the rest.
+
+| Model | Code |
+| --- | --- |
+| `LeaseRows` | the lease joins of `load_job`, the admin reads and `load_ready_snapshot_candidates_tx` |
+| `DoneRows` | `done_ready_join_from`; `own`, `ran` and `lane` are its order of preference |
+| `Move` | `move_ready_batch_fields_tx` |
+| `Again` | a retryable failure or rescue, promoted again |
+| `Retry` | `take_terminal_retry_row_tx` and `tombstone_done_ready_bodies_tx` |
+| `OldWriter` | terminal rows that hold the claimed priority, as older releases could write them |
+
+Not modelled: claims joined in the ledger, moves between queues or shards, and prune.
 
 ## Fleet rate shares (ADR-056)
 

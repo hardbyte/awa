@@ -283,11 +283,40 @@ What this proves: the finalize and abort gates are captured at the same abstract
 
 ## Unique-claim lifetime companion spec
 
-[`AwaUniqueClaimLifetime.tla`](./AwaUniqueClaimLifetime.tla) checks ADR-057 for one key and three jobs. `RetainedOwnsKey`, `OncePerPeriod` and `NoStrandedKey` hold; the four other configurations remove the release at prune, the hold for a period, the match on the job id and the sweep's table lock, and each breaks one of them.
+[`AwaUniqueClaimLifetime.tla`](./AwaUniqueClaimLifetime.tla) checks ADR-057 for one key. `RetainedOwnsKey`, `OncePerPeriod` and `NoStrandedKey` hold for two jobs and two sweeps, and for three jobs and one sweep (`ThreeJobs`). The five other configurations remove the release at prune, the hold for a period, the match on the job id, the sweep's table lock and the check of the claim on a retry, and each breaks one of them. Purging a failed job from the DLQ frees its key even inside a period.
 
 ## Fleet rate shares companion spec
 
 [`AwaFleetRateShares.tla`](./AwaFleetRateShares.tla) checks the tolerance stated in ADR-056 for three runtimes of equal weight. With snapshots on time, the settled runtimes together never exceed the limit, and one that has left is forgotten. `LateSnapshot` is the case the ADR excludes.
+
+## Ring maintenance companion spec
+
+[`AwaRingMaintenance.tla`](./AwaRingMaintenance.tla) checks liveness: the ring loop keeps trying, a sealed slot is pruned, and a read held at the gate resumes. A hygiene branch may never end, admin reads overlap for ever, each runtime has three connections, and the leader changes once at any moment.
+
+| Configuration | Changed | Result |
+| --- | --- | --- |
+| `OneLoop` | rings share hygiene's loop | a branch that never ends stops the rings |
+| `NoGate` | a blocked prune holds nothing back | overlapping reads keep the slot locked |
+| `SecondConn` | the gated prune asks the pool for a second connection | the reads it holds back have them all |
+| `Orphan` | the gate request of a lost leader has no timeout | reads wait for ever |
+
+It assumes that every admin read ends within the gate's 30-second wait and that few reads slip past the gate as it closes.
+
+## Bounded lock waits companion spec
+
+[`AwaBoundedLockWaits.tla`](./AwaBoundedLockWaits.tla) runs any three of ten transactions at once: `park_lane`, `park_attempts`, the unique-key sweep, prune, a settings change, claim, completion, rescue, cancel and retry. `NoUnboundedCycle` says that a waits-for cycle always contains a wait with a `lock_timeout`, and `WorkersNeverTimeOut` that only maintenance pays for it. `NoTimeout` shows `park_attempts` and a rescue in a deadlock.
+
+## Ready body joins companion spec
+
+[`AwaReadyBodyJoins.tla`](./AwaReadyBodyJoins.tla) gives rows the columns the SQL compares. An aged claim records a better priority than its lane's, two lanes reuse a `lane_seq`, and a moved job can land on the `lane_seq` it left. Every running or terminal job must find exactly the ready row it came from.
+
+| Configuration | Join | Result |
+| --- | --- | --- |
+| `ByPriority` | a lease matches on its priority | an aged job is not found (#969) |
+| `BySeq` | a lease matches on neither priority nor attempt | another job's row is found |
+| `Tombstoned` | tombstoned rows are kept | a moved job finds two rows |
+| `DoneByPriority` | a terminal row looks only in its own lane | a row from an older writer finds nothing |
+| `LiveFirst` | a terminal row prefers the row a claimed attempt ran from | a job cancelled after a retry and a move finds its first run's row, and is retried at its old priority |
 
 ## Dead-tuple architectural contract
 
