@@ -57,7 +57,7 @@ The pairs that newly overlap within one leader:
 - **Promotion and queue rotation.** Promotion re-enqueues through the same insert path as retries and callback resumes, reading the current ready slot without a lock. Rotation serialises on its own ring serializer and its busy checks, which already tolerate those writers.
 - **Promotion and batch operations.** Both are already concurrent with operator API calls and take row locks in their own transactions.
 
-The TLA+ models do not change. `AwaStorageLockOrder` interleaves transactions arbitrarily, and `AwaExtended` and `AwaCron` model each maintenance action atomically, with no serialisation within a leader.
+`AwaRingMaintenance` checks that the ring loop goes on while a hygiene branch never ends, that the prune gate lets prune run between overlapping admin reads, and that both survive a change of leader. The other TLA+ models do not change: `AwaStorageLockOrder` interleaves transactions arbitrarily, and `AwaExtended` and `AwaCron` model each maintenance action atomically, with no serialisation within a leader.
 
 The leader still runs one rescue batch at a time, because all three rescues run in the recovery loop, one after another. The unit test above fails if a rescue moves to the hygiene loop.
 
