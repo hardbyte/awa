@@ -176,6 +176,18 @@ impl DlqPolicy {
         self
     }
 
+    /// This policy with `reported` settings taking the place of its own for
+    /// the queues they name.
+    pub(crate) fn with_reported(&self, reported: impl IntoIterator<Item = (String, bool)>) -> Self {
+        let mut overrides = (*self.overrides).clone();
+        overrides.extend(reported);
+        Self {
+            enabled_default: self.enabled_default,
+            overrides: Arc::new(overrides),
+            queue_stripe_count: self.queue_stripe_count,
+        }
+    }
+
     /// Whether `queue` routes exhausted jobs to the DLQ. While the runtime
     /// stripes its queues, a stripe `q#N` takes the override of its logical
     /// queue `q` unless it has one of its own.
