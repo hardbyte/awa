@@ -22,6 +22,28 @@ pub async fn run(shared: Arc<Shared>, pool: PgPool, stop: Stop) {
     }
 }
 
+/// Every slot that holds queue rows: the queue ring's and, where installed, those of
+/// parked lanes, which `queue_ring_slots` leaves out.
+pub async fn queue_slots(
+    executor: impl sqlx::PgExecutor<'_>,
+    schema: &str,
+) -> Result<Vec<i32>, sqlx::Error> {
+    let slots: Vec<i32> = sqlx::query_scalar(
+        "SELECT substring(child.relname FROM '[0-9]+$')::int
+         FROM pg_inherits
+         JOIN pg_class AS child ON child.oid = inhrelid
+         WHERE inhparent = to_regclass(format('%I.done_entries', $1::text))
+         ORDER BY 1",
+    )
+    .bind(schema)
+    .fetch_all(executor)
+    .await?;
+    if slots.is_empty() {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    Ok(slots)
+}
+
 /// Reads one queue slot's partitions per statement: naming the parents would hold every
 /// slot of the queue ring, and prune with it, for as long as the read takes. The dead-letter
 /// table comes last, so an attempt that moves there meanwhile is still seen.
@@ -58,20 +80,7 @@ pub async fn observe(shared: &Shared, pool: &PgPool) {
     }
     let (pending_ids, pending_leases): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
     let result = async {
-        // Not `0..slot_count`: the slots of parked attempts are outside the ring.
-        let slots: Vec<i32> = sqlx::query_scalar(
-            "SELECT substring(child.relname FROM '[0-9]+$')::int
-             FROM pg_inherits
-             JOIN pg_class AS child ON child.oid = inhrelid
-             WHERE inhparent = to_regclass(format('%I.done_entries', $1::text))
-             ORDER BY 1",
-        )
-        .bind(schema)
-        .fetch_all(pool)
-        .await?;
-        if slots.is_empty() {
-            return Err(sqlx::Error::RowNotFound);
-        }
+        let slots = queue_slots(pool, schema).await?;
         let sources = slots
             .into_iter()
             .map(|slot| slot_terminals(schema, slot))

@@ -673,7 +673,7 @@ impl Dispatcher {
     /// one worker the queue stops. `None` when the queue has no deadline.
     fn abandon_after(&self) -> Option<Duration> {
         let deadline = self.config.deadline_duration;
-        (!deadline.is_zero()).then(|| deadline + self.abandon_grace)
+        (!deadline.is_zero()).then(|| deadline.saturating_add(self.abandon_grace))
     }
 
     /// Run the poll loop. Returns when cancelled.
@@ -1053,7 +1053,7 @@ impl Dispatcher {
                         run_lease = run_lease + 1,
                         attempted_at = now(),
                         heartbeat_at = now(),
-                        deadline_at = now() + make_interval(secs => $3)
+                        deadline_at = now() + make_interval(secs => NULLIF($3, 0))
                     FROM claimed
                     WHERE awa.jobs_hot.id = claimed.id
                       AND awa.jobs_hot.state = 'available'

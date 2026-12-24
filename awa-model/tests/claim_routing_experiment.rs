@@ -1426,7 +1426,8 @@ async fn compact_directory_rejects_slot_count_change(pool: PgPool) -> TestResult
             changed.reset(&pool).await.unwrap_err(),
             changed.prepare_schema(&pool).await.unwrap_err(),
         ] {
-            assert!(error.to_string().contains("queue slot count"), "{error}");
+            let message = error.to_string().replace('_', " ");
+            assert!(message.contains("queue slot count"), "{error}");
         }
     }
     let mut worker = pool.acquire().await?;

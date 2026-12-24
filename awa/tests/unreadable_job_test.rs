@@ -147,3 +147,54 @@ async fn an_unreadable_job_fails_alone() {
     assert_eq!(never.state, JobState::Scheduled);
     client.shutdown(Duration::from_secs(5)).await;
 }
+
+/// All schedules are read by one statement, so one that can't be read would
+/// stop every other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_schedule_leaves_the_others_running() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool();
+    for (name, args, metadata, tags) in [
+        ("deep-args", DEEP, "'{}'", "'{}'"),
+        ("large-number", "'{}'", "'{\"n\": 1e400}'", "'{}'"),
+        ("null-tag", "'{}'", "'{}'", "ARRAY[NULL, 'a']"),
+        ("plain", "'{}'", "'{}'", "'{}'"),
+    ] {
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO awa.cron_jobs (name, cron_expr, kind, queue, args, metadata, tags) \
+             VALUES ('{name}', '* * * * * *', 'plain', '{name}', {args}::jsonb, \
+                     {metadata}::jsonb, {tags}::text[])"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    let schedules = awa_model::cron::list_cron_jobs(pool).await.unwrap();
+    assert_eq!(schedules.len(), 4);
+    assert_eq!(schedules[2].tags, vec!["a".to_string()]);
+
+    let client = Client::builder(pool.clone())
+        .queue("plain", QueueConfig::default())
+        .register_worker(PlainWorker)
+        .build()
+        .unwrap();
+    client.start().await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let fired: bool = sqlx::query_scalar(
+            "SELECT last_enqueued_at IS NOT NULL FROM awa.cron_jobs WHERE name = 'plain'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if fired {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the readable schedule never fired"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    client.shutdown(Duration::from_secs(5)).await;
+}

@@ -1,4 +1,5 @@
 use crate::audited_sql;
+use crate::begin_with_step;
 use crate::dlq::DlqMetadata;
 use crate::error::AwaError;
 use crate::isolation::BeginReadCommitted;
@@ -601,6 +602,7 @@ macro_rules! bind_lane_heads {
 fn queue_storage_recent_jobs_cte(schema: &str, since: &str) -> String {
     let available = crate::queue_storage::available_lane_rows_sql(
         schema,
+        None,
         "head_signal",
         "ready.created_at",
         &format!("ready.created_at >= {since}"),
@@ -720,8 +722,10 @@ fn queue_storage_recent_jobs_cte(schema: &str, since: &str) -> String {
 // before another source opens a different set of retained partitions.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KindCountSource {
-    Available,
-    Leased,
+    /// The unclaimed rows of one queue slot.
+    Available(usize),
+    /// The leases whose ready row is in one queue slot.
+    Leased(usize),
     Deferred,
     /// The done rows of one queue slot.
     Done(usize),
@@ -733,10 +737,8 @@ enum KindCountSource {
 // Generate only this source's relations: unused CTEs would still acquire
 // relation locks during parse/plan before execution could discard them.
 fn queue_storage_kind_count_source_sql(schema: &str, source: KindCountSource) -> String {
-    let available =
-        crate::queue_storage::available_lane_rows_sql(schema, "heads", "ready.kind", "TRUE", None);
     match source {
-        KindCountSource::Available => format!(
+        KindCountSource::Available(slot) => format!(
             r#"
         WITH heads AS MATERIALIZED (
             SELECT queue, priority, enqueue_shard, claim_seq, next_seq
@@ -753,9 +755,17 @@ fn queue_storage_kind_count_source_sql(schema: &str, source: KindCountSource) ->
                 {available}
             ) AS lane
             GROUP BY lane.kind, heads.queue
-            "#
+            "#,
+            available = crate::queue_storage::available_lane_rows_sql(
+                schema,
+                Some(slot),
+                "heads",
+                "ready.kind",
+                "TRUE",
+                None,
+            ),
         ),
-        KindCountSource::Leased => format!(
+        KindCountSource::Leased(slot) => format!(
             r#"
             SELECT
                 ready.kind, leases.queue, count(*)::bigint AS n, 0::bigint AS n_recent,
@@ -763,7 +773,7 @@ fn queue_storage_kind_count_source_sql(schema: &str, source: KindCountSource) ->
                 count(*) FILTER (WHERE leases.state = 'running')::bigint AS running,
                 0::bigint AS failed, 0::bigint AS dead_lettered
             FROM {schema}.leases AS leases
-            JOIN {schema}.ready_entries AS ready
+            JOIN {ready} AS ready
               ON ready.ready_slot = leases.ready_slot
              AND ready.ready_generation = leases.ready_generation
              AND ready.queue = leases.queue
@@ -775,7 +785,7 @@ fn queue_storage_kind_count_source_sql(schema: &str, source: KindCountSource) ->
              -- Moving a ready row tombstones the old one and re-inserts the same
              -- attempt, which can reuse the old lane_seq on the new lane.
              AND NOT EXISTS (
-                 SELECT 1 FROM {schema}.ready_tombstones AS tomb
+                 SELECT 1 FROM {tombstones} AS tomb
                  WHERE tomb.ready_slot = ready.ready_slot
                    AND tomb.ready_generation = ready.ready_generation
                    AND tomb.queue = ready.queue
@@ -784,8 +794,11 @@ fn queue_storage_kind_count_source_sql(schema: &str, source: KindCountSource) ->
                    AND tomb.lane_seq = ready.lane_seq
                    OFFSET 0
              )
+            WHERE leases.ready_slot = {slot}
             GROUP BY ready.kind, leases.queue
-            "#
+            "#,
+            ready = crate::queue_storage::ready_child_name(schema, slot),
+            tombstones = crate::queue_storage::ready_tombstone_child_name(schema, slot),
         ),
         KindCountSource::Deferred => format!(
             r#"
@@ -2085,6 +2098,12 @@ where
 ///
 /// On queue storage this also drains the queue's stripes: queues named
 /// `<queue>#<digits>`. Jobs enqueued after the drain starts are left alone.
+///
+/// Queue storage commits the drain in chunks. If a later chunk fails, the jobs
+/// of the earlier ones stay cancelled, and the error does not say how many
+/// they were. Draining again finishes the rest, along with any jobs enqueued
+/// since. For exact totals, use a `cancel` batch operation filtered on the
+/// queue.
 pub async fn drain_queue(pool: &PgPool, queue: &str) -> Result<u64, AwaError> {
     if let Some(store) = active_queue_storage(pool).await? {
         return store.drain_queue(pool, queue).await;
@@ -3731,21 +3750,26 @@ async fn queue_overviews_with(
             )
         );
 
-        // Open receipt claims are counted slot by slot first; see
-        // `queue_storage_open_claims`.
+        let schema = store.schema().to_string();
         let rows =
             queue_storage_gated_read_with_open_claims(&store, pool, gate, |conn, heads, open| {
                 let sql = sql.clone();
+                let schema = schema.clone();
                 let heads = heads.clone();
                 let queues = open.queues.clone();
                 Box::pin(async move {
-                    Ok(bind_lane_heads!(
-                        sqlx::query_as::<_, QueueOverview>(audited_sql(sql)),
-                        heads
-                    )
-                    .bind(queues)
-                    .fetch_all(conn)
-                    .await?)
+                    let ring =
+                        queue_storage_ring_counts(conn, &schema, heads, Finished::Recent).await?;
+                    Ok(sqlx::query_as::<_, QueueOverview>(audited_sql(sql))
+                        .bind(ring.queues)
+                        .bind(ring.available)
+                        .bind(ring.available_is_estimate)
+                        .bind(ring.oldest_run_at)
+                        .bind(ring.failed)
+                        .bind(ring.completed)
+                        .bind(queues)
+                        .fetch_all(conn)
+                        .await?)
                 })
             })
             .await?;
@@ -4273,22 +4297,10 @@ pub async fn state_counts(pool: &PgPool) -> Result<StateCounts, AwaError> {
         let sql = format!(
             r#"
             SELECT
-                COALESCE((SELECT count(*)::bigint FROM {schema}.deferred_jobs WHERE state = 'scheduled'), 0) AS scheduled,
-                COALESCE(avail.available, 0) AS available,
-                COALESCE(avail.available_is_estimate, FALSE) AS available_is_estimate,
-                COALESCE((SELECT count(*)::bigint FROM {schema}.leases WHERE state = 'running'), 0)
-                  + $6::bigint AS running,
-                -- A completion batch carries its size, so completed jobs are
-                -- counted without expanding batches through `terminal_jobs`.
-                -- Tombstones mark batch members deleted or retried since.
-                COALESCE((SELECT sum(completed_count)::bigint FROM {schema}.receipt_completion_batches), 0)
-                  - COALESCE((SELECT count(*)::bigint FROM {schema}.receipt_completion_tombstones), 0)
-                  + COALESCE((SELECT count(*)::bigint FROM {schema}.done_entries WHERE state = 'completed'), 0)
-                  AS completed,
-                COALESCE((SELECT count(*)::bigint FROM {schema}.deferred_jobs WHERE state = 'retryable'), 0) AS retryable,
-                COALESCE((SELECT count(*)::bigint FROM {schema}.done_entries WHERE state = 'failed'), 0)
-                  + COALESCE((SELECT count(*)::bigint FROM {schema}.dlq_entries), 0) AS failed,
-                COALESCE((SELECT count(*)::bigint FROM {schema}.done_entries WHERE state = 'cancelled'), 0) AS cancelled,
+                (SELECT count(*) FROM {schema}.deferred_jobs WHERE state = 'scheduled') AS scheduled,
+                (SELECT count(*) FROM {schema}.deferred_jobs WHERE state = 'retryable') AS retryable,
+                (SELECT count(*) FROM {schema}.leases WHERE state = 'running') AS running,
+                (SELECT count(*) FROM {schema}.dlq_entries) AS dead_lettered,
                 -- INVARIANT: `waiting_external` is leases-only on purpose — it
                 -- needs no `lease_claim_batches` branch like `running` above.
                 -- A receipt claim cannot be `waiting_external` while it lives on
@@ -4300,47 +4312,36 @@ pub async fn state_counts(pool: &PgPool) -> Result<StateCounts, AwaError> {
                 -- `leases` by construction. (Same reasoning at the worker
                 -- health-metrics gauge, maintenance.rs
                 -- publish_queue_storage_health_metrics.)
-                COALESCE((SELECT count(*)::bigint FROM {schema}.leases WHERE state = 'waiting_external'), 0) AS waiting_external
-            FROM (
-                SELECT
-                    sum(available)::bigint AS available,
-                    bool_or(available_is_estimate) AS available_is_estimate
-                FROM ({available}) AS lanes
-            ) AS avail
+                (SELECT count(*) FROM {schema}.leases WHERE state = 'waiting_external')
+                    AS waiting_external
             "#,
-            available = crate::queue_storage::available_by_queue_sql_from(
-                store.schema(),
-                CAPTURED_LANE_HEADS_SQL
-            ),
             schema = store.schema(),
         );
 
-        let (
-            scheduled,
-            available,
-            available_is_estimate,
-            running,
-            completed,
-            retryable,
-            failed,
-            cancelled,
-            waiting_external,
-        ): (i64, i64, bool, i64, i64, i64, i64, i64, i64) =
-            // Compact receipt claims (#246) live in `lease_claim_batches` until
-            // materialised; they are counted as running alongside the `leases`
-            // leg, slot by slot first: see `queue_storage_open_claims`.
-            queue_storage_read_with_open_claims(&store, pool, |conn, heads, open| {
-                let sql = sql.clone();
-                let heads = heads.clone();
-                let running_claims = open.job_ids.len() as i64;
-                Box::pin(async move {
-                    Ok(bind_lane_heads!(sqlx::query_as(audited_sql(sql)), heads)
-                        .bind(running_claims)
-                        .fetch_one(conn)
-                        .await?)
-                })
+        let schema = store.schema().to_string();
+        let (ring, open, (scheduled, retryable, leased, dead_lettered, waiting_external)): (
+            RingCounts,
+            i64,
+            (i64, i64, i64, i64, i64),
+        ) = queue_storage_read_with_open_claims(&store, pool, |conn, heads, open| {
+            let sql = sql.clone();
+            let schema = schema.clone();
+            let heads = heads.clone();
+            let open = open.job_ids.len() as i64;
+            Box::pin(async move {
+                let ring =
+                    queue_storage_ring_counts(&mut *conn, &schema, heads, Finished::All).await?;
+                let outside = sqlx::query_as(audited_sql(sql)).fetch_one(conn).await?;
+                Ok((ring, open, outside))
             })
-            .await?;
+        })
+        .await?;
+        let available = ring.available.iter().sum();
+        let available_is_estimate = ring.available_is_estimate.contains(&true);
+        let running = leased + open;
+        let completed = ring.completed.iter().sum();
+        let failed = ring.failed.iter().sum::<i64>() + dead_lettered;
+        let cancelled = ring.cancelled.iter().sum();
 
         return Ok(StateCounts {
             counts: HashMap::from([
@@ -4464,25 +4465,184 @@ impl From<Vec<LaneHead>> for LaneHeads {
     }
 }
 
+impl LaneHeads {
+    /// The lanes at `positions`.
+    fn select(&self, positions: &[usize]) -> Self {
+        let mut lanes = Self::default();
+        for &lane in positions {
+            lanes.queues.push(self.queues[lane].clone());
+            lanes.priorities.push(self.priorities[lane]);
+            lanes.enqueue_shards.push(self.enqueue_shards[lane]);
+            lanes.claim_seqs.push(self.claim_seqs[lane]);
+            lanes.next_seqs.push(self.next_seqs[lane]);
+        }
+        lanes
+    }
+}
+
+/// Which finished jobs [`queue_storage_ring_counts`] counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Finished {
+    /// All that the ring retains.
+    All,
+    /// Jobs completed in the last hour and every failed one, as `completed`
+    /// and `failed`; `cancelled` is 0.
+    Recent,
+}
+
+/// What the queue ring holds of each queue, as parallel columns ready to bind
+/// as arrays.
+#[derive(Debug, Default)]
+struct RingCounts {
+    queues: Vec<String>,
+    available: Vec<i64>,
+    available_is_estimate: Vec<bool>,
+    /// The earliest `run_at` among the unclaimed rows read.
+    oldest_run_at: Vec<Option<DateTime<Utc>>>,
+    completed: Vec<i64>,
+    failed: Vec<i64>,
+    cancelled: Vec<i64>,
+}
+
+impl RingCounts {
+    /// The index of `queue`'s row, added if new.
+    fn row(&mut self, index: &mut HashMap<String, usize>, queue: &str) -> usize {
+        if let Some(&row) = index.get(queue) {
+            return row;
+        }
+        index.insert(queue.to_string(), self.queues.len());
+        self.queues.push(queue.to_string());
+        self.available.push(0);
+        self.available_is_estimate.push(false);
+        self.oldest_run_at.push(None);
+        self.completed.push(0);
+        self.failed.push(0);
+        self.cancelled.push(0);
+        self.queues.len() - 1
+    }
+}
+
+/// Counts each queue's jobs in the queue ring, one slot at a time in a
+/// savepoint that is then rolled back, so a reader holds one slot's partitions
+/// rather than all of them. `available` is exact up to
+/// [`AVAILABLE_LANE_EXACT_COUNT_CAP`] unclaimed rows a lane, as in
+/// [`crate::queue_storage::available_by_queue_sql`]. A lane found to hold more
+/// is not walked in later slots, so its oldest job is looked for from the
+/// oldest slot on.
+async fn queue_storage_ring_counts(
+    conn: &mut sqlx::PgConnection,
+    schema: &str,
+    heads: LaneHeads,
+    finished: Finished,
+) -> Result<RingCounts, AwaError> {
+    // Parked slots, which `queue_ring_slots` does not list, hold jobs moved
+    // out of the oldest slots.
+    let slots: Vec<i32> = sqlx::query_scalar(audited_sql(format!(
+        "SELECT slots.slot FROM {} AS slots \
+         LEFT JOIN {schema}.queue_ring_slots AS ring ON ring.slot = slots.slot \
+         ORDER BY ring.generation NULLS FIRST, slots.slot",
+        crate::queue_storage::queue_slots_sql(schema)
+    )))
+    .fetch_all(&mut *conn)
+    .await?;
+
+    let mut counts = RingCounts::default();
+    let mut index = HashMap::new();
+    let lane_rows: Vec<usize> = heads
+        .queues
+        .iter()
+        .map(|queue| counts.row(&mut index, queue))
+        .collect();
+    let mut walked = vec![0_i64; lane_rows.len()];
+    sqlx::query("SAVEPOINT awa_ring_counts")
+        .execute(&mut *conn)
+        .await?;
+    for slot in slots {
+        let slot = crate::queue_storage::ring_slot_number(slot, "queue")?;
+        let lanes: Vec<usize> = (0..walked.len())
+            .filter(|&lane| {
+                walked[lane] <= AVAILABLE_LANE_EXACT_COUNT_CAP
+                    && heads.claim_seqs[lane] < heads.next_seqs[lane]
+            })
+            .collect();
+        if !lanes.is_empty() {
+            let rows: Vec<(i64, i64, Option<DateTime<Utc>>)> = bind_lane_heads!(
+                sqlx::query_as(audited_sql(
+                    crate::queue_storage::available_lanes_in_slot_sql(schema, slot)
+                )),
+                heads.select(&lanes)
+            )
+            .persistent(false)
+            .fetch_all(&mut *conn)
+            .await?;
+            for (position, rows, oldest) in rows {
+                let Some(&lane) = usize::try_from(position - 1)
+                    .ok()
+                    .and_then(|position| lanes.get(position))
+                else {
+                    continue;
+                };
+                walked[lane] += rows;
+                let known = &mut counts.oldest_run_at[lane_rows[lane]];
+                *known = match (*known, oldest) {
+                    (Some(known), Some(oldest)) => Some(known.min(oldest)),
+                    (known, oldest) => known.or(oldest),
+                };
+            }
+        }
+        let sql = match finished {
+            Finished::All => crate::queue_storage::finished_in_slot_sql(schema, slot),
+            Finished::Recent => crate::queue_storage::recently_finished_in_slot_sql(schema, slot),
+        };
+        let rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(audited_sql(sql))
+            .persistent(false)
+            .fetch_all(&mut *conn)
+            .await?;
+        for (queue, completed, failed, cancelled) in rows {
+            let row = counts.row(&mut index, &queue);
+            counts.completed[row] += completed;
+            counts.failed[row] += failed;
+            counts.cancelled[row] += cancelled;
+        }
+        sqlx::query("ROLLBACK TO SAVEPOINT awa_ring_counts")
+            .execute(&mut *conn)
+            .await?;
+    }
+    sqlx::query("RELEASE SAVEPOINT awa_ring_counts")
+        .execute(&mut *conn)
+        .await?;
+    for (lane, rows) in walked.into_iter().enumerate() {
+        let row = lane_rows[lane];
+        if rows > AVAILABLE_LANE_EXACT_COUNT_CAP {
+            counts.available[row] += (heads.next_seqs[lane] - heads.claim_seqs[lane]).max(0);
+            counts.available_is_estimate[row] = true;
+        } else {
+            counts.available[row] += rows;
+        }
+    }
+    Ok(counts)
+}
+
 async fn queue_storage_base_kind_counts(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     store: &QueueStorage,
     heads: LaneHeads,
 ) -> Result<Vec<KindQueueCounts>, AwaError> {
-    // Done rows are counted one queue slot at a time: one statement over all
-    // slots would hold back prune of every one of them until it ends.
-    let finished = queue_storage_ready_slots(tx.as_mut(), store.schema())
+    // Rows in the ring are counted one queue slot at a time: one statement
+    // over all slots would hold back prune of every one of them until it ends.
+    let in_ring = queue_storage_ready_slots(tx.as_mut(), store.schema())
         .await?
         .into_iter()
-        .map(KindCountSource::Done);
-    let sources = [
-        KindCountSource::Available,
-        KindCountSource::Leased,
-        KindCountSource::Deferred,
-        KindCountSource::Dlq,
-    ]
-    .into_iter()
-    .chain(finished);
+        .flat_map(|slot| {
+            [
+                KindCountSource::Available(slot),
+                KindCountSource::Leased(slot),
+                KindCountSource::Done(slot),
+            ]
+        });
+    let sources = [KindCountSource::Deferred, KindCountSource::Dlq]
+        .into_iter()
+        .chain(in_ring);
     let mut counts = Vec::new();
     for source in sources {
         let sql = queue_storage_kind_count_source_sql(store.schema(), source);
@@ -4490,7 +4650,7 @@ async fn queue_storage_base_kind_counts(
             .execute(tx.as_mut())
             .await?;
         let mut query = sqlx::query_as::<_, KindQueueCounts>(audited_sql(sql)).persistent(false);
-        if source == KindCountSource::Available {
+        if matches!(source, KindCountSource::Available(_)) {
             query = bind_lane_heads!(query, heads.clone());
         }
         counts.extend(query.fetch_all(tx.as_mut()).await?);
@@ -4566,51 +4726,134 @@ async fn queue_storage_claim_slots(
 /// Receipt claims that are running without a `leases` row, as parallel
 /// columns ready to bind as arrays.
 #[derive(Debug, Default)]
-struct OpenClaims {
-    job_ids: Vec<i64>,
-    run_leases: Vec<i64>,
+pub(crate) struct OpenClaims {
+    pub(crate) job_ids: Vec<i64>,
+    pub(crate) run_leases: Vec<i64>,
+    pub(crate) ready_slots: Vec<i32>,
     queues: Vec<String>,
+    deadlines: Vec<Option<DateTime<Utc>>>,
+    claimed_at: Vec<DateTime<Utc>>,
+    /// The job's kind, `None` in the rare case that no ready row gives it.
+    kinds: Vec<Option<String>>,
 }
 
-/// The open receipt claims, read one claim slot at a time.
+/// A row of [`crate::queue_storage::unsettled_receipt_claims_sql_in_slot`].
+#[derive(sqlx::FromRow)]
+struct UnsettledClaim {
+    job_id: i64,
+    run_lease: i64,
+    queue: String,
+    deadline_at: Option<DateTime<Utc>>,
+    claimed_at: DateTime<Utc>,
+    ready_slot: i32,
+}
+
+/// The open receipt claims, read one claim slot and then one ready slot at a
+/// time.
 ///
 /// Each slot is read inside a savepoint that is then rolled back, which
 /// releases the locks on that slot's partitions before the next slot is read.
-/// One statement over the claim-ring parents would hold `ACCESS SHARE` on every
-/// claim partition until the transaction ends; admin reads polled back to back
-/// then leave claim prune no moment to lock the sealed slot, and once the ring
+/// One statement over a ring's parents would hold `ACCESS SHARE` on every one
+/// of its partitions until the transaction ends; admin reads polled back to
+/// back then leave prune no moment to lock the sealed slot, and once the ring
 /// stalls the growing current slot makes each read slower still.
-async fn queue_storage_open_claims(
+pub(crate) async fn queue_storage_open_claims(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     store: &QueueStorage,
 ) -> Result<OpenClaims, AwaError> {
     let schema = store.schema();
-    let mut open = OpenClaims::default();
-    for slot in queue_storage_claim_slots(tx, store).await? {
-        let open_running =
-            crate::queue_storage::open_receipt_running_claims_sql_in_slot(schema, slot);
-        sqlx::query("SAVEPOINT awa_open_claims")
-            .execute(tx.as_mut())
-            .await?;
-        let rows: Vec<(i64, i64, String)> = sqlx::query_as(audited_sql(format!(
-            "SELECT job_id, run_lease, queue FROM ({open_running}) AS open_claims"
-        )))
+    let slots = queue_storage_claim_slots(tx, store).await?;
+    sqlx::query("SAVEPOINT awa_open_claims")
+        .execute(tx.as_mut())
+        .await?;
+    // Each statement names one slot's partitions, so it runs unprepared
+    // rather than staying in a pooled connection's statement cache.
+    let mut unsettled: std::collections::BTreeMap<i32, Vec<UnsettledClaim>> = Default::default();
+    for slot in slots {
+        let claims: Vec<UnsettledClaim> = sqlx::query_as(audited_sql(
+            crate::queue_storage::unsettled_receipt_claims_sql_in_slot(schema, slot),
+        ))
         .persistent(false)
         .fetch_all(tx.as_mut())
         .await?;
         sqlx::query("ROLLBACK TO SAVEPOINT awa_open_claims")
             .execute(tx.as_mut())
             .await?;
-        sqlx::query("RELEASE SAVEPOINT awa_open_claims")
-            .execute(tx.as_mut())
-            .await?;
-        for (job_id, run_lease, queue) in rows {
-            open.job_ids.push(job_id);
-            open.run_leases.push(run_lease);
-            open.queues.push(queue);
+        for claim in claims {
+            unsettled.entry(claim.ready_slot).or_default().push(claim);
         }
     }
+
+    let mut open = OpenClaims::default();
+    let mut moved = Vec::new();
+    for (ready_slot, claims) in unsettled {
+        let slot = crate::queue_storage::ring_slot_number(ready_slot, "queue")?;
+        for (claim, done, kind) in settle_claims(tx, schema, Some(slot), claims).await? {
+            match (done, kind) {
+                (true, _) => {}
+                (false, Some(kind)) => open.push(claim, Some(kind)),
+                (false, None) => moved.push(claim),
+            }
+        }
+    }
+    if !moved.is_empty() {
+        for (claim, done, kind) in settle_claims(tx, schema, None, moved).await? {
+            if !done {
+                open.push(claim, kind);
+            }
+        }
+    }
+    sqlx::query("RELEASE SAVEPOINT awa_open_claims")
+        .execute(tx.as_mut())
+        .await?;
     Ok(open)
+}
+
+/// Each of `claims` with whether its attempt is done and its job's kind, from
+/// [`crate::queue_storage::claim_settlement_sql`]. Rolls back to the
+/// `awa_open_claims` savepoint to release the partitions it read.
+async fn settle_claims(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema: &str,
+    slot: Option<usize>,
+    claims: Vec<UnsettledClaim>,
+) -> Result<Vec<(UnsettledClaim, bool, Option<String>)>, AwaError> {
+    let job_ids: Vec<i64> = claims.iter().map(|claim| claim.job_id).collect();
+    let run_leases: Vec<i64> = claims.iter().map(|claim| claim.run_lease).collect();
+    let mut settled: HashMap<i64, (bool, Option<String>)> =
+        sqlx::query_as::<_, (i64, bool, Option<String>)>(audited_sql(
+            crate::queue_storage::claim_settlement_sql(schema, slot),
+        ))
+        .bind(job_ids)
+        .bind(run_leases)
+        .persistent(false)
+        .fetch_all(tx.as_mut())
+        .await?
+        .into_iter()
+        .map(|(ord, done, kind)| (ord, (done, kind)))
+        .collect();
+    sqlx::query("ROLLBACK TO SAVEPOINT awa_open_claims")
+        .execute(tx.as_mut())
+        .await?;
+    Ok((1..)
+        .zip(claims)
+        .map(|(ord, claim)| {
+            let (done, kind) = settled.remove(&ord).unwrap_or_default();
+            (claim, done, kind)
+        })
+        .collect())
+}
+
+impl OpenClaims {
+    fn push(&mut self, claim: UnsettledClaim, kind: Option<String>) {
+        self.job_ids.push(claim.job_id);
+        self.run_leases.push(claim.run_lease);
+        self.ready_slots.push(claim.ready_slot);
+        self.queues.push(claim.queue);
+        self.deadlines.push(claim.deadline_at);
+        self.claimed_at.push(claim.claimed_at);
+        self.kinds.push(kind);
+    }
 }
 
 /// The future one [`queue_storage_read_with_open_claims`] read returns.
@@ -4704,46 +4947,22 @@ where
     Ok((value, untruncated))
 }
 
-// Keep only per-kind, per-queue aggregates in Rust, not every claim identity.
+/// The open receipt claims counted by kind and queue.
 async fn queue_storage_running_kind_counts(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     store: &QueueStorage,
 ) -> Result<Vec<(String, String, i64)>, AwaError> {
-    let schema = store.schema();
-    let slots = queue_storage_claim_slots(tx, store).await?;
-    let mut counts = Vec::new();
-    for slot in slots {
-        let open_running =
-            crate::queue_storage::open_receipt_running_claims_sql_in_slot(schema, slot);
-        sqlx::query("SAVEPOINT awa_kind_counts")
-            .execute(tx.as_mut())
-            .await?;
-        let rows: Vec<(String, String, i64)> = sqlx::query_as(audited_sql(format!(
-            r#"
-            -- A queue or priority move copies a ready row with its kind, so
-            -- any one of the job's ready rows gives it.
-            SELECT created.kind, open_claims.queue, count(*)::bigint
-            FROM ({open_running}) AS open_claims
-            CROSS JOIN LATERAL (
-                SELECT ready.kind
-                FROM {schema}.ready_entries AS ready
-                WHERE ready.job_id = open_claims.job_id
-                LIMIT 1
-            ) AS created
-            GROUP BY created.kind, open_claims.queue
-        "#
-        )))
-        .fetch_all(tx.as_mut())
-        .await?;
-        sqlx::query("ROLLBACK TO SAVEPOINT awa_kind_counts")
-            .execute(tx.as_mut())
-            .await?;
-        sqlx::query("RELEASE SAVEPOINT awa_kind_counts")
-            .execute(tx.as_mut())
-            .await?;
-        counts.extend(rows);
+    let open = queue_storage_open_claims(tx, store).await?;
+    let mut counts: HashMap<(String, String), i64> = HashMap::new();
+    for (kind, queue) in open.kinds.into_iter().zip(open.queues) {
+        if let Some(kind) = kind {
+            *counts.entry((kind, queue)).or_default() += 1;
+        }
     }
-    Ok(counts)
+    Ok(counts
+        .into_iter()
+        .map(|((kind, queue), n)| (kind, queue, n))
+        .collect())
 }
 
 /// Counts by kind and queue of the jobs in every state but completed, and of
@@ -5162,7 +5381,7 @@ async fn queue_storage_distinct_names(
 }
 
 /// Every slot that can hold ready rows, parked ones included.
-async fn queue_storage_ready_slots(
+pub(crate) async fn queue_storage_ready_slots(
     connection: &mut sqlx::PgConnection,
     schema: &str,
 ) -> Result<Vec<usize>, AwaError> {
@@ -5889,10 +6108,10 @@ fn queue_storage_lease_attention_live(schema: &str) -> String {
     )
 }
 
-/// The open receipt claims of one claim slot. A claim never waits for a
-/// callback: registering one materialises it into `leases` first.
-fn queue_storage_claim_attention_live(schema: &str, slot: usize) -> String {
-    let open = crate::queue_storage::open_receipt_running_claim_times_sql_in_slot(schema, slot);
+/// The open receipt claims bound as `$5` to `$8`, parallel arrays of
+/// `job_id`, `run_lease`, `deadline_at` and `claimed_at`. A claim never waits
+/// for a callback: registering one materialises it into `leases` first.
+fn queue_storage_claim_attention_live(schema: &str) -> String {
     format!(
         r#"
         SELECT
@@ -5901,7 +6120,8 @@ fn queue_storage_claim_attention_live(schema: &str, slot: usize) -> String {
             open_claims.deadline_at,
             NULL::timestamptz AS callback_timeout_at,
             COALESCE(attempt.heartbeat_at, open_claims.claimed_at) AS beat
-        FROM ({open}) AS open_claims
+        FROM unnest($5::bigint[], $6::bigint[], $7::timestamptz[], $8::timestamptz[])
+             AS open_claims(job_id, run_lease, deadline_at, claimed_at)
         LEFT JOIN {schema}.attempt_state AS attempt
           ON attempt.job_id = open_claims.job_id
          AND attempt.run_lease = open_claims.run_lease
@@ -5909,12 +6129,10 @@ fn queue_storage_claim_attention_live(schema: &str, slot: usize) -> String {
     )
 }
 
-/// [`attention_sql`] over `leases`, then over each claim slot that may hold
-/// an open claim, in one repeatable-read snapshot so an attempt that
-/// materialises between the two is read once. Each statement runs in a
-/// savepoint that is rolled back, releasing its ring partitions' locks
-/// before the next, as [`queue_storage_open_claims`] does. Also returns
-/// whether no ring partition was truncated while the snapshot was in use.
+/// [`attention_sql`] over `leases`, then over the open receipt claims, in one
+/// repeatable-read snapshot so an attempt that materialises between the two is
+/// read once. Also returns whether no ring partition was truncated while the
+/// snapshot was in use.
 async fn queue_storage_attention(
     store: &QueueStorage,
     pool: &PgPool,
@@ -5942,31 +6160,27 @@ async fn queue_storage_attention(
         .execute(tx.as_mut())
         .await?;
     let bounds = attention_bounds(tx.as_mut(), query).await?;
-    let mut rows = Vec::new();
-    let mut statements = vec![attention_sql(&queue_storage_lease_attention_live(schema))];
-    for slot in queue_storage_claim_slots(&mut tx, store).await? {
-        statements.push(attention_sql(&queue_storage_claim_attention_live(
-            schema, slot,
-        )));
-    }
-    for sql in statements {
-        sqlx::query("SAVEPOINT awa_attention")
-            .execute(tx.as_mut())
-            .await?;
-        // A claim slot's statement names its partitions, so none is kept in
-        // a pooled connection's statement cache.
+    // The claims first: their reads release what they lock.
+    let open = queue_storage_open_claims(&mut tx, store).await?;
+    let mut rows = bind_attention(
+        attention_sql(&queue_storage_lease_attention_live(schema)),
+        &bounds,
+    )
+    .fetch_all(tx.as_mut())
+    .await?;
+    if !open.job_ids.is_empty() {
         rows.extend(
-            bind_attention(sql, &bounds)
-                .persistent(false)
-                .fetch_all(tx.as_mut())
-                .await?,
+            bind_attention(
+                attention_sql(&queue_storage_claim_attention_live(schema)),
+                &bounds,
+            )
+            .bind(open.job_ids)
+            .bind(open.run_leases)
+            .bind(open.deadlines)
+            .bind(open.claimed_at)
+            .fetch_all(tx.as_mut())
+            .await?,
         );
-        sqlx::query("ROLLBACK TO SAVEPOINT awa_attention")
-            .execute(tx.as_mut())
-            .await?;
-        sqlx::query("RELEASE SAVEPOINT awa_attention")
-            .execute(tx.as_mut())
-            .await?;
     }
     tx.commit().await?;
     let untruncated = snapshot
@@ -6127,8 +6341,9 @@ pub async fn complete_external(
     payload: Option<serde_json::Value>,
     run_lease: Option<i64>,
 ) -> Result<JobRow, AwaError> {
-    let mut tx = pool.begin_read_committed().await?;
-    let row = complete_external_in_tx(&mut tx, callback_id, payload, run_lease).await?;
+    let (tx, row) = begin_with_step!(pool, |tx| {
+        complete_external_in_tx(tx, callback_id, payload.clone(), run_lease).await
+    });
     tx.commit().await?;
     Ok(row)
 }
@@ -6208,8 +6423,9 @@ pub async fn complete_external_with(
     callback_id: Uuid,
     opts: ExternalCompletion,
 ) -> Result<JobRow, AwaError> {
-    let mut tx = pool.begin_read_committed().await?;
-    let row = complete_external_with_in_tx(&mut tx, callback_id, opts).await?;
+    let (tx, row) = begin_with_step!(pool, |tx| {
+        complete_external_with_in_tx(tx, callback_id, opts.clone()).await
+    });
     tx.commit().await?;
     Ok(row)
 }
@@ -6235,8 +6451,9 @@ pub async fn complete_external_reporting_output(
     callback_id: Uuid,
     opts: ExternalCompletion,
 ) -> Result<(JobRow, Option<&'static str>), AwaError> {
-    let mut tx = pool.begin_read_committed().await?;
-    let reported = complete_external_reporting_output_in_tx(&mut tx, callback_id, opts).await?;
+    let (tx, reported) = begin_with_step!(pool, |tx| {
+        complete_external_reporting_output_in_tx(tx, callback_id, opts.clone()).await
+    });
     tx.commit().await?;
     Ok(reported)
 }
@@ -6333,8 +6550,9 @@ pub async fn resume_external(
     payload: Option<serde_json::Value>,
     run_lease: Option<i64>,
 ) -> Result<JobRow, AwaError> {
-    let mut tx = pool.begin_read_committed().await?;
-    let row = resume_external_in_tx(&mut tx, callback_id, payload, run_lease).await?;
+    let (tx, row) = begin_with_step!(pool, |tx| {
+        resume_external_in_tx(tx, callback_id, payload.clone(), run_lease).await
+    });
     tx.commit().await?;
     Ok(row)
 }
@@ -6438,8 +6656,9 @@ pub async fn fail_external(
     error: &str,
     run_lease: Option<i64>,
 ) -> Result<JobRow, AwaError> {
-    let mut tx = pool.begin_read_committed().await?;
-    let row = fail_external_in_tx(&mut tx, callback_id, error, run_lease).await?;
+    let (tx, row) = begin_with_step!(pool, |tx| {
+        fail_external_in_tx(tx, callback_id, error, run_lease).await
+    });
     tx.commit().await?;
     Ok(row)
 }
@@ -6511,8 +6730,9 @@ pub async fn retry_external(
     callback_id: Uuid,
     run_lease: Option<i64>,
 ) -> Result<JobRow, AwaError> {
-    let mut tx = pool.begin_read_committed().await?;
-    let row = retry_external_in_tx(&mut tx, callback_id, run_lease).await?;
+    let (tx, row) = begin_with_step!(pool, |tx| {
+        retry_external_in_tx(tx, callback_id, run_lease).await
+    });
     tx.commit().await?;
     Ok(row)
 }
@@ -6977,9 +7197,9 @@ pub async fn resolve_callback(
     default_action: DefaultAction,
     run_lease: Option<i64>,
 ) -> Result<ResolveOutcome, AwaError> {
-    let mut tx = pool.begin_read_committed().await?;
-    let outcome =
-        resolve_callback_in_tx(&mut tx, callback_id, payload, default_action, run_lease).await?;
+    let (tx, outcome) = begin_with_step!(pool, |tx| {
+        resolve_callback_in_tx(tx, callback_id, payload.clone(), default_action, run_lease).await
+    });
     tx.commit().await?;
     Ok(outcome)
 }
@@ -7840,6 +8060,7 @@ mod available_count_tests {
             let limit = AVAILABLE_LANE_EXACT_COUNT_CAP;
             let walk = available_lane_rows_sql(
                 schema,
+                None,
                 "heads",
                 "count(*)::bigint AS walked, min(ready.lane_seq) AS first, \
                  max(ready.lane_seq) AS last",

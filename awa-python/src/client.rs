@@ -698,6 +698,9 @@ impl PyClient {
         max_connections: u32,
         max_lifetime_seconds: Option<f64>,
     ) -> PyResult<Self> {
+        if max_connections == 0 {
+            return Err(validation_error("max_connections must be > 0"));
+        }
         let max_lifetime = max_lifetime_seconds
             .map(validate_max_lifetime_seconds)
             .transpose()?;

@@ -119,27 +119,32 @@ enum Commands {
         #[arg(long, default_value = "3000")]
         port: u16,
         /// Maximum number of database connections
-        #[arg(long, default_value = "10", env = "AWA_POOL_MAX")]
+        #[arg(long, default_value = "10", env = "AWA_POOL_MAX", value_parser = clap::value_parser!(u32).range(1..))]
         pool_max: u32,
         /// Minimum idle connections kept open
         #[arg(long, default_value = "2", env = "AWA_POOL_MIN")]
         pool_min: u32,
         /// Seconds before an idle connection is closed
-        #[arg(long, default_value = "300", env = "AWA_POOL_IDLE_TIMEOUT")]
+        #[arg(long, default_value = "300", env = "AWA_POOL_IDLE_TIMEOUT", value_parser = seconds(0))]
         pool_idle_timeout: u64,
         /// Maximum lifetime of a connection in seconds
-        #[arg(long, default_value = "1800", env = "AWA_POOL_MAX_LIFETIME")]
+        #[arg(long, default_value = "1800", env = "AWA_POOL_MAX_LIFETIME", value_parser = seconds(0))]
         pool_max_lifetime: u64,
         /// Seconds to wait when acquiring a connection
-        #[arg(long, default_value = "10", env = "AWA_POOL_ACQUIRE_TIMEOUT")]
+        #[arg(long, default_value = "10", env = "AWA_POOL_ACQUIRE_TIMEOUT", value_parser = seconds(1))]
         pool_acquire_timeout: u64,
         /// Seconds any one database statement from the UI may run; 0 leaves
         /// the server's setting. Bounds queries a closed or timed-out request
         /// leaves running, and the pool connections they hold.
-        #[arg(long, default_value = "60", env = "AWA_STATEMENT_TIMEOUT")]
+        #[arg(
+            long,
+            default_value = "60",
+            env = "AWA_STATEMENT_TIMEOUT",
+            value_parser = clap::value_parser!(u64).range(..=MAX_STATEMENT_TIMEOUT_SECS)
+        )]
         statement_timeout: u64,
         /// Cache TTL for dashboard queries in seconds
-        #[arg(long, default_value = "5", env = "AWA_CACHE_TTL")]
+        #[arg(long, default_value = "5", env = "AWA_CACHE_TTL", value_parser = seconds(0))]
         cache_ttl: u64,
         /// Hex-encoded 32-byte key used to verify callback signatures.
         #[arg(long, env = "AWA_CALLBACK_HMAC_SECRET", hide_env_values = true)]
@@ -190,9 +195,21 @@ enum Commands {
         #[arg(long)]
         json: bool,
         /// Seconds to wait for the database connection
-        #[arg(long, default_value = "5")]
+        #[arg(long, default_value = "5", value_parser = seconds(1))]
         connect_timeout: u64,
     },
+}
+
+/// Longest time, in seconds, an option may give: a century. The connection
+/// pool and the cache can't add much longer ones to a clock.
+const MAX_OPTION_SECS: u64 = 100 * 365 * 24 * 60 * 60;
+
+/// PostgreSQL's `statement_timeout` is a 32-bit count of milliseconds.
+const MAX_STATEMENT_TIMEOUT_SECS: u64 = i32::MAX as u64 / 1000;
+
+/// Parses a time in whole seconds, from `min` to [`MAX_OPTION_SECS`].
+fn seconds(min: u64) -> clap::builder::RangedU64ValueParser<u64> {
+    clap::value_parser!(u64).range(min..=MAX_OPTION_SECS)
 }
 
 #[derive(Subcommand)]
@@ -209,19 +226,19 @@ enum CallbackCommands {
         #[arg(long, default_value = "4000")]
         port: u16,
         /// Maximum number of database connections
-        #[arg(long, default_value = "10", env = "AWA_POOL_MAX")]
+        #[arg(long, default_value = "10", env = "AWA_POOL_MAX", value_parser = clap::value_parser!(u32).range(1..))]
         pool_max: u32,
         /// Minimum idle connections kept open
         #[arg(long, default_value = "2", env = "AWA_POOL_MIN")]
         pool_min: u32,
         /// Seconds before an idle connection is closed
-        #[arg(long, default_value = "300", env = "AWA_POOL_IDLE_TIMEOUT")]
+        #[arg(long, default_value = "300", env = "AWA_POOL_IDLE_TIMEOUT", value_parser = seconds(0))]
         pool_idle_timeout: u64,
         /// Maximum lifetime of a connection in seconds
-        #[arg(long, default_value = "1800", env = "AWA_POOL_MAX_LIFETIME")]
+        #[arg(long, default_value = "1800", env = "AWA_POOL_MAX_LIFETIME", value_parser = seconds(0))]
         pool_max_lifetime: u64,
         /// Seconds to wait when acquiring a connection
-        #[arg(long, default_value = "10", env = "AWA_POOL_ACQUIRE_TIMEOUT")]
+        #[arg(long, default_value = "10", env = "AWA_POOL_ACQUIRE_TIMEOUT", value_parser = seconds(1))]
         pool_acquire_timeout: u64,
         /// Hex-encoded 32-byte key used to verify callback signatures.
         /// Required unless `--allow-unsigned` is set.

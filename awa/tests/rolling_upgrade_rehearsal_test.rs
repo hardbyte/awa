@@ -18,7 +18,7 @@ use awa::{Client, ClientBuilder, JobArgs, JobContext, JobError, JobResult, Queue
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::env;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -946,7 +946,7 @@ async fn wait_for_drain(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a released awa-pg 0.6.19 environment"]
+#[ignore = "requires a released awa-pg environment"]
 async fn test_migrate_first_mixed_fleet_flip_and_fence() {
     let _rehearsal_guard = REHEARSAL_LOCK.lock().await;
     let mut report = RehearsalReport::new("migrate_first_mixed_fleet_flip_and_fence");
@@ -973,7 +973,7 @@ async fn test_migrate_first_mixed_fleet_flip_and_fence() {
     // Apply all current migrations while the released runtime and producer remain live.
     migrations::run(&pool)
         .await
-        .expect("current migrations must accept a live 0.6.19 runtime");
+        .expect("current migrations must accept a live released runtime");
     assert_eq!(schema_version(&pool).await, migrations::CURRENT_VERSION);
     let authority: String =
         sqlx::query_scalar("SELECT authority FROM awa.ring_cursor_authority WHERE singleton")
@@ -1115,7 +1115,7 @@ async fn test_migrate_first_mixed_fleet_flip_and_fence() {
 /// process is gone, and the job must complete on attempt 2. Which runtime
 /// rescued is recorded in the report, not asserted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a released awa-pg 0.6.19 environment"]
+#[ignore = "requires a released awa-pg environment"]
 async fn test_migrate_first_expired_deadline_claim_rescued_once_in_mixed_fleet() {
     let _rehearsal_guard = REHEARSAL_LOCK.lock().await;
     let mut report = RehearsalReport::new("migrate_first_deadline_rescue_handoff");
@@ -1437,7 +1437,7 @@ async fn wait_for_claim_cursor(
 /// it made could expire. Every runtime here is a real binary: the 0.6
 /// rotation is the released artifact's own, not SQL that emulates it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a released awa-pg 0.6.19 environment"]
+#[ignore = "requires a released awa-pg environment"]
 async fn test_compat_rescue_after_released_leader_rotates_claim_ring() {
     const CANARY_SEQ: i64 = 900_001;
     const DOOMED_SEQ: i64 = 900_002;
@@ -1459,7 +1459,7 @@ async fn test_compat_rescue_after_released_leader_rotates_claim_ring() {
     assert_eq!(schema_version(&pool).await, 40);
     migrations::run(&pool)
         .await
-        .expect("current migrations must accept a live 0.6.19 runtime");
+        .expect("current migrations must accept a live released runtime");
     assert_eq!(schema_version(&pool).await, migrations::CURRENT_VERSION);
     let authority: String =
         sqlx::query_scalar("SELECT authority FROM awa.ring_cursor_authority WHERE singleton")
@@ -1743,7 +1743,7 @@ async fn test_compat_rescue_after_released_leader_rotates_claim_ring() {
 /// migration lands; the released worker is then hard-killed (SIGKILL)
 /// mid-traffic, and the current fleet must rescue its in-flight work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a released awa-pg 0.6.19 environment"]
+#[ignore = "requires a released awa-pg environment"]
 async fn test_binary_first_current_refuses_v040_then_rolls_after_migration() {
     let _rehearsal_guard = REHEARSAL_LOCK.lock().await;
     let mut report = RehearsalReport::new("binary_first_refusal_then_roll");
@@ -1904,7 +1904,7 @@ async fn test_binary_first_current_refuses_v040_then_rolls_after_migration() {
 /// designed terminal state and attempt, and the DLQ to hold exactly the
 /// designed failures.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a released awa-pg 0.6.19 environment"]
+#[ignore = "requires a released awa-pg environment"]
 async fn test_migrate_first_full_workload_reconciles_designed_outcomes() {
     let _rehearsal_guard = REHEARSAL_LOCK.lock().await;
     let mut report = RehearsalReport::new("migrate_first_full_workload");
@@ -2141,7 +2141,7 @@ async fn test_migrate_first_full_workload_reconciles_designed_outcomes() {
 /// must come up unaided the moment the current migrations commit. Both versions must then
 /// claim and complete work concurrently before any flip.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a released awa-pg 0.6.19 environment"]
+#[ignore = "requires a released awa-pg environment"]
 async fn test_overlap_current_roll_races_live_migration() {
     let _rehearsal_guard = REHEARSAL_LOCK.lock().await;
     let mut report = RehearsalReport::new("overlap_roll_races_migration");
@@ -2342,7 +2342,7 @@ fn error_outputs(row: &awa::model::JobRow) -> Vec<Option<serde_json::Value>> {
 /// artifact without loss; compact receipt batches with and without
 /// outputs coexist.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a released awa-pg 0.6.19 environment"]
+#[ignore = "requires a released awa-pg environment"]
 async fn test_migrate_first_mixed_fleet_job_output() {
     let _rehearsal_guard = REHEARSAL_LOCK.lock().await;
     let mut report = RehearsalReport::new("migrate_first_mixed_fleet_job_output");
@@ -2977,5 +2977,181 @@ async fn test_released_worker_beside_an_attempt_guard() {
     }
     released.shutdown().await;
     report.phase("released_completion_waited_for_guard");
+    report.finish();
+}
+
+/// Every object in the `awa` schema, one line each: relations with their
+/// storage options, columns, constraints, indexes, views, triggers, types and
+/// functions. Column order is left out, because a column added by a later
+/// migration is last in an upgraded table.
+async fn schema_inventory(pool: &sqlx::PgPool) -> BTreeSet<String> {
+    let facts: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT format('relation %s kind=%s options=%s', c.relname, c.relkind,
+                      (SELECT string_agg(option, ',' ORDER BY option)
+                       FROM unnest(c.reloptions) AS option))
+        FROM pg_class AS c
+        WHERE c.relnamespace = 'awa'::regnamespace
+        UNION ALL
+        SELECT format('column %s.%s %s not_null=%s default=%s', c.relname, a.attname,
+                      format_type(a.atttypid, a.atttypmod), a.attnotnull,
+                      pg_get_expr(d.adbin, d.adrelid))
+        FROM pg_class AS c
+        JOIN pg_attribute AS a ON a.attrelid = c.oid
+        LEFT JOIN pg_attrdef AS d ON d.adrelid = c.oid AND d.adnum = a.attnum
+        WHERE c.relnamespace = 'awa'::regnamespace
+          AND c.relkind IN ('r', 'p', 'v', 'm')
+          AND a.attnum > 0 AND NOT a.attisdropped
+        UNION ALL
+        SELECT format('constraint %s.%s %s', conrelid::regclass, conname,
+                      pg_get_constraintdef(oid))
+        FROM pg_constraint WHERE connamespace = 'awa'::regnamespace
+        UNION ALL
+        SELECT format('index %s', indexdef) FROM pg_indexes WHERE schemaname = 'awa'
+        UNION ALL
+        SELECT format('view %s %s', viewname, md5(definition))
+        FROM pg_views WHERE schemaname = 'awa'
+        UNION ALL
+        SELECT format('trigger %s', pg_get_triggerdef(t.oid))
+        FROM pg_trigger AS t
+        JOIN pg_class AS c ON c.oid = t.tgrelid
+        WHERE c.relnamespace = 'awa'::regnamespace AND NOT t.tgisinternal
+        UNION ALL
+        SELECT format('type %s %s', t.typname,
+                      (SELECT string_agg(e.enumlabel, ',' ORDER BY e.enumsortorder)
+                       FROM pg_enum AS e WHERE e.enumtypid = t.oid))
+        FROM pg_type AS t
+        WHERE t.typnamespace = 'awa'::regnamespace AND t.typtype IN ('e', 'd')
+        UNION ALL
+        SELECT format('function %s %s', p.oid::regprocedure,
+                      CASE WHEN p.prokind = 'a' THEN 'aggregate'
+                           ELSE md5(pg_get_functiondef(p.oid)) END)
+        FROM pg_proc AS p WHERE p.pronamespace = 'awa'::regnamespace
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the awa schema's catalog");
+    facts.into_iter().collect()
+}
+
+/// Whether an upgraded schema is known to differ from a fresh one in `fact`.
+fn known_upgrade_difference(fact: &str) -> bool {
+    // 0.7 keeps the ring position in the rotation ledgers. A new schema
+    // leaves these compatibility columns empty; an upgraded one keeps 0.6's
+    // NOT NULL and has no default.
+    ["queue_ring", "lease_ring", "claim_ring"]
+        .iter()
+        .any(|ring| {
+            [
+                "_state.current_slot ",
+                "_state.generation ",
+                "_slots.generation ",
+            ]
+            .iter()
+            .any(|column| fact.starts_with(&format!("column {ring}{column}")))
+        })
+        // Added to a table that may already hold rows, so an upgrade does not
+        // scan them to validate it.
+        || (fact.starts_with("constraint ")
+            && fact.contains("receipt_completion_batches_outputs_cardinality"))
+}
+
+/// The facts only `upgraded` has, and those only `fresh` has.
+fn schema_drift<'a>(
+    upgraded: &'a BTreeSet<String>,
+    fresh: &'a BTreeSet<String>,
+) -> (Vec<&'a String>, Vec<&'a String>) {
+    let only_in = |left: &'a BTreeSet<String>, right: &'a BTreeSet<String>| {
+        left.difference(right)
+            .filter(|fact| !known_upgrade_difference(fact))
+            .collect()
+    };
+    (only_in(upgraded, fresh), only_in(fresh, upgraded))
+}
+
+/// Drop the `awa` schema and install the released version's.
+async fn install_released_schema(pool: &sqlx::PgPool) -> i32 {
+    reset_database(pool).await;
+    let released = Command::new(released_python())
+        .args([
+            "-c",
+            "import os, awa; awa.Client(os.environ['DATABASE_URL']).migrate()",
+        ])
+        .env("DATABASE_URL", database_url())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("run the released migrations");
+    assert!(
+        released.status.success(),
+        "released migrations failed:\n{}",
+        String::from_utf8_lossy(&released.stderr)
+    );
+    let version = schema_version(pool).await;
+    assert!(version < migrations::CURRENT_VERSION);
+    version
+}
+
+/// A database upgraded from the released version holds the same objects as a
+/// new one, whether awa applies the migrations or another tool runs their
+/// SQL. A 0.6 release can add a function or index outside the numbered
+/// migrations, and this fails when 0.7 neither adopts nor drops it.
+#[tokio::test]
+#[ignore = "requires a released awa-pg environment"]
+async fn test_upgraded_schema_matches_a_fresh_install() {
+    let _guard = REHEARSAL_LOCK.lock().await;
+    let mut report = RehearsalReport::new("schema_inventory");
+    let pool = pool().await;
+
+    let released_version = install_released_schema(&pool).await;
+    report.fact("released_schema_version", released_version);
+    migrations::run(&pool)
+        .await
+        .expect("upgrade the released schema");
+    let upgraded = schema_inventory(&pool).await;
+    report.phase("upgraded");
+
+    install_released_schema(&pool).await;
+    for (version, _, sql) in migrations::migration_sql_range(released_version, i32::MAX) {
+        sqlx::raw_sql(audited_sql(sql))
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|err| panic!("apply the SQL of v{version}: {err}"));
+    }
+    let upgraded_by_sql = schema_inventory(&pool).await;
+    report.phase("upgraded_by_sql");
+
+    reset_database(&pool).await;
+    migrations::run(&pool).await.expect("install a new schema");
+    let fresh = schema_inventory(&pool).await;
+    report.fact("fresh_objects", fresh.len());
+    report.phase("fresh_schema_installed");
+
+    let (left_over, absent) = schema_drift(&upgraded, &fresh);
+    assert!(
+        left_over.is_empty() && absent.is_empty(),
+        "only in the upgraded schema: {left_over:#?}\nonly in the fresh schema: {absent:#?}"
+    );
+    let (left_over, mut absent) = schema_drift(&upgraded_by_sql, &fresh);
+    // The upgrade guide has these built with `awa storage build-tag-index`.
+    absent.retain(|fact| !fact.contains("_tags_idx"));
+    assert!(
+        left_over.is_empty() && absent.is_empty(),
+        "only in the schema upgraded by SQL: {left_over:#?}\nonly in the fresh schema: {absent:#?}"
+    );
+
+    // The comparison notices an object that no migration knows about.
+    sqlx::raw_sql("CREATE FUNCTION awa.left_behind() RETURNS int LANGUAGE sql AS 'SELECT 1'")
+        .execute(&pool)
+        .await
+        .expect("create an orphaned function");
+    let orphaned = schema_inventory(&pool).await;
+    let (left_over, absent) = schema_drift(&orphaned, &fresh);
+    assert_eq!(left_over.len(), 1, "{left_over:?}");
+    assert!(left_over[0].starts_with("function awa.left_behind()"));
+    assert!(absent.is_empty(), "{absent:?}");
+
+    reset_database(&pool).await;
     report.finish();
 }

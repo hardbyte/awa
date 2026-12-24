@@ -14,6 +14,8 @@ pub mod isolation;
 pub mod job;
 mod job_query;
 pub mod kind;
+#[doc(hidden)]
+pub mod lock_retry;
 pub mod migrations;
 pub mod output;
 pub mod partitioned_queue;

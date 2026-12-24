@@ -276,5 +276,7 @@ async fn a_client_whose_times_are_all_forever_still_works() {
     // its retention; a completed one goes with its ring slot.
     tokio::time::sleep(Duration::from_secs(2)).await;
     wait_for_state(pool, "failed", failed, JobState::Failed).await;
-    client.shutdown(Duration::from_secs(5)).await;
+    tokio::time::timeout(Duration::from_secs(30), client.shutdown(forever))
+        .await
+        .expect("an idle client stops at once, however long it may take");
 }
