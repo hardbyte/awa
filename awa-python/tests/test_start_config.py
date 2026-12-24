@@ -344,6 +344,56 @@ async def test_per_queue_retention_in_dict_config(client):
 
 
 @pytest.mark.asyncio
+async def test_dlq_settings_reach_the_runtime(client):
+    """The default applies to every queue and a queue's own setting wins."""
+    for queue in ("cfg_dlq_default", "cfg_dlq_off"):
+
+        @client.task(ConfigTestJob, queue=queue)
+        async def handle(job):
+            return None
+
+    await client.start(
+        [
+            {"name": "cfg_dlq_default", "max_workers": 1},
+            {"name": "cfg_dlq_off", "max_workers": 1, "dlq_enabled": False},
+        ],
+        dlq_enabled_by_default=True,
+    )
+    try:
+        reported = {}
+        async with asyncio.timeout(20):
+            while len(reported) < 2:
+                tx = await client.transaction()
+                async with tx:
+                    rows = await tx.fetch_all(
+                        """
+                        SELECT report ->> 'queue' AS queue,
+                               report -> 'config' ->> 'dlq_enabled' AS dlq
+                        FROM awa.runtime_instances,
+                             jsonb_array_elements(queues) AS report
+                        WHERE report ->> 'queue' LIKE 'cfg_dlq_%'
+                        """
+                    )
+                reported = {row["queue"]: row["dlq"] for row in rows}
+                await asyncio.sleep(0.1)
+        assert reported == {"cfg_dlq_default": "true", "cfg_dlq_off": "false"}
+    finally:
+        await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_dlq_enabled_must_be_a_bool(client):
+    @client.task(ConfigTestJob, queue="cfg_dlq_bad")
+    async def handle(job):
+        return None
+
+    with pytest.raises(TypeError, match="dlq_enabled must be a bool"):
+        await client.start(
+            [{"name": "cfg_dlq_bad", "max_workers": 1, "dlq_enabled": "yes"}]
+        )
+
+
+@pytest.mark.asyncio
 async def test_per_queue_priority_aging_and_deadline_in_dict_config(client):
     """Dict form accepts per-queue priority_aging_interval_ms and
     deadline_duration_ms (parity with Rust QueueConfig).

@@ -2254,7 +2254,7 @@ impl PyClient {
         })
     }
 
-    #[pyo3(signature = (queues=None, *, poll_interval_ms=200, global_max_workers=None, completed_retention_hours=None, failed_retention_hours=None, descriptor_retention_days=None, cleanup_batch_size=None, leader_election_interval_ms=None, maintenance_leader=true, heartbeat_interval_ms=None, promote_interval_ms=None, heartbeat_rescue_interval_ms=None, heartbeat_staleness_ms=None, deadline_rescue_interval_ms=None, callback_rescue_interval_ms=None, rescue_pass_budget_ms=None, rescue_pass_max_rows=None, terminal_count_rollup_interval_ms=None, ring_authority_auto_flip=true, queue_storage_schema=None, queue_storage_queue_slot_count=16, queue_storage_lease_slot_count=8, queue_storage_claim_slot_count=8, queue_storage_queue_stripe_count=1, queue_storage_queue_rotate_interval_ms=1000, queue_storage_lease_rotate_interval_ms=1000, queue_storage_claim_rotate_interval_ms=None, queue_storage_prune_lock_timeout_ms=None, queue_storage_rotate_min_slot_age_ms=None, queue_storage_rotate_target_slot_bytes=None, queue_storage_rotate_min_slot_rows=None, queue_storage_rotate_max_slot_age_ms=None, storage_transition_role=None))]
+    #[pyo3(signature = (queues=None, *, poll_interval_ms=200, global_max_workers=None, completed_retention_hours=None, failed_retention_hours=None, dlq_enabled_by_default=false, descriptor_retention_days=None, cleanup_batch_size=None, leader_election_interval_ms=None, maintenance_leader=true, heartbeat_interval_ms=None, promote_interval_ms=None, heartbeat_rescue_interval_ms=None, heartbeat_staleness_ms=None, deadline_rescue_interval_ms=None, callback_rescue_interval_ms=None, rescue_pass_budget_ms=None, rescue_pass_max_rows=None, terminal_count_rollup_interval_ms=None, ring_authority_auto_flip=true, queue_storage_schema=None, queue_storage_queue_slot_count=16, queue_storage_lease_slot_count=8, queue_storage_claim_slot_count=8, queue_storage_queue_stripe_count=1, queue_storage_queue_rotate_interval_ms=1000, queue_storage_lease_rotate_interval_ms=1000, queue_storage_claim_rotate_interval_ms=None, queue_storage_prune_lock_timeout_ms=None, queue_storage_rotate_min_slot_age_ms=None, queue_storage_rotate_target_slot_bytes=None, queue_storage_rotate_min_slot_rows=None, queue_storage_rotate_max_slot_age_ms=None, storage_transition_role=None))]
     #[allow(clippy::too_many_arguments)]
     fn start<'py>(
         &self,
@@ -2264,6 +2264,7 @@ impl PyClient {
         global_max_workers: Option<u32>,
         completed_retention_hours: Option<f64>,
         failed_retention_hours: Option<f64>,
+        dlq_enabled_by_default: bool,
         descriptor_retention_days: Option<f64>,
         cleanup_batch_size: Option<i64>,
         leader_election_interval_ms: Option<u64>,
@@ -2368,6 +2369,11 @@ impl PyClient {
                 ));
             }
             builder = builder.cleanup_batch_size(batch_size);
+        }
+
+        builder = builder.dlq_enabled_by_default(dlq_enabled_by_default);
+        for (queue_name, enabled) in parse_queue_dlq_overrides(py, queues.as_ref())? {
+            builder = builder.queue_dlq_enabled(queue_name, enabled);
         }
 
         // Apply per-queue retention overrides collected from queue config dicts
@@ -4584,6 +4590,43 @@ fn resolve_outcome_to_py(outcome: awa_model::admin::ResolveOutcome) -> PyResolve
             reason: Some(reason),
         },
     }
+}
+
+/// The `dlq_enabled` setting of each queue config dict that has one.
+fn parse_queue_dlq_overrides(
+    py: Python<'_>,
+    queues: Option<&Py<PyAny>>,
+) -> PyResult<Vec<(String, bool)>> {
+    let Some(queues) = queues else {
+        return Ok(Vec::new());
+    };
+    let Ok(list) = queues.bind(py).extract::<Vec<Bound<'_, PyAny>>>() else {
+        return Ok(Vec::new());
+    };
+
+    let mut overrides = Vec::new();
+    for item in &list {
+        // The (name, max_workers) form has no per-queue settings.
+        let Ok(dict) = item.cast::<PyDict>() else {
+            continue;
+        };
+        let enabled = match dict.get_item("dlq_enabled")? {
+            Some(value) if !value.is_none() => value.extract::<bool>().map_err(|_| {
+                pyo3::exceptions::PyTypeError::new_err("dlq_enabled must be a bool")
+            })?,
+            _ => continue,
+        };
+        let name = dict
+            .get_item("name")?
+            .ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(
+                    "queue config dict with dlq_enabled must have 'name' key",
+                )
+            })?
+            .extract()?;
+        overrides.push((name, enabled));
+    }
+    Ok(overrides)
 }
 
 /// Parse per-queue retention overrides from the queue config dicts.

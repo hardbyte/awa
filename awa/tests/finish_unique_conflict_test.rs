@@ -263,7 +263,7 @@ async fn a_rescued_last_attempt_fails_and_keeps_its_reason() {
         assert_eq!(rescued.len(), 1);
         let job = admin::get_job(pool, job).await.unwrap();
         assert_eq!(job.state, JobState::Failed);
-        assert!(!last_error(&job).contains("duplicate"), "{:?}", job.errors);
+        assert_eq!(last_error(&job), "hard deadline exceeded");
         assert_eq!(
             dlq::get_dlq_job(pool, job.id).await.unwrap().is_some(),
             dead_letters

@@ -329,6 +329,34 @@ const RESCUE_RUNTIME_EVIDENCE_SQL: &str = r#"
     ) AS runtimes
 "#;
 
+/// Whether each queue dead-letters exhausted jobs, as the workers serving it
+/// report in their runtime snapshots. Workers whose snapshot is within three
+/// effective snapshot intervals decide. While they differ, as in a rolling
+/// deploy, a queue that any of them dead-letters is dead-lettered, because
+/// that keeps the job longer. A queue with no such worker follows its latest
+/// report, since the attempts being rescued may be those of its last worker.
+const RESCUE_DLQ_POLICY_SQL: &str = r#"
+    SELECT
+        queue,
+        COALESCE(
+            bool_or(dlq_enabled) FILTER (WHERE fresh),
+            (array_agg(dlq_enabled ORDER BY last_seen_at DESC))[1]
+        ) AS dlq_enabled
+    FROM (
+        SELECT
+            report ->> 'queue' AS queue,
+            (report -> 'config' ->> 'dlq_enabled')::boolean AS dlq_enabled,
+            runtime.last_seen_at,
+            runtime.last_seen_at >= now()
+                - GREATEST(runtime.snapshot_interval_ms, 1000) * 3 * interval '1 millisecond'
+                AS fresh
+        FROM awa.runtime_instances AS runtime
+        CROSS JOIN LATERAL jsonb_array_elements(runtime.queues) AS report
+    ) AS reports
+    WHERE queue IS NOT NULL AND dlq_enabled IS NOT NULL
+    GROUP BY queue
+"#;
+
 /// The queue-storage rescue kinds a leader drains in passes of batches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum RescueKind {
@@ -3372,7 +3400,8 @@ impl MaintenanceService {
             RescueKind::Callback => self.callback_rescue_interval,
         };
         let budget = self.rescue_pass_budget.min(interval / 2);
-        let dlq_enabled = |queue: &str| self.dlq_policy.enabled_for(queue);
+        let dlq_policy = self.rescue_dlq_policy().await;
+        let dlq_enabled = |queue: &str| dlq_policy.enabled_for(queue);
         let bulk_heartbeat_cutoff = if kind == RescueKind::Heartbeat {
             self.stale_claim_owners_gone().await
         } else {
@@ -3479,7 +3508,7 @@ impl MaintenanceService {
             } = match outcome {
                 Ok(batch) => batch,
                 Err(err) => {
-                    self.process_queue_storage_rescues(kind, Err(err), signal_local, runtime)
+                    self.process_queue_storage_rescues(kind, Err(err), signal_local, &dlq_policy)
                         .await;
                     break RescuePassEnd::Error;
                 }
@@ -3493,7 +3522,7 @@ impl MaintenanceService {
                 oldest_attempt =
                     Some(oldest_attempt.map_or(attempted_at, |oldest| oldest.min(attempted_at)));
             }
-            self.process_queue_storage_rescues(kind, Ok(rescued), signal_local, runtime)
+            self.process_queue_storage_rescues(kind, Ok(rescued), signal_local, &dlq_policy)
                 .await;
 
             if !saturated {
@@ -3551,20 +3580,41 @@ impl MaintenanceService {
         kind: RescueKind,
         outcome: Result<Vec<JobRow>, awa_model::AwaError>,
         signal_local: bool,
-        runtime: &QueueStorageRuntime,
+        dlq_policy: &DlqPolicy,
     ) {
         match kind {
             RescueKind::Heartbeat => {
-                self.process_heartbeat_rescues(outcome, signal_local, Some(runtime))
+                self.process_heartbeat_rescues(outcome, signal_local, Some(dlq_policy))
                     .await
             }
             RescueKind::Deadline => {
-                self.process_deadline_rescues(outcome, signal_local, Some(runtime))
+                self.process_deadline_rescues(outcome, signal_local, Some(dlq_policy))
                     .await
             }
             RescueKind::Callback => {
-                self.process_callback_rescues(outcome, signal_local, Some(runtime))
+                self.process_callback_rescues(outcome, signal_local, Some(dlq_policy))
                     .await
+            }
+        }
+    }
+
+    /// The dead-letter policy for rescued attempts: what the workers serving
+    /// each queue report, as when an attempt fails on its own worker, and this
+    /// runtime's own setting for a queue without a report. The leader may
+    /// serve other queues than the ones it rescues.
+    async fn rescue_dlq_policy(&self) -> DlqPolicy {
+        match sqlx::query_as::<_, (String, bool)>(RESCUE_DLQ_POLICY_SQL)
+            .fetch_all(&self.pool)
+            .await
+        {
+            Ok(reported) => self.dlq_policy.with_reported(reported),
+            Err(err) => {
+                branch_failed(&err);
+                warn!(
+                    error = %err,
+                    "Failed to read the queues' dead-letter settings; rescue uses this runtime's own"
+                );
+                self.dlq_policy.clone()
             }
         }
     }
@@ -3715,7 +3765,7 @@ impl MaintenanceService {
         &self,
         outcome: Result<Vec<JobRow>, awa_model::AwaError>,
         signal_local: bool,
-        dlq_runtime: Option<&QueueStorageRuntime>,
+        dlq_policy: Option<&DlqPolicy>,
     ) {
         match outcome {
             Ok(rescued) if !rescued.is_empty() => {
@@ -3744,7 +3794,7 @@ impl MaintenanceService {
                     self.emit_rescued(job, crate::events::RescueReason::StaleHeartbeat)
                         .await;
                 }
-                self.record_rescued_dlq_moves(&rescued, dlq_runtime, "heartbeat_stale");
+                self.record_rescued_dlq_moves(&rescued, dlq_policy, "heartbeat_stale");
             }
             Err(err) => {
                 branch_failed(&err);
@@ -3901,7 +3951,7 @@ impl MaintenanceService {
         &self,
         outcome: Result<Vec<JobRow>, awa_model::AwaError>,
         signal_local: bool,
-        dlq_runtime: Option<&QueueStorageRuntime>,
+        dlq_policy: Option<&DlqPolicy>,
     ) {
         match outcome {
             Ok(rescued) if !rescued.is_empty() => {
@@ -3930,7 +3980,7 @@ impl MaintenanceService {
                     self.emit_rescued(job, crate::events::RescueReason::DeadlineExceeded)
                         .await;
                 }
-                self.record_rescued_dlq_moves(&rescued, dlq_runtime, "deadline_exceeded");
+                self.record_rescued_dlq_moves(&rescued, dlq_policy, "deadline_exceeded");
             }
             Err(err) => {
                 branch_failed(&err);
@@ -4068,16 +4118,14 @@ impl MaintenanceService {
     }
 
     /// One plane's callback-timeout rescue outcome; `signal_local` as in
-    /// [`Self::process_heartbeat_rescues`]. `dlq_runtime` is the runtime
-    /// owning the rescued rows' plane, when that plane is queue storage —
-    /// canonical rows have no DLQ, and the independent id sequences mean
-    /// routing them through a queue-storage DLQ move could hit an
-    /// unrelated job with the same id.
+    /// [`Self::process_heartbeat_rescues`]. `dlq_policy` is the policy
+    /// the rescue applied, when the rescued rows' plane is queue storage;
+    /// canonical rows have no DLQ.
     async fn process_callback_rescues(
         &self,
         outcome: Result<Vec<JobRow>, awa_model::AwaError>,
         signal_local: bool,
-        dlq_runtime: Option<&QueueStorageRuntime>,
+        dlq_policy: Option<&DlqPolicy>,
     ) {
         match outcome {
             Ok(rescued) if !rescued.is_empty() => {
@@ -4105,7 +4153,7 @@ impl MaintenanceService {
                     self.emit_rescued(job, crate::events::RescueReason::ExpiredCallback)
                         .await;
                 }
-                self.record_rescued_dlq_moves(&rescued, dlq_runtime, "callback_timeout");
+                self.record_rescued_dlq_moves(&rescued, dlq_policy, "callback_timeout");
             }
             Err(err) => {
                 branch_failed(&err);
@@ -4119,19 +4167,19 @@ impl MaintenanceService {
     /// The store moves an exhausted attempt into the DLQ in the rescue
     /// transaction whenever the queue's policy enables it, so every `failed`
     /// row on a DLQ-enabled queue here is already in `dlq_entries`.
-    /// `runtime` is the queue-storage runtime that owns the rows' plane;
+    /// `dlq_policy` is the policy that rescue applied, `None` for canonical rows:
     /// canonical rows have no DLQ (see [`Self::process_callback_rescues`]).
     fn record_rescued_dlq_moves(
         &self,
         rescued: &[JobRow],
-        runtime: Option<&QueueStorageRuntime>,
+        dlq_policy: Option<&DlqPolicy>,
         reason: &str,
     ) {
-        if runtime.is_none() {
+        let Some(dlq_policy) = dlq_policy else {
             return;
-        }
+        };
         for job in rescued {
-            if job.state == JobState::Failed && self.dlq_policy.enabled_for(&job.queue) {
+            if job.state == JobState::Failed && dlq_policy.enabled_for(&job.queue) {
                 self.metrics.record_dlq_moved(&job.kind, &job.queue, reason);
             }
         }
@@ -7700,6 +7748,67 @@ mod tests {
             .expect("primary")
             .take_cancelled()
             .is_empty());
+    }
+
+    /// Live reports decide, any `true` among them wins, and a queue without a
+    /// live worker follows its latest report.
+    #[tokio::test]
+    async fn rescue_dlq_policy_prefers_live_reports() {
+        let base_url = database_url();
+        let url = format!("{}_rescue_dlq_policy", base_url.trim_end_matches('/'));
+        ensure_database_exists(&url).await;
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect");
+        awa_model::migrations::run(&pool).await.expect("migrate");
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query("DELETE FROM awa.runtime_instances")
+            .execute(&mut *tx)
+            .await
+            .expect("clear reports");
+        for (age_secs, reports) in [
+            (0, r#"{"mixed": false, "turned_off": false, "unset": null}"#),
+            (0, r#"{"mixed": true}"#),
+            (600, r#"{"turned_off": true, "gone": true}"#),
+            (900, r#"{"gone": false}"#),
+        ] {
+            sqlx::query(
+                r#"
+                INSERT INTO awa.runtime_instances (
+                    instance_id, pid, version, started_at, last_seen_at,
+                    snapshot_interval_ms, healthy, postgres_connected,
+                    poll_loop_alive, heartbeat_alive, shutting_down, leader, queues
+                )
+                SELECT gen_random_uuid(), 1, 'test', now(),
+                       now() - $1 * interval '1 second',
+                       10000, TRUE, TRUE, TRUE, TRUE, FALSE, FALSE,
+                       jsonb_agg(jsonb_build_object(
+                           'queue', key,
+                           'config', jsonb_build_object('dlq_enabled', value)))
+                FROM jsonb_each($2::jsonb)
+                "#,
+            )
+            .bind(age_secs)
+            .bind(reports)
+            .execute(&mut *tx)
+            .await
+            .expect("insert report");
+        }
+        let mut reported: Vec<(String, bool)> = sqlx::query_as(RESCUE_DLQ_POLICY_SQL)
+            .fetch_all(&mut *tx)
+            .await
+            .expect("read reports");
+        reported.sort();
+        assert_eq!(
+            reported,
+            [
+                ("gone".to_string(), true),
+                ("mixed".to_string(), true),
+                ("turned_off".to_string(), false),
+            ]
+        );
     }
 
     /// #456 mirror: a queue-storage-resolved maintenance leader must keep
