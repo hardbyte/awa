@@ -4577,7 +4577,7 @@ pool waits and database errors; a retry count does not prove recovery.</p>
 <tr>
 <td><code>lease_slot_count</code></td>
 <td><code>8</code></td>
-<td>Number of rotating lease partitions</td>
+<td>Number of rotating lease partitions, at most 1,000. From 0.7, a worker configured with more does not start</td>
 </tr>
 <tr>
 <td><code>claim_slot_count</code></td>
