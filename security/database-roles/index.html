@@ -2130,6 +2130,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#attempt-guard" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Attempt guard
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#custom-queue-storage-schemas" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2738,6 +2749,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#attempt-guard" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Attempt guard
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#custom-queue-storage-schemas" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2937,6 +2959,12 @@ Keep table ownership and <code>TRIGGER</code> with the owner.</p>
 </span></code></pre></div>
 <h2 id="claim-batch-index">Claim batch index<a class="headerlink" href="#claim-batch-index" title="Permanent link">&para;</a></h2>
 <p>From schema v054 each queue-storage schema has <code>ensure_claim_batch_job_index(slot)</code>. Claim prune calls it right after truncating a claim slot to give that <code>lease_claim_batches</code> partition its GIN index on <code>job_ids</code>. It is <code>SECURITY DEFINER</code>, owned by the owner of <code>lease_claim_batches</code> (creating an index needs table ownership), with a pinned <code>search_path</code>. It only creates that one index, and only on a partition that is empty and unlocked. From v056 only a valid, non-partial GIN index on <code>job_ids</code> counts; a different index or relation already named <code>lease_claim_batches_&lt;slot&gt;_job_ids_idx</code> is left in place with a warning naming it, and that slot keeps scanning until it is dropped or renamed. <code>PUBLIC</code> cannot execute it. Each time the migration or installer runs, <code>EXECUTE</code> is reset to exactly the roles that then hold <code>TRUNCATE</code> on <code>lease_claim_batches</code>: a runtime role given <code>TRUNCATE</code> later gets it on the next run (or from <code>GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA</code> above until then), and a role that has lost <code>TRUNCATE</code> loses it. A runtime that cannot execute it skips the step and claims keep working.</p>
+<h2 id="attempt-guard">Attempt guard<a class="headerlink" href="#attempt-guard" title="Permanent link">&para;</a></h2>
+<p>From schema v078 each queue-storage schema has <code>assert_attempt(...)</code>, the attempt guard of <a href="../../adr/042-caller-owned-finalization-transactions/">ADR-042</a>. It is <code>SECURITY DEFINER</code>, owned by the owner of <code>leases</code>, with a pinned <code>search_path</code> and every table it reads schema-qualified. <code>PUBLIC</code> cannot execute it. Each time the migration or installer runs, <code>EXECUTE</code> is granted to every role that then holds <code>UPDATE</code> on <code>leases</code>, which includes <code>awa_runtime</code>; grants made by hand are kept. If the owner of <code>leases</code> cannot read the receipt and closure tables, the installer warns and leaves the function out.</p>
+<p>A handler calls the guard on its worker's pool, so the runtime role needs nothing more. A separate application role that guards attempts from its own connections needs <code>EXECUTE</code> on the function in each queue-storage schema it guards (the default is <code>awa</code>):</p>
+<div class="language-sql highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="k">GRANT</span><span class="w"> </span><span class="k">USAGE</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="k">SCHEMA</span><span class="w"> </span><span class="n">awa</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">app_writer</span><span class="p">;</span>
+</span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a><span class="k">GRANT</span><span class="w"> </span><span class="k">EXECUTE</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="k">FUNCTION</span><span class="w"> </span><span class="n">awa</span><span class="p">.</span><span class="n">assert_attempt</span><span class="p">(</span><span class="nb">BIGINT</span><span class="p">,</span><span class="w"> </span><span class="nb">BIGINT</span><span class="p">,</span><span class="w"> </span><span class="nb">INTEGER</span><span class="p">,</span><span class="w"> </span><span class="nb">BIGINT</span><span class="p">,</span><span class="w"> </span><span class="nb">BIGINT</span><span class="p">,</span><span class="w"> </span><span class="nb">INTEGER</span><span class="p">,</span><span class="w"> </span><span class="n">UUID</span><span class="p">)</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">app_writer</span><span class="p">;</span>
+</span></code></pre></div>
 <h2 id="custom-queue-storage-schemas">Custom queue-storage schemas<a class="headerlink" href="#custom-queue-storage-schemas" title="Permanent link">&para;</a></h2>
 <p>From schema v062 each queue-storage schema has <code>enqueue_ring_cursor()</code> and the sequence <code>queue_ring_generation_floor</code> (#847). Enqueues call the function to choose the queue-ring generation they write into; it raises the floor to the generation its caller can see and returns the newer of the two. It is <code>SECURITY DEFINER</code>, owned by the owner of <code>queue_ring_state</code>, with a pinned <code>search_path</code> and every table it reads schema-qualified, and <code>PUBLIC</code> may execute it, so the runtime needs no grant on the function or the sequence. It returns only the ring cursor and cannot move the floor past a committed generation. If the migration role can neither give the function to that owner nor read the ring itself, the installer warns and leaves the function out, and enqueues read the cursor directly as before v062.</p>
 <p>Repeat the schema, table, sequence, function, and default-privilege grants for a custom queue-storage schema. Prepare custom schemas as the migrator; the runtime needs DML, sequence access, function execution, and <code>TRUNCATE</code>, but never DDL. Check lanes in a custom schema with <code>awa storage lane-sequences --schema &lt;name&gt;</code>. See <a href="../../queue-storage-substrate/">Queue storage</a>.</p>
