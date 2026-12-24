@@ -515,10 +515,11 @@ async fn receipt_rescue_looks_at_every_slot_before_it_locks_the_queue_ring(
     Ok(())
 }
 
-/// A heartbeat reads terminal rows only in the queue slots its claims came
-/// from. Those cannot be pruned while the claims are open; the others can.
+/// Heartbeats and completions read terminal rows only in the queue slots their
+/// claims came from. Those cannot be pruned while the claims are open; the
+/// others can.
 #[sqlx::test(migrations = false)]
-async fn heartbeats_lock_only_the_queue_slots_of_their_claims(pool: PgPool) -> TestResult {
+async fn workers_lock_only_the_queue_slots_of_their_claims(pool: PgPool) -> TestResult {
     migrations::run(&pool).await?;
     let store = QueueStorage::new(QueueStorageConfig {
         schema: SCHEMA.into(),
@@ -527,11 +528,13 @@ async fn heartbeats_lock_only_the_queue_slots_of_their_claims(pool: PgPool) -> T
     store.install(&pool).await?;
 
     let mut jobs = claim(&pool, &store, 2, false).await?;
+    let mut tagged = claim(&pool, &store, 2, true).await?;
     assert!(matches!(
         store.rotate(&pool).await?,
         RotateOutcome::Rotated { .. }
     ));
     jobs.extend(claim(&pool, &store, 2, false).await?);
+    tagged.extend(claim(&pool, &store, 2, true).await?);
     let mut own: Vec<i32> = jobs.iter().map(|job| job.claim.ready_slot).collect();
     own.dedup();
     assert_eq!(own.len(), 2, "claims from two queue slots");
@@ -571,6 +574,8 @@ async fn heartbeats_lock_only_the_queue_slots_of_their_claims(pool: PgPool) -> T
         )
         .await?;
     assert_eq!(store.heartbeat_claims_batch(&worker, &refs).await?, 4);
+    let done = store.complete_runtime_batch(&worker, &tagged).await?;
+    assert_eq!(done.len(), 4, "completions");
     prune.rollback().await?;
 
     // A terminal row still ends its attempt when the closure is not there.
@@ -582,7 +587,7 @@ async fn heartbeats_lock_only_the_queue_slots_of_their_claims(pool: PgPool) -> T
             .ok_or("a failed job")?;
     }
     forget_closures(&pool).await?;
-    assert_eq!(done_rows(&pool).await?, 2);
+    assert_eq!(done_rows(&pool).await?, 6);
     assert_eq!(store.heartbeat_claims_batch(&worker, &refs).await?, 2);
     Ok(())
 }
