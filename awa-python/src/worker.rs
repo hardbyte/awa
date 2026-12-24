@@ -167,7 +167,9 @@ fn classify_handler_result(value: Py<PyAny>) -> PyResult<JobResult> {
             Ok(JobResult::Completed)
         } else if result.is_instance_of::<PyRetryAfter>() {
             let seconds: f64 = result.getattr("seconds")?.extract()?;
-            Ok(JobResult::RetryAfter(crate::client::saturating_secs(seconds)))
+            Ok(JobResult::RetryAfter(crate::client::saturating_secs(
+                seconds,
+            )))
         } else if result.is_instance_of::<PySnooze>() {
             let seconds: f64 = result.getattr("seconds")?.extract()?;
             Ok(JobResult::Snooze(crate::client::saturating_secs(seconds)))
