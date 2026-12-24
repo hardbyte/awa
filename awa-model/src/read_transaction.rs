@@ -65,10 +65,13 @@ const RING_PARENT_TABLES: [&str; 13] = [
 /// its own snapshot, equal fingerprints mean no partition was truncated while
 /// the read's snapshot was in use.
 #[derive(Debug, PartialEq, Eq)]
-struct PartitionFingerprint(Vec<i64>);
+pub(crate) struct PartitionFingerprint(Vec<i64>);
 
 impl PartitionFingerprint {
-    async fn read(connection: &mut PgConnection, schema: &str) -> Result<Self, sqlx::Error> {
+    pub(crate) async fn read(
+        connection: &mut PgConnection,
+        schema: &str,
+    ) -> Result<Self, sqlx::Error> {
         let parents: Vec<String> = RING_PARENT_TABLES
             .iter()
             .map(|table| format!("{schema}.{table}"))
@@ -90,7 +93,7 @@ impl PartitionFingerprint {
     }
 
     /// Whether no ring partition was truncated since `self` was read.
-    async fn unchanged(
+    pub(crate) async fn unchanged(
         &self,
         connection: &mut PgConnection,
         schema: &str,
