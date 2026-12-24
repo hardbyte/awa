@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use awa::{Client, JobArgs, JobResult, QueueConfig, QueueStorageConfig};
-use awa_model::{insert_with, migrations, storage, InsertOpts};
+use awa_model::{insert_with, migrations, storage, InsertOpts, QueueStorage};
 use awa_testing::setup::{reset_to_canonical, TestDatabase};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -19,6 +19,19 @@ struct NewDatabaseJob {
 }
 
 fn client(pool: &PgPool, schema: &str) -> (Client, mpsc::UnboundedReceiver<i64>) {
+    client_with(
+        pool,
+        QueueStorageConfig {
+            schema: schema.into(),
+            ..Default::default()
+        },
+    )
+}
+
+fn client_with(
+    pool: &PgPool,
+    storage: QueueStorageConfig,
+) -> (Client, mpsc::UnboundedReceiver<i64>) {
     let (seen, runs) = mpsc::unbounded_channel();
     let client = Client::builder(pool.clone())
         .queue(
@@ -28,14 +41,7 @@ fn client(pool: &PgPool, schema: &str) -> (Client, mpsc::UnboundedReceiver<i64>)
                 ..QueueConfig::default()
             },
         )
-        .queue_storage(
-            QueueStorageConfig {
-                schema: schema.into(),
-                ..Default::default()
-            },
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        )
+        .queue_storage(storage, Duration::from_secs(1), Duration::from_secs(1))
         .register::<NewDatabaseJob, _, _>(move |args: NewDatabaseJob, _ctx| {
             let seen = seen.clone();
             async move {
@@ -174,4 +180,36 @@ async fn a_custom_schema_worker_refuses_a_database_the_default_schema_has_used()
         "{err}"
     );
     assert_eq!(active_schema(&pool).await.as_deref(), Some("awa"));
+}
+
+/// #689: rotation follows the installed slot counts, so a runtime configured
+/// with others could not complete or rescue claims in the slots above its own.
+#[tokio::test]
+async fn slot_counts_that_differ_from_the_installed_ones_are_refused() {
+    let db = TestDatabase::empty().await;
+    let pool = db.pool().clone();
+    migrations::run(&pool).await.expect("migrate");
+    let config = |claim_slot_count| QueueStorageConfig {
+        schema: CUSTOM.into(),
+        claim_slot_count,
+        ..Default::default()
+    };
+    let (worker, mut runs) = client_with(&pool, config(4));
+    worker.start().await.expect("install with 4 claim slots");
+    insert(&pool, 1).await;
+    expect_run(&mut runs, 1).await;
+    worker.shutdown(Duration::from_secs(5)).await;
+
+    for other in [2, 8] {
+        let err = QueueStorage::new(config(other))
+            .unwrap()
+            .prepare_schema(&pool)
+            .await
+            .expect_err("preparing keeps the installed counts");
+        assert!(err.to_string().contains("claim_slot_count=4"), "{err}");
+
+        let (worker, _runs) = client_with(&pool, config(other));
+        let err = worker.start().await.expect_err("the counts differ");
+        assert!(err.to_string().contains("claim_slot_count=4"), "{err}");
+    }
 }

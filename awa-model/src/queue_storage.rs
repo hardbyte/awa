@@ -6799,6 +6799,9 @@ impl QueueStorage {
             .await
             .map_err(map_sqlx_error)?;
 
+            // The installer keeps the ring widths a schema already has.
+            self.check_ring_slot_counts(&mut install_tx).await?;
+
             // The single forward-only DDL call. See the migration file
             // `awa-model/migrations/v023_install_queue_storage_substrate.sql`
             // for the function body. Default values match the constants in
@@ -7676,6 +7679,55 @@ impl QueueStorage {
             .fetch_one(tx.as_mut())
             .await
             .map_err(map_sqlx_error)
+    }
+
+    /// Refuse slot counts that differ from the ones the schema was installed
+    /// with; a schema without rings passes. Rotation follows the installed
+    /// counts, so with a smaller configured one, claims in the slots above it
+    /// could not complete and were never rescued.
+    pub async fn check_ring_slot_counts(
+        &self,
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<(), AwaError> {
+        let schema = self.schema();
+        let installed: bool = sqlx::query_scalar(
+            "SELECT count(to_regclass(name)) = 3 FROM unnest($1::text[]) AS name",
+        )
+        .bind(
+            [RingFamily::Queue, RingFamily::Lease, RingFamily::Claim]
+                .map(|family| format!("{schema}.{}", family.state_relname()))
+                .to_vec(),
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_sqlx_error)?;
+        if !installed {
+            return Ok(());
+        }
+        let installed: Option<(i32, i32, i32)> = sqlx::query_as(audited_sql(format!(
+            "SELECT queue.slot_count, lease.slot_count, claim.slot_count
+             FROM {schema}.queue_ring_state AS queue,
+                  {schema}.lease_ring_state AS lease,
+                  {schema}.claim_ring_state AS claim"
+        )))
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_sqlx_error)?;
+        let configured = (
+            self.queue_slot_count() as i32,
+            self.lease_slot_count() as i32,
+            self.claim_slot_count() as i32,
+        );
+        match installed {
+            Some(installed) if installed != configured => Err(AwaError::Validation(format!(
+                "queue storage schema '{schema}' was installed with queue_slot_count={}, \
+                 lease_slot_count={}, claim_slot_count={}, but this configuration has {}, {} \
+                 and {}; slot counts are fixed when a schema is created, so configure the \
+                 installed ones",
+                installed.0, installed.1, installed.2, configured.0, configured.1, configured.2
+            ))),
+            _ => Ok(()),
+        }
     }
 
     /// Ring width from the demoted cold-config singleton.

@@ -39,6 +39,8 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   locking the slots that prune wants, and parking empties the slots that
   stalled jobs and long attempts hold. Both stay off by default.
 
+- **A worker whose ring slot counts differ from its storage schema's refuses to start** (#689). This only affects custom storage schemas. Before, awa kept the installed counts without saying so, and with a smaller `claim_slot_count` than the installed one, some jobs could not complete or be rescued. Configure the counts named in the error. `awa storage prepare-queue-storage-schema` gains `--claim-slot-count`.
+
 ### Deprecated
 
 - **`queue_stripe_count` (Python `queue_storage_queue_stripe_count`) is deprecated and will be removed in 0.8** ([#752](https://github.com/hardbyte/awa/issues/752)). A value above 1 logs a warning. Use `enqueue_shards` or `PartitionedQueue`, and [drain the striped queues](docs/concepts/scaling-a-hot-queue.md#moving-off-queue-stripes) first.

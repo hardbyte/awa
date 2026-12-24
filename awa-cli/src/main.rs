@@ -952,6 +952,8 @@ enum StorageCommands {
         queue_slot_count: u32,
         #[arg(long, default_value_t = 8)]
         lease_slot_count: u32,
+        #[arg(long, default_value_t = 8)]
+        claim_slot_count: u32,
         /// Drop and recreate the target schema before preparing it
         #[arg(long)]
         reset: bool,
@@ -2117,6 +2119,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         schema,
                         queue_slot_count,
                         lease_slot_count,
+                        claim_slot_count,
                         reset,
                     } => {
                         // The default `awa` schema also holds the canonical
@@ -2140,6 +2143,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             schema: schema.clone(),
                             queue_slot_count: queue_slot_count as usize,
                             lease_slot_count: lease_slot_count as usize,
+                            claim_slot_count: claim_slot_count as usize,
                             ..Default::default()
                         })?;
                         if reset {
@@ -2156,6 +2160,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 "schema": schema,
                                 "queue_slot_count": queue_slot_count,
                                 "lease_slot_count": lease_slot_count,
+                                "claim_slot_count": claim_slot_count,
                                 "routing_changed": false,
                             }))?
                         );

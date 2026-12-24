@@ -2124,6 +2124,12 @@ impl Client {
             warn!(error = %err, "Initial prune control read unavailable; reclamation stays closed");
         }
         let effective_storage = self.resolve_effective_storage().await?;
+        // Checked on canonical storage too: maintenance uses the configured
+        // store as soon as routing flips.
+        if let Some(runtime) = self.storage.queue_storage() {
+            let mut conn = self.pool.acquire().await?;
+            runtime.store.check_ring_slot_counts(&mut conn).await?;
+        }
         {
             let mut guard = self.effective_storage.write().await;
             *guard = effective_storage.clone();
