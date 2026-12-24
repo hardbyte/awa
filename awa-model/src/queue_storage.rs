@@ -101,7 +101,9 @@ const CLAIM_PRUNE_PARTITIONS: u32 = 4;
 // and three FSM pages (four below 4 KiB block size) when empty. Unknown
 // access methods conservatively count any allocation as reclaimable. Include
 // heap/TOAST/index forks: VACUUM can leave an empty heap with expanded indexes.
-// Accept one child or a partitioned parent (the lease-ring idle probe).
+// Accept one child or a partitioned parent (the lease-ring idle probe). For the
+// parent, leave out the partition of parked attempts (`PARKED_LEASE_SLOT`),
+// which is outside the ring: rotating and pruning would never empty it.
 const RECLAIMABLE_CHILD_STORAGE_SQL: &str = concat!(
     r#"
 WITH heaps AS (
@@ -111,6 +113,7 @@ WITH heaps AS (
     SELECT c.oid, c.reltoastrelid FROM pg_inherits i
     JOIN pg_class c ON c.oid = i.inhrelid
     WHERE i.inhparent = $1::regclass AND c.relkind = 'r'
+      AND c.oid IS DISTINCT FROM to_regclass($1::text || '_1000')
 ), heap_relations AS (
     SELECT oid FROM heaps
     UNION ALL
@@ -1486,6 +1489,17 @@ impl ClaimRels {
             },
         }
     }
+}
+
+/// The partition a lease made from an open claim goes to.
+#[derive(Debug, Clone, Copy)]
+enum LeaseTarget {
+    /// The lease ring's current slot.
+    Ring,
+    /// The parked partition. A lease that left the ring in the same
+    /// transaction would still make the ring rotate and prune, only to
+    /// reclaim its dead row.
+    Parked,
 }
 
 /// How hydrating deleted leases leaves the receipts of their attempts.
@@ -15354,6 +15368,7 @@ impl QueueStorage {
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         jobs: &[(i64, i64)],
+        to: LeaseTarget,
     ) -> Result<usize, AwaError> {
         if jobs.is_empty() {
             return Ok(0);
@@ -15368,20 +15383,26 @@ impl QueueStorage {
             receipt_closed_evidence_sql(schema, &closure_rel, &closure_batch_rel, "claims");
         let job_ids: Vec<i64> = jobs.iter().map(|(job_id, _)| *job_id).collect();
         let run_leases: Vec<i64> = jobs.iter().map(|(_, run_lease)| *run_lease).collect();
-        // The lease cursor the schema's authority names: the ledger's
-        // max-generation row, or under compat authority the singleton
-        // columns a 0.6 rotator advances without touching the ledger. The
-        // authority and the cursor are read in one statement, so a flip that
-        // commits mid-transaction cannot pair compat authority with the
-        // fenced columns. The read takes no row or advisory lock, so this
-        // path never waits on a rotator or prune holding the lease-ring
-        // serializer.
-        let (lease_slot, lease_generation, _) = sqlx::query_as::<_, (i32, i64, i32)>(audited_sql(
-            ring_cursor_with_slot_count_sql(schema, RingFamily::Lease),
-        ))
-        .fetch_one(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)?;
+        let (lease_slot, lease_generation) = match to {
+            LeaseTarget::Parked => (PARKED_LEASE_SLOT, 0),
+            LeaseTarget::Ring => {
+                // The lease cursor the schema's authority names: the ledger's
+                // max-generation row, or under compat authority the singleton
+                // columns a 0.6 rotator advances without touching the ledger. The
+                // authority and the cursor are read in one statement, so a flip that
+                // commits mid-transaction cannot pair compat authority with the
+                // fenced columns. The read takes no row or advisory lock, so this
+                // path never waits on a rotator or prune holding the lease-ring
+                // serializer.
+                let (slot, generation, _) = sqlx::query_as::<_, (i32, i64, i32)>(audited_sql(
+                    ring_cursor_with_slot_count_sql(schema, RingFamily::Lease),
+                ))
+                .fetch_one(tx.as_mut())
+                .await
+                .map_err(map_sqlx_error)?;
+                (slot, generation)
+            }
+        };
         let inserted: i64 = sqlx::query_scalar(audited_sql(format!(
             r#"
             WITH inflight(job_id, run_lease) AS (
@@ -15579,8 +15600,12 @@ impl QueueStorage {
         run_lease: i64,
     ) -> Result<(), AwaError> {
         if self.lease_claim_receipts() {
-            self.ensure_running_leases_from_receipts_tx(tx, &[(job_id, run_lease)])
-                .await?;
+            self.ensure_running_leases_from_receipts_tx(
+                tx,
+                &[(job_id, run_lease)],
+                LeaseTarget::Ring,
+            )
+            .await?;
         }
         Ok(())
     }

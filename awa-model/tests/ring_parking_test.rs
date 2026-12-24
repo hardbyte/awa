@@ -1247,6 +1247,12 @@ async fn an_attempt_waits_for_the_cursor_to_pass_it(pool: PgPool) -> TestResult 
         let refused = store.park_attempts(&pool, Duration::ZERO).await?;
         // The refused call moved the cursor, so the next one parks them.
         let parked = store.park_attempts(&pool, Duration::ZERO).await?;
+        // A lease that was only ever parked leaves the lease ring nothing to
+        // reclaim.
+        assert!(matches!(
+            store.rotate_leases(&pool).await?,
+            RotateOutcome::SkippedIdle { .. }
+        ));
         for _ in 1..SLOTS {
             store.rotate(&pool).await?;
         }

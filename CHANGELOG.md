@@ -84,6 +84,11 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   hundred attempts per tick, and could wait 32 seconds before it looked at the
   ring again. It now moves them for up to 2 seconds per tick and looks every 5
   seconds.
+- **A parked attempt no longer keeps an unused lease ring turning** (#779).
+  The lease ring rotated and pruned empty slots for as long as any attempt was
+  parked, and under load those prunes were reported as blocked. The idle check
+  now leaves out the partition of parked attempts, and an attempt without a
+  lease gets one there directly.
 - **Long-running attempts are parked on a busy database too** (#779). With parked
   slots enabled, every move took a lock on the whole `leases` table and gave up
   after 100 ms, so under load most moves failed and the rings stayed full. Only

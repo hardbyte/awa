@@ -129,12 +129,16 @@ impl QueueStorage {
             })
             .collect::<Vec<_>>()
             .join(" UNION ALL ");
+        let [one, other] = PARKED_QUEUE_SLOTS;
         let attempts = sqlx::query_as(audited_sql(format!(
             r#"
             SELECT job_id, run_lease FROM (
                 SELECT job_id, run_lease, attempted_at AS started_at
                 FROM {schema}.leases
+                -- An attempt whose cursor lagged has its lease in the parked
+                -- partition already, and its ready row still in the ring.
                 WHERE lease_slot <> {PARKED_LEASE_SLOT}
+                   OR ready_slot NOT IN ({one}, {other})
                 UNION ALL
                 SELECT job_id, run_lease, claimed_at FROM ({open_claims}) AS open_claims
             ) AS attempts
@@ -214,7 +218,7 @@ impl QueueStorage {
         if locked.is_empty() {
             return Ok((AttemptParkOutcome::Blocked, lagging));
         }
-        self.ensure_running_leases_from_receipts_tx(tx, &locked)
+        self.ensure_running_leases_from_receipts_tx(tx, &locked, LeaseTarget::Parked)
             .await?;
 
         let job_ids: Vec<i64> = locked.iter().map(|(job_id, _)| *job_id).collect();
