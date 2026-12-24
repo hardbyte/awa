@@ -28,6 +28,8 @@ Before it claims, a dispatcher takes worker permits: one for each job it is prep
 
 The jobs in one claim share a claim time, and therefore a deadline. A queue whose workers are mostly busy claims small batches, because it only has a few permits free; a queue with idle workers and a backlog claims in large ones.
 
+A claim costs the database about the same for one job as for hundreds, so a dispatcher that is working through a backlog waits a moment for more of its workers to finish. It waits only after a claim that got every job it asked for, for up to about half the time that claim took and no more than about 2 ms, and not at all once every worker is free. A queue that keeps up with its jobs claims them without this wait.
+
 Lower `claim_batch_size` for a small queue where latency matters more than throughput. Each runtime also limits how many claims run at once (`max_concurrent_claims`, a quarter of the pool by default), so many queues polling together do not open hundreds of transactions.
 
 ## Complete: one write per shard batch
