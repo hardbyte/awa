@@ -110,6 +110,11 @@ applied it. A handler that meets an upstream 429 should return
 The executor is any `PgExecutor`, so pass `&pool` for a standalone enqueue or
 `&mut *tx` to enqueue inside your own transaction — the job commits or rolls back
 with your data. Batch inserts use `insert_many` / `insert_many_copy`.
+From 0.7, `insert_many` (Rust, and Python on a transaction) and
+`insert_many_skip_unique_conflicts` need migration v055 (0.6.15 and later). On
+an older schema they return an error that asks for `awa migrate`, and PostgreSQL
+aborts the caller's transaction, so migrate first or use `insert_many_copy`,
+which falls back to inserting row by row.
 
 ```rust
 awa::insert_with(&mut *tx, &SendEmail { to, subject },
@@ -154,13 +159,13 @@ out of tags: they are shown in the admin UI and logs.
 
 **Unique jobs** deduplicate on a BLAKE3 key over kind + optionally queue + args +
 a time-period bucket. Defaults: dedup by args, not by queue. Conflict handling
-depends on the API: a single-row `insert` / `insert_with` and the row-by-row
-`insert_many` **raise `AwaError::UniqueConflict`** (Python raises the
-corresponding error) on a duplicate — you must handle it, do not assume a silent
-no-op. Two batch paths skip duplicates instead: `insert_many_copy` (needs a
-connection) and Rust `insert_many_skip_unique_conflicts`, which takes any
-`PgExecutor` and needs migration v055. Both return only the inserted rows, in
-input order; a job whose key is already claimed is left out of the result.
+depends on the API: a duplicate makes a single-row `insert` / `insert_with`
+**return `AwaError::UniqueConflict`**, and fails a whole `insert_many` batch, in
+Rust as `AwaError::Database` with SQLSTATE `23505` (Python raises
+`UniqueConflict` for both) — you must handle it, do not assume a silent no-op. Two batch paths skip duplicates instead: `insert_many_copy`
+(needs a connection) and Rust `insert_many_skip_unique_conflicts`, which takes
+any `PgExecutor`. Both return only the inserted rows, in input order; a job
+whose key is already claimed is left out of the result.
 Cancel without storing the id via `cancel_by_unique_key(kind, queue=, args=,
 period_bucket=)` — the components must match those used at insert. It cancels
 the oldest live job holding the key. On queue storage, a `by_queue` key is
