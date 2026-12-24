@@ -2602,7 +2602,7 @@
 <ul>
 <li>A completion, cancel or rescue that waited on a lease row would find it gone after the move and report a running attempt as lost. The table lock makes it wait before its statement takes a snapshot, so it finds the row in its new partition.</li>
 <li>A heartbeat normally finds an attempt by its claim. One that finds no open claim looks in <code>leases_1000</code> and locks the row before it writes, so it cannot bring back the state of an attempt that has just ended.</li>
-<li>A heartbeat does not wait for an attempt that is being moved. It skips it, and the same pass tries it again up to five times, 200 ms apart.</li>
+<li>A heartbeat does not wait for an attempt that is being moved. It skips it, and the same pass tries it again up to five times, 200 ms apart, or less when heartbeats are frequent.</li>
 <li>An attempt that had no lease gets one whose heartbeat is its start time, unless <code>attempt_state</code> holds a newer one, so moving it cannot make a dead worker look alive.</li>
 <li>That lease is made in <code>leases_1000</code> directly. Made in the lease ring first, each move would leave a dead row there for the ring to rotate and prune.</li>
 </ul>
