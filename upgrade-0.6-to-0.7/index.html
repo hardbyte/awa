@@ -2122,6 +2122,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#v077-faster-reads-of-awajobs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v077: faster reads of awa.jobs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#queue-stripes-are-deprecated" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3388,6 +3399,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#v077-faster-reads-of-awajobs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v077: faster reads of awa.jobs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#queue-stripes-are-deprecated" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4079,6 +4101,9 @@ workers report not ready until the migration runs, as for any version bump.</p>
 <p>If you use a custom storage schema in a new database, start a worker configured for it before anything enqueues: it takes over while the default schema is unused. <code>awa storage prepare</code> now answers that queue storage is already active on a new database.</p>
 <h2 id="v076-compact-claim-routing-with-parked-slots">v076: compact claim routing with parked slots<a class="headerlink" href="#v076-compact-claim-routing-with-parked-slots" title="Permanent link">&para;</a></h2>
 <p><a href="#optional-compact-claim-routing-v066">Compact claim routing</a> and <a href="#optional-parked-slots-v071">parked slots</a> refused to be enabled in the same schema. v076 removes that limit. It replaces functions only, and both stay off until you enable them. If you turned one on before v076, enabling the other updates what the first installed.</p>
+<h2 id="v077-faster-reads-of-awajobs">v077: faster reads of <code>awa.jobs</code><a class="headerlink" href="#v077-faster-reads-of-awajobs" title="Permanent link">&para;</a></h2>
+<p>v077 replaces the function behind the <code>awa.jobs</code> view again. The rows are the same, but the time a read takes now grows in step with the jobs that storage retains, where it could grow with their square. In one test with 233,000 retained jobs, a count that timed out after 90 seconds takes 3. Binaries before v077 can run before or after it.</p>
+<p>Every read of the view still visits every retained job, whatever its <code>WHERE</code> clause, and holds back storage reclamation while it runs. If you use the <a href="../grafana/">Postgres-only dashboard or alert rules</a>, apply this migration, and prefer the Prometheus ones on a busy database.</p>
 <h2 id="queue-stripes-are-deprecated">Queue stripes are deprecated<a class="headerlink" href="#queue-stripes-are-deprecated" title="Permanent link">&para;</a></h2>
 <p><code>queue_stripe_count</code> (Python <code>queue_storage_queue_stripe_count</code>) is deprecated and will be removed in 0.8 (<a href="https://github.com/hardbyte/awa/issues/752">#752</a>). A value above 1 logs a warning, and Python also raises a <code>DeprecationWarning</code>. Use <code>enqueue_shards</code> for more throughput on one queue, or <code>PartitionedQueue</code> where partitions need their own policies; see <a href="../concepts/scaling-a-hot-queue/">Scaling a hot queue</a>.</p>
 <p>Striped jobs sit in physical queues named <code>&lt;queue&gt;#0</code>, <code>&lt;queue&gt;#1</code> and so on, and only a worker with stripes reads them. Drain them before removing the setting:</p>
