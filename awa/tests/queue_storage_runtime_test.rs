@@ -35532,3 +35532,54 @@ async fn test_dropped_ready_batch_enqueue_rolls_back() {
     let (lane_seqs, _) = ready_lane(&pool, schema, queue, 1).await;
     assert_eq!(lane_seqs.len(), 3, "only the retry is enqueued");
 }
+
+/// A job that ran, moved to another priority and was cancelled before it ran
+/// again is retried at the priority it was moved to. Its first body stays in
+/// the old lane, here at the lane_seq the moved job has in the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_retry_of_a_cancelled_moved_job_keeps_its_priority() {
+    let (_db_guard, pool) = setup_pool(4).await;
+    let store = create_store(&pool, "awa_qs_cancelled_moved_job").await;
+    let queue = "qs_cancelled_moved_job";
+    let job_id = enqueue_job(
+        &pool,
+        &store,
+        &CompleteJob { id: 1 },
+        InsertOpts {
+            queue: queue.into(),
+            priority: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    let first = store
+        .claim_runtime_batch(&pool, queue, 1, Duration::from_secs(60))
+        .await
+        .expect("claim");
+    store
+        .retry_after(&pool, job_id, first[0].job.run_lease, Duration::ZERO, None)
+        .await
+        .expect("retry after")
+        .expect("the running job retries");
+    let promoted = store
+        .promote_due(&pool, JobState::Retryable, 10)
+        .await
+        .expect("promote");
+    assert_eq!(promoted, 1);
+    assert!(store
+        .set_priority(&pool, job_id, 3)
+        .await
+        .expect("set the priority"));
+    store
+        .cancel_job(&pool, job_id)
+        .await
+        .expect("cancel")
+        .expect("the available job is cancelled");
+
+    let retried = store
+        .retry_job(&pool, job_id)
+        .await
+        .expect("retry")
+        .expect("the cancelled job retries");
+    assert_eq!(retried.priority, 3);
+}
