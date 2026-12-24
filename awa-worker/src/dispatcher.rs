@@ -813,7 +813,7 @@ impl Dispatcher {
             // permit and then signals, so its signal starts another round.
             let others_busy = self.permits_in_use() > permits.len();
             permits.extend(self.acquire_permits(limit - permits.len()));
-            if !others_busy {
+            if !others_busy || permits.len() == limit {
                 return;
             }
             tokio::select! {
@@ -1479,6 +1479,17 @@ mod tests {
         drop(busy);
         dispatcher.fill_batch(&mut permits, FILL_WAIT).await;
         assert_eq!(permits.len(), 8);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_stops_waiting_once_it_is_full() {
+        let (mut dispatcher, mut busy, _cancel) = partly_busy_dispatcher(8, 6).await;
+        dispatcher.config.claim_batch_size = 3;
+        let first_to_finish = busy.split_off(5);
+        finish_jobs(&dispatcher, first_to_finish, Duration::from_millis(3));
+        let (size, waited) = filled_batch(&dispatcher).await;
+        assert_eq!((size, busy.len()), (3, 5));
+        assert!(waited < FILL_WAIT, "the other jobs run on");
     }
 
     #[tokio::test(start_paused = true)]
