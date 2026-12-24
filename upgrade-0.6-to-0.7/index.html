@@ -3087,7 +3087,7 @@
 <li><code>bulk_retry_from_dlq</code> and <code>purge_dlq</code> return the batch operation as a dict, not a count.</li>
 <li><code>purge_dlq(before_id=..., before_dlq_at=...)</code> is now <code>purge_dlq_before(...)</code>.</li>
 <li><code>awa.schema_patches()</code> is gone. 0.7 has numbered migrations only.</li>
-<li><code>insert_many</code> on a transaction sends its jobs as one batch instead of one at a time, so large batches are much faster. It needs the same function as <a href="#rust">Rust's</a>.</li>
+<li><code>insert_many</code> on a transaction sends its jobs as one batch instead of one at a time, so large batches are much faster. It needs the same function as <a href="#rust">Rust's</a>, and refuses a batch with more than 1 GB of payload: split it.</li>
 </ul>
 <h3 id="rust">Rust<a class="headerlink" href="#rust" title="Permanent link">&para;</a></h3>
 <ul>
