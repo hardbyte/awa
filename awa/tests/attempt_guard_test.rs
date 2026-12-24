@@ -621,10 +621,6 @@ async fn a_guard_holds_up_parking_of_its_own_attempt_only() {
     store.configure_ring_parking(pool, true).await.unwrap();
     let guarded = claim_one(pool, &store).await;
     let other = claim_one(pool, &store).await;
-    let one = AttemptParkOutcome::Parked {
-        attempts: 1,
-        more: false,
-    };
     let park = || async {
         // The first call may only move the lane's claim cursor.
         let mut outcome = store.park_attempts(pool, Duration::ZERO).await.unwrap();
@@ -639,9 +635,23 @@ async fn a_guard_holds_up_parking_of_its_own_attempt_only() {
         guard(&mut held, &store, &guarded, None).await,
         Ok("running".into())
     );
-    assert_eq!(park().await, one, "the other attempt parks");
+    assert_eq!(
+        park().await,
+        AttemptParkOutcome::Parked {
+            attempts: 1,
+            more: true
+        },
+        "the other attempt parks and the guarded one is left behind"
+    );
     held.commit().await.unwrap();
-    assert_eq!(park().await, one, "the guarded attempt parks afterwards");
+    assert_eq!(
+        park().await,
+        AttemptParkOutcome::Parked {
+            attempts: 1,
+            more: false
+        },
+        "the guarded attempt parks afterwards"
+    );
 
     // A parked attempt's claim is closed, and the token still names the claim.
     for claimed in [&guarded, &other] {
