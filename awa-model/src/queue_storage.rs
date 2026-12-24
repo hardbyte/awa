@@ -19886,8 +19886,9 @@ impl QueueStorage {
     /// registered but not yet waited on matches, so this does not prove the
     /// attempt is parked. `budget` bounds the rest of `tx` with
     /// `transaction_timeout`, keeping any earlier deadline `tx` already has;
-    /// the caller's later statements count against it too. It needs
-    /// PostgreSQL 17 or later. `tx` must be READ COMMITTED. A materialized attempt whose
+    /// the caller's later statements count against it too. PostgreSQL 15 and
+    /// 16 lack that setting, so there it bounds each later statement and each
+    /// idle gap instead of their total. `tx` must be READ COMMITTED. A materialized attempt whose
     /// `leases` row a closer holds fails with SQLSTATE `55P03` rather than
     /// waiting; run the transaction again.
     pub async fn assert_attempt_in_tx(
@@ -19933,12 +19934,16 @@ impl QueueStorage {
     }
 
     /// End `tx` at most `budget` from now, or sooner if a `transaction_timeout`
-    /// it already runs under expires first.
+    /// it already runs under expires first. PostgreSQL 15 and 16 have no
+    /// `transaction_timeout`; see [`Self::bound_statements_and_idle_time`].
     async fn bound_transaction(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         budget: Duration,
     ) -> Result<(), AwaError> {
+        let budget_ms = i64::try_from(budget.as_millis())
+            .unwrap_or(i64::MAX)
+            .clamp(1, i64::from(i32::MAX));
         let timer: Option<(i64, i64)> = sqlx::query_as(
             "SELECT s.setting::bigint,
                     floor(extract(epoch FROM clock_timestamp() - transaction_timestamp()) * 1000)::bigint
@@ -19949,16 +19954,13 @@ impl QueueStorage {
         .await
         .map_err(map_sqlx_error)?;
         let Some((current_ms, elapsed_ms)) = timer else {
-            return Err(AwaError::Validation(
-                "the attempt guard's budget needs transaction_timeout, from PostgreSQL 17".into(),
-            ));
+            return self.bound_statements_and_idle_time(tx, budget_ms).await;
         };
-        let mut timeout_ms = i64::try_from(budget.as_millis())
-            .unwrap_or(i64::MAX)
-            .clamp(1, i64::from(i32::MAX));
-        if current_ms > 0 {
-            timeout_ms = timeout_ms.min((current_ms - elapsed_ms).max(1));
-        }
+        let timeout_ms = if current_ms > 0 {
+            budget_ms.min((current_ms - elapsed_ms).max(1))
+        } else {
+            budget_ms
+        };
         // PostgreSQL does not re-arm a running transaction timer when the
         // setting changes, so disarm it before setting the new bound.
         sqlx::query("SELECT pg_catalog.set_config('transaction_timeout', '0', true)")
@@ -19970,6 +19972,32 @@ impl QueueStorage {
             .execute(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
+        Ok(())
+    }
+
+    /// The bound for servers without `transaction_timeout`: limit each later
+    /// statement of `tx`, and each idle gap between them, to `budget_ms`,
+    /// keeping shorter limits already set. A stuck statement or a stalled
+    /// client still ends the transaction, but many short statements can
+    /// together outlast the budget, which costs the attempt its liveness and
+    /// not its safety (ADR-042).
+    async fn bound_statements_and_idle_time(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        budget_ms: i64,
+    ) -> Result<(), AwaError> {
+        sqlx::query(
+            "SELECT pg_catalog.set_config(
+                        s.name,
+                        LEAST(NULLIF(s.setting::bigint, 0), $1)::text || 'ms',
+                        true)
+             FROM pg_catalog.pg_settings s
+             WHERE s.name IN ('statement_timeout', 'idle_in_transaction_session_timeout')",
+        )
+        .bind(budget_ms)
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
         Ok(())
     }
 

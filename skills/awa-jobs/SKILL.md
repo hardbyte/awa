@@ -345,7 +345,8 @@ next to the retry's. For rows that must only land while the attempt is current
 - Keep provider calls outside the guarded transaction; it is bounded by
   `transaction_timeout` set to `min(staleness - 2 × heartbeat_interval - 2s,
   118s)`, 28 s with the defaults. When that is not positive the guard is
-  refused. The bound needs PostgreSQL 17 or later.
+  refused. PostgreSQL 15 and 16 lack that setting: there the limit applies to
+  each statement and each idle gap, so keep the whole transaction short.
 
 ## Progress And Lifecycle Hooks
 

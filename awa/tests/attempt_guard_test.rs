@@ -474,31 +474,45 @@ async fn a_handler_guards_its_own_attempt() {
     assert_eq!(effect.1, "Running");
 }
 
-/// Run the guard with `budget` in a transaction that already set
-/// `transaction_timeout` to `earlier`, then sleep past the shorter of the two.
-async fn guarded_sleep(
+/// Run the guard with `budget` in a transaction that already set `setting` to
+/// `earlier`, then run `after` and end the transaction.
+async fn guarded_transaction(
     pool: &PgPool,
     store: &QueueStorage,
     claimed: &ClaimedRuntimeJob,
-    earlier: &str,
+    (setting, earlier): (&str, &str),
     budget: Duration,
+    after: After,
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
-    sqlx::query(audited_sql(format!(
-        "SET LOCAL transaction_timeout = '{earlier}'"
-    )))
-    .execute(tx.as_mut())
-    .await?;
+    sqlx::query(audited_sql(format!("SET LOCAL {setting} = '{earlier}'")))
+        .execute(tx.as_mut())
+        .await?;
     let token =
         awa::AttemptToken::from_claim(claimed.job.id, claimed.job.run_lease, &claimed.claim);
     store
         .assert_attempt_in_tx(&mut tx, &token, None, Some(budget))
         .await
         .expect("the attempt is current");
-    sqlx::query("SELECT pg_sleep(2)")
-        .execute(tx.as_mut())
-        .await?;
-    tx.rollback().await
+    match after {
+        After::Statement => {
+            sqlx::query("SELECT pg_sleep(2)")
+                .execute(tx.as_mut())
+                .await?;
+        }
+        After::Idle => {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            sqlx::query("SELECT 1").execute(tx.as_mut()).await?;
+        }
+    }
+    tx.commit().await
+}
+
+/// What a guarded transaction does for the two seconds after the guard.
+#[derive(Clone, Copy, Debug)]
+enum After {
+    Statement,
+    Idle,
 }
 
 #[tokio::test]
@@ -507,25 +521,38 @@ async fn the_budget_bounds_a_transaction_that_already_has_a_timeout() {
     let pool = db.pool();
     let store = store(pool, "guard_budget", true).await;
     let claimed = claim_one(pool, &store).await;
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+        .fetch_one(pool)
+        .await
+        .unwrap();
 
-    assert!(
-        guarded_sleep(pool, &store, &claimed, "10min", Duration::from_millis(500))
+    for after in [After::Statement, After::Idle] {
+        // PostgreSQL 15 and 16 have no limit on the whole transaction, so the
+        // guard limits each statement and each idle gap there.
+        let setting = match after {
+            _ if version >= 170_000 => "transaction_timeout",
+            After::Statement => "statement_timeout",
+            After::Idle => "idle_in_transaction_session_timeout",
+        };
+        let run = |earlier, budget| {
+            guarded_transaction(pool, &store, &claimed, (setting, earlier), budget, after)
+        };
+        assert!(
+            run("10min", Duration::from_millis(500)).await.is_err(),
+            "{after:?}: an earlier 10min {setting} must not outlast a 500ms guard budget"
+        );
+        assert!(
+            run("500ms", Duration::from_secs(60)).await.is_err(),
+            "{after:?}: a 60s guard budget must not extend an earlier 500ms {setting}"
+        );
+        assert!(
+            run("0", Duration::from_millis(500)).await.is_err(),
+            "{after:?}: the budget applies with no earlier {setting}"
+        );
+        run("0", Duration::from_secs(60))
             .await
-            .is_err(),
-        "a running 10min timer must not outlast a 500ms guard budget"
-    );
-    assert!(
-        guarded_sleep(pool, &store, &claimed, "500ms", Duration::from_secs(60))
-            .await
-            .is_err(),
-        "a 60s guard budget must not extend an earlier 500ms deadline"
-    );
-    assert!(
-        guarded_sleep(pool, &store, &claimed, "0", Duration::from_secs(60))
-            .await
-            .is_ok(),
-        "a guard within its budget completes"
-    );
+            .expect("a guard within its budget commits");
+    }
 }
 
 /// The tables and partitions of `schema` that `tx` holds a lock on.

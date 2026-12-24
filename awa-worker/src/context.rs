@@ -291,7 +291,7 @@ impl JobContext {
         self.attempt
     }
 
-    /// The `transaction_timeout` [`Self::assert_attempt_in_tx`] applies, or
+    /// The time bound [`Self::assert_attempt_in_tx`] applies, or
     /// `None` when `heartbeat_staleness` leaves no room for a guard.
     pub fn attempt_guard_budget(&self) -> Option<Duration> {
         self.guard_budget
@@ -305,8 +305,9 @@ impl JobContext {
     /// `tx`, then commit; make provider calls outside it. The whole
     /// transaction is bounded by `transaction_timeout`, set to the guard
     /// budget: `heartbeat_staleness` minus twice `heartbeat_interval`, less a
-    /// margin, and at most the finalization deadline. `tx` must be READ
-    /// COMMITTED. A `55P03` error means a closer held the attempt's row;
+    /// margin, and at most the finalization deadline. PostgreSQL 15 and 16 lack
+    /// that setting, so there the budget bounds each later statement and each
+    /// idle gap of `tx`, not their total. `tx` must be READ COMMITTED. A `55P03` error means a closer held the attempt's row;
     /// run the transaction again.
     pub async fn assert_attempt_in_tx(
         &self,

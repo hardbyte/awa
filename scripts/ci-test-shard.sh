@@ -18,6 +18,7 @@ set -euo pipefail
 MIGRATION_PARTITIONS=4
 
 HEAVY_TESTS=(
+  attempt_guard_test
   bulk_rescue_test
   executor_guard_test
   lifecycle_hook_test
