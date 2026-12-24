@@ -2,11 +2,11 @@
 
 Three dashboards are provided:
 
-- **`awa-dashboard.json`** — Prometheus / OTel fleet overview. Requires an OTLP collector (e.g., Grafana LGTM, Prometheus + OTLP receiver). Shows backlog and lag, promotion of scheduled work, throughput and failures per queue, latency, dispatcher behaviour, rescues, DLQ, maintenance leader health and ring rotation/prune.
-- **`awa-queue-detail.json`** — Prometheus / OTel drill-down for one queue: backlog, latency, per-kind outcomes, dispatcher, DLQ and how the queue compares with its neighbours. The overview links to it from every per-queue series.
-- **`awa-dashboard-postgres.json`** — SQL dashboard querying Postgres directly. No collector needed. Shows queue depth, lag, descriptor health, recent failures, cron schedules, and runtime instances. Queue depth and backlog panels read from `queue_state_counts` (cache table, eventually consistent within the ~2s dirty-key recompute window). Lag and recent-failure panels read through the `awa.jobs` compatibility view, so they follow the active queue-storage schema instead of assuming `jobs_hot` is the live worker engine. Queue-related tables LEFT JOIN `queue_descriptors` so declared display names and owners appear alongside raw queue names, and declared-but-idle queues stay visible. The **Descriptor Health** panel surfaces stale and drifted descriptors (see `docs/architecture.md#descriptors-and-runtime-liveness` for the model); an empty table = healthy fleet.
+- **`awa-dashboard.json`**: Prometheus / OTel fleet overview. Requires an OTLP collector (e.g., Grafana LGTM, Prometheus + OTLP receiver). The top of the page says whether work is flowing and whether storage upkeep is healthy, a table ranks every queue, and the rows below explain why.
+- **`awa-queue-detail.json`**: Prometheus / OTel drill-down for one queue: backlog, latency, per-kind outcomes, dispatcher, DLQ and how the queue compares with its neighbours. The overview links to it from the queue table and every per-queue series.
+- **`awa-dashboard-postgres.json`**: SQL dashboard querying Postgres directly. No collector needed. Shows every queue's backlog and oldest job, late scheduled jobs, runtimes, storage rings, recent failures, open transactions, cron schedules and descriptor health. It shows the present, not history. See [Postgres dashboard](#postgres-dashboard).
 
-Previews (live demo workload, both dashboards rendered against a local `grafana/otel-lgtm` collector + Postgres):
+Previews, from a demo workload with 120 queues. In the OTel one a queue has lost its workers, and then a long transaction holds a lock:
 
 | Postgres                          | OTel / Prometheus             |
 | --------------------------------- | ----------------------------- |
@@ -32,7 +32,7 @@ sum by (awa_job_queue, awa_queue_display_name) (
 )
 ```
 
-The dashboard ships three example panels — **Queue Descriptor Catalog**, **Job Kind Descriptor Catalog** (both instant-query tables), and **Throughput by Queue (with display names)** (a live timeseries demonstrating the join). Descriptor drift / stale detection still lives on the Postgres dashboard because deriving it from metrics alone would require emitting per-runtime hash gauges, which the Postgres catalog does more cleanly.
+The overview's **Queues** table shows each queue's display name and owner this way, and **Declared queues** and **Declared job kinds** list the descriptors. Charts name queues by their raw name, so a queue reads the same everywhere. Descriptor drift / stale detection still lives on the Postgres dashboard because deriving it from metrics alone would require emitting per-runtime hash gauges, which the Postgres catalog does more cleanly.
 
 ## Prometheus / OTel dashboards
 
@@ -54,55 +54,45 @@ Queue depth, queue lag, DLQ depth and the descriptor info gauges are published b
 
 ### Overview panels
 
-The overview opens with fleet stats in triage order (oldest job, DLQ, error rate, throughput, in flight, deferred, rescues, runtimes; the first four carry a sparkline) followed by these rows:
+The top of the overview is for triage. Eight stats cover the work: the oldest waiting job, how overdue the latest scheduled job is, jobs waiting and running, throughput, error rate, DLQ and the busiest queue. Below them:
+
+- **Storage upkeep** shows, for each storage ring, whether it keeps rotating to a fresh slot and cleaning up old ones. Green and grey are healthy.
+
+  | State | Meaning |
+  | --- | --- |
+  | Rotating, Cleaning up | Working |
+  | Nothing to do | The current slot is empty or still filling, or no old slot needs cleaning |
+  | Held by unfinished jobs | An old slot still holds a waiting or running job. Normal for a while; a problem once rotation is stuck |
+  | Stuck: next slot still in use | The ring has no free slot left, so the current slot keeps growing |
+  | Blocked by a lock | Every cleanup attempt lost to another transaction, often a long read |
+  | Failing | Cleanup hit a database error |
+  | No attempts | The maintenance leader is not getting to this work, or an operator halted it with `awa control` |
+
+- **Maintenance leader**, **Runtimes**, **Failed runs** and **Rescues** say whether the fleet is there to do the work.
 
 | Row | What it answers |
 | --- | --- |
-| **Backlog & lag** | Is work waiting, and is it waiting to be claimed (lag) or to be promoted (deferred backlog against the promotion rate, batch size and duration)? |
-| **Throughput & failures** | Which queue or kind is failing; whether one queue is crowding out others (in-flight and claims by queue). |
-| **Latency** | Wait time (creation to claim) and execution time percentiles per queue. |
-| **Dispatcher & claims** | Claim query latency and batch size, wake-ups by reason, empty claims, rate limiting, completion flush time. |
-| **Rescues, DLQ & database retries** | Rescues by kind (stale heartbeat, deadline, callback timeout), DLQ inflow and depth, deadlock and database-unavailability retries. |
-| **Maintenance leader** | Whether exactly one runtime is running maintenance, which one, and how long each branch takes. A slow branch delays promotion, rescue and rotation. |
-| **Ring rotation & prune** | Rotation and prune outcomes, what blocks them, prune phase latency. |
-| **Job outputs & follow-ups (0.7+)**, **Descriptor catalogs**, **Storage transition** | Collapsed by default. |
+| **Backlog by queue** | Which queues are behind. The **Queues** table has one row per queue with its waiting time, overdue time, backlog, workers busy, throughput, error rate, DLQ and owner; sort or filter any column, and click a queue for its own dashboard. |
+| **Scheduled and retried jobs** | Are due jobs being promoted on time, and if not, is promotion slow or stopped? |
+| **Throughput and failures** | Which queue or kind is failing; whether one queue is crowding out others. |
+| **Latency** | Wait time (creation to claim) and run time percentiles for the fleet, and the slowest queues and kinds. |
+| **Dispatch and claims** | Claim query time and batch size, wake-ups by reason, empty claims, rate limiting, completion flush time. |
+| **Rescues, DLQ and database retries** | Rescues by kind, DLQ size and arrivals, deadlock and database-unavailability retries. |
+| **Maintenance** | Which runtime leads, how long each branch takes, and which branches fail, overrun or stop. |
+| **Ring rotation and cleanup** | What stops a ring: the blockers, the reasons cleanup skips a slot, and the queues whose unclaimed jobs hold the ring. |
+| **Job outputs and follow-ups (0.7 and later)**, **Declared queues and job kinds**, **Storage transition** | As named. |
 
-Panels backed by metrics that a release does not emit render empty; the job output, staged follow-up, `awa_completion_reconnect_retry_total` and prune duration series arrive in 0.7.
+The rows from **Dispatch and claims** down start collapsed, and Grafana runs a collapsed row's queries only when you open it.
 
-Fleets can have hundreds of queues, so the per-queue panels (queue lag, deepest queues, deferred backlog, throughput, in-flight and claim rate by queue, top kinds, and the queue detail dashboard's other-queue panels) draw the ten series with the highest value over the selected time range. The set is fixed for the whole range, and the legend is a table sorted by its maximum. Use the **Queue** variable to look at a specific queue.
+Panels backed by metrics that a release does not emit render empty; the job output, staged follow-up, `awa_completion_reconnect_retry_total` and cleanup time series arrive in 0.7, and the overdue, maintenance leader and failed run series in 0.6.19.
+
+Fleets can have hundreds of queues, so the per-queue and per-kind panels draw the ten series with the highest value over the selected time range. The set is fixed for the whole range, and the legend is a table sorted by its maximum. Use the **Queue** variable to look at specific queues.
 
 Event counters such as failures, retries, DLQ moves and parked jobs only exist after their first event, so those panels read "None in range" on a healthy fleet.
 
-Quantiles of the duration histograms (job duration, claim latency, wake-to-first-claim, completion flush, promotion duration) need AWA 0.6.13 or later; earlier versions export buckets that are too coarse below 5 s. Each of those panels also plots a dashed `mean` series, which is correct on every version.
+Quantiles of the duration histograms (run time, claim query time, wake to first claim, completion flush, promotion batch duration) need AWA 0.6.13 or later; earlier versions export buckets that are too coarse below 5 s. Those panels also plot a dashed `mean` series where they show the whole fleet, which is correct on every version. The wait time histogram stops at 60 s, so longer waits read as 60 s.
 
-### Panel reference
-
-| Panel | Type | What it shows |
-| --- | --- | --- |
-| **Queue Lag** | Time series | Age of the oldest available job per queue; on queue storage, of the oldest next-to-claim job across its lanes (the admin UI shows the oldest overall) |
-| **Queue Depth** | Stacked time series | Current jobs by queue and state (available, running, failed, scheduled, retryable, waiting external) |
-| **Job Wait Time (p50/p95/p99)** | Time series | Time from job creation to claim |
-| **Job Throughput** | Time series | Completed, failed, retried, cancelled jobs/sec |
-| **In-Flight Jobs** | Time series | Currently executing jobs by queue (stacked) |
-| **Worker utilization by queue** | Time series | Worker slots in use ÷ worker capacity per queue, summed over runtimes; see [queue utilization](#queue-utilization) |
-| **Job Duration (p50/p95/p99)** | Time series | Execution time percentiles by queue |
-| **Throughput by Kind (top 10)** | Stacked bars | Completed jobs/sec by job kind (capped at 10) |
-| **Claim Latency** | Time series | Postgres dequeue query time (p50/p95) |
-| **Claim Batch Size** | Time series | Average jobs claimed per poll cycle |
-| **Maintenance Rescues** | Bars | Heartbeat, deadline, callback_timeout rescues |
-| **Completion Flush Performance** | Time series | Batch completion write latency |
-| **Promotion Throughput** | Time series | Scheduled/retryable jobs promoted per second |
-| **Job Outputs** | Time series | Outputs published per second by outcome, and dropped outputs by reason |
-| **Job Output Size (p50/p95)** | Time series | Size of published outputs in bytes of JSON text |
-| **Staged Follow-ups** | Time series | Handler-staged follow-ups inserted, skipped as duplicates, or discarded by `WaitForCallback`, per second |
-| **Prune Database Phase Latency p99** | Time series | Ring prune lock, `TRUNCATE`, and commit latency by ring |
-| **Claims / Waiting External** | Time series | Queue claim rate and callback-parked job rate |
-| **Error Rate** | Stat | Failed / (completed + failed) percentage |
-| **Jobs In Flight** | Stat | Total executing jobs with threshold colours |
-| **Throughput** | Stat | Total completed/sec (5m average) |
-| **Rescues (5m)** | Stat | Recent rescue count with threshold colours |
-
-Color semantics are consistent across panels: green for healthy/fast paths, orange for warning/tail latency or retries, red for failures/high tail latency, blue for queue intake/backlog, and yellow for callback/external wait states.
+Colours keep one meaning across panels: blue for waiting jobs and neutral counts, green for healthy or running, purple for scheduled, orange for retries and warnings, yellow for callback waits, red for failures.
 
 ### Queue utilization
 
@@ -124,10 +114,20 @@ A weighted queue reaches its ceiling only while no other queue wants overflow, s
 
 ### What the dashboards cannot show
 
-- **Due-but-unpromoted work.** No panel charts it yet. `awa.queue.due.depth` and `awa.queue.due.lag` report it, and the `awa_promotion_due_lag_high` example alert fires on it.
-- **Maintenance leader identity.** The *Maintenance leader* row infers the leader from which series is running maintenance branches, so it needs a per-runtime label (`instance`, pod or similar) from your pipeline. `awa.maintenance.leader` reports it by `awa.runtime.instance_id`, but no panel reads it yet.
-- **Runtime versions.** No metric reports the awa version a runtime runs.
-- **Maintenance task failures.** No panel charts them yet. A branch run that hit an error carries `error.type` on `awa.maintenance.branch.duration`, and the `awa_maintenance_branch_failing` example alert fires on it.
+- **Paused queues.** No metric reports them, so a paused queue looks like one without workers. The Postgres dashboard and awa-ui show them.
+- **All running jobs in `awa.queue.depth`.** Its `running` state counts only jobs with a materialised lease, which on queue storage is a small part. The dashboards use `awa.job.in_flight` instead.
+- **Runtime versions.** No metric reports the awa version a runtime runs. The Postgres dashboard lists them.
+
+## Postgres dashboard
+
+Every tile and the **Queues** table share one read of `awa.jobs`, repeated every minute. A read of that view visits every retained job and holds back ring cleanup until it ends, so avoid a shorter refresh on a busy database. The **Recent work** row reads the view twice more, only while it is open. Every other panel reads small catalog tables.
+
+- Completed jobs leave storage as the queue ring rotates, often within minutes. The dashboard counts the last minute only; use the Prometheus dashboards for history.
+- **Storage rings** reports a ring as *stalled* when it has not rotated for 5 minutes and its current slot holds jobs. It finds the storage schema with `awa.active_queue_storage_schema()`.
+- **Oldest open transactions** lists other roles' sessions only when the datasource's role is a member of `pg_read_all_stats`.
+- **Descriptor health** lists stale and drifted descriptors (see `docs/architecture.md#descriptors-and-runtime-liveness` for the model). An empty table means a healthy fleet.
+
+To set it up, add a PostgreSQL datasource whose role can read the `awa` schema, import or provision `awa-dashboard-postgres.json`, and choose the datasource with the **Datasource** variable.
 
 ## Setup
 
@@ -227,9 +227,10 @@ eventually dropped).
 These dashboards and alert rules are validated in CI against a live LGTM
 stack on every full run (`scripts/validate-grafana.sh`): every `awa_*`
 identifier they reference must exist in Prometheus (or still be defined in
-`awa-metrics` for condition-gated metrics), both dashboards must import
+`awa-metrics` for condition-gated metrics), the dashboards must import
 through the Grafana API, every Postgres panel's SQL must `EXPLAIN` against
-a migrated schema, and a trace must be readable through Grafana's Tempo
+a migrated schema, the alert files must have no duplicate keys (Grafana refuses
+to load a file that does), and a trace must be readable through Grafana's Tempo
 datasource. Run the whole thing locally with `scripts/telemetry-e2e-local.sh`.
 
 ## Metrics Reference

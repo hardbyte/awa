@@ -33,7 +33,7 @@ groups:
           summary: "Queue {{ $labels.queue }} has an available job older than 5 minutes"
           description: |
             Oldest `available` job on {{ $labels.queue }} has been waiting
-            more than 5 minutes. See the "Queue Lag" panel on the Awa Job
+            more than 5 minutes. See the "Queues" table on the Awa Job
             Queue (Postgres) dashboard and drill into /queues/{{ $labels.queue }}
             in awa-ui for per-job detail and pause/drain controls.
         data:
@@ -216,7 +216,7 @@ groups:
             Two or more live runtimes disagree on a queue or job-kind
             descriptor hash. Brief drift is normal during a rolling
             deploy; persistent drift means two code revisions are running
-            simultaneously. See the "Descriptor Health" panel on the
+            simultaneously. See the "Descriptor health" panel on the
             Postgres dashboard.
         data:
           - refId: A

@@ -32,7 +32,10 @@ fn dashboard_queries(value: &serde_json::Value, queries: &mut Vec<String>) {
         serde_json::Value::Object(fields) => {
             for (name, field) in fields {
                 match field {
-                    serde_json::Value::String(sql) if name == "rawSql" => queries.push(sql.clone()),
+                    // Grafana fills the variable from `awa.active_queue_storage_schema()`.
+                    serde_json::Value::String(sql) if name == "rawSql" => {
+                        queries.push(sql.replace("${awa_schema}", "awa"));
+                    }
                     _ => dashboard_queries(field, queries),
                 }
             }
