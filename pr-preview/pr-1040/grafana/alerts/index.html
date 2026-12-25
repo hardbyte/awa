@@ -2687,6 +2687,12 @@
 <td>the fleet's summed <code>awa_maintenance_leader</code> is not 1 for 5m, counting no reporting runtime as 0</td>
 <td>exactly one runtime leads</td>
 </tr>
+<tr>
+<td><code>awa_fleet_share_stale</code> <em>(Prom only)</em></td>
+<td>warning</td>
+<td>a runtime has not published its snapshot within the stale cutoff, on a queue with a fleet rate limit, for 1m</td>
+<td>it publishes again</td>
+</tr>
 </tbody>
 </table>
 <p>The ring rules read awa's maintenance counters. A lease or claim ring cannot rotate past an attempt that is still running, so workloads whose jobs routinely run longer than 15 minutes should lengthen <code>awa_ring_rotation_stalled</code>'s window or its <code>for</code>.</p>

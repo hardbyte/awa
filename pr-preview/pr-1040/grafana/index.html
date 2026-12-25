@@ -3290,6 +3290,11 @@
 <td><code>awa_queue_worker_capacity</code></td>
 <td>Worker slots this runtime can give the queue: <code>max_workers</code> in hard-reserved mode, <code>min_workers</code> plus the whole overflow pool (<code>global_max_workers</code> minus the sum of every queue's <code>min_workers</code>) in weighted mode.</td>
 </tr>
+<tr>
+<td><code>awa.queue.fleet_share.stale</code></td>
+<td><code>awa_queue_fleet_share_stale</code></td>
+<td><code>1</code> while this runtime's snapshot is past the stale cutoff (30 s by default) and the queue has a fleet rate limit, else <code>0</code>. Runtimes that still publish have taken up its share, so the fleet can exceed the limit (<a href="../adr/056-fleet-rate-limits/#tolerance">ADR-056</a>).</td>
+</tr>
 </tbody>
 </table>
 <p>Both carry <code>awa_job_queue</code>. Their ratio is the queue's utilization, the fraction of its workers that are busy:</p>

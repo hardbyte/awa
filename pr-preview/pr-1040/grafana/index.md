@@ -104,6 +104,7 @@ Every runtime samples two gauges per queue on each runtime snapshot (every 10 s 
 | --- | --- | --- |
 | `awa.queue.worker.in_use` | `awa_queue_worker_in_use` | Worker slots of the queue held in this runtime: a handler running, or a finished handler waiting for finalizer capacity. It is the same count as `awa_job_in_flight`, sampled at the same moment as the capacity. |
 | `awa.queue.worker.capacity` | `awa_queue_worker_capacity` | Worker slots this runtime can give the queue: `max_workers` in hard-reserved mode, `min_workers` plus the whole overflow pool (`global_max_workers` minus the sum of every queue's `min_workers`) in weighted mode. |
+| `awa.queue.fleet_share.stale` | `awa_queue_fleet_share_stale` | `1` while this runtime's snapshot is past the stale cutoff (30 s by default) and the queue has a fleet rate limit, else `0`. Runtimes that still publish have taken up its share, so the fleet can exceed the limit ([ADR-056](../adr/056-fleet-rate-limits/index.md#tolerance)). |
 
 Both carry `awa_job_queue`. Their ratio is the queue's utilization, the fraction of its workers that are busy:
 
