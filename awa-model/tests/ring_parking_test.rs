@@ -9,7 +9,8 @@ use awa_model::unique_claims::release_stale_unique_claims;
 use awa_model::{
     admin::{self, ListJobsFilter},
     audited_sql, migrations, AttemptParkOutcome, ClaimedRuntimeJob, InsertOpts, JobArgs, JobState,
-    LaneParkOutcome, PruneOutcome, QueueStorage, QueueStorageConfig, RotateOutcome, UniqueOpts,
+    LaneParkOutcome, ParkedSlotsOutcome, PruneOutcome, QueueStorage, QueueStorageConfig,
+    RotateOutcome, UniqueOpts,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -164,6 +165,10 @@ async fn work_off(pool: &PgPool, store: &QueueStorage, queue: &str) -> TestResul
     Ok(seen)
 }
 
+/// How long a move or a reclaim is retried while it is blocked. Autovacuum may
+/// hold a partition for a moment. Whatever a test itself holds outlasts this.
+const BLOCKED_RETRY: Duration = Duration::from_secs(10);
+
 /// Rotate until the slot after the current one is the lane's.
 async fn wrap_ring(pool: &PgPool, store: &QueueStorage) -> TestResult {
     for expected in 1..SLOTS {
@@ -192,10 +197,28 @@ async fn park(
     Ok(store.park_lane(pool, queue, PRIORITY, 0, slot).await?)
 }
 
+/// Parks the lane's next batch, trying again while autovacuum holds a
+/// partition of the slot.
+async fn park_next(
+    pool: &PgPool,
+    store: &QueueStorage,
+    queue: &str,
+    slot: i32,
+) -> TestResult<LaneParkOutcome> {
+    let started = Instant::now();
+    loop {
+        let outcome = park(pool, store, queue, slot).await?;
+        if outcome != LaneParkOutcome::Blocked || started.elapsed() > BLOCKED_RETRY {
+            return Ok(outcome);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn park_all(pool: &PgPool, store: &QueueStorage, queue: &str, slot: i32) -> TestResult<u64> {
     let mut total = 0;
     loop {
-        match park(pool, store, queue, slot).await? {
+        match park_next(pool, store, queue, slot).await? {
             LaneParkOutcome::Moved { rows, more } => {
                 total += rows;
                 if !more {
@@ -207,8 +230,46 @@ async fn park_all(pool: &PgPool, store: &QueueStorage, queue: &str, slot: i32) -
     }
 }
 
+/// Runs `prune` until it is not blocked, as maintenance does tick by tick.
+async fn unless_blocked<F, E>(mut prune: impl FnMut() -> F) -> TestResult<PruneOutcome>
+where
+    F: std::future::Future<Output = Result<PruneOutcome, E>>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let started = Instant::now();
+    loop {
+        let outcome = prune().await?;
+        if !matches!(outcome, PruneOutcome::Blocked { .. }) || started.elapsed() > BLOCKED_RETRY {
+            return Ok(outcome);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Compacts the parked slots until the prune in it is not blocked, and adds up
+/// what the calls moved.
+async fn compact_parked(pool: &PgPool, store: &QueueStorage) -> TestResult<ParkedSlotsOutcome> {
+    let started = Instant::now();
+    let (mut moved_rows, mut moved_attempts) = (0, 0);
+    loop {
+        let mut outcome = store
+            .compact_parked_slots(pool, Duration::ZERO, Duration::from_secs(5))
+            .await?;
+        moved_rows += outcome.moved_rows;
+        moved_attempts += outcome.moved_attempts;
+        if !matches!(outcome.prune, Some(PruneOutcome::Blocked { .. }))
+            || started.elapsed() > BLOCKED_RETRY
+        {
+            outcome.moved_rows = moved_rows;
+            outcome.moved_attempts = moved_attempts;
+            return Ok(outcome);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn assert_pruned(pool: &PgPool, store: &QueueStorage, expected: i32) -> TestResult {
-    let outcome = store.prune_oldest(pool, Duration::ZERO).await?;
+    let outcome = unless_blocked(|| store.prune_oldest(pool, Duration::ZERO)).await?;
     assert!(
         matches!(outcome, PruneOutcome::Pruned { slot, .. } if slot == expected),
         "slot {expected} was not reclaimed: {outcome:?}"
@@ -262,7 +323,7 @@ async fn a_stalled_lane_is_parked_and_the_ring_wraps(pool: PgPool) -> TestResult
     wrap_ring(&pool, &store).await?;
 
     assert!(matches!(
-        park(&pool, &store, LANE, 0).await?,
+        park_next(&pool, &store, LANE, 0).await?,
         LaneParkOutcome::Moved {
             rows: 1_999,
             more: true
@@ -303,9 +364,7 @@ async fn a_stalled_lane_is_parked_and_the_ring_wraps(pool: PgPool) -> TestResult
     let counts = store.queue_counts(&pool, LANE).await?;
     assert_eq!((counts.available, counts.terminal), (0, 2_510));
 
-    let outcome = store
-        .compact_parked_slots(&pool, Duration::ZERO, Duration::from_secs(5))
-        .await?;
+    let outcome = compact_parked(&pool, &store).await?;
     assert!(
         matches!(outcome.prune, Some(PruneOutcome::Pruned { slot: 1000, .. })),
         "{outcome:?}"
@@ -325,7 +384,7 @@ async fn a_mostly_spent_parked_slot_is_emptied_into_the_other(pool: PgPool) -> T
     wrap_ring(&pool, &store).await?;
     park_all(&pool, &store, LANE, 0).await?;
 
-    let compact = || store.compact_parked_slots(&pool, Duration::ZERO, Duration::from_secs(5));
+    let compact = || compact_parked(&pool, &store);
     assert_eq!(compact().await?, Default::default(), "all of it is pending");
 
     let mut seen = Vec::new();
@@ -447,14 +506,7 @@ async fn compact_routing_finds_parked_rows(pool: PgPool) -> TestResult {
             assert_eq!(park_all(&pool, &store, LANE, 0).await?, 300);
         }
         // The enabling statement covers no slot. A prune asks for it first.
-        let mut pruned = store.prune_oldest(&pool, Duration::ZERO).await?;
-        if matches!(pruned, PruneOutcome::Blocked { .. }) {
-            pruned = store.prune_oldest(&pool, Duration::ZERO).await?;
-        }
-        assert!(
-            matches!(pruned, PruneOutcome::Pruned { slot: 0, .. }),
-            "{pruned:?}"
-        );
+        assert_pruned(&pool, &store, 0).await?;
         store.rotate(&pool).await?;
         assert_eq!(
             covered_slots(&pool, &store).await?,
@@ -504,10 +556,7 @@ async fn an_older_routing_directory_does_not_stop_reclaim(pool: PgPool) -> TestR
     wrap_ring(&pool, &store).await?;
     assert_eq!(park_all(&pool, &store, LANE, 0).await?, 5);
     assert_eq!(work_off(&pool, &store, LANE).await?, [0, 1, 2, 3, 4]);
-    let outcome = store
-        .compact_parked_slots(&pool, Duration::ZERO, Duration::from_secs(5))
-        .await?
-        .prune;
+    let outcome = compact_parked(&pool, &store).await?.prune;
     assert!(
         matches!(outcome, Some(PruneOutcome::Pruned { slot: 1000, .. })),
         "{outcome:?}"
@@ -616,7 +665,7 @@ async fn an_open_claim_does_not_block_reclaim(pool: PgPool) -> TestResult {
         left -= claimed.len();
         store.complete_runtime_batch(&pool, &claimed).await?;
     }
-    let compact = || store.compact_parked_slots(&pool, Duration::ZERO, Duration::from_secs(5));
+    let compact = || compact_parked(&pool, &store);
     assert!(compact().await?.switched);
     assert_eq!(park_all(&pool, &store, LANE, 1000).await?, 1_000);
     let bounds: Vec<(i32, i64)> = sqlx::query_as(
@@ -1046,17 +1095,15 @@ async fn a_parked_attempt_ends_like_any_other(pool: PgPool) -> TestResult {
     );
     assert_pruned(&pool, &store, 0).await?;
     assert!(matches!(
-        store.prune_oldest_claims(&pool).await?,
+        unless_blocked(|| store.prune_oldest_claims(&pool)).await?,
         PruneOutcome::Pruned { .. }
     ));
     assert!(matches!(
-        store.prune_oldest_leases(&pool).await?,
+        unless_blocked(|| store.prune_oldest_leases(&pool)).await?,
         PruneOutcome::Pruned { .. } | PruneOutcome::Noop
     ));
     // The parked slot is not emptied under a running attempt.
-    let outcome = store
-        .compact_parked_slots(&pool, Duration::ZERO, Duration::from_secs(5))
-        .await?;
+    let outcome = compact_parked(&pool, &store).await?;
     assert_eq!(outcome.prune, None);
     let counts = store.queue_counts(&pool, LANE).await?;
     assert_eq!((counts.available, counts.running), (0, 6));
@@ -1191,9 +1238,7 @@ async fn a_parked_attempt_ends_like_any_other(pool: PgPool) -> TestResult {
     sqlx::query("UPDATE parking_attempts.ring_parking_state SET active_slot = 1001")
         .execute(&pool)
         .await?;
-    let outcome = store
-        .compact_parked_slots(&pool, Duration::ZERO, Duration::from_secs(5))
-        .await?;
+    let outcome = compact_parked(&pool, &store).await?;
     assert_eq!(outcome.moved_attempts, 1);
     assert!(
         matches!(outcome.prune, Some(PruneOutcome::Pruned { slot: 1000, .. })),
@@ -1206,9 +1251,7 @@ async fn a_parked_attempt_ends_like_any_other(pool: PgPool) -> TestResult {
             .len(),
         1
     );
-    let outcome = store
-        .compact_parked_slots(&pool, Duration::ZERO, Duration::from_secs(5))
-        .await?;
+    let outcome = compact_parked(&pool, &store).await?;
     assert!(
         matches!(outcome.prune, Some(PruneOutcome::Pruned { slot: 1001, .. })),
         "{outcome:?}"
@@ -1396,7 +1439,7 @@ async fn a_long_attempt_claimed_from_a_parked_slot_is_parked(pool: PgPool) -> Te
         AttemptParkOutcome::Nothing
     );
     store.rotate_claims(&pool).await?;
-    let pruned = store.prune_oldest_claims(&pool).await?;
+    let pruned = unless_blocked(|| store.prune_oldest_claims(&pool)).await?;
     assert!(
         matches!(pruned, PruneOutcome::Pruned { slot: 0, .. }),
         "{pruned:?}"
@@ -1794,9 +1837,7 @@ async fn a_unique_key_follows_its_job_through_the_parked_slots(pool: PgPool) -> 
     store.complete_runtime_batch(&pool, &running).await?;
     assert_eq!(work_off(&pool, &store, LANE).await?, [1, 2]);
     assert_eq!(claims().await?, 3, "finished jobs hold their keys");
-    let outcome = store
-        .compact_parked_slots(&pool, Duration::ZERO, Duration::from_secs(5))
-        .await?;
+    let outcome = compact_parked(&pool, &store).await?;
     assert!(
         matches!(outcome.prune, Some(PruneOutcome::Pruned { .. })),
         "{outcome:?}"
