@@ -818,6 +818,26 @@ async fn schema_version(pool: &sqlx::PgPool) -> i32 {
         .expect("read schema version")
 }
 
+/// Whether parked slots and compact claim routing are on.
+async fn parking_and_routing(pool: &sqlx::PgPool) -> (bool, bool) {
+    let enabled = async |table: &str| -> bool {
+        let installed: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(table)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        installed
+            && sqlx::query_scalar(audited_sql(format!("SELECT enabled FROM {table}")))
+                .fetch_one(pool)
+                .await
+                .unwrap()
+    };
+    (
+        enabled("awa.ring_parking_state").await,
+        enabled("awa.claim_route_state").await,
+    )
+}
+
 async fn ring_cursor_pair(pool: &sqlx::PgPool, ring: &str) -> ((i32, i64), (i32, i64)) {
     let (column_slot, column_generation, ledger_slot, ledger_generation) =
         sqlx::query_as::<_, (i32, i64, i32, i64)>(audited_sql(format!(
@@ -975,6 +995,7 @@ async fn test_migrate_first_mixed_fleet_flip_and_fence() {
         .await
         .expect("current migrations must accept a live released runtime");
     assert_eq!(schema_version(&pool).await, migrations::CURRENT_VERSION);
+    assert_eq!(parking_and_routing(&pool).await, (false, false));
     let authority: String =
         sqlx::query_scalar("SELECT authority FROM awa.ring_cursor_authority WHERE singleton")
             .fetch_one(&pool)
@@ -2592,6 +2613,8 @@ async fn test_released_producer_across_claim_route_activation() {
         if phase == "compact" {
             assert_eq!(schema_version(&pool).await, 40);
             migrations::run(&pool).await.unwrap();
+            // A runtime reported here, though no job was ever inserted.
+            assert_eq!(parking_and_routing(&pool).await, (false, false));
             sqlx::query("SELECT awa.configure_claim_routes('awa',true)")
                 .execute(&pool)
                 .await
@@ -2666,6 +2689,118 @@ async fn test_released_producer_across_claim_route_activation() {
         report.fact(&format!("{phase}_matched_markers"), markers.len());
     }
     report.fact("unique_completed", seen.len());
+    report.finish();
+}
+
+/// A released fleet on a database that a newer build created, so parked slots
+/// and claim routing are on (v079). The released runtime is the only leader
+/// while both rings wrap twice, which it can only do by pruning. A current
+/// runtime then joins, and takes over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires a released awa-pg environment"]
+async fn test_released_fleet_on_a_new_database() {
+    let _guard = REHEARSAL_LOCK.lock().await;
+    let mut report = RehearsalReport::new("released_fleet_on_a_new_database");
+    let pool = pool().await;
+    reset_database(&pool).await;
+    migrations::run(&pool).await.unwrap();
+    assert_eq!(parking_and_routing(&pool).await, (true, true));
+
+    let queue = format!("new_database_{}", Uuid::new_v4().simple());
+    let mut released = spawn_released_worker_with_env(
+        &queue,
+        5,
+        None,
+        true,
+        Some(Duration::from_millis(200)),
+        &[("MIXED_CLAIM_ROTATE_INTERVAL_MS", "200")],
+    )
+    .await;
+    let producer = start_producer(pool.clone(), queue.clone());
+    let start = Instant::now();
+    loop {
+        let wrapped: bool = sqlx::query_scalar(
+            "SELECT (SELECT generation >= 2 * slot_count FROM awa.queue_ring_state)
+                AND (SELECT generation >= 2 * slot_count FROM awa.claim_ring_state)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if wrapped {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the released leader did not turn both rings twice: queue {:?}, claim {:?}",
+            ring_cursor_pair(&pool, "queue").await,
+            ring_cursor_pair(&pool, "claim").await
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    report.phase("released_leader_wrapped_both_rings");
+
+    let current_completed = Arc::new(Mutex::new(HashSet::new()));
+    let current = current_client(pool.clone(), &queue, current_completed.clone());
+    current.start().await.unwrap();
+    wait_for_mixed_fleet(
+        &released,
+        released.completed().len(),
+        &current_completed,
+        0,
+        Duration::from_secs(30),
+    )
+    .await;
+    report.phase("mixed_fleet_both_completing");
+
+    let accepted = producer.stop().await;
+    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
+    wait_for_drain(
+        &store,
+        &pool,
+        &queue,
+        accepted.len(),
+        Duration::from_secs(60),
+    )
+    .await;
+    released.shutdown().await;
+
+    // The current runtime leads now, over what the released leader left.
+    let seq = accepted.iter().max().unwrap() + 1;
+    let opts = InsertOpts {
+        queue: queue.clone(),
+        ..Default::default()
+    };
+    insert_with(&pool, &SimpleChaosJob { seq }, opts)
+        .await
+        .unwrap();
+    let (before, _) = ring_cursor_pair(&pool, "queue").await;
+    let start = Instant::now();
+    while ring_cursor_pair(&pool, "queue").await.0.1 == before.1
+        || !current_completed.lock().unwrap().contains(&seq)
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the current runtime did not take over"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    current.shutdown(Duration::from_secs(5)).await;
+
+    let by_released = released.completed();
+    let by_current = current_completed.lock().unwrap().clone();
+    report.fact("completed_by_released", by_released.len());
+    report.fact("completed_by_current", by_current.len());
+    assert!(
+        by_released.is_disjoint(&by_current),
+        "jobs ran on both runtimes: {:?}",
+        by_released.intersection(&by_current).collect::<Vec<_>>()
+    );
+    let mut observed = by_released;
+    observed.extend(by_current);
+    let mut expected = accepted;
+    expected.insert(seq);
+    assert_eq!(observed, expected);
+    report.phase("reconciled_exact");
     report.finish();
 }
 

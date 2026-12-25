@@ -90,6 +90,73 @@ async fn expect_run(runs: &mut mpsc::UnboundedReceiver<i64>, n: i64) {
     assert_eq!(ran, Some(n));
 }
 
+/// Whether parked slots and compact claim routing are on.
+async fn parking_and_routing(pool: &PgPool) -> (bool, bool) {
+    let installed: bool = sqlx::query_scalar(
+        "SELECT to_regclass('awa.ring_parking_state') IS NOT NULL
+            AND to_regclass('awa.claim_route_state') IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("installed");
+    if !installed {
+        return (false, false);
+    }
+    sqlx::query_as(
+        "SELECT (SELECT enabled FROM awa.ring_parking_state),
+                (SELECT enabled FROM awa.claim_route_state)",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("state")
+}
+
+async fn migrate_to(pool: &PgPool, from: i32, to: i32) {
+    for (_, _, sql) in migrations::migration_sql_range(from, to) {
+        sqlx::raw_sql(awa_model::audited_sql(sql))
+            .execute(pool)
+            .await
+            .expect("migrate");
+    }
+}
+
+#[tokio::test]
+async fn only_an_unused_database_starts_with_parking_and_routing() {
+    let db = TestDatabase::empty().await;
+    let pool = db.pool().clone();
+    migrations::run(&pool).await.expect("migrate");
+    assert_eq!(parking_and_routing(&pool).await, (true, true));
+    insert(&pool, 1).await;
+    let (client, mut runs) = client(&pool, "awa");
+    client.start().await.expect("start");
+    expect_run(&mut runs, 1).await;
+    client.shutdown(Duration::from_secs(5)).await;
+
+    // An owner's later choice stands.
+    sqlx::query("SELECT awa.configure_ring_parking('awa', false)")
+        .execute(&pool)
+        .await
+        .expect("turn parking off");
+    migrate_to(&pool, 78, 79).await;
+    assert_eq!(parking_and_routing(&pool).await, (false, true));
+}
+
+/// A worker that lacks a feature may come back to a database that was used
+/// before, even if it holds no job and no worker is live.
+#[tokio::test]
+async fn a_used_database_keeps_parking_and_routing_off() {
+    let db = TestDatabase::empty().await;
+    let pool = db.pool().clone();
+    migrate_to(&pool, 0, 78).await;
+    insert(&pool, 1).await;
+    sqlx::query("TRUNCATE awa.ready_entries, awa.ready_segments")
+        .execute(&pool)
+        .await
+        .expect("empty the database");
+    migrations::run(&pool).await.expect("migrate");
+    assert_eq!(parking_and_routing(&pool).await, (false, false));
+}
+
 /// The case of #935: jobs enqueued before the first worker starts.
 #[tokio::test]
 async fn jobs_enqueued_before_the_first_worker_use_queue_storage() {

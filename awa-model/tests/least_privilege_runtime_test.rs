@@ -129,6 +129,10 @@ async fn exercise(options: PgConnectOptions, owner: &str, runtime: &str) -> Test
             Some("42501")
         );
     }
+    // A database in use keeps the claim functions it has (v079).
+    sqlx::query("SELECT nextval('awa.job_id_seq')")
+        .execute(&owner_pool)
+        .await?;
     migrations::run(&owner_pool).await?;
     for (schema, shape_before) in SCHEMAS.into_iter().zip(schema_shapes_before) {
         assert_eq!(schema_snapshot(&owner_pool, schema).await?, shape_before);
@@ -150,14 +154,9 @@ async fn exercise(options: PgConnectOptions, owner: &str, runtime: &str) -> Test
     }
     assert_no_head_table_ddl_locks(&owner_pool).await?;
     owner_pool
-        .execute(sqlx::raw_sql(awa_model::audited_sql(format!(
-            "BEGIN;
-         SELECT awa.configure_claim_routes('custom_lanes',true);
-         GRANT SELECT, INSERT, DELETE ON custom_lanes.route_ends TO {runtime};
-         GRANT SELECT, UPDATE ON custom_lanes.route_slots TO {runtime};
-         GRANT EXECUTE ON FUNCTION custom_lanes.sync_route_guards(boolean) TO {runtime};
-         COMMIT;"
-        ))))
+        .execute(sqlx::raw_sql(
+            "SELECT awa.configure_claim_routes('custom_lanes', true)",
+        ))
         .await?;
     let store = QueueStorage::new(QueueStorageConfig {
         schema: "custom_lanes".into(),
