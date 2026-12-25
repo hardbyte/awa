@@ -29,8 +29,6 @@ tokio-util = { workspace = true, features = ["rt"] }
 async-trait.workspace = true
 thiserror.workspace = true
 chrono.workspace = true
-chrono-tz.workspace = true
-croner.workspace = true
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
 uuid.workspace = true

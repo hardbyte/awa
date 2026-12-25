@@ -645,8 +645,8 @@ pub fn cron_job_bind_values(
     )?;
     Ok((
         job.name,
-        job.cron_expr,
-        job.timezone,
+        job.cron_expr.into(),
+        job.timezone.into(),
         job.kind,
         job.queue,
         job.args.to_string(),

@@ -627,22 +627,31 @@ async fn review_mixed_manifests_do_not_flip_definitions() {
     let b = Uuid::new_v4();
     let c = config("billing", 0);
     let mut old = job("invoice");
-    old.cron_expr = "0 9 * * *".into();
+    old.cron_expr = "0 9 * * *".parse().unwrap();
     let mut new = old.clone();
-    new.cron_expr = "0 10 * * *".into();
+    new.cron_expr = "0 10 * * *".parse().unwrap();
     publish(&pool, a, &c, &[old.clone()]).await;
     for _ in 0..2 {
         publish(&pool, b, &c, &[new.clone(), job("new-name")]).await;
-        assert_eq!(get(&pool, "invoice").await.cron_expr, old.cron_expr);
+        assert_eq!(
+            get(&pool, "invoice").await.cron_expr,
+            old.cron_expr.as_str()
+        );
         publish(&pool, a, &c, &[old.clone()]).await;
-        assert_eq!(get(&pool, "invoice").await.cron_expr, old.cron_expr);
+        assert_eq!(
+            get(&pool, "invoice").await.cron_expr,
+            old.cron_expr.as_str()
+        );
     }
     assert_eq!(
         get(&pool, "new-name").await.owner_id.as_deref(),
         Some("billing")
     );
     publish(&pool, a, &c, &[new.clone(), job("new-name")]).await;
-    assert_eq!(get(&pool, "invoice").await.cron_expr, new.cron_expr);
+    assert_eq!(
+        get(&pool, "invoice").await.cron_expr,
+        new.cron_expr.as_str()
+    );
 }
 
 #[tokio::test]
@@ -880,4 +889,32 @@ async fn protocol_capability_matches_schema_and_legacy_reset_is_idempotent() {
         version, repeated,
         "already cleared agreement must not generate another dead tuple"
     );
+}
+
+/// A stored schedule that this version can't read, as another version could
+/// leave behind, is planned as an update rather than failing the plan.
+#[tokio::test]
+async fn an_unreadable_stored_schedule_is_planned_as_an_update() {
+    let db = TestDatabase::canonical().await;
+    let pool = db.pool().clone();
+    publish(
+        &pool,
+        Uuid::new_v4(),
+        &config("billing", 0),
+        &[job("invoice"), job("report")],
+    )
+    .await;
+    // The fence ignores a plain UPDATE of an owned schedule.
+    sqlx::raw_sql(
+        "ALTER TABLE awa.cron_jobs DISABLE TRIGGER cron_schedule_fence;
+         UPDATE awa.cron_jobs SET cron_expr = 'nonsense' WHERE name = 'invoice';
+         ALTER TABLE awa.cron_jobs ENABLE TRIGGER cron_schedule_fence;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let plan = reconcile::preview(&pool, "billing", &[job("invoice"), job("report")])
+        .await
+        .unwrap();
+    assert_eq!(plan.updates, ["invoice"]);
 }

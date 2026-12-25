@@ -40,6 +40,7 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   stalled jobs and long attempts hold. Both stay off by default.
 
 - **A worker whose ring slot counts differ from its storage schema's refuses to start** (#689). This only affects custom storage schemas. Before, awa kept the installed counts without saying so, and with a smaller `claim_slot_count` than the installed one, some jobs could not complete or be rescued. Configure the counts named in the error. `awa storage prepare-queue-storage-schema` gains `--claim-slot-count`.
+- **A `PeriodicJob` always has a valid schedule** (#811, Rust). `cron_expr` and `timezone` are now the types `CronExpr` and `Timezone`, which are checked when they are created or deserialized, so an invalid schedule in a manifest for `awa cron plan` is an error instead of a schedule that never fires. The builder takes strings as before. `cron::fire_times_from` takes these types too, so the cron parser is no longer part of awa's API. [What to change](docs/upgrade-0.6-to-0.7.md#rust).
 
 ### Deprecated
 

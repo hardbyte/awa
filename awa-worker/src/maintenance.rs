@@ -6,8 +6,8 @@ use crate::storage::{QueueStorageRuntime, RuntimeStorage};
 use crate::sync::MutexExt;
 use awa_model::audited_sql;
 use awa_model::cron::{
-    atomic_enqueue_evaluated, fire_times_from, list_cron_jobs, upsert_cron_job, CronJobRow,
-    CronMissedFirePolicy,
+    atomic_enqueue_evaluated, fire_times_from, list_cron_jobs, upsert_cron_job, CronExpr,
+    CronJobRow, CronMissedFirePolicy, Timezone,
 };
 use awa_model::isolation::BeginReadCommitted;
 use awa_model::queue_storage::{
@@ -21,7 +21,6 @@ use awa_model::{
     RescueSlotOrder, RotateOutcome, SkipReason, SpentClaimHeadAdvance, TerminalDeltaRollupOutcome,
 };
 use chrono::{DateTime, Utc};
-use croner::Cron;
 use pg_session_lock::SessionAdvisoryLock;
 use sqlx::pool::PoolConnection;
 use sqlx::{PgPool, Postgres};
@@ -6412,7 +6411,7 @@ fn compute_fire_times(
     now: chrono::DateTime<Utc>,
     limit: usize,
 ) -> Vec<chrono::DateTime<Utc>> {
-    let cron = match Cron::new(&row.cron_expr).with_seconds_optional().parse() {
+    let cron = match CronExpr::new(&row.cron_expr) {
         Ok(c) => c,
         Err(err) => {
             error!(cron_name = %row.name, error = %err, "Invalid cron expression in database");
@@ -6420,7 +6419,7 @@ fn compute_fire_times(
         }
     };
 
-    let tz: chrono_tz::Tz = match row.timezone.parse() {
+    let tz = match Timezone::new(&row.timezone) {
         Ok(tz) => tz,
         Err(err) => {
             error!(cron_name = %row.name, error = %err, "Invalid timezone in database");
@@ -6429,12 +6428,12 @@ fn compute_fire_times(
     };
 
     let search_start = match row.last_enqueued_at {
-        Some(last) => last.with_timezone(&tz),
+        Some(last) => last,
         // First registration: search from one interval before created_at
         // so that the current minute's fire is found. Without this,
         // a schedule created at HH:MM:30 won't find the HH:MM:00 fire
         // because created_at > fire_time, causing up to 60s delay.
-        None => (row.created_at - chrono::Duration::minutes(1)).with_timezone(&tz),
+        None => row.created_at - chrono::Duration::minutes(1),
     };
 
     let missed_fire_policy = match CronMissedFirePolicy::parse(&row.missed_fire_policy) {
@@ -6454,7 +6453,7 @@ fn compute_fire_times(
     }
 
     let mut fire_times = Vec::new();
-    for fire_utc in fire_times_from(&cron, search_start) {
+    for fire_utc in fire_times_from(&cron, tz, search_start) {
         if fire_utc > now {
             break;
         }
@@ -6475,13 +6474,13 @@ fn compute_fire_times(
 }
 
 fn latest_due_fire(
-    cron: &Cron,
-    tz: chrono_tz::Tz,
-    search_start: chrono::DateTime<chrono_tz::Tz>,
+    cron: &CronExpr,
+    tz: Timezone,
+    search_start: chrono::DateTime<Utc>,
     last_enqueued_at: Option<chrono::DateTime<Utc>>,
     now: chrono::DateTime<Utc>,
 ) -> Option<chrono::DateTime<Utc>> {
-    let first_due = first_due_fire(cron, search_start, last_enqueued_at, now)?;
+    let first_due = first_due_fire(cron, tz, search_start, last_enqueued_at, now)?;
     let total_span_seconds = now.signed_duration_since(first_due).num_seconds().max(1);
     let mut lookback_seconds = 1_i64;
 
@@ -6489,14 +6488,13 @@ fn latest_due_fire(
         // Croner has no previous-occurrence iterator. Search backward from
         // `now` with an exponentially growing window, then scan only that
         // small window to preserve coalesced/latest-only semantics.
-        let window_start_utc = (now - chrono::Duration::seconds(lookback_seconds)).max(first_due);
-        let window_start = window_start_utc.with_timezone(&tz);
-        let next_in_window = fire_times_from(cron, window_start).next();
+        let window_start = (now - chrono::Duration::seconds(lookback_seconds)).max(first_due);
+        let next_in_window = fire_times_from(cron, tz, window_start).next();
 
         if next_in_window.is_some_and(|fire_utc| {
             fire_utc <= now && last_enqueued_at.is_none_or(|last| fire_utc > last)
         }) {
-            return latest_due_fire_in_window(cron, window_start, last_enqueued_at, now)
+            return latest_due_fire_in_window(cron, tz, window_start, last_enqueued_at, now)
                 .or(Some(first_due));
         }
 
@@ -6509,12 +6507,13 @@ fn latest_due_fire(
 }
 
 fn first_due_fire(
-    cron: &Cron,
-    search_start: chrono::DateTime<chrono_tz::Tz>,
+    cron: &CronExpr,
+    tz: Timezone,
+    search_start: chrono::DateTime<Utc>,
     last_enqueued_at: Option<chrono::DateTime<Utc>>,
     now: chrono::DateTime<Utc>,
 ) -> Option<chrono::DateTime<Utc>> {
-    for fire_utc in fire_times_from(cron, search_start) {
+    for fire_utc in fire_times_from(cron, tz, search_start) {
         if fire_utc > now {
             return None;
         }
@@ -6527,14 +6526,15 @@ fn first_due_fire(
 }
 
 fn latest_due_fire_in_window(
-    cron: &Cron,
-    window_start: chrono::DateTime<chrono_tz::Tz>,
+    cron: &CronExpr,
+    tz: Timezone,
+    window_start: chrono::DateTime<Utc>,
     last_enqueued_at: Option<chrono::DateTime<Utc>>,
     now: chrono::DateTime<Utc>,
 ) -> Option<chrono::DateTime<Utc>> {
     let mut latest_fire = None;
 
-    for fire_utc in fire_times_from(cron, window_start) {
+    for fire_utc in fire_times_from(cron, tz, window_start) {
         if fire_utc > now {
             break;
         }
