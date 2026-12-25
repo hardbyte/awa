@@ -104,6 +104,10 @@ const SPENT_CLAIM_ADVANCE_FIRST_ROUND_LIMIT: Duration = Duration::from_secs(2);
 // JIT-compile them, which takes seconds against about 100 ms of execution.
 const RESCUE_TRANSACTION_BEGIN: &str =
     crate::isolation::begin_read_committed_with!("SET LOCAL jit = off");
+// Prune reads whole partitions while their writers wait. Compiling those
+// statements takes longer than running them, and a busy server multiplies it.
+const PRUNE_TRANSACTION_BEGIN: &str =
+    crate::isolation::begin_read_committed_with!("SET LOCAL jit = off");
 const RECEIPT_RESCUE_CURSOR_SCAN_LIMIT: i64 = 10_000;
 const RECEIPT_DEADLINE_RESCUE_CURSOR_SCAN_LIMIT: i64 = 10_000;
 const DEFAULT_PRUNE_LOCK_TIMEOUT: Duration = Duration::from_millis(10);
@@ -1217,6 +1221,43 @@ pub(crate) fn claim_slot_claimed_count_sql(schema: &str, slot: usize) -> String 
     )
 }
 
+/// Whether no closure batch holds a receipt: `slot` and `receipt` are SQL
+/// expressions for its claim slot and id.
+///
+/// For a statement with few receipts, such as a completion. Jobs finish out of
+/// order, so closure batches overlap and each lookup can read many of them. The
+/// compact heartbeat, which names hundreds of receipts, ran about ten times
+/// slower with this lookup in a loaded soak than with its anti join.
+///
+/// The constant slot in each arm skips the other slots' tables, and is not a
+/// condition that the primary key can serve: through that key, the lookup reads
+/// all of the slot's closure batches. It counts because the planner expects
+/// `EXISTS` to stop early, which makes a full scan look cheap.
+fn receipt_not_in_closure_batches_sql(
+    schema: &str,
+    slot_count: usize,
+    slot: &str,
+    receipt: &str,
+) -> String {
+    let slots: Vec<String> = (0..slot_count)
+        .map(|index| {
+            format!(
+                "SELECT {index} AS claim_slot, receipt_ranges FROM {}",
+                claim_closure_batch_child_name(schema, index)
+            )
+        })
+        .collect();
+    format!(
+        "0 = (
+            SELECT count(*)
+            FROM ({}) AS closure_batches
+            WHERE closure_batches.claim_slot = {slot}
+              AND closure_batches.receipt_ranges @> {receipt}
+        )",
+        slots.join(" UNION ALL ")
+    )
+}
+
 /// The number of receipt claims the closure ledgers of a claim slot close,
 /// row-local and compact. When it equals [`claim_slot_claimed_count_sql`],
 /// every claim in the slot is closed: the proof claim prune makes before it
@@ -1270,14 +1311,6 @@ fn receipt_closed_evidence_sql(
     )
 }
 
-/// The claim slot of a closure batch, in a form that only filters rows.
-///
-/// A lookup of one receipt must use the index on `receipt_ranges`. Given a plain
-/// `claim_slot` condition the planner can prefer the primary key, which reads
-/// every closure batch of the slot for each receipt. This also gives up
-/// partition pruning: the lookup probes the range index of every claim slot.
-const CLOSURE_BATCH_SLOT: &str = "closure_batches.claim_slot + 0";
-
 fn receipt_evidence_sql(
     schema: &str,
     closure_rel: &str,
@@ -1304,7 +1337,7 @@ fn receipt_evidence_sql(
             "{exists} (
                 SELECT 1
                 FROM {closure_batch_rel} AS closure_batches
-                WHERE {CLOSURE_BATCH_SLOT} = {claims_alias}.claim_slot
+                WHERE closure_batches.claim_slot = {claims_alias}.claim_slot
                   AND closure_batches.receipt_ranges @> {claims_alias}.receipt_id{range_fence}
             )"
         ),
@@ -1464,14 +1497,14 @@ fn open_receipt_running_claims_sql_from(
                       SELECT range_agg(closed)
                       FROM {closure_batch_rel} AS closure_batches
                       CROSS JOIN LATERAL unnest(closure_batches.receipt_ranges) AS closed
-                      WHERE {CLOSURE_BATCH_SLOT} = batches.claim_slot
+                      WHERE closure_batches.claim_slot = batches.claim_slot
                         AND closure_batches.receipt_ranges && batches.receipt_ranges
                   ), '{{}}'::int8multirange)"
             ),
             format!(
                 "NOT EXISTS (
                   SELECT 1 FROM {closure_batch_rel} AS closure_batches
-                  WHERE {CLOSURE_BATCH_SLOT} = batches.claim_slot
+                  WHERE closure_batches.claim_slot = batches.claim_slot
                     AND closure_batches.receipt_ranges @> items.receipt_id
                   -- Keep the range lookup correlated: joining on claim_slot can
                   -- multiply receipt members by retained closure batches.
@@ -8817,6 +8850,12 @@ impl QueueStorage {
                     .collect();
                 let closure_rel = format!("{schema}.lease_claim_closures");
                 let closure_batch_rel = format!("{schema}.lease_claim_closure_batches");
+                let batch_receipt_open = receipt_not_in_closure_batches_sql(
+                    schema,
+                    self.claim_slot_count(),
+                    "claim_batches.claim_slot",
+                    "items.receipt_id",
+                );
                 let closed_evidence =
                     receipt_closed_evidence_sql(schema, &closure_rel, &closure_batch_rel, "claims");
                 let updated: Vec<(i64, i64)> = sqlx::query_as(&format!(
@@ -8872,12 +8911,7 @@ impl QueueStorage {
                                 AND closures.job_id = items.job_id
                                 AND closures.run_lease = items.run_lease
                           )
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM {schema}.lease_claim_closure_batches AS closure_batches
-                              WHERE {CLOSURE_BATCH_SLOT} = claim_batches.claim_slot
-                                AND closure_batches.receipt_ranges @> items.receipt_id
-                          )
+                          AND {batch_receipt_open}
                           AND NOT EXISTS (
                               SELECT 1
                               FROM {schema}.leases AS lease
@@ -9942,7 +9976,7 @@ impl QueueStorage {
                   AND NOT EXISTS (
                       SELECT 1
                       FROM {schema}.lease_claim_closure_batches AS closure_batches
-                      WHERE {CLOSURE_BATCH_SLOT} = claim_batches.claim_slot
+                      WHERE closure_batches.claim_slot = claim_batches.claim_slot
                         AND closure_batches.receipt_ranges @> items.receipt_id
                   )
                   AND NOT EXISTS (
@@ -10197,7 +10231,7 @@ impl QueueStorage {
               AND NOT EXISTS (
                   SELECT 1
                   FROM {schema}.lease_claim_closure_batches AS closure_batches
-                  WHERE {CLOSURE_BATCH_SLOT} = claim_batches.claim_slot
+                  WHERE closure_batches.claim_slot = claim_batches.claim_slot
                     AND closure_batches.receipt_ranges @> items.receipt_id
               )
               AND NOT EXISTS (
@@ -12919,7 +12953,7 @@ impl QueueStorage {
                   AND NOT EXISTS (
                       SELECT 1
                       FROM {schema}.lease_claim_closure_batches AS closure_batches
-                      WHERE {CLOSURE_BATCH_SLOT} = claim_batches.claim_slot
+                      WHERE closure_batches.claim_slot = claim_batches.claim_slot
                         AND closure_batches.receipt_ranges @> items.receipt_id
                   )
                   AND NOT EXISTS (
@@ -13106,7 +13140,7 @@ impl QueueStorage {
                   AND NOT EXISTS (
                       SELECT 1
                       FROM {schema}.lease_claim_closure_batches AS closure_batches
-                      WHERE {CLOSURE_BATCH_SLOT} = claim_batches.claim_slot
+                      WHERE closure_batches.claim_slot = claim_batches.claim_slot
                         AND closure_batches.receipt_ranges @> items.receipt_id
                   )
                   AND NOT EXISTS (
@@ -13249,7 +13283,7 @@ impl QueueStorage {
                   AND NOT EXISTS (
                       SELECT 1
                       FROM {schema}.lease_claim_closure_batches AS closure_batches
-                      WHERE {CLOSURE_BATCH_SLOT} = claim_batches.claim_slot
+                      WHERE closure_batches.claim_slot = claim_batches.claim_slot
                         AND closure_batches.receipt_ranges @> items.receipt_id
                   )
                   AND NOT EXISTS (
@@ -13663,7 +13697,7 @@ impl QueueStorage {
                   AND NOT EXISTS (
                       SELECT 1
                       FROM {schema}.lease_claim_closure_batches AS closure_batches
-                      WHERE {CLOSURE_BATCH_SLOT} = claim_batches.claim_slot
+                      WHERE closure_batches.claim_slot = claim_batches.claim_slot
                         AND closure_batches.receipt_ranges @> items.receipt_id
                   )
             ),
@@ -14107,7 +14141,7 @@ impl QueueStorage {
                   AND NOT EXISTS (
                       SELECT 1
                       FROM {schema}.lease_claim_closure_batches AS closure_batches
-                      WHERE {CLOSURE_BATCH_SLOT} = claim_batches.claim_slot
+                      WHERE closure_batches.claim_slot = claim_batches.claim_slot
                         AND closure_batches.receipt_ranges @> items.receipt_id
                   )
                   AND NOT EXISTS (
@@ -16012,7 +16046,7 @@ impl QueueStorage {
               AND NOT EXISTS (
                   SELECT 1
                   FROM {schema}.lease_claim_closure_batches AS closure_batches
-                  WHERE {CLOSURE_BATCH_SLOT} = claim_batches.claim_slot
+                  WHERE closure_batches.claim_slot = claim_batches.claim_slot
                     AND closure_batches.receipt_ranges @> items.receipt_id
               )
               AND NOT EXISTS (
@@ -17296,7 +17330,7 @@ impl QueueStorage {
                   )
                   AND NOT EXISTS (
                       SELECT 1 FROM {schema}.lease_claim_closure_batches AS closure_batches
-                      WHERE {CLOSURE_BATCH_SLOT} = inflight.claim_slot
+                      WHERE closure_batches.claim_slot = inflight.claim_slot
                         AND closure_batches.receipt_ranges @> inflight.receipt_id
                   )
                   AND NOT EXISTS (
@@ -21374,6 +21408,11 @@ impl QueueStorage {
         failed_retention: Duration,
     ) -> Result<PruneOutcome, AwaError> {
         let schema = self.schema();
+        // As in PRUNE_TRANSACTION_BEGIN, for a transaction opened by the caller.
+        sqlx::query("SET LOCAL jit = off")
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
 
         let state: (i32,) = sqlx::query_as(&format!(
             r#"
@@ -22160,7 +22199,10 @@ impl QueueStorage {
     #[tracing::instrument(skip(self, pool), name = "queue_storage.prune_oldest_leases")]
     pub async fn prune_oldest_leases(&self, pool: &PgPool) -> Result<PruneOutcome, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let mut tx = pool
+            .begin_with(PRUNE_TRANSACTION_BEGIN)
+            .await
+            .map_err(map_sqlx_error)?;
 
         // `PruneLeasesPlan` in
         // `correctness/storage/AwaStorageLockOrder.tla` requires the
@@ -22415,7 +22457,10 @@ impl QueueStorage {
     #[tracing::instrument(skip(self, pool), name = "queue_storage.prune_oldest_claims")]
     pub async fn prune_oldest_claims(&self, pool: &PgPool) -> Result<PruneOutcome, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let mut tx = pool
+            .begin_with(PRUNE_TRANSACTION_BEGIN)
+            .await
+            .map_err(map_sqlx_error)?;
 
         let state: (i32, i64, i32) = sqlx::query_as(&format!(
             r#"
