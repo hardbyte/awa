@@ -11,13 +11,16 @@
 -- the whole fleet runs 0.7 (docs/parked-slots-and-claim-routing.md). A custom
 -- storage schema is left alone too.
 --
+-- Applied again, it leaves the owner's settings alone.
+--
 -- An external runner whose transaction is not READ COMMITTED leaves both off.
 --
 -- Live load: none, because the database is unused.
 
 DO $$
 BEGIN
-    IF awa.active_queue_storage_schema() IS DISTINCT FROM 'awa'
+    IF EXISTS (SELECT 1 FROM awa.schema_version WHERE version = 79)
+       OR awa.active_queue_storage_schema() IS DISTINCT FROM 'awa'
        OR EXISTS (SELECT 1 FROM awa.runtime_instances)
        OR (SELECT is_called FROM awa.jobs_id_seq)
        OR (SELECT is_called FROM awa.job_id_seq) THEN

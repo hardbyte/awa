@@ -310,13 +310,18 @@ impl Worker for OutputRecordingWorker {
 struct ReleasedWorker {
     child: Child,
     started: Arc<Mutex<HashSet<i64>>>,
-    completed: Arc<Mutex<HashSet<i64>>>,
+    /// In completion order. A job that ran twice is in it twice.
+    completed: Arc<Mutex<Vec<i64>>>,
     _stdout_reader: tokio::task::JoinHandle<()>,
 }
 
 impl ReleasedWorker {
     fn completed(&self) -> HashSet<i64> {
-        self.completed.lock().unwrap().clone()
+        self.completed.lock().unwrap().iter().copied().collect()
+    }
+
+    fn completions(&self) -> usize {
+        self.completed.lock().unwrap().len()
     }
 
     fn started(&self) -> HashSet<i64> {
@@ -404,7 +409,7 @@ async fn spawn_released_worker_with_env(
     let stdout = child.stdout.take().expect("released worker stdout");
     let started = Arc::new(Mutex::new(HashSet::new()));
     let started_reader = started.clone();
-    let completed = Arc::new(Mutex::new(HashSet::new()));
+    let completed = Arc::new(Mutex::new(Vec::new()));
     let completed_reader = completed.clone();
     let (ready_tx, ready_rx) = oneshot::channel();
     let reader = tokio::spawn(async move {
@@ -432,7 +437,7 @@ async fn spawn_released_worker_with_env(
                     .nth(1)
                     .and_then(|value| value.trim().parse::<i64>().ok())
                 {
-                    completed_reader.lock().unwrap().insert(seq);
+                    completed_reader.lock().unwrap().push(seq);
                 }
             }
         }
@@ -2735,12 +2740,15 @@ async fn test_released_workers_on_a_new_database() {
         &[("MIXED_MAINTENANCE_LEADER", "0")],
     )
     .await;
-    let current_completed = Arc::new(Mutex::new(HashSet::new()));
+    let current_completed = Arc::new(Mutex::new(Vec::new()));
     let current = current_builder(pool.clone(), &queue, Duration::from_millis(100))
         .ring_rotation_cadence(awa::model::RingRotationCadence::EAGER)
-        .register_worker(RecordingWorker {
-            completed: current_completed.clone(),
-            delay: Duration::from_millis(80),
+        .register::<SimpleChaosJob, _, _>({
+            let completed = current_completed.clone();
+            move |job, _| {
+                completed.lock().unwrap().push(job.seq);
+                async { Ok(JobResult::Completed) }
+            }
         })
         .build()
         .unwrap();
@@ -2787,7 +2795,11 @@ async fn test_released_workers_on_a_new_database() {
     // its completion, so that job can run once more. Nothing else may.
     let by_leader = leader.completed();
     let by_released = released.completed();
-    let by_current = current_completed.lock().unwrap().clone();
+    let current_runs = current_completed.lock().unwrap().clone();
+    let by_current: HashSet<i64> = current_runs.iter().copied().collect();
+    assert_eq!(leader.completions(), by_leader.len());
+    assert_eq!(released.completions(), by_released.len());
+    assert_eq!(current_runs.len(), by_current.len());
     report.fact("completed_by_released", by_leader.len() + by_released.len());
     report.fact("completed_by_current", by_current.len());
     assert!(by_released.is_disjoint(&by_current));

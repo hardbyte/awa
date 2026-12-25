@@ -92,23 +92,26 @@ async fn expect_run(runs: &mut mpsc::UnboundedReceiver<i64>, n: i64) {
 
 /// Whether parked slots and compact claim routing are on.
 async fn parking_and_routing(pool: &PgPool) -> (bool, bool) {
-    let installed: bool = sqlx::query_scalar(
-        "SELECT to_regclass('awa.ring_parking_state') IS NOT NULL
-            AND to_regclass('awa.claim_route_state') IS NOT NULL",
-    )
-    .fetch_one(pool)
-    .await
-    .expect("installed");
-    if !installed {
-        return (false, false);
+    let mut enabled = [false; 2];
+    for (enabled, table) in enabled
+        .iter_mut()
+        .zip(["awa.ring_parking_state", "awa.claim_route_state"])
+    {
+        let installed: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(table)
+            .fetch_one(pool)
+            .await
+            .expect("installed");
+        if installed {
+            *enabled = sqlx::query_scalar(awa_model::audited_sql(format!(
+                "SELECT enabled FROM {table}"
+            )))
+            .fetch_one(pool)
+            .await
+            .expect("state");
+        }
     }
-    sqlx::query_as(
-        "SELECT (SELECT enabled FROM awa.ring_parking_state),
-                (SELECT enabled FROM awa.claim_route_state)",
-    )
-    .fetch_one(pool)
-    .await
-    .expect("state")
+    enabled.into()
 }
 
 async fn migrate_to(pool: &PgPool, from: i32, to: i32) {
@@ -126,19 +129,24 @@ async fn only_an_unused_database_starts_with_parking_and_routing() {
     let pool = db.pool().clone();
     migrations::run(&pool).await.expect("migrate");
     assert_eq!(parking_and_routing(&pool).await, (true, true));
-    insert(&pool, 1).await;
-    let (client, mut runs) = client(&pool, "awa");
-    client.start().await.expect("start");
-    expect_run(&mut runs, 1).await;
-    client.shutdown(Duration::from_secs(5)).await;
 
-    // An owner's later choice stands.
+    // An owner's later choice stands, though the database is still unused.
     sqlx::query("SELECT awa.configure_ring_parking('awa', false)")
         .execute(&pool)
         .await
         .expect("turn parking off");
     migrate_to(&pool, 78, 79).await;
     assert_eq!(parking_and_routing(&pool).await, (false, true));
+    sqlx::query("SELECT awa.configure_ring_parking('awa', true)")
+        .execute(&pool)
+        .await
+        .expect("turn parking on");
+
+    insert(&pool, 1).await;
+    let (client, mut runs) = client(&pool, "awa");
+    client.start().await.expect("start");
+    expect_run(&mut runs, 1).await;
+    client.shutdown(Duration::from_secs(5)).await;
 }
 
 /// A worker that lacks a feature may come back to a database that was used
