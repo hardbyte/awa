@@ -75,6 +75,8 @@ AwaUniqueClaimLifetime.tla     ;; AwaUniqueClaimLifetimeThreeJobs.cfg    ;; pass
 AwaUniqueClaimLifetime.tla     ;; AwaUniqueClaimLifetimeBlindRetry.cfg   ;; RetainedOwnsKey is violated ;; a retry takes a key another job holds
 AwaFleetRateShares.tla         ;; -                                      ;; pass ;; shares of a fleet rate limit as runtimes join, leave and crash
 AwaFleetRateShares.tla         ;; AwaFleetRateSharesLateSnapshot.cfg     ;; SettledWithinLimit is violated ;; a live runtime whose snapshots stop is no longer counted
+AwaFleetRateShares.tla         ;; AwaFleetRateSharesSilence.cfg          ;; pass ;; no runtime can publish, and none raises its share
+AwaFleetRateShares.tla         ;; AwaFleetRateSharesSilenceRaise.cfg     ;; SettledWithinLimit is violated ;; silent runtimes take up the shares of each other
 AwaFleetRateShares.tla         ;; AwaFleetRateSharesNotSelf.cfg          ;; CountsSelf is violated ;; a runtime that waits for its own snapshot counts nobody
 AwaClaimLaneScheduling.tla     ;; -                                      ;; pass ;; committed claim advances before next lane selection
 AwaClaimLaneScheduling.tla     ;; AwaClaimLaneSchedulingSkip.cfg          ;; NoEmptyWithEligibleLow is violated ;; skipped advance shadows another ready lane

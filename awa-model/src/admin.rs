@@ -2936,7 +2936,10 @@ impl RuntimeInstance {
         !self.stale && !self.shutting_down && self.maintenance_leader
     }
 
-    fn stale_cutoff(interval_ms: i64) -> Duration {
+    /// How long after its last snapshot a runtime that publishes every
+    /// `interval_ms` stops counting as live.
+    #[doc(hidden)]
+    pub fn stale_cutoff(interval_ms: i64) -> Duration {
         let interval_ms = max(interval_ms, 1_000);
         Duration::milliseconds(max(interval_ms.saturating_mul(3), 30_000))
     }

@@ -20,6 +20,7 @@ mod ring_pin;
 mod runtime;
 mod runtime_control;
 mod runtime_overrides;
+mod snapshot_age;
 mod storage;
 mod sync;
 #[cfg(test)]

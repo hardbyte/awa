@@ -16,6 +16,8 @@ use awa_model::admin::{
 };
 use awa_model::{insert_many, migrations, InsertOpts, InsertParams};
 use ci_timing::{contention_floor, scaled_timeout};
+use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -315,4 +317,94 @@ async fn an_override_enables_and_clears_a_fleet_limit_live() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     shutdown(clients).await;
+}
+
+/// The last `awa.queue.fleet_share.stale` value exported for `queue`.
+fn fleet_share_stale(exporter: &InMemoryMetricExporter, queue: &str) -> Option<i64> {
+    let mut last = None;
+    for resource in exporter.get_finished_metrics().expect("read metrics") {
+        for scope in resource.scope_metrics() {
+            for metric in scope.metrics() {
+                if metric.name() != "awa.queue.fleet_share.stale" {
+                    continue;
+                }
+                if let AggregatedMetrics::I64(MetricData::Gauge(gauge)) = metric.data() {
+                    for point in gauge.data_points() {
+                        if point.attributes().any(|attribute| {
+                            attribute.key.as_str() == "awa.job.queue"
+                                && attribute.value.as_str() == queue
+                        }) {
+                            last = Some(point.value());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    last
+}
+
+/// An open transaction that holds the cron protocol lock stops every runtime
+/// from publishing its snapshot, while claims carry on. Each runtime then sees
+/// all the others go stale, and must not take the whole limit for itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fleet_limit_holds_while_no_runtime_can_publish() {
+    let _serial = serial().await;
+    const RATE: f64 = 10.0;
+    const RUNTIMES: usize = 3;
+    let exporter = InMemoryMetricExporter::default();
+    let meter_provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(exporter.clone())
+        .build();
+    opentelemetry::global::set_meter_provider(meter_provider.clone());
+    let stale = |queue: &str| {
+        exporter.reset();
+        meter_provider.force_flush().expect("flush metrics");
+        fleet_share_stale(&exporter, queue)
+    };
+
+    let queue = "fleet_rate_silent";
+    let pool = setup(queue).await;
+    enqueue(&pool, queue, 3_000).await;
+    let starts = Starts::default();
+    let limit = RateLimit {
+        max_rate: RATE,
+        burst: 1,
+    };
+    let clients = start_fleet(&pool, queue, RUNTIMES, Some(limit), &starts).await;
+    starts_in_window(&starts).await;
+    assert_eq!(stale(queue), Some(0), "every runtime publishes");
+
+    let mut blocker = pool.begin().await.expect("begin");
+    awa_model::cron_reconciliation::lock(&mut blocker)
+        .await
+        .expect("hold the cron protocol lock");
+    // The stale cutoff is 30 s at any shorter snapshot interval, and each
+    // runtime checks its own age every 5 s.
+    let deadline =
+        Instant::now() + Duration::from_secs(30) + scaled_timeout(Duration::from_secs(15));
+    while stale(queue) != Some(1) {
+        assert!(Instant::now() < deadline, "the silent runtimes report it");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    let started = starts_in_window(&starts).await as f64;
+    blocker.rollback().await.expect("release the lock");
+
+    let deadline = Instant::now() + scaled_timeout(Duration::from_secs(15));
+    while stale(queue) != Some(0) {
+        assert!(Instant::now() < deadline, "the gauge clears");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    shutdown(clients).await;
+    let expected = RATE * WINDOW.as_secs_f64();
+    assert!(
+        started <= expected * 1.15 + RUNTIMES as f64,
+        "the fleet limit allows {expected} starts in {WINDOW:?}, saw {started}"
+    );
+    let floor = contention_floor((expected * 0.6) as i64) as f64;
+    assert!(
+        started >= floor,
+        "work goes on while no runtime publishes: saw {started}, floor {floor}"
+    );
 }

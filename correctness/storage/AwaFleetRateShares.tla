@@ -12,6 +12,7 @@ EXTENDS Naturals, FiniteSets, TLC
 \* joined  ticks since it started
 \* down    ticks since it crashed or stopped
 \* view    the runtimes it counts
+\* silent  no runtime can publish any more, or start
 \*
 \* One tick is a snapshot interval, which is also a refresh interval; a
 \* snapshot is stale after three (10 s, 10 s and 30 s by default).
@@ -19,10 +20,14 @@ EXTENDS Naturals, FiniteSets, TLC
 \* OnTime     every live runtime publishes in each interval
 \* CountSelf  a runtime counts itself before its own snapshot is visible
 \*            (production: TRUE)
-CONSTANTS Runtimes, OnTime, CountSelf
+\* Silence    publishing may stop for every runtime at once, between two
+\*            ticks, as when a transaction keeps the lock that it takes
+\* JudgeAge   a runtime whose snapshot is older than this does not raise its
+\*            share (production: 1, half the cutoff in whole ticks)
+CONSTANTS Runtimes, OnTime, CountSelf, Silence, JudgeAge
 
-VARIABLES state, pub, read, joined, down, view
-vars == <<state, pub, read, joined, down, view>>
+VARIABLES state, pub, read, joined, down, view, silent
+vars == <<state, pub, read, joined, down, view, silent>>
 
 Symmetry == Permutations(Runtimes)
 Stale == 3
@@ -36,6 +41,7 @@ Init ==
     /\ joined = [r \in Runtimes |-> 0]
     /\ down = [r \in Runtimes |-> 0]
     /\ view = [r \in Runtimes |-> {}]
+    /\ silent = FALSE
 
 Counted(r) ==
     {s \in Runtimes : s # r /\ state[s] # "stopping" /\ pub[s] <= Stale}
@@ -43,21 +49,24 @@ Counted(r) ==
 
 \* The first share is computed before the dispatchers start.
 Start(r) ==
-    /\ state[r] = "off"
+    /\ state[r] = "off" /\ ~silent
     /\ state' = [state EXCEPT ![r] = "live"]
     /\ view' = [view EXCEPT ![r] = Counted(r)]
-    /\ UNCHANGED <<pub, read, joined, down>>
+    /\ UNCHANGED <<pub, read, joined, down, silent>>
 
 Publish(r) ==
-    /\ state[r] = "live" /\ pub[r] # 0
+    /\ state[r] = "live" /\ pub[r] # 0 /\ ~silent
     /\ pub' = [pub EXCEPT ![r] = 0]
-    /\ UNCHANGED <<state, read, joined, down, view>>
+    /\ UNCHANGED <<state, read, joined, down, view, silent>>
 
 Refresh(r) ==
     /\ state[r] = "live"
-    /\ view' = [view EXCEPT ![r] = Counted(r)]
+    /\ view' = [view EXCEPT ![r] =
+          IF pub[r] = NoSnapshot \/ pub[r] <= JudgeAge
+             \/ Cardinality(Counted(r)) >= Cardinality(view[r])
+          THEN Counted(r) ELSE view[r]]
     /\ read' = [read EXCEPT ![r] = 0]
-    /\ UNCHANGED <<state, pub, joined, down>>
+    /\ UNCHANGED <<state, pub, joined, down, silent>>
 
 Leave(r, how) ==
     /\ state[r] = "live"
@@ -65,14 +74,14 @@ Leave(r, how) ==
     /\ read' = [read EXCEPT ![r] = 0]
     /\ joined' = [joined EXCEPT ![r] = 0]
     /\ view' = [view EXCEPT ![r] = {}]
-    /\ UNCHANGED <<pub, down>>
+    /\ UNCHANGED <<pub, down, silent>>
 
 Older(n, most) == IF n < most THEN n + 1 ELSE n
 Published(r) == IF pub[r] = NoSnapshot THEN joined[r] = 0 ELSE pub[r] = 0
 
 Tick ==
     /\ \A r \in Runtimes : state[r] = "live" => read[r] = 0
-    /\ OnTime => \A r \in Runtimes : state[r] = "live" => Published(r)
+    /\ OnTime /\ ~silent => \A r \in Runtimes : state[r] = "live" => Published(r)
     /\ pub' = [r \in Runtimes |->
           IF pub[r] = NoSnapshot THEN pub[r] ELSE Older(pub[r], Stale + 1)]
     /\ read' = [r \in Runtimes |-> IF state[r] = "live" THEN 1 ELSE 0]
@@ -80,10 +89,17 @@ Tick ==
           IF state[r] = "live" THEN Older(joined[r], 3) ELSE 0]
     /\ down' = [r \in Runtimes |->
           IF state[r] \in {"crashed", "stopping"} THEN Older(down[r], Stale + 2) ELSE 0]
-    /\ UNCHANGED <<state, view>>
+    /\ UNCHANGED <<state, view, silent>>
+
+\* The live runtimes have all published before, at any point of an interval.
+GoSilent ==
+    /\ Silence /\ ~silent
+    /\ \A r \in Runtimes : state[r] = "live" => pub[r] # NoSnapshot
+    /\ silent' = TRUE
+    /\ UNCHANGED <<state, pub, read, joined, down, view>>
 
 Next ==
-    \/ Tick
+    \/ Tick \/ GoSilent
     \/ \E r \in Runtimes :
           \/ Start(r) \/ Publish(r) \/ Refresh(r)
           \/ Leave(r, "crashed") \/ Leave(r, "stopping")
@@ -98,9 +114,10 @@ Total(set) ==
 \* Only runtimes that joined within the last snapshot and refresh interval
 \* take the fleet above its limit.
 SettledWithinLimit == Total(Settled) <= Whole
-\* A runtime that has left stops holding back a share.
+\* A runtime that has left stops holding back a share, while the others can
+\* publish.
 LeaverForgotten ==
-    \A r \in Live, s \in Runtimes :
+    silent \/ \A r \in Live, s \in Runtimes :
         /\ state[s] = "stopping" /\ down[s] > 1 => s \notin view[r]
         /\ state[s] = "crashed" /\ down[s] > Stale + 1 => s \notin view[r]
 \* A runtime never takes the whole limit because it counts nobody.

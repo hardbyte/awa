@@ -26,6 +26,7 @@ Two rule sets, pick whichever matches your observability stack:
 | `awa_maintenance_branch_failing` _(Prom only)_ | critical | a maintenance branch's runs carry `error.type` for 5m | the branch runs cleanly |
 | `awa_promotion_due_lag_high` _(Prom only)_ | critical | a due `scheduled` or `retryable` job has waited > 10m to be promoted, for 5m | due lag drops below 10m |
 | `awa_maintenance_leader_count` _(Prom only)_ | critical | the fleet's summed `awa_maintenance_leader` is not 1 for 5m, counting no reporting runtime as 0 | exactly one runtime leads |
+| `awa_fleet_share_stale` _(Prom only)_ | warning | a runtime has not published its snapshot within the stale cutoff, on a queue with a fleet rate limit, for 1m | it publishes again |
 
 The ring rules read awa's maintenance counters. A lease or claim ring cannot rotate past an attempt that is still running, so workloads whose jobs routinely run longer than 15 minutes should lengthen `awa_ring_rotation_stalled`'s window or its `for`.
 
