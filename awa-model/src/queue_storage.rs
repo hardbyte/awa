@@ -1224,11 +1224,15 @@ pub(crate) fn claim_slot_claimed_count_sql(schema: &str, slot: usize) -> String 
 /// Whether no closure batch holds a receipt: `slot` and `receipt` are SQL
 /// expressions for its claim slot and id.
 ///
-/// Every worker runs this for each receipt, so it must read little even with a
-/// poor plan. The constant slot in each arm skips the other slots' tables, and
-/// is not a condition that the primary key can serve: through that key, the
-/// lookup reads all of the slot's closure batches. It counts because the
-/// planner expects `EXISTS` to stop early, which makes a full scan look cheap.
+/// For a statement with few receipts, such as a completion. Jobs finish out of
+/// order, so closure batches overlap and each lookup can read many of them. The
+/// compact heartbeat, which names hundreds of receipts, ran about ten times
+/// slower with this lookup in a loaded soak than with its anti join.
+///
+/// The constant slot in each arm skips the other slots' tables, and is not a
+/// condition that the primary key can serve: through that key, the lookup reads
+/// all of the slot's closure batches. It counts because the planner expects
+/// `EXISTS` to stop early, which makes a full scan look cheap.
 fn receipt_not_in_closure_batches_sql(
     schema: &str,
     slot_count: usize,
@@ -17303,12 +17307,6 @@ impl QueueStorage {
         let batch_ids: Vec<i64> = claims.iter().map(|claim| claim.claim_batch_id).collect();
         let batch_indices: Vec<i32> = claims.iter().map(|claim| claim.claim_batch_index).collect();
         let receipt_ids: Vec<i64> = claims.iter().map(|claim| claim.receipt_id).collect();
-        let receipt_open = receipt_not_in_closure_batches_sql(
-            schema,
-            self.claim_slot_count(),
-            "inflight.claim_slot",
-            "inflight.receipt_id",
-        );
         let updated: i64 = sqlx::query_scalar(&format!(
             r#"
             WITH inflight(job_id, run_lease, claim_slot, batch_id, batch_index, receipt_id) AS (
@@ -17330,7 +17328,11 @@ impl QueueStorage {
                         AND closures.job_id = inflight.job_id
                         AND closures.run_lease = inflight.run_lease
                   )
-                  AND {receipt_open}
+                  AND NOT EXISTS (
+                      SELECT 1 FROM {schema}.lease_claim_closure_batches AS closure_batches
+                      WHERE closure_batches.claim_slot = inflight.claim_slot
+                        AND closure_batches.receipt_ranges @> inflight.receipt_id
+                  )
                   AND NOT EXISTS (
                       SELECT 1 FROM {schema}.done_entries AS done
                       WHERE done.job_id = inflight.job_id AND done.run_lease = inflight.run_lease

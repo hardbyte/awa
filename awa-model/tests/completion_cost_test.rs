@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use awa_model::insert::params_with;
-use awa_model::queue_storage::{ClaimHeartbeatRef, ClaimedRuntimeJob};
+use awa_model::queue_storage::ClaimedRuntimeJob;
 use awa_model::{migrations, InsertOpts, JobArgs, QueueStorage, QueueStorageConfig};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
@@ -136,29 +136,14 @@ async fn completions_do_not_reread_the_closures_of_their_claim_slot(
 /// A plan made while the slots were empty reads whole tables, so it must not
 /// read those of the other slots.
 #[sqlx::test(migrations = false)]
-async fn completions_and_heartbeats_read_no_other_claim_slot(pool: PgPool) -> TestResult<()> {
+async fn completions_read_no_other_claim_slot(pool: PgPool) -> TestResult<()> {
     const BATCH: usize = 8;
 
     let store = install(&pool).await?;
     sqlx::raw_sql("ANALYZE").execute(&pool).await?;
     let worker = worker_pool(&pool).await?;
-    let heartbeat = async |jobs: &[ClaimedRuntimeJob]| -> TestResult<()> {
-        let refs: Vec<_> = jobs
-            .iter()
-            .map(|job| {
-                ClaimHeartbeatRef::from_claim(job.job.id, job.job.run_lease, &job.claim)
-                    .expect("compact claim")
-            })
-            .collect();
-        assert_eq!(
-            store.heartbeat_claims_batch(&worker, &refs).await?,
-            refs.len()
-        );
-        Ok(())
-    };
     // PostgreSQL settles on a generic plan after five executions.
     for jobs in claim_tagged(&store, &pool, 64).await?.chunks(BATCH) {
-        heartbeat(jobs).await?;
         store.complete_runtime_batch(&worker, jobs).await?;
     }
     // The worker reports those reads of slot 0 late, so the check leaves it out.
@@ -176,7 +161,6 @@ async fn completions_and_heartbeats_read_no_other_claim_slot(pool: PgPool) -> Te
     assert!(jobs.iter().all(|job| job.claim.claim_slot == 3));
     let before = closure_batches_read(&pool, "[12]").await?;
     for jobs in jobs.chunks(BATCH) {
-        heartbeat(jobs).await?;
         let done = store.complete_runtime_batch(&worker, jobs).await?;
         assert_eq!(done.len(), jobs.len());
     }
