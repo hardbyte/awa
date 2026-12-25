@@ -252,10 +252,14 @@ async fn rescued_rows(pool: &PgPool, queue: &str) -> i64 {
     .expect("count rescued rows")
 }
 
-/// Record, as each compact claim is closed as rescued, how long it had gone
-/// without a heartbeat. The trigger runs inside the closing statement, after
-/// rescue holds the attempt's lock, so no later heartbeat can land.
-async fn record_compact_rescue_heartbeats(pool: &PgPool) {
+/// Record, as each abandoned attempt is rescued, how long it had gone without
+/// a heartbeat. The triggers run inside the closing statement, after rescue
+/// holds the attempt's lock, so no later heartbeat can land.
+///
+/// A rescue closes a compact claim. Once the claim ring is full, a parked
+/// attempt (ADR-058) is a lease instead, and its rescue deletes that. A move
+/// deletes the lease too, but inserts it again in the same statement.
+async fn record_rescued_heartbeats(pool: &PgPool) {
     sqlx::raw_sql(
         r#"
         CREATE TABLE public.rescued_claim_heartbeats (
@@ -283,11 +287,29 @@ async fn record_compact_rescue_heartbeats(pool: &PgPool) {
             AFTER INSERT ON awa.lease_claim_closure_batches
             FOR EACH ROW WHEN (NEW.outcome = 'rescued')
             EXECUTE FUNCTION public.record_rescued_claim_heartbeat();
+
+        CREATE FUNCTION public.record_rescued_lease_heartbeat() RETURNS trigger
+        LANGUAGE plpgsql AS $$
+        BEGIN
+            INSERT INTO public.rescued_claim_heartbeats
+            SELECT OLD.job_id, OLD.queue, now() - COALESCE(
+                (SELECT attempt.heartbeat_at FROM awa.attempt_state AS attempt
+                 WHERE attempt.job_id = OLD.job_id AND attempt.run_lease = OLD.run_lease),
+                OLD.heartbeat_at)
+            WHERE NOT EXISTS (
+                SELECT 1 FROM awa.leases AS moved
+                WHERE moved.job_id = OLD.job_id AND moved.run_lease = OLD.run_lease);
+            RETURN OLD;
+        END
+        $$;
+        CREATE TRIGGER record_rescued_lease_heartbeat
+            AFTER DELETE ON awa.leases
+            FOR EACH ROW EXECUTE FUNCTION public.record_rescued_lease_heartbeat();
         "#,
     )
     .execute(pool)
     .await
-    .expect("record rescued claim heartbeats");
+    .expect("record rescued heartbeats");
 }
 
 /// Abandoned-queue claims rescued so far: how many had a heartbeat (or claim)
@@ -763,7 +785,7 @@ async fn rescue_drains_an_abandoned_backlog_without_rescuing_live_claims() {
     // The doomed runtime claims the backlog in chunks, each after the claim
     // ring has rotated, so the abandoned claims span several slots.
     let generation_before = claim_ring_generation(&pool).await;
-    record_compact_rescue_heartbeats(&pool).await;
+    record_rescued_heartbeats(&pool).await;
     let doomed = DoomedClient::start(db.url(), staleness, heartbeat_interval);
     let heartbeat_lag = HeartbeatLagSampler::start(db.url(), ABANDONED_QUEUE);
     let claim_started = Instant::now();
