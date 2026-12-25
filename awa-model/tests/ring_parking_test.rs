@@ -47,6 +47,22 @@ async fn prepare(pool: &PgPool, schema: &str, receipts: bool) -> TestResult<Queu
         ..Default::default()
     })?;
     store.install(pool).await?;
+    // Parking and prune give up at once on a table that something else has
+    // locked, and autovacuum locks tables as it likes.
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT oid::regclass::text FROM pg_class
+         WHERE relkind = 'r' AND relnamespace = to_regnamespace($1)",
+    )
+    .bind(schema)
+    .fetch_all(pool)
+    .await?;
+    for table in tables {
+        sqlx::query(audited_sql(format!(
+            "ALTER TABLE {table} SET (autovacuum_enabled = off)"
+        )))
+        .execute(pool)
+        .await?;
+    }
     Ok(store)
 }
 
