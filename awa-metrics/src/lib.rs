@@ -53,6 +53,7 @@ pub mod names {
     pub const QUEUE_LAG: &str = "awa.queue.lag";
     pub const QUEUE_WORKER_IN_USE: &str = "awa.queue.worker.in_use";
     pub const QUEUE_WORKER_CAPACITY: &str = "awa.queue.worker.capacity";
+    pub const QUEUE_FLEET_SHARE_STALE: &str = "awa.queue.fleet_share.stale";
     pub const QUEUE_DUE_LAG: &str = "awa.queue.due.lag";
     pub const QUEUE_DUE_DEPTH: &str = "awa.queue.due.depth";
     pub const QUEUE_INFO: &str = "awa.queue.info";
@@ -268,6 +269,10 @@ pub struct AwaMetrics {
     /// Worker slots of a queue held by attempts in this runtime: a handler
     /// running, or a finished handler waiting for finalizer capacity.
     pub queue_worker_in_use: Gauge<i64>,
+    /// 1 while this runtime starts jobs on its share of the queue's fleet
+    /// rate limit although its snapshot is past the stale cutoff, so the
+    /// other runtimes have taken up that share too.
+    pub queue_fleet_share_stale: Gauge<i64>,
     /// Worker slots this runtime can give a queue: `max_workers` in
     /// hard-reserved mode, `min_workers` plus the whole overflow pool in
     /// weighted mode.
@@ -677,6 +682,12 @@ impl AwaMetrics {
                 .i64_gauge(names::QUEUE_WORKER_IN_USE)
                 .with_description("Worker slots per queue held by attempts in this runtime")
                 .with_unit("{worker}")
+                .build(),
+            queue_fleet_share_stale: meter
+                .i64_gauge(names::QUEUE_FLEET_SHARE_STALE)
+                .with_description(
+                    "Whether this runtime keeps a share of the queue's fleet rate limit that the others no longer count (1) or not (0)",
+                )
                 .build(),
             queue_worker_capacity: meter
                 .i64_gauge(names::QUEUE_WORKER_CAPACITY)
@@ -1255,6 +1266,19 @@ impl AwaMetrics {
         self.queue_worker_in_use.record(i64::from(in_use), &attrs);
         self.queue_worker_capacity
             .record(i64::from(capacity), &attrs);
+    }
+
+    /// Record whether this runtime's share of the queue's fleet rate limit is
+    /// one the other runtimes no longer count. Record 0 once the queue has no
+    /// fleet limit or the runtime stops, so the gauge does not stay at 1.
+    pub fn record_queue_fleet_share_stale(&self, queue: &str, stale: bool) {
+        self.queue_fleet_share_stale.record(
+            i64::from(stale),
+            &[opentelemetry::KeyValue::new(
+                "awa.job.queue",
+                queue.to_string(),
+            )],
+        );
     }
 
     /// Record the due, unpromoted deferred jobs of one queue and state

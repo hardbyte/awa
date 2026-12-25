@@ -7,6 +7,7 @@ use crate::heartbeat::HeartbeatService;
 use crate::maintenance::{MaintenanceService, RetentionPolicy};
 use crate::runtime::{InFlightMap, InFlightRegistry};
 use crate::runtime_control::{MaintenanceBranch, PruneControl};
+use crate::snapshot_age::SnapshotAge;
 use crate::storage::{QueueStorageRuntime, RuntimeStorage};
 use awa_model::admin::{
     self, JobKindDescriptor, NamedJobKindDescriptor, NamedQueueDescriptor, QueueDescriptor,
@@ -1532,6 +1533,7 @@ impl ClientBuilder {
             leader_check_interval: self.leader_check_interval,
             maintenance_leader: self.maintenance_leader,
             leader_visibility: Arc::new(LeaderVisibility::default()),
+            snapshot_age: Arc::new(SnapshotAge::new(self.runtime_snapshot_interval)),
             priority_aging_interval: self.priority_aging_interval,
             terminal_count_rollup_interval: self.terminal_count_rollup_interval,
             completed_retention: self.completed_retention,
@@ -1652,6 +1654,7 @@ pub struct Client {
     leader_check_interval: Option<Duration>,
     maintenance_leader: bool,
     leader_visibility: Arc<LeaderVisibility>,
+    snapshot_age: Arc<SnapshotAge>,
     priority_aging_interval: Option<Duration>,
     terminal_count_rollup_interval: Option<Duration>,
     completed_retention: Option<Duration>,
@@ -1720,7 +1723,11 @@ struct RuntimeReporterState {
     runtime_control: Arc<PruneControl>,
     maintenance_leader: bool,
     leader_visibility: Arc<LeaderVisibility>,
+    snapshot_age: Arc<SnapshotAge>,
 }
+
+/// How often a runtime checks that the others still count its fleet shares.
+const FLEET_SHARE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// What an opted-out runtime last saw of the runtimes that may lead, so it
 /// warns when that count reaches zero rather than on every snapshot.
@@ -2016,6 +2023,7 @@ impl Client {
             metrics: self.metrics.clone(),
             maintenance_leader: self.maintenance_leader,
             leader_visibility: self.leader_visibility.clone(),
+            snapshot_age: self.snapshot_age.clone(),
         }
     }
 
@@ -2477,6 +2485,7 @@ impl Client {
                 self.runtime_instance_id,
                 rates,
                 overrides_tx,
+                self.snapshot_age.clone(),
                 self.dispatch_cancel.clone(),
             )));
         }
@@ -3089,6 +3098,9 @@ impl RuntimeReporterState {
 
     async fn publish_evidence_checked(&self, check: bool) -> Result<(), awa_model::AwaError> {
         let snapshot = self.snapshot_input().await;
+        // The row's timestamp is the start of the transaction, which can then
+        // wait on the reconciliation lock.
+        let began = std::time::Instant::now();
         let mut tx = self.pool.begin_read_committed().await?;
         awa_model::cron_reconciliation::lock(&mut tx).await?;
         admin::upsert_runtime_snapshot_on(&mut tx, &snapshot).await?;
@@ -3116,7 +3128,50 @@ impl RuntimeReporterState {
             }
         }
         tx.commit().await?;
+        self.snapshot_age.record(began);
         Ok(())
+    }
+
+    /// Record, for every queue with a fleet rate limit (ADR-056), whether the
+    /// other runtimes have stopped counting this one while it keeps its share.
+    /// `reported` holds the queues last recorded.
+    fn check_fleet_shares(&self, reported: &mut HashMap<String, bool>) {
+        let stale = self.snapshot_age.is_stale(std::time::Instant::now());
+        for (queue, control) in self.queue_rate_controls.iter() {
+            let limited = control.snapshot().fleet_share.is_some();
+            if !limited && !reported.contains_key(queue) {
+                continue;
+            }
+            let share_stale = limited && stale;
+            self.metrics
+                .record_queue_fleet_share_stale(queue, share_stale);
+            if reported.insert(queue.clone(), share_stale) != Some(share_stale) && share_stale {
+                warn!(
+                    queue,
+                    cutoff_secs = self.snapshot_age.cutoff().as_secs(),
+                    "No runtime snapshot published within the stale cutoff: runtimes that still \
+                     publish have taken up this one's share of the fleet rate limit, so the fleet \
+                     can exceed it until this runtime publishes again"
+                );
+            }
+        }
+    }
+
+    /// Keep the fleet share gauges current. Separate from publishing, which
+    /// can be what is stuck.
+    async fn watch_fleet_shares(&self) {
+        let mut interval = tokio::time::interval(FLEET_SHARE_CHECK_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut reported = HashMap::new();
+        loop {
+            tokio::select! {
+                _ = self.dispatch_cancel.cancelled() => break,
+                _ = interval.tick() => self.check_fleet_shares(&mut reported),
+            }
+        }
+        for queue in reported.keys() {
+            self.metrics.record_queue_fleet_share_stale(queue, false);
+        }
     }
 
     /// Count the other live runtimes that may take maintenance leadership,
@@ -3486,6 +3541,10 @@ impl RuntimeReporterState {
     }
 
     async fn run(self) {
+        tokio::join!(self.publish_snapshots(), self.watch_fleet_shares());
+    }
+
+    async fn publish_snapshots(&self) {
         let mut interval = tokio::time::interval(self.snapshot_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         interval.tick().await;

@@ -538,7 +538,7 @@ Not modelled: claims joined in the ledger, moves between queues or shards, and p
 
 ## Fleet rate shares (ADR-056)
 
-`AwaFleetRateShares` models `runtime_overrides::refresh_rates`. `Counted` is `live_queue_rate_weights` plus the runtime itself, `Publish` the snapshot in `awa.runtime_instances`, and `Stale` its cutoff of three intervals. Not modelled: weights, bursts, the token bucket, a failed read, which keeps the last share, and changes to the limit.
+`AwaFleetRateShares` models `runtime_overrides::refresh_rates`. `Counted` is `live_queue_rate_weights` plus the runtime itself, `Publish` the snapshot in `awa.runtime_instances`, `Stale` its cutoff of three intervals, and `JudgeAge` `SnapshotAge::can_judge_others`. Not modelled: weights, bursts, the token bucket, a failed read, which keeps the last share, and changes to the limit.
 
 ## Experimental route publication (#721)
 

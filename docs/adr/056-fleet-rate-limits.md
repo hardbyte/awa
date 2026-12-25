@@ -85,7 +85,15 @@ Every runtime enforces locally, so the bound depends on runtimes agreeing on the
 
 - **A runtime's snapshots stop while it runs:** the others drop it after the stale cutoff and take
   up its share, but it still counts them and keeps its own. The fleet can run above the limit by
-  that share until its next snapshot and their next refresh.
+  that share until its next snapshot and their next refresh. The runtime reports this as
+  `awa.queue.fleet_share.stale` and keeps starting jobs: stopping would turn a fault in publishing
+  into a stopped queue.
+- **Every runtime's snapshots stop at once,** as when one transaction holds the lock that publishing
+  takes: each sees the others go stale while they still run. So a runtime whose own snapshot is
+  older than half the stale cutoff may lower its share but not raise it, and the fleet stays within
+  the limit. If a runtime dies meanwhile, its share is unused until the others publish again. Half
+  is enough because the last snapshots are at most one interval apart, a third of the cutoff, when
+  the runtimes use the same interval of 10 s or more; a shorter interval leaves more room.
 
 While every live runtime publishes on time, the limit is exceeded only by the shares of runtimes
 that joined within the last window, and only for that window. `AwaFleetRateShares` checks this, and

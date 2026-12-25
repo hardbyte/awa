@@ -54,6 +54,7 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ### Added
 
+- **`awa.queue.fleet_share.stale` and the alert `awa_fleet_share_stale` show a fleet rate limit that may be exceeded** (#992). The gauge is 1 while a runtime starts jobs on a queue with a fleet limit but has not published its snapshot within the stale cutoff, so other runtimes may have taken up its share.
 - **`awa.heartbeat.pass.duration` shows how long a runtime takes to refresh the heartbeats of every attempt it holds** (#833). If this plus the heartbeat interval reaches `heartbeat_staleness`, rescue takes attempts that are still running and their jobs run twice. The warning about a slow pass now names the number of attempts, and also comes at half the staleness when that is shorter than the interval.
 - **A stuck maintenance branch is visible while it is stuck** (#709). `awa.maintenance.branch.running_age` is how long the leader's run in progress has taken, by branch; the duration histogram only sees runs that end. A new leader's first cron sync and the prune passes that hold back long reads are now timed as branches too (`cron_sync`, `gated_prune`). The new alert `awa_maintenance_branch_stuck` fires when one run takes more than 5 minutes.
 - **`awa.runtime.info` reports the awa version each runtime runs, and `awa.cron.fire.delay` how late periodic jobs are enqueued** (#709).
@@ -79,6 +80,7 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ### Fixed
 
+- **A fleet rate limit holds when no runtime can publish its snapshot** (#992). Something that stopped every runtime from publishing for 30 seconds, such as an open transaction holding the lock they all take, made each count itself alone and take the whole limit. A runtime whose own snapshot is old no longer raises its share.
 - **Cancelling jobs by ID costs far less** (#802, queue storage). Bulk cancels ran about 15 statements for each job, and in large cancels held ring slots and lane locks for seconds at a time. Waiting, scheduled and retryable jobs are now cancelled a call at a time with a few statements: in a local test, 0.07 ms a job instead of 2.2 ms. Running jobs still cost the same each. No migration.
 - **A completion that meets a heartbeat is no longer lost on the canonical engine.** If a heartbeat was updating a job when its completion arrived, the completion found no row to update and was taken for a stale one. The finished job stayed `running` until rescue, about 90 seconds later by default, and ran again. Queue storage was not affected. No migration.
 - **A deadline of zero means no deadline on the canonical engine too.** With `deadline_duration` set to zero, its claims set the deadline to the time of the claim. Deadline rescue then took every job still running at its next scan, and the job ran again until its attempts ran out. Queue storage was not affected, but a worker that drains canonical jobs during a storage transition was. No migration.
