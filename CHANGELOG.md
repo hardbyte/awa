@@ -176,6 +176,13 @@ the 0.7.0-alpha.2 and 0.7.0-alpha.1 sections below too.
   lease gets one there directly. That partition is number 1,000, so a worker
   configured with more than 1,000 lease slots (the default is 8) now refuses to
   start.
+- **Failed jobs kept for a retry are no longer rewritten several times a
+  minute.** Each turn of the queue ring copies the failed jobs that are inside
+  `failed_retention` (72 hours by default), and the copies themselves kept the
+  ring turning. With 5,000 of them and nothing running, a database wrote about
+  0.4 MB of WAL a second, and 0.6 does the same. From 256 kept failures on, the
+  ring now turns only as fast as new work needs, or once in about 16 minutes. On
+  a queue without much work, a finished job may keep its unique key that long.
 - **Looking for attempts to park no longer holds up the cleanup it is meant to
   help** (#721, #779). While a ring was full, the search locked every partition
   of the queue ring until it had looked through all claim slots, for up to 20 s
