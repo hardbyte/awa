@@ -8216,9 +8216,12 @@ async fn test_ring_pin_aging_escalation_opt_out_leaves_the_lane_starved() {
 
     let warning = wait_for_ring_pin_warning(queue).await;
     assert_eq!(warning.fields["priority"], "4");
-    assert_eq!(
-        warning.fields["cause"], "unknown",
-        "the first read of a lane has nothing to compare with"
+    // The leader may read the lane before this runtime's first snapshot is
+    // stored, and then finds none that serves the queue.
+    let cause = warning.fields["cause"].as_str();
+    assert!(
+        matches!(cause, "unknown" | "no_runtime"),
+        "the first read of a lane has nothing to compare with, got {cause}"
     );
     wait_for_pinned_ready_age(
         &exporter,
