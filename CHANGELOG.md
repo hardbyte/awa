@@ -4,6 +4,22 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ## [Unreleased]
 
+## [0.7.0-rc.1] — 2026-12-26
+
+A candidate for 0.7.0: only fixes follow it. When you upgrade from 0.6, read
+the 0.7.0-alpha.2 and 0.7.0-alpha.1 sections below too.
+
+### Known issues
+
+- **An upgraded database can't turn on parked slots or claim routing while
+  workers run this candidate.** Both need every worker on 0.7.0 or later, and a
+  prerelease counts as earlier. A database that this version creates has them
+  on from the start.
+- **On an overloaded server a storage ring can still stop turning for a few
+  minutes** ([#721](https://github.com/hardbyte/awa/issues/721)). No jobs are
+  lost, but the tables grow until it turns again. Parked slots and claim
+  routing make it rarer and shorter.
+
 ### Upgrading
 
 - **The [0.6 to 0.7 guide](docs/upgrade-0.6-to-0.7.md) is now a short path from 0.6.20.** Notes on each schema version moved to [0.7 migration notes](docs/migration-notes-0.7.md), and optional features to [their own page](docs/parked-slots-and-claim-routing.md). It adds steps that were missing: set default privileges before you migrate, and don't call `migrate()` when the application starts. It also corrects what happens to a 0.6.19 or later 0.6 worker after the ring switch: it starts and processes jobs, but can't rotate storage.
@@ -43,7 +59,8 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   can be enabled together** (v076, #721, #779). Each refused while the other
   was on, although a busy schema can need both: routing keeps claims from
   locking the slots that prune wants, and parking empties the slots that
-  stalled jobs and long attempts hold. Both stay off by default.
+  stalled jobs and long attempts hold. Both stay off in a database
+  that was used before (see v079 above).
 
 - **A worker whose ring slot counts differ from its storage schema's refuses to start** (#689). This only affects custom storage schemas. Before, awa kept the installed counts without saying so, and with a smaller `claim_slot_count` than the installed one, some jobs could not complete or be rescued. Configure the counts named in the error. `awa storage prepare-queue-storage-schema` gains `--claim-slot-count`.
 - **A `PeriodicJob` always has a valid schedule** (#811, Rust). `cron_expr` and `timezone` are now the types `CronExpr` and `Timezone`, which are checked when they are created or deserialized, so an invalid schedule in a manifest for `awa cron plan` is an error instead of a schedule that never fires. The builder takes strings as before. `cron::fire_times_from` takes these types too, so the cron parser is no longer part of awa's API. [What to change](docs/upgrade-0.6-to-0.7.md#rust).
