@@ -4,6 +4,13 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ## [Unreleased]
 
+### Fixed
+
+- **Heartbeats of parked long-running jobs stay fast when many are parked at
+  once.** A connection could keep a query plan from when few jobs were parked,
+  and then read every parked job for each heartbeat: with 4,000 parked, a
+  heartbeat pass took about 3 seconds instead of 0.2.
+
 ## [0.7.0-rc.1] — 2026-12-26
 
 A candidate for 0.7.0: only fixes follow it. When you upgrade from 0.6, read
