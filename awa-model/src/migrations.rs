@@ -412,7 +412,7 @@ const MIGRATIONS: &[(i32, &str, &[&str])] = &[
     (
         79,
         "Start new databases with parked slots and compact claim routing",
-        &[V66_UP, V79_UP],
+        &[V23_UP, V66_UP, V79_UP],
     ),
 ];
 
