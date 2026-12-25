@@ -159,6 +159,11 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   lease gets one there directly. That partition is number 1,000, so a worker
   configured with more than 1,000 lease slots (the default is 8) now refuses to
   start.
+- **Looking for attempts to park no longer holds up the cleanup it is meant to
+  help** (#721, #779). While a ring was full, the search locked every partition
+  of the queue ring until it had looked through all claim slots, for up to 20 s
+  on an overloaded server. It now reads one claim slot at a time and only the
+  queue slots its attempts came from.
 - **Looking for attempts to park takes less database memory** (#779). The
   maintenance leader searched every claim slot in one statement, and planning
   it added about 24 MB or more to each connection it ran on. It now searches one
