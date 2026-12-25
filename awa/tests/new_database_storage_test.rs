@@ -165,6 +165,58 @@ async fn a_used_database_keeps_parking_and_routing_off() {
     assert_eq!(parking_and_routing(&pool).await, (false, false));
 }
 
+/// The migration waits for a released worker's first report, then leaves both
+/// features off instead of failing on a live worker that lacks them.
+#[tokio::test]
+async fn a_worker_reporting_during_the_migration_keeps_parking_and_routing_off() {
+    let db = TestDatabase::empty().await;
+    let pool = db.pool().clone();
+    migrate_to(&pool, 0, 78).await;
+
+    let mut report = pool.begin().await.expect("begin");
+    let reporter: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *report)
+        .await
+        .expect("pid");
+    sqlx::query(
+        "INSERT INTO awa.runtime_instances (
+             instance_id, hostname, pid, version, started_at, last_seen_at,
+             snapshot_interval_ms, healthy, postgres_connected, poll_loop_alive,
+             heartbeat_alive, maintenance_alive, shutting_down, leader, queues
+         ) VALUES (
+             gen_random_uuid(), 'released', 1, '0.6.21', now(), now(),
+             10000, true, true, true, true, true, false, false, '[]'
+         )",
+    )
+    .execute(&mut *report)
+    .await
+    .expect("report");
+
+    let migrating = tokio::spawn({
+        let pool = pool.clone();
+        async move { migrations::run(&pool).await }
+    });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !migrating.is_finished()
+            && !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                                WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(reporter)
+            .fetch_one(&pool)
+            .await
+            .expect("blocked")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the migration should reach the report's lock");
+    report.commit().await.expect("commit the report");
+    migrating.await.expect("join").expect("migrate");
+    assert_eq!(parking_and_routing(&pool).await, (false, false));
+}
+
 /// The case of #935: jobs enqueued before the first worker starts.
 #[tokio::test]
 async fn jobs_enqueued_before_the_first_worker_use_queue_storage() {

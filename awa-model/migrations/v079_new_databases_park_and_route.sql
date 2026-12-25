@@ -31,6 +31,12 @@ BEGIN
             USING HINT = 'Run awa.configure_ring_parking and awa.configure_claim_routes in a READ COMMITTED transaction.';
         RETURN;
     END IF;
+    -- A runtime's first report may be committing now. Both functions refuse a
+    -- live runtime that is too old, which would fail the migration.
+    LOCK TABLE awa.runtime_instances IN SHARE MODE;
+    IF EXISTS (SELECT 1 FROM awa.runtime_instances) THEN
+        RETURN;
+    END IF;
     PERFORM awa.configure_ring_parking('awa', true);
     PERFORM awa.configure_claim_routes('awa', true);
 END;
