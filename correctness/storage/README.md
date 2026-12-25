@@ -287,7 +287,7 @@ What this proves: the finalize and abort gates are captured at the same abstract
 
 ## Fleet rate shares companion spec
 
-[`AwaFleetRateShares.tla`](./AwaFleetRateShares.tla) checks the tolerance stated in ADR-056 for three runtimes of equal weight. With snapshots on time, the settled runtimes together never exceed the limit, and one that has left is forgotten. `LateSnapshot` is the case the ADR excludes.
+[`AwaFleetRateShares.tla`](./AwaFleetRateShares.tla) checks the tolerance stated in ADR-056 for three runtimes of equal weight. With snapshots on time, the settled runtimes together never exceed the limit, and one that has left is forgotten. `LateSnapshot` is the case the ADR excludes. In `Silence` every runtime stops publishing at once: the limit holds because a runtime whose snapshot is older than `JudgeAge` does not raise its share, and `SilenceRaise` removes that rule and breaks it.
 
 ## Ring maintenance companion spec
 
