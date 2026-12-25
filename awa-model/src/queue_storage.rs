@@ -104,6 +104,10 @@ const SPENT_CLAIM_ADVANCE_FIRST_ROUND_LIMIT: Duration = Duration::from_secs(2);
 // JIT-compile them, which takes seconds against about 100 ms of execution.
 const RESCUE_TRANSACTION_BEGIN: &str =
     crate::isolation::begin_read_committed_with!("SET LOCAL jit = off");
+// Prune reads whole partitions while their writers wait. Compiling those
+// statements takes longer than running them, and a busy server multiplies it.
+const PRUNE_TRANSACTION_BEGIN: &str =
+    crate::isolation::begin_read_committed_with!("SET LOCAL jit = off");
 const RECEIPT_RESCUE_CURSOR_SCAN_LIMIT: i64 = 10_000;
 const RECEIPT_DEADLINE_RESCUE_CURSOR_SCAN_LIMIT: i64 = 10_000;
 const DEFAULT_PRUNE_LOCK_TIMEOUT: Duration = Duration::from_millis(10);
@@ -21402,6 +21406,11 @@ impl QueueStorage {
         failed_retention: Duration,
     ) -> Result<PruneOutcome, AwaError> {
         let schema = self.schema();
+        // As in PRUNE_TRANSACTION_BEGIN, for a transaction opened by the caller.
+        sqlx::query("SET LOCAL jit = off")
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_sqlx_error)?;
 
         let state: (i32,) = sqlx::query_as(&format!(
             r#"
@@ -22188,7 +22197,10 @@ impl QueueStorage {
     #[tracing::instrument(skip(self, pool), name = "queue_storage.prune_oldest_leases")]
     pub async fn prune_oldest_leases(&self, pool: &PgPool) -> Result<PruneOutcome, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let mut tx = pool
+            .begin_with(PRUNE_TRANSACTION_BEGIN)
+            .await
+            .map_err(map_sqlx_error)?;
 
         // `PruneLeasesPlan` in
         // `correctness/storage/AwaStorageLockOrder.tla` requires the
@@ -22443,7 +22455,10 @@ impl QueueStorage {
     #[tracing::instrument(skip(self, pool), name = "queue_storage.prune_oldest_claims")]
     pub async fn prune_oldest_claims(&self, pool: &PgPool) -> Result<PruneOutcome, AwaError> {
         let schema = self.schema();
-        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+        let mut tx = pool
+            .begin_with(PRUNE_TRANSACTION_BEGIN)
+            .await
+            .map_err(map_sqlx_error)?;
 
         let state: (i32, i64, i32) = sqlx::query_as(&format!(
             r#"
