@@ -75,14 +75,15 @@ ALTER DEFAULT PRIVILEGES FOR ROLE awa_owner IN SCHEMA awa
 
 If an existing installation created objects as `awa_migrator` without first setting the owner role, transfer every existing schema object to `awa_owner` before relying on owner-scoped defaults. New migrations should use the effective-role command above.
 
-### Optional claim routing
+### Compact claim routing
 
 For [compact routing](../../parked-slots-and-claim-routing/index.md#compact-claim-routing),
 keep producer-only roles off `route_ends`. The late-write trigger runs as
 the schema owner with a pinned search path and no public execute grant.
 Only maintenance needs to replace directory rows. Maintenance uses the
 schema owner's `sync_route_guards(boolean)` function for trigger DDL.
-Keep table ownership and `TRIGGER` with the owner.
+Keep table ownership and `TRIGGER` with the owner. Enabling routing grants the
+rest to each role that may `TRUNCATE` `ready_segments`.
 
 ## Runtime control privileges
 

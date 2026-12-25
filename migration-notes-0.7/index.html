@@ -2208,6 +2208,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#v079-new-databases-start-with-parked-slots-and-claim-routing" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v079: new databases start with parked slots and claim routing
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -3347,6 +3358,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#v079-new-databases-start-with-parked-slots-and-claim-routing" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v079: new databases start with parked slots and claim routing
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -3496,7 +3518,7 @@
 </tr>
 <tr>
 <td><a href="../parked-slots-and-claim-routing/">v066, v071, v076</a></td>
-<td>Optional claim routing and parked slots</td>
+<td>Claim routing and parked slots, off after an upgrade</td>
 <td></td>
 </tr>
 <tr>
@@ -3530,7 +3552,7 @@
 <td></td>
 </tr>
 <tr>
-<td><a href="#v075-new-databases-start-on-queue-storage">v075</a></td>
+<td><a href="#v075-new-databases-start-on-queue-storage">v075</a>, <a href="#v079-new-databases-start-with-parked-slots-and-claim-routing">v079</a></td>
 <td>New databases</td>
 <td></td>
 </tr>
@@ -3704,6 +3726,10 @@
 <h2 id="v078-attempt-guard">v078: attempt guard<a class="headerlink" href="#v078-attempt-guard" title="Permanent link">&para;</a></h2>
 <p>v078 installs <code>&lt;schema&gt;.assert_attempt</code> in the default and every custom storage schema (<a href="../adr/042-caller-owned-finalization-transactions/#amendment-attempt-guard">ADR-042</a>). It creates one function per schema and grants <code>EXECUTE</code> on it to the roles that hold <code>UPDATE</code> on <code>leases</code>. It changes no table and takes no lock on one. If the owner of <code>leases</code> cannot read the claim and closure tables, the migration warns and leaves the function out of that schema. A guard also holds in a fleet that still has 0.6 workers: a 0.6 leader's rescue skips the guarded attempt, and a 0.6 worker's completion of it waits until the guard's transaction ends, along with the rest of that completion batch.</p>
 <p>Binaries before v078 never call the function, and they respect a guard that another process holds. On storage without receipts, an older runtime that completes a guarded attempt holds up its whole completion batch until the guard's transaction ends; from this version it defers that one attempt. External migration runners apply <code>awa migrate --sql --from 77 --to 78</code>. See <a href="../security/database-roles/#attempt-guard">database roles</a> for granting the function to an application role.</p>
+<h2 id="v079-new-databases-start-with-parked-slots-and-claim-routing">v079: new databases start with parked slots and claim routing<a class="headerlink" href="#v079-new-databases-start-with-parked-slots-and-claim-routing" title="Permanent link">&para;</a></h2>
+<p><code>awa migrate</code> turns on <a href="../parked-slots-and-claim-routing/">parked slots and compact claim routing</a> in a database that never held a job or a worker. A database that was used before is not changed: turn them on yourself once every worker runs 0.7.0 or later. A custom storage schema is not changed either.</p>
+<p>An external migration tool has to run v079 in a <code>READ COMMITTED</code> transaction, PostgreSQL's default. Otherwise it warns and leaves both off.</p>
+<p>Turning on claim routing now also grants the runtime roles what they need.</p>
 
 
 

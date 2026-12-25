@@ -103,7 +103,7 @@ awa --database-url "$DATABASE_URL" storage flip-ring-authority --check
 2. Build the indexes that make finding jobs by tag fast, as the migrator: `awa storage build-tag-index --wait`. See [Building the tag indexes](../finding-jobs/index.md#building-the-tag-indexes).
 3. Import the 0.7 [Grafana dashboards and alert rules](../grafana/index.md).
 
-You are done. Two optional features help if [one stalled queue or a long job holds up storage cleanup](../troubleshooting/index.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane) for the others: [parked slots and compact claim routing](../parked-slots-and-claim-routing/index.md). Both are off until you enable them, and both need every worker on 0.7.0 or later.
+You are done. We recommend one more step once every worker runs 0.7.0 or later: turn on [parked slots and compact claim routing](../parked-slots-and-claim-routing/index.md), which new databases have on from the start. They keep [one stalled queue or a long job from holding up storage cleanup](../troubleshooting/index.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane) for the others, and make claims cheaper. An upgrade leaves both off, because a worker from before 0.7 can't clean up parked jobs.
 
 ## Roll back
 

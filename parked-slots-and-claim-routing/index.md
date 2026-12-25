@@ -2,12 +2,12 @@
 
 # Parked slots and compact claim routing
 
-Two optional features of 0.7 keep storage cleanup going when jobs hold it up. Both are off until you enable them, and you can enable either or both, in any order.
+Two features of 0.7 keep storage cleanup going when jobs hold it up, and make claims cheaper. A new database starts with both on. In a database that was used before, and in a custom storage schema, both are off until you enable them. We recommend both; you can enable them in any order, or only one.
 
-| Feature | Turn it on when |
+| Feature | What it does |
 | --- | --- |
-| [Parked slots](#parked-slots) | A queue that nobody serves, or a job that runs or waits for a long time, [stops cleanup for every queue](../troubleshooting/index.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane). |
-| [Compact claim routing](#compact-claim-routing) | Claims and prune block each other on busy queues. |
+| [Parked slots](#parked-slots) | Without them, a queue that nobody serves, or a job that runs or waits for a long time, [stops cleanup for every queue](../troubleshooting/index.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane). |
+| [Compact claim routing](#compact-claim-routing) | Claims find their jobs without reading every partition, which takes less database time and gets in the way of prune less. In a one-hour mixed test, claims took about 45% less database time. |
 
 **Before you enable one,** finish the [upgrade](../upgrade-0.6-to-0.7/index.md): every worker has to run 0.7.0 or later. Both refuse to start while a worker seen in the last 90 seconds is older, is a prerelease, or reports no version. Run the statements as the schema owner, with your storage schema in place of `awa`, and try them on a copy of your database first.
 
@@ -36,13 +36,10 @@ Routing gives claims a small directory of where each lane's jobs end, so that th
 ```sql
 BEGIN ISOLATION LEVEL READ COMMITTED;
 SELECT awa.configure_claim_routes('awa', true);
-GRANT SELECT, INSERT, DELETE ON awa.route_ends TO awa_runtime;
-GRANT SELECT, UPDATE ON awa.route_slots TO awa_runtime;
-GRANT EXECUTE ON FUNCTION awa.sync_route_guards(boolean) TO awa_runtime;
 COMMIT;
 ```
 
-With a single database role, leave out the grants. Roles that only enqueue need none, on any version.
+This also grants what routing needs to every role that may `TRUNCATE` `ready_segments`, which the [runtime grants](../security/database-roles/index.md#runtime-grants) include. Give a runtime role that you add later the same: `SELECT`, `INSERT` and `DELETE` on `route_ends`, `SELECT` and `UPDATE` on `route_slots`, and `EXECUTE` on `sync_route_guards(boolean)`. Roles that only enqueue need none, on any version.
 
 Maintenance fills the directory as the ring rotates. To fill it sooner, run these between rotations, each in its own `READ COMMITTED` transaction:
 
@@ -63,6 +60,6 @@ Only the current slot should be unguarded and uncovered. If others stay that way
 
 **Cost.** Each rotation scans the slot that was just closed. Watch how long rotation takes, and the size and `n_dead_tup` of `awa.route_ends`; a long transaction delays its vacuum.
 
-`SELECT enabled FROM awa.claim_route_state` shows whether routing is on. The table doesn't exist before you first enable it.
+`SELECT enabled FROM awa.claim_route_state` shows whether routing is on. The table doesn't exist before routing is first enabled.
 
 To stop, run `SELECT awa.configure_claim_routes('awa', false)` as the owner. Leave the grants in place: claims in progress, and turning it on again, use the same directory.

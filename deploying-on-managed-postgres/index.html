@@ -3126,6 +3126,11 @@ index; the rest use <code>REPLICA IDENTITY FULL</code>:</p>
 <td>Append-only; folded by a periodic <code>DELETE ... RETURNING</code> of a handful of rows</td>
 <td>Negligible</td>
 </tr>
+<tr>
+<td><code>{schema}.route_ends</code> (<a href="../parked-slots-and-claim-routing/#compact-claim-routing">compact claim routing</a>)</td>
+<td>A few rows per lane, and one may repeat</td>
+<td>An old-row image per row that maintenance replaces</td>
+</tr>
 </tbody>
 </table>
 <p>What to expect when the queue is published:</p>

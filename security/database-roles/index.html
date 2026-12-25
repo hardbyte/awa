@@ -2064,10 +2064,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#optional-claim-routing" class="md-nav__link">
+  <a href="#compact-claim-routing" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Optional claim routing
+        Compact claim routing
       
     </span>
   </a>
@@ -2683,10 +2683,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#optional-claim-routing" class="md-nav__link">
+  <a href="#compact-claim-routing" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Optional claim routing
+        Compact claim routing
       
     </span>
   </a>
@@ -2873,13 +2873,14 @@
 </span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a><span class="w">  </span><span class="k">GRANT</span><span class="w"> </span><span class="k">EXECUTE</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">FUNCTIONS</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
 </span></code></pre></div>
 <p>If an existing installation created objects as <code>awa_migrator</code> without first setting the owner role, transfer every existing schema object to <code>awa_owner</code> before relying on owner-scoped defaults. New migrations should use the effective-role command above.</p>
-<h3 id="optional-claim-routing">Optional claim routing<a class="headerlink" href="#optional-claim-routing" title="Permanent link">&para;</a></h3>
+<h3 id="compact-claim-routing">Compact claim routing<a class="headerlink" href="#compact-claim-routing" title="Permanent link">&para;</a></h3>
 <p>For <a href="../../parked-slots-and-claim-routing/#compact-claim-routing">compact routing</a>,
 keep producer-only roles off <code>route_ends</code>. The late-write trigger runs as
 the schema owner with a pinned search path and no public execute grant.
 Only maintenance needs to replace directory rows. Maintenance uses the
 schema owner's <code>sync_route_guards(boolean)</code> function for trigger DDL.
-Keep table ownership and <code>TRIGGER</code> with the owner.</p>
+Keep table ownership and <code>TRIGGER</code> with the owner. Enabling routing grants the
+rest to each role that may <code>TRUNCATE</code> <code>ready_segments</code>.</p>
 <h2 id="runtime-control-privileges">Runtime control privileges<a class="headerlink" href="#runtime-control-privileges" title="Permanent link">&para;</a></h2>
 <p>From schema v067 an operator can <a href="../../runtime-controls/">halt maintenance pruning</a>. Only a role granted <code>EXECUTE</code> on <code>awa.halt_runtime_scope</code> and <code>awa.resume_runtime_scope</code>, the schema owner or a superuser can. The migration takes both functions, and every privilege but <code>SELECT</code> on <code>awa.runtime_controls</code>, away from <code>PUBLIC</code> and from the roles that default privileges gave them to, and it keeps grants an operator role already holds. Grant an operator role as in <a href="../../runtime-controls/#privileges">Runtime controls</a>.</p>
 <p>A runtime role needs these, which the default privileges above give it:</p>

@@ -3022,7 +3022,7 @@
 <li>Build the indexes that make finding jobs by tag fast, as the migrator: <code>awa storage build-tag-index --wait</code>. See <a href="../finding-jobs/#building-the-tag-indexes">Building the tag indexes</a>.</li>
 <li>Import the 0.7 <a href="../grafana/">Grafana dashboards and alert rules</a>.</li>
 </ol>
-<p>You are done. Two optional features help if <a href="../troubleshooting/#queue-ring-stops-wrapping-behind-an-unclaimed-lane">one stalled queue or a long job holds up storage cleanup</a> for the others: <a href="../parked-slots-and-claim-routing/">parked slots and compact claim routing</a>. Both are off until you enable them, and both need every worker on 0.7.0 or later.</p>
+<p>You are done. We recommend one more step once every worker runs 0.7.0 or later: turn on <a href="../parked-slots-and-claim-routing/">parked slots and compact claim routing</a>, which new databases have on from the start. They keep <a href="../troubleshooting/#queue-ring-stops-wrapping-behind-an-unclaimed-lane">one stalled queue or a long job from holding up storage cleanup</a> for the others, and make claims cheaper. An upgrade leaves both off, because a worker from before 0.7 can't clean up parked jobs.</p>
 <h2 id="roll-back">Roll back<a class="headerlink" href="#roll-back" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
