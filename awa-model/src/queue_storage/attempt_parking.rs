@@ -661,6 +661,8 @@ impl QueueStorage {
         // Joined to the input, it is taken for a small one and every parked
         // lease is compared with every heartbeat. The lateral lookup, which
         // takes its row locks inside, leaves no plan but one probe per attempt.
+        // The statement is not kept prepared: a plan made while few attempts
+        // were parked would read the whole partition in every probe.
         let live: Vec<(i64, i64)> = sqlx::query_as(audited_sql(format!(
             r#"
             SELECT parked.job_id, parked.run_lease
@@ -677,6 +679,7 @@ impl QueueStorage {
             ORDER BY parked.job_id, parked.run_lease
             "#
         )))
+        .persistent(false)
         .bind(&job_ids)
         .bind(&run_leases)
         .fetch_all(tx.as_mut())

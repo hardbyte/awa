@@ -1529,6 +1529,8 @@ async fn finished_claims_do_not_hide_running_ones_from_the_search(pool: PgPool) 
 /// Moves fill the parked partition faster than statistics are gathered on it.
 /// A heartbeat must look its attempts up one by one even so: comparing every
 /// one of them with every parked lease takes seconds once there are thousands.
+/// Nor may it keep the plan of its first heartbeats: with few leases parked,
+/// reading them all is the cheapest lookup.
 #[sqlx::test(migrations = false)]
 async fn a_heartbeat_reads_only_its_own_parked_leases(pool: PgPool) -> TestResult {
     const PARKED: usize = 1_000;
@@ -1546,9 +1548,6 @@ async fn a_heartbeat_reads_only_its_own_parked_leases(pool: PgPool) -> TestResul
     let found = store
         .long_attempts_in_rings(&pool, Duration::ZERO, PARKED)
         .await?;
-    for batch in found.chunks(PARK_ATTEMPT_BATCH) {
-        store.park_attempts_found(&pool, batch).await?;
-    }
     let refs: Vec<_> = claimed[..NAMED]
         .iter()
         .map(|job| {
@@ -1556,6 +1555,18 @@ async fn a_heartbeat_reads_only_its_own_parked_leases(pool: PgPool) -> TestResul
                 .expect("a compact claim")
         })
         .collect();
+    let (first, rest): (Vec<_>, Vec<_>) = found
+        .into_iter()
+        .partition(|attempt| refs.iter().any(|named| named.job_id == attempt.0));
+    store.park_attempts_found(&pool, &first).await?;
+    // PostgreSQL settles on one plan for a prepared statement after five uses
+    // on a connection.
+    for _ in 0..10 * pool.size() {
+        assert_eq!(store.heartbeat_claims_batch(&pool, &refs).await?, NAMED);
+    }
+    for batch in rest.chunks(PARK_ATTEMPT_BATCH) {
+        store.park_attempts_found(&pool, batch).await?;
+    }
 
     let parked: i64 = sqlx::query_scalar("SELECT count(*) FROM parking_heartbeat.leases_1000")
         .fetch_one(&pool)
