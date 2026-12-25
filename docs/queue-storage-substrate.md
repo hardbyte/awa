@@ -35,8 +35,11 @@ Custom storage schemas are an advanced operational tool for a separately sized s
 awa storage prepare-queue-storage-schema \
   --schema my_jobs \
   --queue-slot-count 32 \
-  --lease-slot-count 16
+  --lease-slot-count 16 \
+  --claim-slot-count 8
 ```
+
+The slot counts are fixed when the schema is created. Configure the same counts on every runtime: one with different counts refuses to start, and so does running this command again with different counts. To change them, create another schema and move to it.
 
 The command invokes the idempotent `awa.install_queue_storage_substrate(...)` helper under a per-schema advisory transaction lock. Running it again on a current schema is safe while producers and workers are using it: it locks a table only to make a change that is missing. The helper is activation-neutral: preparing a schema does not route work to it. In a new database, a worker configured for the custom schema activates it: it takes over from the default schema if nothing has used that one yet, which means no lanes and no deferred jobs. Start that worker before anything enqueues. Once the default schema has been used, a worker configured for another schema refuses to start.
 

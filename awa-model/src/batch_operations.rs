@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgRow;
 use sqlx::types::Json;
 use sqlx::{FromRow, Row};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use std::borrow::Cow;
 use uuid::Uuid;
 
@@ -110,6 +110,14 @@ impl TryFrom<&str> for BatchOperationKind {
     type Error = AwaError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl std::str::FromStr for BatchOperationKind {
+    type Err = AwaError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "set_priority" => Ok(Self::SetPriority),
             "move_queue" => Ok(Self::MoveQueue),
@@ -142,6 +150,14 @@ impl TryFrom<&str> for BatchOperationState {
     type Error = AwaError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl std::str::FromStr for BatchOperationState {
+    type Err = AwaError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "pending" => Ok(Self::Pending),
             "scanning" => Ok(Self::Scanning),
@@ -326,9 +342,14 @@ impl<'r> FromRow<'r, PgRow> for BatchOperation {
     }
 }
 
+/// How far the scan for matching jobs has read. An interrupted scan resumes
+/// from here.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchOperationCursor {
+    /// Every match up to this job id has an item.
     pub after_job_id: i64,
+    /// The highest matching job id when the scan began; later jobs are not
+    /// part of the operation.
     pub max_job_id: i64,
 }
 
@@ -783,62 +804,68 @@ async fn scan_operation(
     }
     let eligible = operation.op_kind.eligible_states();
     let filter = query_filter(&operation.spec.0, &operation.filter.0).into_owned();
-    let max_job_id = crate::job_query::max_id(pool, &filter, eligible)
-        .await?
-        .unwrap_or(0);
-    // The candidates frozen into the item table. One whose job has moved on
-    // by the time the runner reaches it is counted as skipped there.
-    let mut total_matched: i64 = 0;
     let operation_id = operation.id;
-    let mut after_job_id = 0;
-    while after_job_id < max_job_id {
+    // A cursor on a scanning operation is an interrupted scan's checkpoint.
+    // Resuming keeps its upper bound, so jobs inserted since stay out.
+    let mut cursor = match operation.cursor {
+        Some(Json(cursor)) => cursor,
+        None => {
+            let cursor = BatchOperationCursor {
+                after_job_id: 0,
+                max_job_id: crate::job_query::max_id(pool, &filter, eligible)
+                    .await?
+                    .unwrap_or(0),
+            };
+            let mut conn = pool.acquire().await.map_err(map_sqlx_error)?;
+            if !checkpoint_scan(&mut conn, operation_id, operation.runner_instance, &cursor).await?
+            {
+                return get_batch_operation(pool, operation_id).await;
+            }
+            cursor
+        }
+    };
+    while cursor.after_job_id < cursor.max_job_id {
         let ids = crate::job_query::scan_ids(
             pool,
             &filter,
             eligible,
-            after_job_id,
-            max_job_id,
+            cursor.after_job_id,
+            cursor.max_job_id,
             SCAN_PAGE_SIZE,
         )
         .await?;
         let Some(last_job_id) = ids.last().copied() else {
             break;
         };
-        after_job_id = last_job_id;
-        total_matched += ids.len() as i64;
+        cursor.after_job_id = last_job_id;
 
+        // The page's items and the checkpoint past them commit together.
         let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
-        insert_operation_items(&mut tx, operation_id, &ids).await?;
-        tx.commit().await.map_err(map_sqlx_error)?;
-
-        let state: String =
-            sqlx::query_scalar("SELECT state FROM awa.batch_operations WHERE id = $1")
-                .bind(operation_id)
-                .fetch_one(pool)
-                .await
-                .map_err(map_sqlx_error)?;
-        if state == BatchOperationState::Cancelling.as_str() {
+        if !checkpoint_scan(&mut tx, operation_id, operation.runner_instance, &cursor).await? {
+            tx.rollback().await.map_err(map_sqlx_error)?;
             return get_batch_operation(pool, operation_id).await;
         }
+        insert_operation_items(&mut tx, operation_id, &ids).await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
     }
 
+    // Counted from the items, so the total always equals what the runner
+    // will account for, however many runners scanned. An item whose job has
+    // moved on by the time the runner reaches it is counted as skipped there.
     let operation = sqlx::query_as::<_, BatchOperation>(
         r#"
         UPDATE awa.batch_operations
         SET state = 'running',
-            total_matched = $2,
-            cursor = $3,
+            total_matched = (
+                SELECT count(*) FROM awa.batch_operation_items WHERE operation_id = $1
+            ),
             updated_at = clock_timestamp()
-        WHERE id = $1 AND state = 'scanning'
+        WHERE id = $1 AND state = 'scanning' AND runner_instance IS NOT DISTINCT FROM $2
         RETURNING *
         "#,
     )
     .bind(operation_id)
-    .bind(total_matched)
-    .bind(Json(BatchOperationCursor {
-        after_job_id: 0,
-        max_job_id,
-    }))
+    .bind(operation.runner_instance)
     .fetch_optional(pool)
     .await
     .map_err(map_sqlx_error)?;
@@ -847,6 +874,30 @@ async fn scan_operation(
         Some(operation) => Ok(operation),
         None => get_batch_operation(pool, operation_id).await,
     }
+}
+
+/// Record how far a scan has read. False when the scan should stop: the
+/// operation was cancelled, or another runner has claimed it.
+async fn checkpoint_scan(
+    conn: &mut PgConnection,
+    operation_id: Uuid,
+    runner_instance: Option<Uuid>,
+    cursor: &BatchOperationCursor,
+) -> Result<bool, AwaError> {
+    let result = sqlx::query(
+        r#"
+        UPDATE awa.batch_operations
+        SET cursor = $3, updated_at = clock_timestamp()
+        WHERE id = $1 AND state = 'scanning' AND runner_instance IS NOT DISTINCT FROM $2
+        "#,
+    )
+    .bind(operation_id)
+    .bind(runner_instance)
+    .bind(Json(cursor))
+    .execute(conn)
+    .await
+    .map_err(map_sqlx_error)?;
+    Ok(result.rows_affected() == 1)
 }
 
 async fn fail_operation(pool: &PgPool, id: Uuid, reason: String) -> Result<(), AwaError> {

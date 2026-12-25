@@ -15,10 +15,14 @@ A batch insert writes all its jobs in one statement, so they commit or roll back
 | API | Path | Transaction | Use it for |
 | --- | --- | --- | --- |
 | `QueueStorage::enqueue_params_copy` (Rust), `enqueue_many_copy` (Python) | writes straight into queue storage; array insert below 2,048 rows, `COPY` from there up | its own, committed before it returns | bulk producers that do not need to commit with other writes |
-| `insert_many_copy`, `insert_many_skip_unique_conflicts` | the batch insert function, which can skip unique-key conflicts in the same statement | the caller's | batches that commit with the business write |
-| `insert_many` | one statement that inserts each row in turn | the caller's | small batches inside an existing transaction |
+| `insert_many_copy`, `insert_many_skip_unique_conflicts` | the batch insert function, skipping unique-key conflicts in the same statement | the caller's | batches that commit with the business write |
+| `insert_many` (Rust), `Transaction.insert_many` (Python) | the batch insert function; a unique-key conflict fails the batch | the caller's | batches that must land whole |
 
 To enqueue in the same transaction as a business write, use an API that takes your transaction; see [transactional enqueue](transactional-enqueue.md). The lane locks a batch takes are held until its transaction commits. A large batch in a long transaction holds every lane it touched for that long, and other producers on those lanes wait behind it. Commit large batches promptly, or split them.
+
+`insert_many` and `insert_many_skip_unique_conflicts` send the whole batch in one message, so its payloads must total less than 1 GB. A larger batch fails with a validation error before anything is sent.
+
+Memory runs out sooner than that. While the batch runs, the PostgreSQL backend needs 10 to 20 times the payload (1 to 2 GB for a 100 MB batch), and the client about four times. A PostgreSQL server that runs out of memory can restart, which breaks every connection. Keep one batch to tens of megabytes. For more, use `insert_many_copy`: with 10,000 or 100,000 rows and the same 100 MB, the backend needed under 150 MB.
 
 Direct producers must use the same queue-storage settings as the workers; see [Producer path choice](../configuration.md#producer-path-choice).
 
@@ -27,6 +31,8 @@ Direct producers must use the same queue-storage settings as the workers; see [P
 Before it claims, a dispatcher takes worker permits: one for each job it is prepared to run, up to `claim_batch_size` (512 by default). It then claims that many jobs in one transaction and writes one receipt row that lists them all. Every claimed job already has a worker waiting for it, so no claimed job sits in memory without capacity to run.
 
 The jobs in one claim share a claim time, and therefore a deadline. A queue whose workers are mostly busy claims small batches, because it only has a few permits free; a queue with idle workers and a backlog claims in large ones.
+
+A claim costs the database about the same for one job as for hundreds, so a dispatcher that is working through a backlog waits a moment for more of its workers to finish. It waits only after a claim that got every job it asked for, for up to about half the time that claim took and no more than about 2 ms, and not at all once every worker is free. A queue that keeps up with its jobs, or whose jobs run for longer than a claim takes, claims without this wait.
 
 Lower `claim_batch_size` for a small queue where latency matters more than throughput. Each runtime also limits how many claims run at once (`max_concurrent_claims`, a quarter of the pool by default), so many queues polling together do not open hundreds of transactions.
 

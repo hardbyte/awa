@@ -4,6 +4,7 @@ use crate::job::{InsertOpts, InsertParams, JobRow, JobState};
 use crate::queue_storage::ordering_key_hash64;
 use crate::unique::compute_unique_key;
 use crate::JobArgs;
+use chrono::{Datelike, SubsecRound};
 use sqlx::postgres::PgConnection;
 use sqlx::{PgExecutor, PgPool};
 use std::collections::HashSet;
@@ -19,9 +20,9 @@ use std::collections::HashSet;
 // `str`). `QueueStorage` batch enqueues group rows in a `BTreeMap` keyed that
 // way.
 //
-// `insert_many_copy` and `insert_many_skip_unique_conflicts` use
-// `awa.insert_jobs_compat_batch` (migration v055), which does the lane-independent work first (job ids, unique claims,
-// payloads) and then registers and reserves its lanes one at a time in
+// `insert_many`, `insert_many_copy` and `insert_many_skip_unique_conflicts` use
+// `awa.insert_jobs_compat_batch` (migration v055), which does the
+// lane-independent work first (job ids, unique claims, payloads) and then registers and reserves its lanes one at a time in
 // canonical order. Each lane's lock is taken when the batch reaches that
 // lane rather than at the batch's first ready row, and like every enqueue
 // lock it is held until the transaction ends. From migration v057, while it
@@ -31,24 +32,19 @@ use std::collections::HashSet;
 // the batch's keys usually proceeds instead of deadlocking with it. After 2 s
 // of retries it makes one last attempt with ordinary lock waits.
 //
-// Generic `insert_many` always uses the per-row path, as does
-// `insert_many_copy` on a schema before v055: rows are sorted by the
-// same key, stably, before they reach `awa.insert_job_compat`, and returned in
-// input order. Both paths take the same lane lock, so producers on either, and
-// older binaries, share a lane without reordering it.
+// `insert_many_copy` falls back to inserting row by row when the batch function
+// is missing or may not be executed: rows are sorted by the same key, stably,
+// before they reach `awa.insert_job_compat`, and returned in input order. Both
+// paths take the same lane lock, so producers on either, and older binaries,
+// share a lane without reordering it.
 //
 // `awa.insert_job_compat` claims a row's unique key and then reserves its
-// lane. A multi-row per-row insert takes every key its rows claim before the
-// first row, in key order, like the batch function and the `QueueStorage`
-// enqueue paths: it inserts a placeholder claim for each key and deletes it in
-// the same statement, which keeps the key locked against other claimants
-// until the transaction ends. A key another job holds fails that insert with
-// the `idx_awa_jobs_unique` conflict its row would raise, before any lane is
-// reserved, so the statement never waits for a key while it holds a lane: a
-// holder that released the key later could otherwise let a fresh enqueue take
-// it and wait for the batch's lane. The `insert_many_copy` fallback, which
-// skips conflicting rows, skips the rows whose key was held at that point
-// instead of trying them.
+// lane. The row-by-row fallback takes every key its rows claim before the first
+// row, in key order, like the batch function and the `QueueStorage` enqueue
+// paths, and skips the rows whose key was held at that point instead of trying
+// them. It therefore never waits for a key while it holds a lane: a holder that
+// released the key later could otherwise let a fresh enqueue take it and wait
+// for the batch's lane.
 //
 // The shard is derived as `insert_job_compat` derives it: rows with an
 // ordering key use `ordering_key_hash64 % enqueue_shards`, other rows
@@ -144,6 +140,97 @@ pub(crate) fn reject_null_bytes(value: &serde_json::Value) -> Result<(), AwaErro
     }
 }
 
+/// The most levels of arrays and objects a job's args or metadata may nest.
+///
+/// PostgreSQL stores deeper JSON, but workers can't read it back: `serde_json`
+/// stops at 128 levels, and some reads nest the value in a few of their own. A
+/// job that can't be read fails every claim that includes it, and so stops its
+/// queue.
+pub const MAX_JSON_DEPTH: usize = 100;
+
+pub(crate) fn nests_deeper_than(value: &serde_json::Value, levels: usize) -> bool {
+    let mut children: Box<dyn Iterator<Item = &serde_json::Value>> = match value {
+        serde_json::Value::Array(items) => Box::new(items.iter()),
+        serde_json::Value::Object(map) => Box::new(map.values()),
+        _ => return false,
+    };
+    levels == 0 || children.any(|child| nests_deeper_than(child, levels - 1))
+}
+
+/// Refuse JSON that PostgreSQL can't store or a worker can't read back.
+/// `what` names the value in the error.
+#[doc(hidden)]
+pub fn check_storable_json(what: &str, value: &serde_json::Value) -> Result<(), AwaError> {
+    if nests_deeper_than(value, MAX_JSON_DEPTH) {
+        return Err(AwaError::Validation(format!(
+            "{what} must not nest arrays and objects more than {MAX_JSON_DEPTH} levels deep"
+        )));
+    }
+    reject_null_bytes(value)
+}
+
+/// The limits every job is held to, whichever way it is inserted.
+/// `awa.insert_job_compat` enforces the same ones, but the direct
+/// queue-storage inserts don't go through it.
+pub(crate) fn check_job_fields(
+    kind: &str,
+    queue: &str,
+    args: &serde_json::Value,
+    priority: i16,
+    max_attempts: i16,
+    metadata: &serde_json::Value,
+    tags: &[String],
+) -> Result<(), AwaError> {
+    let refuse = |message: String| Err(AwaError::Validation(message));
+    for (what, name) in [("job kind", kind), ("queue name", queue)] {
+        let length = name.chars().count();
+        if length > 200 {
+            return refuse(format!(
+                "{what} must be at most 200 characters, got {length}"
+            ));
+        }
+        if name.contains('\0') {
+            return refuse(format!("{what} must not contain null bytes"));
+        }
+    }
+    if !(1..=4).contains(&priority) {
+        return refuse(format!("priority must be between 1 and 4, got {priority}"));
+    }
+    if !(1..=1000).contains(&max_attempts) {
+        return refuse(format!(
+            "max_attempts must be between 1 and 1000, got {max_attempts}"
+        ));
+    }
+    if tags.len() > 20 {
+        return refuse(format!(
+            "a job must have at most 20 tags, got {}",
+            tags.len()
+        ));
+    }
+    if tags.iter().any(|tag| tag.contains('\0')) {
+        return refuse("job tags must not contain null bytes".into());
+    }
+    if !metadata.is_object() {
+        return refuse("job metadata must be a JSON object".into());
+    }
+    check_storable_json("job args", args)?;
+    check_storable_json("job metadata", metadata)
+}
+
+/// `run_at` as PostgreSQL stores it, to the microsecond. Rounding down keeps
+/// the latest time chrono can hold readable. PostgreSQL's timestamps start in
+/// 4713 BC.
+fn storable_run_at(
+    run_at: chrono::DateTime<chrono::Utc>,
+) -> Result<chrono::DateTime<chrono::Utc>, AwaError> {
+    if run_at.year() < -4711 {
+        return Err(AwaError::Validation(format!(
+            "run_at {run_at} is before the earliest time PostgreSQL can store"
+        )));
+    }
+    Ok(run_at.trunc_subsecs(6))
+}
+
 /// Pre-computed values for a single job row, ready to bind into any driver.
 ///
 /// External adapters should construct this with [`prepare_job_insert`] or
@@ -234,103 +321,6 @@ impl PreparedJobInsert {
     }
 }
 
-/// Multi-row insert with one array bind per column, so the statement text and
-/// bind count do not depend on the number of jobs (Postgres allows at most
-/// 65,535 bind parameters per statement).
-///
-/// `state` and `unique_states` travel as text and `tags` as one JSON array per
-/// job, because sqlx has no array encoding for the enum, the bit string, or a
-/// ragged array of arrays. `ordering_hash` carries each row's
-/// [`ordering_key_hash64`] as decimal text (the value exceeds `bigint`) so the
-/// statement can place keyed rows on the shard `insert_job_compat` will pick.
-///
-/// One `awa.insert_job_compat` call per row, rows inserted in canonical lane
-/// order (see "Lane lock order" above) and returned in input order. With more
-/// than one row, the unique keys the rows claim are taken first, in key order,
-/// by `held` and `released`; a key another job holds fails the statement
-/// there, before any lane. It works with and without
-/// `awa.insert_jobs_compat_batch`, including when one process writes to
-/// databases that differ in whether they have it.
-const INSERT_MANY_ROW_FUNCTION_SQL: &str = r#"
-    WITH claim_keys AS (
-        SELECT DISTINCT claim.unique_key
-        FROM unnest($4::text[], $10::bytea[], $11::text[]) AS claim(state, unique_key, unique_states)
-        WHERE cardinality($1::text[]) > 1
-          AND claim.unique_key IS NOT NULL
-          AND claim.unique_states IS NOT NULL
-          AND awa.job_state_in_bitmask(claim.unique_states::bit(8), claim.state::awa.job_state)
-    ),
-    held AS MATERIALIZED (
-        INSERT INTO awa.job_unique_claims (unique_key, job_id)
-        SELECT claim_keys.unique_key, 0
-        FROM claim_keys
-        ORDER BY claim_keys.unique_key
-        RETURNING unique_key, job_id
-    ),
-    released AS MATERIALIZED (
-        SELECT awa.release_queue_storage_unique_claim(held.job_id, held.unique_key, '11111111', 'available')
-        FROM held
-    ),
-    claims_taken AS (
-        SELECT count(*) AS released FROM released
-    ),
-    input AS MATERIALIZED (
-        SELECT
-            raw.*,
-            MOD(
-                CASE WHEN raw.ordering_hash IS NULL
-                     THEN pg_backend_pid()::numeric
-                     ELSE raw.ordering_hash::numeric
-                END,
-                COALESCE(
-                    (SELECT meta.enqueue_shards FROM awa.queue_meta AS meta WHERE meta.queue = raw.queue),
-                    1
-                )::numeric
-            ) AS lane_shard
-        FROM unnest(
-            $1::text[],
-            $2::text[],
-            $3::jsonb[],
-            $4::text[],
-            $5::smallint[],
-            $6::smallint[],
-            $7::timestamptz[],
-            $8::jsonb[],
-            $9::jsonb[],
-            $10::bytea[],
-            $11::text[],
-            $12::bytea[],
-            $13::text[]
-        ) WITH ORDINALITY AS raw(
-            kind, queue, args, state, priority, max_attempts, run_at,
-            metadata, tags, unique_key, unique_states, ordering_key, ordering_hash, ord
-        )
-        CROSS JOIN claims_taken
-        ORDER BY raw.queue COLLATE "C", raw.priority, lane_shard, raw.ord
-    )
-    SELECT inserted.*
-    FROM input
-    CROSS JOIN LATERAL awa.insert_job_compat(
-        input.kind,
-        input.queue,
-        input.args,
-        input.state::awa.job_state,
-        input.priority,
-        input.max_attempts,
-        input.run_at,
-        input.metadata,
-        ARRAY(
-            SELECT tag.value
-            FROM jsonb_array_elements_text(input.tags) WITH ORDINALITY AS tag(value, ord)
-            ORDER BY tag.ord
-        ),
-        input.unique_key,
-        input.unique_states::bit(8),
-        input.ordering_key
-    ) AS inserted
-    ORDER BY input.ord
-"#;
-
 /// Compute unique_key and unique_states from opts.
 fn compute_unique_fields(
     kind: &str,
@@ -382,6 +372,11 @@ pub fn prepare_job_insert(
 ///
 /// Use this when building adapters for dynamic producers that do not have a
 /// Rust [`JobArgs`] implementation.
+///
+/// Returns [`AwaError::Validation`] for a job outside awa's limits: priority 1
+/// to 4, `max_attempts` 1 to 1000, at most 20 tags, kind and queue up to 200
+/// characters, metadata a JSON object, and args and metadata at most
+/// [`MAX_JSON_DEPTH`] levels deep. Null metadata counts as an empty object.
 pub fn prepare_raw_job_insert(
     kind: impl Into<String>,
     args: impl Into<serde_json::Value>,
@@ -389,10 +384,20 @@ pub fn prepare_raw_job_insert(
 ) -> Result<PreparedJobInsert, AwaError> {
     let kind = kind.into();
     let args = args.into();
+    if opts.metadata.is_null() {
+        opts.metadata = serde_json::json!({});
+    }
+    check_job_fields(
+        &kind,
+        &opts.queue,
+        &args,
+        opts.priority,
+        opts.max_attempts,
+        &opts.metadata,
+        &opts.tags,
+    )?;
+    opts.run_at = opts.run_at.map(storable_run_at).transpose()?;
     crate::trace::inject_traceparent(&mut opts.metadata);
-
-    reject_null_bytes(&args)?;
-    reject_null_bytes(&opts.metadata)?;
 
     let state = if opts.run_at.is_some() {
         JobState::Scheduled
@@ -540,12 +545,16 @@ fn ordering_hash_text(row: &PreparedRow) -> Option<String> {
 /// (SQLSTATE `23505`, as [`AwaError::Database`]); use
 /// [`insert_many_skip_unique_conflicts`] to insert the rest instead.
 ///
-/// Calls `awa.insert_job_compat` per row, in canonical lane order, on every
-/// supported schema. A generic executor is consumed by one statement and
-/// cannot be probed first, so this path never assumes the database has
-/// `awa.insert_jobs_compat_batch` (migration v055). [`insert_many_copy`]
-/// probes its connection and uses the batch function when it is installed;
-/// [`insert_many_skip_unique_conflicts`] requires it.
+/// Inserts the batch through `awa.insert_jobs_compat_batch` (migration v055,
+/// also installed by 0.6.15 and later). On a schema without it, returns
+/// [`AwaError::Validation`] asking for `awa migrate`; PostgreSQL has then
+/// aborted the caller's transaction, if there is one. [`insert_many_copy`]
+/// works on such a schema, one row at a time.
+///
+/// The whole batch travels in one message, which PostgreSQL limits to 1 GB. A
+/// larger batch returns [`AwaError::Validation`] and sends nothing. The server
+/// needs 10 to 20 times the payload in memory while the batch runs, so keep it
+/// to tens of megabytes, or use [`insert_many_copy`].
 #[tracing::instrument(
     skip(executor, jobs),
     fields(
@@ -566,53 +575,14 @@ where
     }
 
     let rows = precompute_rows(jobs)?;
-    let results = sqlx::query_as::<_, JobRow>(INSERT_MANY_ROW_FUNCTION_SQL)
-        .bind(rows.iter().map(|row| row.kind.as_str()).collect::<Vec<_>>())
-        .bind(
-            rows.iter()
-                .map(|row| row.queue.as_str())
-                .collect::<Vec<_>>(),
-        )
-        .bind(rows.iter().map(|row| &row.args).collect::<Vec<_>>())
-        .bind(
-            rows.iter()
-                .map(|row| row.state_db_str())
-                .collect::<Vec<_>>(),
-        )
-        .bind(rows.iter().map(|row| row.priority).collect::<Vec<_>>())
-        .bind(rows.iter().map(|row| row.max_attempts).collect::<Vec<_>>())
-        .bind(rows.iter().map(|row| row.run_at).collect::<Vec<_>>())
-        .bind(rows.iter().map(|row| &row.metadata).collect::<Vec<_>>())
-        .bind(
-            rows.iter()
-                .map(|row| serde_json::json!(row.tags))
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            rows.iter()
-                .map(|row| row.unique_key.as_deref())
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            rows.iter()
-                .map(|row| row.unique_states.as_deref())
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            rows.iter()
-                .map(|row| row.ordering_key.as_deref())
-                .collect::<Vec<_>>(),
-        )
-        .bind(rows.iter().map(ordering_hash_text).collect::<Vec<_>>())
-        .fetch_all(executor)
-        .await?;
-
-    Ok(results)
+    insert_batch(executor, &rows, false, "insert_many").await
 }
 
 /// `awa.insert_jobs_compat_batch` over parallel column arrays, one element per
-/// job. `$12` is each row's [`ordering_key_hash64`] as decimal text, as in
-/// [`INSERT_MANY_ROW_FUNCTION_SQL`]; `$13` skips rows whose unique key is
+/// job. `state` and `unique_states` travel as text and `tags` as one JSON array per
+/// job, because sqlx has no array encoding for the enum, the bit string, or a
+/// ragged array of arrays. `$12` is each row's [`ordering_key_hash64`] as
+/// decimal text (the value exceeds `bigint`); `$13` skips rows whose unique key is
 /// already claimed instead of failing the batch. Rows come back in input
 /// order; skipped rows are absent.
 const INSERT_MANY_BATCH_SQL: &str = r#"
@@ -634,10 +604,12 @@ const INSERT_MANY_BATCH_SQL: &str = r#"
     )
 "#;
 
-/// TRUE when the connected role may call `awa.insert_jobs_compat_batch`.
-const BATCH_FUNCTION_USABLE_SQL: &str = "SELECT COALESCE(has_function_privilege(to_regprocedure(\
+/// Whether the connected role may call `awa.insert_jobs_compat_batch`,
+/// and whether the staging table holds rows.
+const BEFORE_STAGED_INSERT_SQL: &str = "SELECT COALESCE(has_function_privilege(to_regprocedure(\
     'awa.insert_jobs_compat_batch(text[],text[],jsonb[],text[],smallint[],smallint[],\
-    timestamptz[],jsonb[],jsonb[],bytea[],text[],text[],boolean)'), 'EXECUTE'), FALSE)";
+    timestamptz[],jsonb[],jsonb[],bytea[],text[],text[],boolean)'), 'EXECUTE'), FALSE), \
+    EXISTS (SELECT 1 FROM pg_temp.awa_copy_staging)";
 
 /// Insert multiple jobs in a single statement, skipping those whose unique key
 /// is already claimed.
@@ -675,17 +647,80 @@ where
         return Ok(Vec::new());
     }
     let rows = precompute_rows(jobs)?;
-    match bind_batch_columns(sqlx::query_as::<_, JobRow>(INSERT_MANY_BATCH_SQL), &rows)
-        .bind(true)
+    insert_batch(executor, &rows, true, "insert_many_skip_unique_conflicts").await
+}
+
+/// The longest message PostgreSQL accepts from a client (`MaxAllocSize - 1`).
+/// It drops the connection on a longer one, without an error the client sees.
+const MAX_MESSAGE_BYTES: usize = 0x3fff_fffe;
+
+/// Counts the bytes written to it.
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// At most this many bytes per row go to array length prefixes and to the
+/// columns with a bounded size.
+const ROW_OVERHEAD_BYTES: usize = 96;
+
+/// How many bytes `rows` take up in the batch statement's parameters, or
+/// slightly more.
+fn batch_payload_bytes(rows: &[PreparedRow]) -> Result<usize, AwaError> {
+    let mut bytes = ByteCount(0);
+    for row in rows {
+        serde_json::to_writer(&mut bytes, &row.args)?;
+        serde_json::to_writer(&mut bytes, &row.metadata)?;
+        serde_json::to_writer(&mut bytes, &row.tags)?;
+        bytes.0 += ROW_OVERHEAD_BYTES
+            + row.kind.len()
+            + row.queue.len()
+            + row.unique_key.as_ref().map_or(0, Vec::len)
+            + row.unique_states.as_ref().map_or(0, |states| states.len());
+    }
+    Ok(bytes.0)
+}
+
+/// Refuse a batch that PostgreSQL would drop the connection over.
+fn check_batch_fits_a_message(rows: &[PreparedRow], limit: usize) -> Result<(), AwaError> {
+    let bytes = batch_payload_bytes(rows)?;
+    if bytes > limit {
+        return Err(AwaError::Validation(format!(
+            "a batch of {} jobs takes about {bytes} bytes, over PostgreSQL's message limit of {limit} bytes; insert it in smaller batches",
+            rows.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Run [`INSERT_MANY_BATCH_SQL`] on behalf of the public function `caller`.
+async fn insert_batch<'e, E>(
+    executor: E,
+    rows: &[PreparedRow],
+    skip_unique_conflicts: bool,
+    caller: &str,
+) -> Result<Vec<JobRow>, AwaError>
+where
+    E: PgExecutor<'e>,
+{
+    check_batch_fits_a_message(rows, MAX_MESSAGE_BYTES)?;
+    match bind_batch_columns(sqlx::query_as::<_, JobRow>(INSERT_MANY_BATCH_SQL), rows)
+        .bind(skip_unique_conflicts)
         .fetch_all(executor)
         .await
     {
         Ok(results) => Ok(results),
-        Err(err) if is_missing_batch_function(&err) => Err(AwaError::Validation(
-            "insert_many_skip_unique_conflicts needs awa.insert_jobs_compat_batch (migration v055); \
-             run `awa migrate`"
-                .to_string(),
-        )),
+        Err(err) if is_missing_batch_function(&err) => Err(AwaError::Validation(format!(
+            "{caller} needs awa.insert_jobs_compat_batch (migration v055); run `awa migrate`"
+        ))),
         Err(err) => Err(err.into()),
     }
 }
@@ -778,7 +813,8 @@ macro_rules! staged_in_lane_order_ctes {
 /// row. Jobs whose unique key is already
 /// claimed are skipped and absent from the result. Accepts
 /// `&mut PgConnection` so callers can use pool connections or transactions
-/// (Transaction derefs to PgConnection). For high-volume queue-storage
+/// (Transaction derefs to PgConnection). A connection with no transaction open
+/// gets one for the batch. For high-volume queue-storage
 /// producers, prefer [`QueueStorage::enqueue_params_copy`](crate::QueueStorage::enqueue_params_copy)
 /// on a `QueueStorage` built with the same config as the worker fleet.
 #[tracing::instrument(
@@ -801,7 +837,27 @@ pub async fn insert_many_copy(
     }
 
     let rows = precompute_rows(jobs)?;
+    if let Some(results) = copy_through_staging(conn, &rows).await? {
+        return Ok(results);
+    }
 
+    // The staged rows went when the staging statement committed, so the
+    // caller has no transaction open.
+    let mut tx = crate::isolation::begin_read_committed_on(conn).await?;
+    let results = copy_through_staging(&mut tx, &rows).await?.ok_or_else(|| {
+        AwaError::Validation("the staged jobs were gone before they could be inserted".into())
+    })?;
+    tx.commit().await?;
+    Ok(results)
+}
+
+/// Stage `rows` in a temporary table and insert them from there. Returns
+/// `None`, with nothing inserted, when no transaction is open on `conn`: the
+/// table empties at the end of each one.
+async fn copy_through_staging(
+    conn: &mut PgConnection,
+    rows: &[PreparedRow],
+) -> Result<Option<Vec<JobRow>>, AwaError> {
     // 1. Create or reuse a session-local staging table.
     //
     // Keeping the temp table structure across transactions avoids repeated
@@ -832,10 +888,10 @@ pub async fn insert_many_copy(
     // 2. Fill the staging table: one `unnest` INSERT for small batches,
     // COPY via CSV for large ones.
     if rows.len() < crate::queue_storage::COPY_MIN_ROWS {
-        stage_rows_with_insert(conn, &rows).await?;
+        stage_rows_with_insert(conn, rows).await?;
     } else {
         let mut csv_buf = Vec::with_capacity(rows.len() * 256);
-        for row in &rows {
+        for row in rows {
             write_csv_row(&mut csv_buf, row);
         }
 
@@ -852,7 +908,11 @@ pub async fn insert_many_copy(
     // skipped in the one statement; without it, each unique row goes through
     // the per-row function in its own savepoint.
     let has_unique = rows.iter().any(|r| r.unique_key.is_some());
-    let results = if batch_function_usable(conn).await? {
+    let (batch_function_usable, staged) = probe_before_insert(conn).await?;
+    if !staged {
+        return Ok(None);
+    }
+    let results = if batch_function_usable {
         insert_staged_rows_with_batch_function(conn, has_unique).await?
     } else {
         insert_staged_rows_per_row(conn, has_unique).await?
@@ -864,14 +924,15 @@ pub async fn insert_many_copy(
         .execute(&mut *conn)
         .await?;
 
-    Ok(results)
+    Ok(Some(results))
 }
 
+/// Whether the batch function is usable, and whether the staged rows are there.
 /// Probed on every COPY call, on the caller's own connection: a process can
 /// write to databases that differ in whether they have the function, and a role
 /// without EXECUTE on the function keeps the per-row path.
-async fn batch_function_usable(conn: &mut PgConnection) -> Result<bool, AwaError> {
-    Ok(sqlx::query_scalar(BATCH_FUNCTION_USABLE_SQL)
+async fn probe_before_insert(conn: &mut PgConnection) -> Result<(bool, bool), AwaError> {
+    Ok(sqlx::query_as(BEFORE_STAGED_INSERT_SQL)
         .fetch_one(&mut *conn)
         .await?)
 }
@@ -1241,7 +1302,7 @@ fn write_csv_row(buf: &mut Vec<u8>, row: &PreparedRow) {
     buf.push(b',');
     // run_at (TIMESTAMPTZ as RFC 3339, or the COPY null sentinel)
     match &row.run_at {
-        Some(dt) => write_csv_field(buf, &dt.to_rfc3339()),
+        Some(dt) => write_csv_field(buf, &pg_timestamp_text(*dt)),
         None => buf.extend_from_slice(COPY_NULL_SENTINEL.as_bytes()),
     }
     buf.push(b',');
@@ -1289,6 +1350,13 @@ fn write_csv_row(buf: &mut Vec<u8>, row: &PreparedRow) {
     buf.push(b'\n');
 }
 
+/// `at` in a form PostgreSQL reads. RFC 3339 puts a sign before a year past
+/// 9999, which PostgreSQL takes for a time zone.
+pub(crate) fn pg_timestamp_text(at: chrono::DateTime<chrono::Utc>) -> String {
+    let text = at.to_rfc3339();
+    text.strip_prefix('+').map(str::to_owned).unwrap_or(text)
+}
+
 /// Write a CSV field, quoting if it contains special characters.
 fn write_csv_field(buf: &mut Vec<u8>, value: &str) {
     if value.contains(',')
@@ -1326,7 +1394,7 @@ fn write_pg_text_array(buf: &mut Vec<u8>, values: &[String]) {
             || val.contains('\\')
             || val.contains('{')
             || val.contains('}')
-            || val.contains(' ')
+            || val.contains(char::is_whitespace)
             || val.eq_ignore_ascii_case("NULL")
         {
             buf.push(b'"');
@@ -1370,6 +1438,34 @@ mod tests {
     use super::*;
     use crate::job::UniqueOpts;
     use chrono::TimeZone;
+
+    #[test]
+    fn a_batch_over_the_message_limit_is_refused() {
+        let row = |text: &str| {
+            prepare_row_raw(
+                "kind".into(),
+                serde_json::json!({ "text": text }),
+                InsertOpts::default(),
+            )
+            .unwrap()
+        };
+        let rows = [row("a\"é"), row("b")];
+        let expected: usize = rows
+            .iter()
+            .map(|row| {
+                ROW_OVERHEAD_BYTES
+                    + "[]".len()
+                    + row.kind.len()
+                    + row.queue.len()
+                    + row.args.to_string().len()
+                    + row.metadata.to_string().len()
+            })
+            .sum();
+        assert_eq!(batch_payload_bytes(&rows).unwrap(), expected);
+        assert!(check_batch_fits_a_message(&rows, expected).is_ok());
+        let refused = check_batch_fits_a_message(&rows, expected - 1).unwrap_err();
+        assert!(matches!(refused, AwaError::Validation(_)), "{refused:?}");
+    }
 
     #[derive(serde::Serialize)]
     struct SendEmail {

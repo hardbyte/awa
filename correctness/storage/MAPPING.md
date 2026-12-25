@@ -72,8 +72,8 @@ The TLA+ lifecycle model does not represent the completed-history rollup cache, 
 | `PruneLeaseSegment` | `QueueStorage::prune_oldest_leases` | lease-ring rotation advisory lock, `FOR UPDATE` on `lease_ring_slots[slot]`, then `LOCK TABLE ... ACCESS EXCLUSIVE` with a short transaction-local `lock_timeout`, recheck active rows, then `TRUNCATE` the selected `leases_N` child |
 | `RotateClaimSegments` | maintenance `QueueStorage::rotate_claims`, wired via `Maintenance::rotate_queue_storage_claims` at the `claim_rotate_interval` tick | claim-ring rotation advisory lock, the same cadence gate on the current slot's four children, busy-check the four child partitions plus the whole-ring claim-parent idle-check, then append to `claim_ring_rotations` with `ON CONFLICT (generation) DO NOTHING` as the CAS (#371) |
 | `PruneClaimSegment(seg)` | `QueueStorage::prune_oldest_claims` | claim-ring rotation advisory lock, proof that every row-local claim or compact claim-batch item in the sealed slot has durable closure evidence, then `LOCK TABLE` `lease_claims_N`, `lease_claim_batches_N`, `lease_claim_closures_N`, and `lease_claim_closure_batches_N` `IN ACCESS EXCLUSIVE MODE` with bounded retries, lock `claim_ring_slots[slot]` for update, recheck not-current, recheck the open-claim proof, reset that slot's stale-rescue cursor, then `TRUNCATE` the four children. The proof compares exact child-row counts (`lease_claims` rows plus `lease_claim_batches.claimed_count` totals versus explicit closures plus compact `closed_count` totals). If counts do not prove closure, prune returns `SkippedActive` and tries again later instead of running an unbounded per-claim anti-join over retained compact batches. |
-| `RescueStaleReceipt(j, r)` | `rescue_stale_receipt_claims_tx`, invoked from maintenance `rescue_stale_heartbeats`. Excludes claims already materialized into `leases` so the lease-side rescue path owns those. The spec takes the explicit `(j, r)` so concurrent rescue / re-claim races are reachable: rescue can fire on an old attempt's `(j, r_old)` receipt while `(j, r_old + 1)` already has an open receipt in a newer partition. | derives the oldest initialized claim slot from the `claim_ring_rotations` cursor to try it first, then scans remaining slots with the same global rescue budget; each slot uses a cyclic bounded scan of `lease_claims_<slot>` from `claim_ring_slots.rescue_cursor_*`, wrapping to the start of the partition when it reaches the end, but only includes claims whose `claimed_at` is older than the rescue cutoff; anti-joins explicit `lease_claim_closures_<slot>`, compact `lease_claim_closure_batches_<slot>`, and `leases`, takes the per-`(job_id, run_lease)` advisory key with `pg_try_advisory_xact_lock`, locks stale candidates with `FOR UPDATE SKIP LOCKED`, closes stragglers with the rescue outcome `'rescued'` — row-local `lease_claims` claims append to `lease_claim_closures` and mark `lease_claims.closed_at`, while compact `lease_claim_batches` claims (which have no `lease_claims` row to mark) append a `lease_claim_closure_batches` row carrying `ready_slot` / `ready_generation` so both prune count proofs can see the closure — and advances the sweep cursor across closed, lease-managed, old heartbeat-fresh, or newly rescued claims while stopping before the first stale open claim not closed by the transaction |
-| Receipt deadline rescue | `rescue_expired_receipt_deadlines_tx`, invoked from maintenance `rescue_expired_deadlines` after the lease-side scan. Excludes claims already materialized into `leases` so the lease-side deadline path owns those. Per slot it takes `ACCESS SHARE` on the row-local claims before running two sweeps in the same transaction, `rescue_expired_batch_deadlines_for_slot_tx` (compact batches, #246) then `rescue_expired_receipt_deadlines_for_slot_tx` (legacy row-local). | derives the oldest initialized claim slot from the `claim_ring_rotations` cursor to try it first, then scans remaining slots with the same global rescue budget. The compact-batch sweep uses an independent bounded cursor over `(deadline_at, batch_id)` stored on `claim_ring_slots.batch_deadline_cursor_*` (index-backed by the per-child partial `(deadline_at, batch_id) WHERE deadline_at IS NOT NULL` index); it selects expired batches (`deadline_at < clock_timestamp()`), expands each into its members via `unnest`, anti-joins explicit `lease_claim_closures_<slot>`, compact `lease_claim_closure_batches_<slot>`, `done_entries`, `deferred_jobs`, `dlq_entries`, and `leases`, takes the per-`(job_id, run_lease)` advisory key with `pg_try_advisory_xact_lock`, locks the batch row with `FOR UPDATE OF ... SKIP LOCKED`, and force-closes the still-open members by appending a `lease_claim_closure_batches(outcome = 'deadline_expired')` row carrying `ready_slot` / `ready_generation` (no `lease_claims` row exists to mark). The batch cursor advances past a batch only when every member is proven closed, lease-managed, or closed by this transaction, so a partially-rescued batch is revisited next tick. The legacy row-local sweep uses the `claim_ring_slots.deadline_cursor_*` cursor over `(deadline_at, job_id, run_lease)` and closes via `lease_claim_closures(outcome = 'deadline_expired')` plus marking `lease_claims.closed_at`, exactly as before. Both candidate windows include only deadlines that have already passed. The cursors exist so a long MVCC horizon cannot make every deadline tick repeatedly re-prove already-completed receipt claims, and the expired-only window avoids repeatedly proving future-deadline claims. |
+| `RescueStaleReceipt(j, r)` | `rescue_stale_receipt_claims_tx`, invoked from maintenance `rescue_stale_heartbeats`. Excludes claims already materialized into `leases` so the lease-side rescue path owns those. The spec takes the explicit `(j, r)` so concurrent rescue / re-claim races are reachable: rescue can fire on an old attempt's `(j, r_old)` receipt while `(j, r_old + 1)` already has an open receipt in a newer partition. | derives the oldest initialized claim slot from the `claim_ring_rotations` cursor to try it first, then scans remaining slots with the same global rescue budget; each slot uses a cyclic bounded scan of `lease_claims_<slot>` from `claim_ring_slots.rescue_cursor_*`, wrapping to the start of the partition when it reaches the end, but only includes claims whose `claimed_at` is older than the rescue cutoff, and leaves out compact batches whose claims are all closed; anti-joins explicit `lease_claim_closures_<slot>`, compact `lease_claim_closure_batches_<slot>`, and `leases`, takes the per-`(job_id, run_lease)` advisory key with `pg_try_advisory_xact_lock`, locks stale candidates with `FOR UPDATE SKIP LOCKED`, closes stragglers with the rescue outcome `'rescued'` — row-local `lease_claims` claims append to `lease_claim_closures` and mark `lease_claims.closed_at`, while compact `lease_claim_batches` claims (which have no `lease_claims` row to mark) append a `lease_claim_closure_batches` row carrying `ready_slot` / `ready_generation` so both prune count proofs can see the closure — and advances the sweep cursor across closed, lease-managed, old heartbeat-fresh, or newly rescued claims while stopping before the first stale open claim not closed by the transaction |
+| Receipt deadline rescue | `rescue_expired_receipt_deadlines_tx`, invoked from maintenance `rescue_expired_deadlines` after the lease-side scan. Excludes claims already materialized into `leases` so the lease-side deadline path owns those. Per slot it takes `ACCESS SHARE` on the row-local claims before running two sweeps in the same transaction, `rescue_expired_batch_deadlines_for_slot_tx` (compact batches, #246) then `rescue_expired_receipt_deadlines_for_slot_tx` (legacy row-local). | derives the oldest initialized claim slot from the `claim_ring_rotations` cursor to try it first, then scans remaining slots with the same global rescue budget. The compact-batch sweep uses an independent bounded cursor over `(deadline_at, batch_id)` stored on `claim_ring_slots.batch_deadline_cursor_*` (index-backed by the per-child partial `(deadline_at, batch_id) WHERE deadline_at IS NOT NULL` index); it selects expired batches (`deadline_at < clock_timestamp()`) that still have an open receipt, expands each into its members via `unnest`, anti-joins explicit `lease_claim_closures_<slot>`, compact `lease_claim_closure_batches_<slot>`, `done_entries`, `deferred_jobs`, `dlq_entries`, and `leases`, takes the per-`(job_id, run_lease)` advisory key with `pg_try_advisory_xact_lock`, locks the batch row with `FOR UPDATE OF ... SKIP LOCKED`, and force-closes the still-open members by appending a `lease_claim_closure_batches(outcome = 'deadline_expired')` row carrying `ready_slot` / `ready_generation` (no `lease_claims` row exists to mark). The batch cursor advances past a batch only when every member is proven closed, lease-managed, or closed by this transaction, so a partially-rescued batch is revisited next tick. The legacy row-local sweep uses the `claim_ring_slots.deadline_cursor_*` cursor over `(deadline_at, job_id, run_lease)` and closes via `lease_claim_closures(outcome = 'deadline_expired')` plus marking `lease_claims.closed_at`, exactly as before. Both candidate windows include only deadlines that have already passed. The row-local cursor exists so a long MVCC horizon cannot make every deadline tick repeatedly re-prove already-completed receipt claims, and the expired-only window avoids repeatedly proving future-deadline claims. |
 | `CancelRunningToTerminal(j)` | `QueueStorage::cancel_job_tx` lease branch | `DELETE FROM leases ... RETURNING`, `insert_done_rows_tx` (state = `cancelled`), `close_receipt_tx` → `close_receipt_pairs_tx` (writes the `'cancelled'` closure into the matching claim partition: row-local claims into `lease_claim_closures`, compact batch claims into `lease_claim_closure_batches`), `pg_notify('awa:cancel', ...)` |
 | `CancelReceiptOnlyToTerminal(j)` | `QueueStorage::cancel_job_tx` receipt-only branch | `SELECT ... FROM lease_claims` or `lease_claim_batches` `FOR UPDATE ... SKIP LOCKED` → `insert_done_rows_tx` → close the claim (row-local claim → `INSERT INTO lease_claim_closures`; compact batch claim → `INSERT INTO lease_claim_closure_batches` with `ready_slot` / `ready_generation`) → defensive `DELETE FROM leases` (sweeps any concurrent materialization) → `pg_notify` |
 
@@ -298,6 +298,19 @@ If a bulk-level invariant becomes interesting — e.g., "a retry-bulk that sees 
 
 The Rust `retry_from_dlq` contract says: if a replacement owns the unique-claim slot, the retry returns `UniqueConflict` and leaves the DLQ row intact (tested in `awa/tests/queue_storage_runtime_test.rs:: test_queue_storage_retry_from_dlq_surfaces_unique_conflict`). The spec has no unique keys, so it simply allows `RetryFromDlq(j)` whenever `j \in dlqEntries`. A refinement adding `uniqueKey: Jobs -> UniqueKeys` and a `uniqueClaim: UniqueKeys -> Jobs \cup {NoJob}` variable could check the invariant directly.
 
+`AwaUniqueClaimLifetime` models the key itself, for one key.
+
+| Model | Code |
+| --- | --- |
+| `Enqueue`, `Retry` | `sync_enqueue_unique_claims`; `apply_unique_claim_changes_tx`, which refuses a retry, from the DLQ too, whose key another job holds |
+| `MoveToDlq`, `PurgeDlq` | the moves into `dlq_entries`; `finish_deleted_dlq_rows_tx` |
+| `Finish` | the release when a job leaves its `unique_states`; `keeps` says whether they include `completed` |
+| `Prune` | `release_pruned_claims_tx` in the queue prune transaction, which carries failed jobs forward (ADR-032); `Held` is the negative `job_id` |
+| `SweepLook`, `SweepDelete` | the snapshot and the delete of `release_stale_unique_claims`; `TableLock` is its `ACCESS SHARE` lock on the job tables |
+| `Leaked` | a claim left by a release before 0.6.21 |
+
+Not modelled: several schemas, cancelled jobs and DLQ purge, which release the key like `Finish`, and an older leader that prunes without a hold. `unique_claim_lifetime_test` covers the first two.
+
 ## ADR-023 receipt-plane coverage
 
 The TLA+ specs cover the ADR-023 claim-ring shape end-to-end. In both the base spec and the race / lock specs:
@@ -352,6 +365,20 @@ Model checking results:
 `queue_storage_runtime_test` (103 tests) covers the lifecycle: partition routing, rotation isolation, partition migration on schema upgrade, the rotate / prune busy-and-safety predicates, admin cancel of running attempts, the open-receipt-claims absence invariant, the full short-job lifecycle, and the rescue paths for heartbeat / deadline / receipt-only attempts.
 
 `receipt_plane_chaos_test` (4 `#[ignore]`-d nightly tests) covers flood / concurrency / lock-order scenarios: rescue throughput under overload, prune-skips-active under concurrent traffic, the bounded `ACCESS EXCLUSIVE` barrier between TRUNCATE and concurrent inserts, and admin-cancel-during-materialize orphan-lease cleanup.
+
+## Claim closure and the count proof (#983, #987)
+
+`AwaClaimSlotClosure` models the closures that `claim_prune_has_open_claims_tx` counts.
+
+| Model | Code |
+| --- | --- |
+| `Begin`, `Snap`, `Close` by `complete` | `complete_receipt_runtime_batch_fast`: `lock_receipt_attempt_keys_tx`, then the statement on the claim slot's own child tables. `JoinClaim` is its join to `lease_claim_batches` by batch and index |
+| The same by `rescue` | `close_stale_receipt_claims_tx`, which locks in one statement and decides in the next, and `close_open_receipt_claim_tx` for cancel and failure |
+| `TakeLease`, `EndLease` | the lease `DELETE` of any ending, then `close_receipt_pairs_in_slot_tx`; `CheckEvidence` is its test for earlier closures |
+| `Materialize`, `Park` | `ensure_running_leases_from_receipts_tx`; `park_attempts`, which closes the claim |
+| `Prune` | the claim-ring prune after `claim_prune_has_open_claims_tx`; its `ACCESS EXCLUSIVE` lock waits for `snapped` |
+
+Queue prune compares the same counts by ready slot (`queue_prune_has_unclosed_claim_refs_tx`), so the same exactness protects it. Not modelled: claims with a row of their own in `lease_claims`, which the same lock and checks protect, batches of more than one claim, and heartbeats.
 
 ## Finalize replay after reconnect (#521)
 
@@ -456,12 +483,62 @@ ADR-054 states the obligations these leave on a mover, and `AwaParkedSlots` chec
 
 | Model | Code |
 | --- | --- |
-| `Park` | `QueueStorage::park_attempts`, and `park_standby_attempts` when the parked slots swap; `TableLock` is its `EXCLUSIVE` lock on `leases` |
-| `Look`, `Act` | the snapshot and the row lock of a lease `DELETE`; `complete` is the batch completion, `take` is cancel, rescue and the callback calls. `ByIdentity` is the completion's match on `job_id` and `run_lease` |
+| `Park` | `QueueStorage::park_attempts_found`, and `park_standby_attempts` when the parked slots swap; `TableLock` is its `EXCLUSIVE` lock on `leases`, taken only for attempts that have a lease, and `CloseInPlace` closes the claim of an attempt that was claimed from the active parked slot |
+| `Look`, `Act` | the snapshot and the row lock of a lease `DELETE`; `complete` is the batch completion, `take` is cancel, rescue and the callback calls. `ByIdentity` is the completion's match on `job_id` and `run_lease`, and `ByPriority` the match on the lane's priority that caused #969 |
 | `BeatLook`, `BeatWrite` | the heartbeat paths; `BeatParked` and `LockLease` are `heartbeat_parked_attempts_tx` |
 | `PruneQueue`, `PruneClaims` | queue prune and `compact_parked_slots`; claim prune |
 
-`EndsOnce`, `NeverMissed`, `KeepsBody`, `CanBeat` and `NoOrphanState` hold with all four guards; removing any one breaks the invariant its configuration names. Not modelled: the lease ring's own prune, `attempt_state` content, more than one attempt, and the retry's new ready row. `ring_parking_test` covers those.
+`EndsOnce`, `NeverMissed`, `KeepsBody`, `CanBeat`, `NoOrphanState` and `ParkedLeavesRing` hold with all five guards and without `ByPriority`; changing any one breaks an invariant. A move is one step, so the heartbeat that skips an attempt during it, and tries again, is not visible here. Not modelled: the lease ring's own prune, `attempt_state` content, more than one attempt, and the retry's new ready row. `ring_parking_test` covers those.
+
+## Attempt guard (ADR-042)
+
+| `AwaAttemptGuard` | Code |
+| --- | --- |
+| `TakeKey`, `Look`, `TakeRow` | `<schema>.assert_attempt`: the advisory key, the subtransaction that rolls back, and `FOR KEY SHARE NOWAIT` on the row in its partition |
+| `CompleteKey` | the closers that take the key first: `complete_runtime_batch_isolating`, `take_running_attempt_tx`, the callback calls, cancel and the receipt rescues. A closer that only tries the key is one that takes it later |
+| `CompleteRow`, `CompleteRowKey` | `complete_job_batch_by_id` and `complete_claimed_batch`, which delete the lease first |
+| `RescueRows`, `RescueCommit` | the heartbeat, deadline and callback rescues of leases: `FOR UPDATE SKIP LOCKED`, and no key |
+| `Materialize`, `Park` | `ensure_running_leases_from_receipts_tx` and `park_attempts_tx` |
+| `Rotate`, `Prune` | the lease ring; `OnPartition` and `OnParent` are the table locks a guard holds |
+
+`Receipts = FALSE` is `lease_claim_receipts` off. Not modelled: `callback_id` with `FOR SHARE`, the time bound, a savepoint around the guard whose rollback gives up its locks, closers that end several attempts in one transaction other than rescue, and the claim ring, on which a guard keeps no lock.
+
+## Bounded lock waits (ADR-057, ADR-058)
+
+`AwaBoundedLockWaits` writes each transaction as a list of locks with its PostgreSQL mode and one of three kinds of wait: `Try` for `NOWAIT`, `SKIP LOCKED` and `pg_try_advisory_xact_lock`, `Timed` for a wait under the transaction's `lock_timeout`, and `Wait` for the rest. `park_lane` is `QueueStorage::park_lane`, `park_attempts` is `QueueStorage::park_attempts` for a batch in which an attempt has a lease and `park_unleased` for one in which none has, and `sweep` is `release_stale_unique_claims`. A plan names one row of each table, so two transactions always want the same one. `AwaStorageLockOrder` keeps the plans that follow the global order.
+
+## Ring maintenance (ADR-051)
+
+`AwaRingMaintenance` models the leader's loops in `awa-worker/src/maintenance.rs`, with recovery left out because it shares nothing here.
+
+| Model | Code |
+| --- | --- |
+| `hygiene`, `ring`, `OwnLoop` | the hygiene and ring loops; one loop before #981 |
+| `RingTakeRow`, `RingPrune` | the `queue_ring_state` row that rotation and prune lock first, then prune's bounded request for the partitions |
+| `Gate*`, `SameConn` | `run_gated_prune`: the exclusive advisory lock, and the prune on the connection that holds it |
+| `Read*` | an admin read takes the lock shared and lets go, then tries it again in its own transaction; `slips` counts reads that find it closed there |
+| `LeaderChange`, `GateOrphanEnds` | a dropped gate request, which the server keeps until its `lock_timeout` |
+
+The gate here waits beside the ring loop and takes its connection from the runtime's pool, as on the 0.6 line. Main waits inside the ring loop, with ring ticks beside it, on a pool of its own, so it competes for fewer connections than the model. Not modelled: the lease and claim rings, real durations, and what rotation changes.
+
+## Ready body joins
+
+`AwaReadyBodyJoins` keeps one ring slot, generation, queue and shard, which every join compares, and varies the rest.
+
+| Model | Code |
+| --- | --- |
+| `LeaseRows` | the lease joins of `load_job`, the admin reads and `load_ready_snapshot_candidates_tx` |
+| `DoneRows` | `done_ready_join_from`; `own`, `ran` and `lane` are its order of preference |
+| `Move` | `move_ready_batch_fields_tx` |
+| `Again` | a retryable failure or rescue, promoted again |
+| `Retry` | `take_terminal_retry_row_tx` and `tombstone_done_ready_bodies_tx` |
+| `OldWriter` | terminal rows that hold the claimed priority, as older releases could write them |
+
+Not modelled: claims joined in the ledger, moves between queues or shards, and prune.
+
+## Fleet rate shares (ADR-056)
+
+`AwaFleetRateShares` models `runtime_overrides::refresh_rates`. `Counted` is `live_queue_rate_weights` plus the runtime itself, `Publish` the snapshot in `awa.runtime_instances`, `Stale` its cutoff of three intervals, and `JudgeAge` `SnapshotAge::can_judge_others`. Not modelled: weights, bursts, the token bucket, a failed read, which keeps the last share, and changes to the limit.
 
 ## Experimental route publication (#721)
 

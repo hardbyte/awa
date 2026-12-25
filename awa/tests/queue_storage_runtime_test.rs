@@ -3468,6 +3468,110 @@ async fn test_rotation_age_ceiling_falls_back_without_a_ledger_time() {
     );
 }
 
+/// Each turn of the queue ring writes the failed rows it retains again, so
+/// neither they nor empty slots may keep it turning at full speed. New work
+/// still seals a slot as usual.
+#[tokio::test]
+async fn test_retained_failures_do_not_keep_the_queue_ring_turning() {
+    const RETENTION: Duration = Duration::from_secs(3600);
+    let (_db_guard, pool) = setup_pool(4).await;
+    let schema = "awa_qs_cadence_retained_failures";
+    let store = create_store_with_config(
+        &pool,
+        QueueStorageConfig {
+            schema: schema.to_string(),
+            queue_slot_count: 4,
+            lease_slot_count: 2,
+            claim_slot_count: 2,
+            ..Default::default()
+        },
+    )
+    .await;
+    sqlx::query(audited_sql(format!(
+        "INSERT INTO {schema}.done_entries (
+            ready_slot, ready_generation, job_id, kind, queue, state,
+            priority, attempt, run_lease, lane_seq, enqueue_shard,
+            attempted_at, finalized_at, args, payload
+        ) SELECT 0, 0, 9000000 + n, 'cadence_job', 'cadence_failed_q',
+                 'failed'::awa.job_state, 2::smallint, 1::smallint,
+                 1::bigint, 1000 + n, 0::smallint, now(), now(), '{{}}'::jsonb, '{{}}'::jsonb
+          FROM generate_series(1, 300) AS n"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let cadence = RingRotationCadence::EAGER
+        .with_min_slot_age(Duration::from_millis(1))
+        .with_target_slot_bytes(1)
+        .with_min_slot_rows(50)
+        .with_max_slot_age(Duration::from_secs(60));
+    let rotate = || async { store.rotate_with_cadence(&pool, cadence).await.unwrap() };
+
+    assert!(matches!(
+        rotate().await,
+        RotateOutcome::Rotated { slot: 1, .. }
+    ));
+    match prune_retrying_blocked(&store, &pool, RETENTION, 0).await {
+        PruneOutcome::Pruned {
+            slot: 0,
+            carried_failed_rows: 300,
+            ..
+        } => {}
+        other => panic!("the failed rows must move to slot 1, got {other:?}"),
+    }
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(
+        matches!(
+            rotate().await,
+            RotateOutcome::SkippedFilling { slot: 1, .. }
+        ),
+        "carried rows do not seal the slot they moved to"
+    );
+
+    let age_slot = |generation: i64| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(audited_sql(format!(
+                "UPDATE {schema}.queue_ring_rotations \
+                 SET rotated_at = clock_timestamp() - interval '2 minutes' WHERE generation = $1"
+            )))
+            .bind(generation)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    age_slot(1).await;
+    assert!(matches!(
+        rotate().await,
+        RotateOutcome::Rotated { slot: 2, .. }
+    ));
+    assert!(
+        matches!(
+            rotate().await,
+            RotateOutcome::SkippedFilling { slot: 2, .. }
+        ),
+        "an empty slot stays open while the ring carries failed rows"
+    );
+
+    for id in 0..60 {
+        enqueue_job(
+            &pool,
+            &store,
+            &CompleteJob { id },
+            InsertOpts {
+                queue: "cadence_failed_q".to_string(),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    assert!(
+        matches!(rotate().await, RotateOutcome::Rotated { slot: 3, .. }),
+        "new work seals the slot without waiting for the age ceiling"
+    );
+}
+
 /// A new maintenance leader starts its local fill timers afresh, so the age
 /// ceiling also counts from when the slot opened on the database clock;
 /// otherwise leadership that moves more often than the ceiling keeps a
@@ -8112,9 +8216,12 @@ async fn test_ring_pin_aging_escalation_opt_out_leaves_the_lane_starved() {
 
     let warning = wait_for_ring_pin_warning(queue).await;
     assert_eq!(warning.fields["priority"], "4");
-    assert_eq!(
-        warning.fields["cause"], "unknown",
-        "the first read of a lane has nothing to compare with"
+    // The leader may read the lane before this runtime's first snapshot is
+    // stored, and then finds none that serves the queue.
+    let cause = warning.fields["cause"].as_str();
+    assert!(
+        matches!(cause, "unknown" | "no_runtime"),
+        "the first read of a lane has nothing to compare with, got {cause}"
     );
     wait_for_pinned_ready_age(
         &exporter,
@@ -10968,7 +11075,7 @@ async fn test_ring_rotation_ledger_fold_runs_under_transient_traffic() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_legacy_zero_deadline_claim_conversion_error_rolls_back() {
+async fn test_legacy_zero_deadline_claim_of_an_unreadable_job_leases_it_once() {
     let (_db_guard, pool) = setup_pool(4).await;
     let schema = "awa_qs_legacy_zero_deadline_claim_rollback";
     let queue = "qs_legacy_zero_deadline_claim_rollback";
@@ -10993,30 +11100,18 @@ async fn test_legacy_zero_deadline_claim_conversion_error_rolls_back() {
     .await
     .expect("corrupt ready payload");
 
-    store
-        .claim_runtime_batch(&pool, queue, 1, Duration::ZERO)
-        .await
-        .expect_err("corrupt payload should fail runtime conversion");
-    assert_eq!(
-        lease_count(&pool, &store).await,
-        0,
-        "failed conversion must not leave an unrescueable legacy zero-deadline lease"
-    );
-
-    sqlx::query(audited_sql(format!(
-        "UPDATE {schema}.ready_entries SET payload = '{{}}'::jsonb WHERE job_id = $1"
-    )))
-    .bind(job_id)
-    .execute(&pool)
-    .await
-    .expect("repair ready payload");
-
+    // The claim hands the job over, so that a worker can fail it alone.
     let claimed = store
         .claim_runtime_batch(&pool, queue, 1, Duration::ZERO)
         .await
-        .expect("claim should remain available after conversion rollback");
+        .expect("an unreadable payload should not fail the claim");
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].job.id, job_id);
+    assert!(
+        awa_model::readable::unreadable_reason(&claimed[0].job.metadata).is_some(),
+        "the claimed job should say that its metadata can't be read"
+    );
+    assert_eq!(lease_count(&pool, &store).await, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12691,7 +12786,7 @@ async fn test_queue_storage_receipt_deadline_rescue_force_closes_expired_claim()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_queue_storage_receipt_deadline_rescue_cursor_advances_over_terminal_evidence() {
+async fn test_queue_storage_receipt_deadline_rescue_skips_completed_batches() {
     let (_db_guard, pool) = setup_pool(10).await;
     let queue = "qs_receipt_deadline_cursor";
     let schema = "awa_qs_receipt_deadline_cursor";
@@ -12729,9 +12824,7 @@ async fn test_queue_storage_receipt_deadline_rescue_cursor_advances_over_termina
     )
     .await;
 
-    // Two separate claim calls produce two compact claim batches (#246),
-    // so the batch deadline cursor has two distinct (deadline_at, batch_id)
-    // entries to sweep.
+    // Two separate claim calls produce two compact claim batches (#246).
     let claimed_first = store
         .claim_runtime_batch(&pool, queue, 1, Duration::from_secs(30))
         .await
@@ -12783,26 +12876,26 @@ async fn test_queue_storage_receipt_deadline_rescue_cursor_advances_over_termina
     .await
     .expect("set claim batch deadlines");
 
-    let rescued = store
-        .rescue_expired_deadlines(&pool)
-        .await
-        .expect("deadline rescue should advance over terminal evidence");
-    assert!(
-        rescued.is_empty(),
-        "terminal evidence should close the expired first claim and the future second claim must not be rescued"
-    );
-
-    let cursor_batch: i64 = sqlx::query_scalar(audited_sql(format!(
-        "SELECT batch_deadline_cursor_batch_id FROM {schema}.claim_ring_slots WHERE slot = $1"
-    )))
-    .bind(claimed[0].claim.claim_slot)
-    .fetch_one(&pool)
-    .await
-    .expect("read batch deadline cursor");
-    assert_eq!(
-        cursor_batch, first_batch,
-        "batch deadline cursor should advance past the completed batch instead of rechecking it forever"
-    );
+    // Even a window of one claim has room left: the walk does not count the
+    // completed batch, however often it runs.
+    let options = awa::model::RescueBatchOptions {
+        cursor_scan_limit: Some(1),
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        let batch = store
+            .rescue_expired_deadlines_batch(&pool, &|_| false, &options)
+            .await
+            .expect("deadline rescue over a completed batch");
+        assert!(
+            batch.rescued.is_empty(),
+            "the first claim is completed and the second has not expired"
+        );
+        assert!(
+            !batch.saturated,
+            "a completed batch must not fill the window"
+        );
+    }
 
     sqlx::query(audited_sql(format!(
         "UPDATE {schema}.lease_claim_batches \
@@ -12817,7 +12910,7 @@ async fn test_queue_storage_receipt_deadline_rescue_cursor_advances_over_termina
     let rescued = store
         .rescue_expired_deadlines(&pool)
         .await
-        .expect("deadline rescue should continue after cursor");
+        .expect("deadline rescue should find the second claim");
     assert_eq!(rescued.len(), 1);
     assert_eq!(rescued[0].id, second);
 
@@ -13582,8 +13675,11 @@ async fn test_per_slot_maintenance_statements_are_not_prepared() {
     session.close().await;
 }
 
+/// Finished claims ahead of an abandoned one do not fill a scan window, so
+/// the first batch finds it. Claims that are alive do, and the batches after
+/// that continue past them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_rescue_batch_continues_past_closed_scan_windows() {
+async fn test_rescue_batch_continues_past_closed_and_live_claims() {
     for (deadline, fresh_history) in [(false, false), (true, false), (false, true)] {
         let (_db_guard, pool) = setup_pool(10).await;
         let suffix = if deadline {
@@ -13671,17 +13767,21 @@ async fn test_rescue_batch_continues_past_closed_scan_windows() {
                 .rescue_stale_heartbeats_batch(&pool, Duration::from_secs(90), &|_| false, &options)
                 .await
         }
-        .expect("walk first closed window");
-        assert!(batch.rescued.is_empty());
+        .expect("walk the first window");
         assert!(
             batch.saturated,
-            "a full closed scan window must continue toward unseen abandoned claims ({suffix})"
+            "a full scan window must continue toward unseen abandoned claims ({suffix})"
         );
         assert!(
             !batch.idle_slots.contains(&claims[0].claim.claim_slot),
             "cursor progress is not an idle slot"
         );
-        let mut rescued = Vec::new();
+        assert_eq!(
+            batch.rescued.len(),
+            usize::from(!fresh_history),
+            "claims rescued by the first batch ({suffix})"
+        );
+        let mut rescued = batch.rescued;
         for _ in 0..3 {
             let batch = if deadline {
                 store
@@ -20052,10 +20152,7 @@ async fn read_across_failed_row_carry<T>(
 
     let prune = async {
         wait_for_lock_waiter(pool, "deferred_jobs").await;
-        let pruned = store
-            .prune_oldest(pool, Duration::from_secs(3600))
-            .await
-            .expect("prune_oldest");
+        let pruned = prune_retrying_blocked(store, pool, Duration::from_secs(3600), 0).await;
         holder.rollback().await.expect("release deferred_jobs");
         pruned
     };
@@ -23507,6 +23604,15 @@ async fn prune_with_overlapping_claims(hold: Duration) {
             let mut first = true;
             loop {
                 let mut tx = pool.begin().await.unwrap();
+                // Take the lock that prune waits for first, so that `hold`
+                // covers the claim itself however slow the server is.
+                sqlx::query(
+                    "LOCK TABLE awa_qs_prune_overlap.ready_segments_0 IN ACCESS SHARE MODE",
+                )
+                .execute(tx.as_mut())
+                .await
+                .unwrap();
+                let release_at = tokio::time::Instant::now() + hold;
                 let count: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM awa_qs_prune_overlap.claim_ready_runtime($1, 1, 0, 0)",
                 )
@@ -23519,7 +23625,7 @@ async fn prune_with_overlapping_claims(hold: Duration) {
                     started.send(()).await.unwrap();
                     first = false;
                 }
-                tokio::time::sleep(hold).await;
+                tokio::time::sleep_until(release_at).await;
                 tx.rollback().await.unwrap();
             }
         });
@@ -30677,6 +30783,10 @@ async fn test_receipt_list_refills_pages_past_closed_and_other_kind_claims() {
 /// A point read's snapshot can outlive completion. TRUNCATE is not MVCC-safe:
 /// pruning its claim/lease partition before the reader visits it would erase
 /// the old running evidence, while the new completion is outside that snapshot.
+///
+/// The read meets the gate while it reads the claims, whose partitions it
+/// holds, so prune waits for it. It has released the leases by then, so prune
+/// goes ahead, and the read notices and starts again.
 async fn point_read_snapshot_survives_ring_prune(receipts: bool) {
     let (_db_guard, pool) = setup_pool(6).await;
     let schema = if receipts {
@@ -30819,23 +30929,27 @@ async fn point_read_snapshot_survives_ring_prune(receipts: bool) {
         .expect("the job remains in its snapshot");
     let during_read =
         during_read.expect("completion/prune must not wait on the deferred read gate");
-    assert_eq!(
-        (
-            matches!(during_read, PruneOutcome::Blocked { slot: 0 }),
-            snapshot.state
-        ),
-        (true, JobState::Running),
-        "prune must retain the snapshot's running evidence: {during_read:?}"
-    );
     assert_eq!(snapshot.run_lease, claimed[0].job.run_lease);
     reader_pool.close().await;
-    let ring = if receipts {
-        PruneRing::Claim
+    if receipts {
+        assert!(
+            matches!(during_read, PruneOutcome::Blocked { slot: 0 }),
+            "prune must retain the evidence being read: {during_read:?}"
+        );
+        assert_eq!(snapshot.state, JobState::Running);
+        let after_read = prune_ring_retrying_blocked(&store, &pool, PruneRing::Claim, 0).await;
+        assert!(matches!(after_read, PruneOutcome::Pruned { slot: 0, .. }));
     } else {
-        PruneRing::Lease
-    };
-    let after_read = prune_ring_retrying_blocked(&store, &pool, ring, 0).await;
-    assert!(matches!(after_read, PruneOutcome::Pruned { slot: 0, .. }));
+        assert!(
+            matches!(during_read, PruneOutcome::Pruned { slot: 0, .. }),
+            "a read must not hold the leases it has read: {during_read:?}"
+        );
+        assert_eq!(
+            snapshot.state,
+            JobState::Completed,
+            "the read must start again after a truncation"
+        );
+    }
     assert_eq!(
         store.load_job(&pool, job_id).await.unwrap().unwrap().state,
         JobState::Completed
@@ -30848,7 +30962,7 @@ async fn test_point_read_snapshot_blocks_compact_claim_prune() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_point_read_snapshot_blocks_lease_prune() {
+async fn test_point_read_starts_again_after_a_lease_prune() {
     point_read_snapshot_survives_ring_prune(false).await;
 }
 
@@ -30901,15 +31015,21 @@ async fn test_queue_storage_heartbeat_skips_closers_and_never_revives_closed_cla
     .execute(closer.as_mut())
     .await
     .expect("hold one attempt's closer lock");
-    let refreshed = tokio::time::timeout(
+    let (refreshed, held) = tokio::time::timeout(
         ci_timing::scaled_timeout(Duration::from_secs(2)),
-        store.heartbeat_claims_batch(&pool, &claims),
+        store.heartbeat_free_claims(&pool, &claims),
     )
     .await
     .expect("a closer cannot stall the heartbeat pass")
     .expect("heartbeat the unlocked claim");
     assert_eq!(refreshed, 1);
+    assert_eq!(held, claims[..1], "the caller can try the held claim again");
     closer.rollback().await.expect("release closer");
+    let (refreshed, held) = store
+        .heartbeat_free_claims(&pool, &held)
+        .await
+        .expect("heartbeat the released claim");
+    assert_eq!((refreshed, held.len()), (1, 0));
 
     let completed = store
         .complete_runtime_batch(&pool, &jobs)
@@ -32844,6 +32964,115 @@ async fn test_ambiguous_attempts_filling_a_batch_do_not_starve_rescue() {
     );
 }
 
+/// One receipt claim whose retained ready bodies are ambiguous, first in its
+/// claim slot, with more stale claims behind it than one walk examines. The
+/// walk's cursor can't pass a claim that stays open, so the claims behind it
+/// are only reached because closed ones leave the walk.
+async fn ambiguous_claim_does_not_pin_its_slot(deadlines: bool) {
+    const BEHIND: i64 = 200;
+    let (_guard, pool) = setup_pool(4).await;
+    let schema = if deadlines {
+        "awa_qs_ambiguous_pin_deadline"
+    } else {
+        "awa_qs_ambiguous_pin_stale"
+    };
+    let store = create_store_with_config(
+        &pool,
+        QueueStorageConfig {
+            schema: schema.into(),
+            queue_stripe_count: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    let deadline = if deadlines {
+        Duration::from_millis(1)
+    } else {
+        Duration::ZERO
+    };
+
+    let queue = "qs_ambiguous_pin";
+    store
+        .enqueue_batch(&pool, queue, 2, 1)
+        .await
+        .expect("enqueue the ambiguous job");
+    let ambiguous = store
+        .claim_runtime_batch(&pool, queue, 1, deadline)
+        .await
+        .expect("claim the ambiguous job");
+    assert_eq!(ambiguous.len(), 1);
+    let ambiguous = ambiguous[0].job.id;
+    // Two bodies at one lane position and no record of the lane that was
+    // claimed, as versions before emitted lanes could leave.
+    sqlx::raw_sql(audited_sql(format!(
+        "INSERT INTO {schema}.ready_entries
+         (ready_slot,ready_generation,job_id,kind,queue,args,priority,attempt,run_lease,max_attempts,
+          lane_seq,enqueue_shard,run_at,attempted_at,created_at,unique_key,unique_states,payload)
+         SELECT ready_slot,ready_generation,job_id,kind,queue,args,priority-1,attempt,run_lease,
+          max_attempts,lane_seq,enqueue_shard,run_at,attempted_at,created_at,unique_key,
+          unique_states,payload
+         FROM {schema}.ready_entries WHERE queue='{queue}';
+         DELETE FROM {schema}.ready_claim_attempt_batches WHERE queue='{queue}'"
+    )))
+    .execute(&pool)
+    .await
+    .expect("make the claim's body ambiguous");
+
+    let other_queue = "qs_ambiguous_pin_other";
+    store
+        .enqueue_batch(&pool, other_queue, 2, BEHIND)
+        .await
+        .expect("enqueue the jobs behind it");
+    let mut behind = std::collections::BTreeSet::new();
+    while behind.len() < BEHIND as usize {
+        let claimed = store
+            .claim_runtime_batch(&pool, other_queue, 10, deadline)
+            .await
+            .expect("claim the jobs behind it");
+        assert!(!claimed.is_empty());
+        behind.extend(claimed.iter().map(|claim| claim.job.id));
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let options = awa::model::RescueBatchOptions {
+        cursor_scan_limit: Some(20),
+        ..Default::default()
+    };
+    let mut rescued = std::collections::BTreeSet::new();
+    for _ in 0..BEHIND / 10 {
+        let batch = if deadlines {
+            store
+                .rescue_expired_deadlines_batch(&pool, &|_| false, &options)
+                .await
+        } else {
+            store
+                .rescue_stale_heartbeats_batch(&pool, Duration::ZERO, &|_| false, &options)
+                .await
+        }
+        .expect("an ambiguous claim does not fail the pass");
+        rescued.extend(batch.rescued.iter().map(|job| job.id));
+    }
+    assert_eq!(rescued, behind, "every claim behind the ambiguous one");
+    let still = store
+        .load_job(&pool, ambiguous)
+        .await
+        .map(|job| job.map(|job| job.state));
+    assert!(
+        matches!(still, Ok(Some(JobState::Running)) | Err(_)),
+        "the ambiguous claim stays open: {still:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_an_ambiguous_claim_does_not_pin_the_stale_heartbeat_walk() {
+    ambiguous_claim_does_not_pin_its_slot(false).await;
+}
+
+#[tokio::test]
+async fn test_an_ambiguous_claim_does_not_pin_the_deadline_walk() {
+    ambiguous_claim_does_not_pin_its_slot(true).await;
+}
+
 #[tokio::test]
 async fn test_historical_tombstoned_legacy_ambiguous_lane_is_skipped_by_rescue() {
     moved_tombstoned_claim_lane(2, 4, false, false, false).await;
@@ -33874,6 +34103,110 @@ async fn test_busy_retained_head_cancel_preserves_lock_not_available() {
         JobState::Running
     );
     blocker.rollback().await.unwrap();
+}
+
+/// Locks the lane that holds the retained copy of the fixture's job, which a
+/// call that ends the attempt locks without waiting.
+async fn hold_retained_head(
+    pool: &sqlx::PgPool,
+    store: &QueueStorage,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut blocker = pool.begin().await.expect("begin lane holder");
+    sqlx::query(audited_sql(format!(
+        "SELECT 1 FROM {}.queue_claim_heads
+         WHERE queue='qs_claimed_aging_body' AND priority=3 AND enqueue_shard=0 FOR UPDATE",
+        store.schema()
+    )))
+    .fetch_one(blocker.as_mut())
+    .await
+    .expect("hold the retained copy's lane");
+    blocker
+}
+
+/// Runs `call` while the lane is held, and releases the lane 200 ms later.
+async fn release_head_during<T>(
+    blocker: sqlx::Transaction<'static, sqlx::Postgres>,
+    call: impl std::future::Future<Output = T>,
+) -> T {
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        blocker.rollback().await.expect("release the lane");
+    };
+    tokio::join!(call, release).0
+}
+
+/// The fixture's job, waiting on the returned callback.
+async fn retained_claim_waiting_on_callback() -> (
+    TestDbGuard,
+    sqlx::PgPool,
+    QueueStorage,
+    RawReceiptClaimRow,
+    uuid::Uuid,
+) {
+    let (guard, pool, store, claim) =
+        historical_tombstoned_claim_fixture(true, Duration::ZERO, false).await;
+    let callback_id = store
+        .register_callback(
+            &pool,
+            claim.job_id,
+            claim.run_lease,
+            Duration::from_secs(300),
+        )
+        .await
+        .expect("register callback for retained claim");
+    assert!(store
+        .enter_callback_wait(&pool, claim.job_id, claim.run_lease, callback_id)
+        .await
+        .expect("wait on the callback"));
+    (guard, pool, store, claim, callback_id)
+}
+
+#[tokio::test]
+async fn test_complete_external_waits_out_a_briefly_busy_retained_head() {
+    let (_guard, pool, store, _claim, callback_id) = retained_claim_waiting_on_callback().await;
+    let blocker = hold_retained_head(&pool, &store).await;
+    let completed = release_head_during(
+        blocker,
+        awa::model::admin::complete_external(&pool, callback_id, None, None),
+    )
+    .await
+    .expect("completion succeeds once the lane is free");
+    assert_eq!(completed.state, JobState::Completed);
+}
+
+#[tokio::test]
+async fn test_retry_waits_out_a_briefly_busy_retained_head() {
+    let (_guard, pool, store, claim, _callback_id) = retained_claim_waiting_on_callback().await;
+    let blocker = hold_retained_head(&pool, &store).await;
+    let retried = release_head_during(blocker, store.retry_job(&pool, claim.job_id))
+        .await
+        .expect("retry succeeds once the lane is free")
+        .expect("the waiting job is retried");
+    assert_eq!(retried.state, JobState::Available);
+}
+
+#[tokio::test]
+async fn test_complete_external_reports_contention_with_a_long_busy_retained_head() {
+    let (_guard, pool, store, claim, callback_id) = retained_claim_waiting_on_callback().await;
+    let blocker = hold_retained_head(&pool, &store).await;
+    let error = tokio::time::timeout(
+        ci_timing::scaled_timeout(Duration::from_secs(5)),
+        awa::model::admin::complete_external(&pool, callback_id, None, None),
+    )
+    .await
+    .expect("completion gives up")
+    .expect_err("the lane stays held");
+    assert!(error.is_lock_contention(), "{error:?}");
+    assert_eq!(
+        store
+            .load_job(&pool, claim.job_id)
+            .await
+            .expect("load the job")
+            .expect("the job exists")
+            .state,
+        JobState::WaitingExternal
+    );
+    blocker.rollback().await.expect("release the lane");
 }
 
 #[tokio::test]
@@ -35531,4 +35864,153 @@ async fn test_dropped_ready_batch_enqueue_rolls_back() {
         .expect("retry");
     let (lane_seqs, _) = ready_lane(&pool, schema, queue, 1).await;
     assert_eq!(lane_seqs.len(), 3, "only the retry is enqueued");
+}
+
+/// A job that ran, moved to another priority and was cancelled before it ran
+/// again is retried at the priority it was moved to. Its first body stays in
+/// the old lane, here at the lane_seq the moved job has in the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_retry_of_a_cancelled_moved_job_keeps_its_priority() {
+    let (_db_guard, pool) = setup_pool(4).await;
+    let store = create_store(&pool, "awa_qs_cancelled_moved_job").await;
+    let queue = "qs_cancelled_moved_job";
+    let job_id = enqueue_job(
+        &pool,
+        &store,
+        &CompleteJob { id: 1 },
+        InsertOpts {
+            queue: queue.into(),
+            priority: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    let first = store
+        .claim_runtime_batch(&pool, queue, 1, Duration::from_secs(60))
+        .await
+        .expect("claim");
+    store
+        .retry_after(&pool, job_id, first[0].job.run_lease, Duration::ZERO, None)
+        .await
+        .expect("retry after")
+        .expect("the running job retries");
+    let promoted = store
+        .promote_due(&pool, JobState::Retryable, 10)
+        .await
+        .expect("promote");
+    assert_eq!(promoted, 1);
+    assert!(store
+        .set_priority(&pool, job_id, 3)
+        .await
+        .expect("set the priority"));
+    store
+        .cancel_job(&pool, job_id)
+        .await
+        .expect("cancel")
+        .expect("the available job is cancelled");
+
+    let retried = store
+        .retry_job(&pool, job_id)
+        .await
+        .expect("retry")
+        .expect("the cancelled job retries");
+    assert_eq!(retried.priority, 3);
+}
+
+/// #802: a cancel by ID handles waiting jobs as a set. Every kind of ID in
+/// one call still gets its own outcome, in the order given, and the lane's
+/// claim cursor passes the cancelled run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_bulk_cancel_of_mixed_ids_reports_each_job_once_in_order() {
+    let (_db_guard, pool) = setup_pool(6).await;
+    let store = create_ring_pin_store(&pool, "awa_qs_cancel_mixed").await;
+    let queue = "qs_cancel_mixed";
+    let lane = enqueue_lane_in_batches(&pool, &store, queue, 2, 8).await;
+    let running = store
+        .claim_runtime_batch(&pool, queue, 1, Duration::from_secs(300))
+        .await
+        .expect("claim one job")[0]
+        .job
+        .id;
+    assert_eq!(running, lane[0]);
+    let finished = lane[1];
+    assert_eq!(
+        admin::bulk_cancel(&pool, &[finished])
+            .await
+            .expect("cancel one job")
+            .len(),
+        1
+    );
+    let mut scheduled = Vec::new();
+    for n in 0..2 {
+        let job = awa::insert_with(
+            &pool,
+            &CompleteJob { id: 100 + n },
+            InsertOpts {
+                queue: queue.to_string(),
+                priority: 2,
+                run_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("schedule a job");
+        scheduled.push(job.id);
+    }
+
+    let ids = [
+        scheduled[1],
+        lane[4],
+        i64::MAX,
+        running,
+        lane[2],
+        finished,
+        lane[3],
+        lane[4],
+        scheduled[0],
+    ];
+    let cancelled = admin::bulk_cancel(&pool, &ids).await.expect("bulk cancel");
+    assert_eq!(
+        cancelled.iter().map(|job| job.id).collect::<Vec<_>>(),
+        [
+            scheduled[1],
+            lane[4],
+            running,
+            lane[2],
+            lane[3],
+            scheduled[0]
+        ]
+    );
+    for job in &cancelled {
+        assert_eq!(job.state, JobState::Cancelled);
+        assert!(job.finalized_at.is_some());
+        let terminal: i64 = sqlx::query_scalar(audited_sql(format!(
+            "SELECT count(*) FROM {}.done_entries WHERE job_id = $1",
+            store.schema()
+        )))
+        .bind(job.id)
+        .fetch_one(&pool)
+        .await
+        .expect("count terminal rows");
+        assert_eq!(terminal, 1, "job {} has one terminal row", job.id);
+    }
+
+    let next = first_lane_seqs(&pool, &store, &[lane[5]]).await[0];
+    assert_eq!(
+        claim_cursor(&pool, &store, queue, 2).await,
+        next,
+        "the cursor passes the cancelled run"
+    );
+    assert!(admin::bulk_cancel(&pool, &ids)
+        .await
+        .expect("cancel the same jobs again")
+        .is_empty());
+    let left: Vec<i64> = store
+        .claim_runtime_batch(&pool, queue, 10, Duration::from_secs(300))
+        .await
+        .expect("claim the rest")
+        .into_iter()
+        .map(|entry| entry.job.id)
+        .collect();
+    assert_eq!(left, lane[5..]);
 }

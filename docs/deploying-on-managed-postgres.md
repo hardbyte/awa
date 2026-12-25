@@ -190,6 +190,7 @@ index; the rest use `REPLICA IDENTITY FULL`:
 | `awa.admin_dirty_queue_marks`, `awa.admin_dirty_kind_marks` | ADR-053 forbids any index or constraint on them | A ~40-byte old-row image per mark the drain deletes |
 | `{schema}.queue_terminal_count_deltas` and its partitions | Append-only; reclaimed by `TRUNCATE`, never updated or deleted | None — identity only affects UPDATE/DELETE WAL |
 | `{schema}.queue_terminal_rollup_deltas` | Append-only; folded by a periodic `DELETE ... RETURNING` of a handful of rows | Negligible |
+| `{schema}.route_ends` ([compact claim routing](parked-slots-and-claim-routing.md#compact-claim-routing)) | A few rows per lane, and one may repeat | An old-row image per row that maintenance replaces |
 
 What to expect when the queue is published:
 

@@ -8,6 +8,18 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+/// How often a pass tries again to heartbeat the claims whose attempts another
+/// transaction held, such as a move to the parked slots. Moves take a fraction
+/// of a second, more on an overloaded database.
+const HELD_CLAIM_RETRIES: u32 = 5;
+const HELD_CLAIM_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+/// The wait before each retry. The other attempts wait for the pass to end, so
+/// the waits add up to at most half an interval.
+fn held_claim_retry_delay(interval: Duration) -> Duration {
+    HELD_CLAIM_RETRY_DELAY.min(interval / (2 * HELD_CLAIM_RETRIES))
+}
+
 /// Run `pass` every `interval` on a fixed grid until `cancel` fires. A pass
 /// that outlasts the interval is followed by one full interval of rest, as
 /// a sleep after each pass would give, rather than by an immediate pass.
@@ -32,6 +44,16 @@ where
     }
 }
 
+/// How long a pass may take before it logs a warning: the interval, or half
+/// the staleness when that is shorter, so the warning comes before rescue
+/// takes a live attempt.
+fn slow_pass_threshold(
+    interval: std::time::Duration,
+    staleness: std::time::Duration,
+) -> std::time::Duration {
+    interval.min(staleness / 2)
+}
+
 /// Background heartbeat service that periodically updates heartbeat_at
 /// for all in-flight jobs, and flushes pending progress updates.
 pub struct HeartbeatService {
@@ -39,6 +61,7 @@ pub struct HeartbeatService {
     storage: RuntimeStorage,
     in_flight: InFlightMap,
     interval: std::time::Duration,
+    slow_pass: std::time::Duration,
     batch_size: usize,
     alive: Arc<AtomicBool>,
     cancel: CancellationToken,
@@ -60,6 +83,7 @@ impl HeartbeatService {
             storage,
             in_flight,
             interval,
+            slow_pass: interval,
             batch_size: 500,
             alive,
             cancel,
@@ -67,16 +91,31 @@ impl HeartbeatService {
         }
     }
 
+    /// Warn about a slow pass before `staleness` lets rescue take its
+    /// attempts.
+    pub(crate) fn staleness(mut self, staleness: std::time::Duration) -> Self {
+        self.slow_pass = slow_pass_threshold(self.interval, staleness);
+        self
+    }
+
     async fn timed_pass(&self) {
         let started = std::time::Instant::now();
-        self.heartbeat_once().await;
+        let attempts = self.heartbeat_once().await;
+        if attempts == 0 {
+            return;
+        }
         let elapsed = started.elapsed();
-        if elapsed > self.interval {
+        self.metrics
+            .heartbeat_pass_duration_seconds
+            .record(elapsed.as_secs_f64(), &[]);
+        if elapsed > self.slow_pass {
             warn!(
                 pass_ms = elapsed.as_millis() as u64,
+                threshold_ms = self.slow_pass.as_millis() as u64,
                 interval_ms = self.interval.as_millis() as u64,
-                "Heartbeat pass took longer than the heartbeat interval; attempts it covered \
-                 may be rescued as stale if this continues"
+                attempts,
+                "Heartbeat pass took longer than the heartbeat interval or half the staleness; \
+                 attempts it covered may be rescued as stale if this continues"
             );
         }
     }
@@ -98,7 +137,8 @@ impl HeartbeatService {
     }
 
     /// One heartbeat pass: refresh leases for in-flight jobs and flush any
-    /// pending progress. No-op when nothing is in flight.
+    /// pending progress. Returns how many attempts were in flight; no-op when
+    /// none were.
     // Debug-level root span, as for the dispatcher's poll (#449, #455).
     #[tracing::instrument(
         level = "debug",
@@ -107,13 +147,13 @@ impl HeartbeatService {
         skip(self),
         fields(interval_ms = self.interval.as_millis() as u64)
     )]
-    async fn heartbeat_once(&self) {
+    async fn heartbeat_once(&self) -> usize {
         let mut in_flight = self.in_flight.claim_refs();
         in_flight.sort_unstable_by_key(|(key, _)| *key);
         let all_keys: Vec<(i64, RunLease)> = in_flight.iter().map(|(key, _)| *key).collect();
 
         if all_keys.is_empty() {
-            return;
+            return 0;
         }
 
         // Snapshot pending progress updates from the in-flight registry.
@@ -159,6 +199,7 @@ impl HeartbeatService {
                 .await;
             }
         }
+        all_keys.len()
     }
 
     async fn heartbeat_once_canonical(
@@ -284,21 +325,7 @@ impl HeartbeatService {
         pending_progress: &[(i64, i64, u64, serde_json::Value)],
         progress_slots: &HashMap<(i64, i64), i32>,
     ) {
-        for chunk in claimed.chunks(self.batch_size) {
-            match runtime
-                .store
-                .heartbeat_claims_batch(&self.pool, chunk)
-                .await
-            {
-                Ok(updated) => {
-                    self.metrics.heartbeat_batches.add(1, &[]);
-                    debug!(count = chunk.len(), updated, "Heartbeat claim batch sent");
-                }
-                Err(err) => {
-                    warn!(error = %err, "Failed to send heartbeat claim batch");
-                }
-            }
-        }
+        let mut held = self.heartbeat_claims(runtime, claimed).await;
 
         for chunk in heartbeat_only.chunks(self.batch_size) {
             match runtime.store.heartbeat_batch(&self.pool, chunk).await {
@@ -350,6 +377,47 @@ impl HeartbeatService {
                 }
             }
         }
+
+        // Left until the next pass, an attempt would go two intervals and two
+        // passes without a heartbeat.
+        for _ in 0..HELD_CLAIM_RETRIES {
+            held.retain(|claim| {
+                self.in_flight
+                    .get_cancel((claim.job_id, claim.run_lease))
+                    .is_some()
+            });
+            if held.is_empty() {
+                break;
+            }
+            tokio::select! {
+                _ = self.cancel.cancelled() => break,
+                _ = tokio::time::sleep(held_claim_retry_delay(self.interval)) => {}
+            }
+            held = self.heartbeat_claims(runtime, &held).await;
+        }
+    }
+
+    /// Returns the claims that were skipped because another transaction held
+    /// their attempts.
+    async fn heartbeat_claims(
+        &self,
+        runtime: &QueueStorageRuntime,
+        claims: &[awa_model::queue_storage::ClaimHeartbeatRef],
+    ) -> Vec<awa_model::queue_storage::ClaimHeartbeatRef> {
+        let mut held = Vec::new();
+        for chunk in claims.chunks(self.batch_size) {
+            match runtime.store.heartbeat_free_claims(&self.pool, chunk).await {
+                Ok((updated, skipped)) => {
+                    self.metrics.heartbeat_batches.add(1, &[]);
+                    debug!(count = chunk.len(), updated, "Heartbeat claim batch sent");
+                    held.extend(skipped);
+                }
+                Err(err) => {
+                    warn!(error = %err, "Failed to send heartbeat claim batch");
+                }
+            }
+        }
+        held
     }
 }
 
@@ -358,6 +426,28 @@ mod tests {
     use std::time::Duration;
 
     const SECOND: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn retries_of_held_claims_leave_room_for_the_next_pass() {
+        for (interval, delay) in [(30_000, 200), (2_000, 200), (100, 10)] {
+            assert_eq!(
+                super::held_claim_retry_delay(Duration::from_millis(interval)),
+                Duration::from_millis(delay)
+            );
+        }
+    }
+
+    #[test]
+    fn a_slow_pass_warns_before_rescue_can_take_its_attempts() {
+        assert_eq!(
+            super::slow_pass_threshold(30 * SECOND, 90 * SECOND),
+            30 * SECOND
+        );
+        assert_eq!(
+            super::slow_pass_threshold(30 * SECOND, 40 * SECOND),
+            20 * SECOND
+        );
+    }
 
     async fn pass_starts(pass_duration: Duration, passes: usize) -> Vec<u64> {
         use std::sync::{Arc, Mutex};

@@ -44,7 +44,8 @@ fn parse_timeout(timeout_seconds: f64) -> Result<std::time::Duration, ApiError> 
         )));
     }
 
-    Ok(std::time::Duration::from_secs_f64(timeout_seconds))
+    // Too long to hold means the longest timeout, not an error.
+    Ok(std::time::Duration::try_from_secs_f64(timeout_seconds).unwrap_or(std::time::Duration::MAX))
 }
 
 /// POST /api/callbacks/:callback_id/complete

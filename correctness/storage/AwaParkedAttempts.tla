@@ -9,7 +9,10 @@ EXTENDS Naturals, FiniteSets, TLC
 \* lease   "none", "ring" or "parked"
 \* ref     the queue slot the lease, or without one the claim, names
 \* body    the queue slot that holds the ready row, or "gone"
+\* from    the queue slot it was claimed from: "src" in the ring, or "P1" for a
+\*         job of a stalled lane that was parked before anyone claimed it
 \* ended   how often the attempt was ended
+\* aged    whether it was claimed at a better priority than its lane's
 \* state   whether an attempt_state row exists
 \*
 \* An ending is two steps, because its DELETE takes a snapshot and may then
@@ -18,27 +21,37 @@ EXTENDS Naturals, FiniteSets, TLC
 \*   Act     ends the attempt if the row it saw is still there.
 \* It has "missed" when it reports an attempt lost that has not ended.
 \*
-\* TableLock    the move locks the leases table, so no ending has looked and
-\*              not yet acted while it runs (production: TRUE).
+\* TableLock    the move locks the leases table if the attempt has a lease, so
+\*              no ending has seen that lease and not yet acted while it runs
+\*              (production: TRUE). An attempt with only a claim moves without
+\*              the lock.
 \* ByIdentity   a completion finds the lease by job_id and run_lease, not by
 \*              the queue slot it claimed from (production: TRUE).
+\* ByPriority   a completion also matches the lease on its lane's priority. The
+\*              lease holds the priority the job was claimed at, so an aged
+\*              job's completion finds nothing (production: FALSE).
 \* BeatParked   a heartbeat also finds an attempt by its parked lease
 \*              (production: TRUE).
 \* LockLease    a heartbeat locks the lease row it found before it writes
 \*              (production: TRUE).
-CONSTANTS TableLock, ByIdentity, BeatParked, LockLease
+\* CloseInPlace a move also closes the claim of an attempt whose ready row is
+\*              in the active parked slot already (production: TRUE).
+CONSTANTS TableLock, ByIdentity, ByPriority, BeatParked, LockLease, CloseInPlace
 
-VARIABLES claim, lease, ref, body, ended, missed, state, looks, beat
-vars == <<claim, lease, ref, body, ended, missed, state, looks, beat>>
+VARIABLES claim, lease, ref, body, from, ended, missed, state, looks, beat, aged
+vars == <<claim, lease, ref, body, from, ended, missed, state, looks, beat, aged>>
 
 \* complete runs on the worker and knows the slot it claimed from. take is
 \* every other ending: cancel, rescue and the callback calls.
 Endings == {"complete", "take"}
-QueueSlots == {"src", "P1", "P2"}
+ParkedSlots == {"P1", "P2"}
+QueueSlots == {"src"} \cup ParkedSlots
 
-Init == /\ claim = "open" /\ lease = "none" /\ ref = "src" /\ body = "src"
+Init == /\ claim = "open" /\ lease = "none"
+        /\ from \in {"src", "P1"} /\ ref = from /\ body = from
         /\ ended = 0 /\ missed = FALSE /\ state = FALSE
         /\ looks = [e \in Endings |-> "idle"] /\ beat = "idle"
+        /\ aged \in BOOLEAN
 
 Running == claim = "open" \/ lease # "none"
 
@@ -52,7 +65,8 @@ Look(e) ==
     /\ looks[e] = "idle"
     /\ looks' = [looks EXCEPT ![e] =
           IF ~Running THEN "done"
-          ELSE IF e = "complete" /\ ~ByIdentity /\ lease # "none" /\ ref # "src"
+          ELSE IF /\ e = "complete" /\ lease # "none"
+                  /\ (~ByIdentity /\ ref # from) \/ (ByPriority /\ aged)
           THEN "nothing" ELSE IF lease = "none" THEN "claim" ELSE ref]
     /\ UNCHANGED <<claim, lease, ref, body, ended, missed, state, beat>>
 
@@ -75,15 +89,21 @@ Act(e) ==
                     /\ UNCHANGED missed
     /\ UNCHANGED <<ref, beat>>
 
-\* Out of the ring to P1, and between the parked slots when they swap.
-Park ==
+\* To the parked slot that is active, whichever that is now: out of the ring, or
+\* out of the other parked slot once the two have swapped. An attempt claimed
+\* from the active slot keeps its ready row where it is.
+Park(to) ==
     /\ Running
-    /\ TableLock => \A e \in Endings : looks[e] \in {"idle", "done", "claim", "nothing"}
-    /\ TableLock => beat # "locked"
-    /\ ref' = IF ref = "P1" THEN "P2" ELSE "P1"
+    /\ ref # to \/ lease # "parked"
+    /\ (TableLock /\ lease # "none") =>
+          \A e \in Endings : looks[e] \in {"idle", "done", "claim", "nothing"}
+    \* A heartbeat holds the attempt's lock, and a parked attempt's lease row.
+    /\ beat # "locked"
+    /\ ref' = to
     /\ body' = IF body = ref THEN ref' ELSE body
     /\ lease' = "parked"
-    /\ claim' = IF claim = "open" THEN "closed" ELSE claim
+    /\ claim' = IF claim = "open" /\ (CloseInPlace \/ ref # to)
+                THEN "closed" ELSE claim
     /\ UNCHANGED <<ended, missed, state, looks, beat>>
 
 \* Truncating a slot destroys what is in it. The gate is prune's.
@@ -106,9 +126,11 @@ BeatWrite ==
     /\ state' = TRUE /\ beat' = "idle"
     /\ UNCHANGED <<claim, lease, ref, body, ended, missed, looks>>
 
-Next == \/ Materialize \/ Park \/ PruneClaims \/ BeatLook \/ BeatWrite
-        \/ \E e \in Endings : Look(e) \/ Act(e)
-        \/ \E s \in QueueSlots : PruneQueue(s)
+Next == /\ UNCHANGED <<aged, from>>
+        /\ \/ Materialize \/ PruneClaims \/ BeatLook \/ BeatWrite
+           \/ \E e \in Endings : Look(e) \/ Act(e)
+           \/ \E s \in QueueSlots : PruneQueue(s)
+           \/ \E to \in ParkedSlots : Park(to)
 
 EndsOnce == ended <= 1
 NeverMissed == ~missed
@@ -118,5 +140,7 @@ KeepsBody == body # "gone"
 CanBeat == Running => claim = "open" \/ (BeatParked /\ lease = "parked")
 \* Nothing brings back the state of an attempt that has ended.
 NoOrphanState == (ended > 0 /\ beat = "idle") => ~state
+\* A parked attempt leaves nothing in the claim ring for prune to wait for.
+ParkedLeavesRing == lease = "parked" => claim # "open"
 Spec == Init /\ [][Next]_vars
 ====

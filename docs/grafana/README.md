@@ -102,6 +102,7 @@ Every runtime samples two gauges per queue on each runtime snapshot (every 10 s 
 | --- | --- | --- |
 | `awa.queue.worker.in_use` | `awa_queue_worker_in_use` | Worker slots of the queue held in this runtime: a handler running, or a finished handler waiting for finalizer capacity. It is the same count as `awa_job_in_flight`, sampled at the same moment as the capacity. |
 | `awa.queue.worker.capacity` | `awa_queue_worker_capacity` | Worker slots this runtime can give the queue: `max_workers` in hard-reserved mode, `min_workers` plus the whole overflow pool (`global_max_workers` minus the sum of every queue's `min_workers`) in weighted mode. |
+| `awa.queue.fleet_share.stale` | `awa_queue_fleet_share_stale` | `1` while this runtime's snapshot is past the stale cutoff (30 s by default) and the queue has a fleet rate limit, else `0`. Runtimes that still publish have taken up its share, so the fleet can exceed the limit ([ADR-056](../adr/056-fleet-rate-limits.md#tolerance)). |
 
 Both carry `awa_job_queue`. Their ratio is the queue's utilization, the fraction of its workers that are busy:
 
@@ -121,7 +122,7 @@ A [partitioned queue](../configuration.md#partitioned-queues) is several physica
 - **Paused queues.** No metric reports them, so a paused queue looks like one without workers. The Postgres dashboard and awa-ui show them.
 - **Waits over 60 s in the wait time histogram.** Use *Oldest job* for those.
 - **All running jobs in `awa.queue.depth`.** Its `running` state counts only jobs with a materialised lease, which on queue storage is a small part. The dashboards use `awa.job.in_flight` instead.
-- **Runtime versions.** No metric reports the awa version a runtime runs. The Postgres dashboard lists them.
+- **Runtime versions.** No panel shows them. `count by (awa_version) (awa_runtime_info)` does, from 0.7, and the Postgres dashboard lists them.
 
 ## Postgres dashboard
 
@@ -279,6 +280,10 @@ In Prometheus they appear under the OpenTelemetry [OTLP-to-Prometheus translatio
 | `awa.job.duration` | Histogram (s) | kind, queue | Execution time |
 | `awa.job.wait_duration` | Histogram (s) | kind, queue | Time from creation to claim; explicit buckets include 1ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, and 1s |
 | `awa.job.waiting_external` | Counter | kind, queue | Parked for callback |
+| `awa.job.dlq_moved` | Counter | kind, queue, `awa.dlq.reason` | Jobs moved to the DLQ. A bulk move leaves out the kind or queue it did not filter on |
+| `awa.job.dlq_retried` | Counter | queue | Jobs retried out of the DLQ; no queue label when the retry did not filter on one |
+| `awa.job.dlq_purged` | Counter | queue | DLQ rows deleted; no queue label when the purge did not filter on one |
+| `awa.job.dlq_depth` | Gauge | queue | Jobs in the DLQ |
 
 ### Dispatcher
 
@@ -287,6 +292,12 @@ In Prometheus they appear under the OpenTelemetry [OTLP-to-Prometheus translatio
 | `awa.dispatch.claim_batches`    | Counter       | queue  | Claim queries    |
 | `awa.dispatch.claim_batch_size` | Histogram     | queue  | Jobs per claim   |
 | `awa.dispatch.claim_duration`   | Histogram (s) | queue  | Claim query time |
+| `awa.dispatch.wakeups` | Counter | queue, `awa.dispatch.reason` | Dispatcher wake-ups |
+| `awa.dispatch.wake_to_claim_duration` | Histogram (s) | queue, `awa.dispatch.reason` | Time from a wake-up to its first claim query |
+| `awa.dispatch.capacity_available` | Histogram | queue, `awa.dispatch.reason` | Free worker slots when a wake-up is handled |
+| `awa.dispatch.empty_claims` | Counter | queue, `awa.dispatch.reason` | Wake-ups that had free slots and found no job |
+| `awa.dispatch.unused_permits` | Counter | queue | Worker slots taken for a claim and given back because it returned fewer jobs |
+| `awa.dispatch.rate_limited` | Counter | queue, `awa.dispatch.reason` | Wake-ups that could not claim because of a rate limit |
 
 ### Completion batcher
 
@@ -304,9 +315,13 @@ In Prometheus they appear under the OpenTelemetry [OTLP-to-Prometheus translatio
 | `awa.maintenance.promote_batch_size` | Histogram | state | Jobs promoted |
 | `awa.maintenance.promote_duration` | Histogram (s) | state, error.type | Promotion time. A batch that failed is recorded with `error.type`; the batch counter and size count successful batches only |
 | `awa.maintenance.branch.duration` | Histogram (s) | branch, error.type | Wall-clock time of each run of a maintenance leader branch (`promote_scheduled`, `rescue_heartbeat`, `rotate_claim`, …). A run that hit an error carries `error.type`, so a branch failing on every tick is `rate(awa_maintenance_branch_duration_seconds_count{error_type!=""}[5m]) > 0`, whichever runtime leads |
+| `awa.maintenance.branch.running_age` | Gauge (s) | branch, `awa.runtime.instance_id` | How long the leader's run in progress of each branch has taken, sampled every second; `0` between runs. The duration histogram only sees runs that end, so this is where a branch stuck on a lock shows up. When a leader is killed, its last exported value names the branch it was in |
 | `awa.maintenance.promote.lane_contention` | Counter | state, queue, outcome | Promotion lanes whose lock was busy: `handed_off` to a dedicated waiter, `waiter_limit` when every waiter was busy, `waiter_timed_out` when a waiter's 30 s wait ran out |
 | `awa.maintenance.rescues` | Counter | rescue_kind | Jobs rescued |
 | `awa.maintenance.prune.attempts` | Counter | ring, outcome, reason | Ring prune outcomes, including destructive `pruned` and no-DDL `already_pruned` |
+| `awa.maintenance.prune.skipped_rows` | Histogram | ring, outcome, reason | Rows that made a prune skip its slot (`skipped_active`), by reason |
+| `awa.maintenance.rotate.attempts` | Counter | ring, outcome, blocker | Ring rotations: `rotated`, or `skipped_busy` with what the next slot still holds. One attempt counts once per blocker |
+| `awa.maintenance.rotate.skipped_rows` | Histogram | ring, outcome, blocker | Rows of that blocker in the next slot |
 | `awa.maintenance.prune.pinned_ready_age` | Gauge (s) | ring, queue, priority, enqueue_shard | Age of the first pending ready row of each lane keeping queue prune from reclaiming the oldest sealed queue ring slot (prune reason `queue.pending_ready`); `0` once the lane no longer pins it. See [queue ring stops wrapping behind an unclaimed lane](../troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane) |
 | `awa.maintenance.prune.claim_cursor_advances` | Counter | ring, outcome, queue, priority, enqueue_shard | Claim-cursor advances the maintenance leader made (`outcome` `advanced`), or failed to make (`failed`), over the moved, reprioritised, cancelled or already-claimed rows at the head of a lane pinning the oldest sealed queue ring slot; one per lane per attempt. See [queue ring stops wrapping behind an unclaimed lane](../troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane) |
 | `awa.maintenance.prune.parked_rows` | Counter | ring, queue, priority, enqueue_shard | Unclaimed ready rows the maintenance leader moved out of the oldest sealed queue ring slot so that the ring could reclaim it, when [parked slots](../adr/058-parked-slots.md) are enabled |
@@ -315,6 +330,8 @@ In Prometheus they appear under the OpenTelemetry [OTLP-to-Prometheus translatio
 | `awa.maintenance.rescue.pass_size` | Histogram | rescue_kind, rescue_pass_end | Attempts rescued per queue-storage rescue pass, and why the pass stopped (`drained`, `time_budget`, `row_limit`, `owners_unconfirmed`, `error`) |
 | `awa.maintenance.rescue.oldest_attempt_age` | Gauge (s) | rescue_kind | Age of the oldest attempt the latest queue-storage rescue pass on this process rescued; `0` when it rescued none. A former leader retains its last value until it runs another pass; filter to the current leader |
 | `awa.maintenance.leader` | Gauge | runtime.instance_id | `1` on the runtime holding the maintenance leader lock, `0` on every other runtime, one series per runtime even when several clients share a process. Summed over a fleet it is `1`: `0` means nothing promotes, rescues or prunes, and more than `1` past a handover means two leaders |
+| `awa.runtime.info` | Gauge | `awa.runtime.instance_id`, `awa.version` | Always `1`, one series per runtime. `count by (awa_version) (awa_runtime_info)` shows a rolling upgrade: how many runtimes are on each version. A client that shuts down while its process keeps exporting is still counted. Recorded every `runtime_snapshot_interval` |
+| `awa.cron.fire.delay` | Histogram (s) | queue, kind, error.type | Time from a periodic job's scheduled fire time to its enqueue. An attempt that failed carries `error.type` and is tried again, so one late fire can record several. A fire that catches up after an outage records its whole delay |
 | `awa.maintenance.leader_eligible` | Gauge | `awa.runtime.instance_id` | `1` when this runtime contends for maintenance leadership, `0` when it was started with `maintenance_leader(false)` |
 | `awa.maintenance.leader_eligible_runtimes` | Gauge | — | Recorded only by runtimes started with `maintenance_leader(false)`: how many other live runtimes may take leadership. `0` means none will |
 
@@ -331,11 +348,23 @@ Published by the maintenance leader every `queue_stats_interval`.
 | `awa.queue.due.depth` | Gauge | queue, state (`scheduled`, `retryable`) | Deferred jobs whose `run_at` has passed but that are not yet promoted |
 | `awa.queue.due.lag` | Gauge (s) | queue, state (`scheduled`, `retryable`) | Age of the oldest of those, `0` when none is due: the deferred counterpart of `awa.queue.lag`. It grows when promotion stops, which `awa.queue.depth{state="scheduled"}` can't tell from work scheduled for later |
 
+### Storage
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `awa.ring.current_slot` | Gauge | ring | Slot that each ring writes to |
+| `awa.ring.generation` | Gauge | ring | Goes up by one with each rotation. Alert when it stands still while rows pile up |
+| `awa.storage.state` | Gauge | `awa.storage.state`, `awa.storage.current_engine`, `awa.storage.active_engine`, `awa.storage.prepared_engine` | Always `1`; the labels carry the state |
+| `awa.storage.transition_ready` | Gauge | `awa.storage.action` | `1` when that step of the 0.5 to 0.6 storage transition can run, `0` when something blocks it |
+| `awa.storage.live_runtime_capability` | Gauge | `awa.storage.capability` | Live runtimes, by the storage they support |
+| `awa.storage.canonical_live_backlog` | Gauge | | Unfinished jobs left on the old engine |
+
 ### Heartbeat
 
 | Metric                  | Type    | Labels | Description       |
 | ----------------------- | ------- | ------ | ----------------- |
 | `awa.heartbeat.batches` | Counter | —      | Heartbeat updates |
+| `awa.heartbeat.pass.duration` | Histogram | — | Time to refresh every attempt a runtime holds. Rescue takes live attempts once this plus the heartbeat interval passes `heartbeat_staleness` |
 
 ### Descriptors (info-style gauges)
 

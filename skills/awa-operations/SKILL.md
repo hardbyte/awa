@@ -85,11 +85,11 @@ For a pending range crossing v045, acquire `LOCK TABLE awa.cron_jobs IN ACCESS
 EXCLUSIVE MODE` before the first pending DDL in that transaction if the table
 already exists. The Rust migrator does this automatically. Cron evaluation
 pauses until commit; the lock prevents a released enqueue from deadlocking with
-earlier storage DDL. See the 0.6→0.7 upgrade guide for the rollout boundary.
+earlier storage DDL. See the [0.7 migration notes](../../docs/migration-notes-0.7.md#external-migration-tools).
 
 Leave v066 compact claim routing off during rolling upgrades. Activation
 is a separate owner operation for receipt-mode schemas. Check the fleet
-gate and grants in the 0.6→0.7 upgrade guide. Run guard installation and
+gate and grants in [compact claim routing](../../docs/parked-slots-and-claim-routing.md#compact-claim-routing). Run guard installation and
 summary refresh in separate transactions after activation. Watch uncovered
 slots, rotation latency and vacuum progress on `route_ends`. Switching
 readers back leaves maintenance active for in-flight claims.
@@ -119,24 +119,31 @@ specific, so follow the matching upgrade doc. The 0.6 → 0.7 upgrade is the
 current worked example and its shape generalizes:
 
 1. **Stepping stone first.** Roll the entire fleet to 0.6.2 or later before
-   applying the 0.7 (v043) ring-rotation migration; 0.6.19 is recommended, as
-   the release gate rehearses the upgrade from it. 0.6.0/0.6.1 misclassify a
-   newer schema destructively (#392).
+   applying the 0.7 (v043) ring-rotation migration; go to 0.6.20 or later.
+   0.6.0/0.6.1 misclassify a newer schema destructively (#392).
 2. **Finalize storage.** A 0.7 binary refuses `awa migrate` unless the storage
    transition is finalized (`storage status` shows `state=active`,
    `current_engine=queue_storage`) or the install is fresh.
-3. **Roll binaries and migrate in either order.** Mixed 0.6.2/0.7 is safe in
-   compatibility mode. If binaries roll first, a 0.7 worker refuses to start on
-   the old schema and crash-loops harmlessly until the migration commits.
-4. **Promote ring authority only after the fleet is fully 0.7.** Use
+3. **Set default privileges.** With a separate runtime role, running 0.6 workers
+   stop claiming when the migration commits (`permission denied for function`)
+   unless default privileges cover the new tables and functions.
+4. **Migrate, then roll binaries.** Mixed 0.6/0.7 is safe in compatibility mode.
+   A 0.7 worker refuses to start on the old schema. A 0.6 process that calls
+   `migrate()` at startup fails on the new one, so move that call to a deploy
+   step first.
+5. **Promote ring authority only after the fleet is fully 0.7.** Use
    `awa storage flip-ring-authority`, or let maintenance auto-flip once every
-   worker has been 0.7 for a stable period.
+   worker has been 0.7 for 10 minutes. A live 0.6 worker holds the auto-flip
+   back. To keep a rollback to 0.6 possible for longer, build every 0.7 worker
+   with `ring_authority_auto_flip(false)` (Python:
+   `client.start(ring_authority_auto_flip=False)`) and flip by hand later.
 
 Crash-safety facts to respect:
 
 - After the flip, roll back only to another 0.7 build. The flip poisons the
   compatibility cursor fields and a database trigger rejects old-style cursor
-  advances, so a returning pre-flip binary fails loudly.
+  advances, so 0.6.18 and older fail loudly. 0.6.19 and later 0.6 workers start and
+  process jobs, but cannot rotate the rings: storage grows while one leads.
 - While a v043 fleet is still all-0.6 on 0.6.12 or older, deadline-based
   rescue resumes only once a 0.7 runtime takes maintenance leadership. From
   0.6.13 the released fleet drops the overdue handler and its heartbeat rescue
@@ -245,7 +252,9 @@ timeout (e.g. 40s for a 30s drain) so a leader finishes draining before SIGKILL.
 ## Dead-Letter Queue
 
 The DLQ is a separate physical table, not a job state; a DLQ'd job cannot be
-claimed until retried out. It is per-queue opt-in (`dlq_enabled`) with a
+claimed until retried out. It is per-queue opt-in, set on the workers that serve
+the queue (Rust `dlq_enabled_by_default` / `queue_dlq_enabled`, Python
+`start(dlq_enabled_by_default=...)` or `dlq_enabled` in a queue dict), with a
 default 30-day retention pruned by the maintenance leader. `dlq_reason` is
 `max_attempts_exhausted`, `terminal_error`, `heartbeat_stale`,
 `deadline_exceeded`, `callback_timeout`, or the reason passed to `awa dlq move`.
@@ -352,7 +361,7 @@ for timezone and missed-fire (`coalesce`/`catch_up`) semantics, see the
 Use current operator clients. `awa cron plan OWNER` explains fleet capability,
 manifest disagreement, zero-live refusal, conflicts, grace, and retirement
 candidates. `--manifest PATH` previews a JSON array of proposed definitions
-without publishing it. `cron adopt NAME OWNER` (optionally
+without publishing it; an invalid schedule in it is an error. `cron adopt NAME OWNER` (optionally
 `--expected-owner OLD` for transfer), `cron retire NAME`,
 `cron retire-owner OWNER`, `cron restore NAME`, and `cron restore-owner OWNER`
 default to dry-run; `--apply`
@@ -425,13 +434,14 @@ A lane nobody claims also pins the queue ring: queue prune skips the oldest seal
 
 An attempt that runs, or waits on a callback, for longer than a trip round a ring (about 80 seconds under load) pins it too: prune reports `queue.active_leases`, `queue.unclosed_claim_refs` or `claim.open`. Without parked slots, only its end releases the ring. See [ring stops wrapping behind a long-running attempt](../../docs/troubleshooting.md#ring-stops-wrapping-behind-a-long-running-attempt).
 
-From v071, parked slots contain both. They are off by default. Once every live runtime is on 0.7.0 or later (prereleases are refused), the schema owner enables them in a `READ COMMITTED` transaction with `SELECT awa.configure_ring_parking('awa', true)`; pass `false` to stop further moves. They need receipt mode, and from v076 work with v066 compact claim routing on or off. When a ring is full, the leader moves a lane that has stood still for a minute, and attempts older than a minute, out of it. Jobs keep their order and attempts go on running. `awa.maintenance.prune.parked_rows` and `awa.maintenance.prune.parked_attempts` count the moves. Halting `maintenance.prune` stops them. Roles granted access after enabling also need it on the `_1000` and `_1001` partitions, `parked_slots` and `ring_parking_state`. See [optional parked slots](../../docs/upgrade-0.6-to-0.7.md#optional-parked-slots-v071).
+From v071, parked slots contain both. A new database has them on (v079); a database used before, or a custom schema, has them off. Once every live runtime is on 0.7.0 or later (prereleases are refused), the schema owner enables them in a `READ COMMITTED` transaction with `SELECT awa.configure_ring_parking('awa', true)`; pass `false` to stop further moves. They need receipt mode, and from v076 work with v066 compact claim routing on or off. When a ring is full, the leader moves a lane that has stood still for a minute, and attempts older than a minute, out of it. Jobs keep their order and attempts go on running. `awa.maintenance.prune.parked_rows` and `awa.maintenance.prune.parked_attempts` count the moves. Halting `maintenance.prune` stops them. Roles granted access after enabling also need it on the `_1000` and `_1001` partitions, `parked_slots` and `ring_parking_state`. See [parked slots](../../docs/parked-slots-and-claim-routing.md#parked-slots).
 
 ## Prune Lock Timeout
 
 Compare `awa_maintenance_prune_attempts_total` by ring and outcome with
 `awa.ring.generation`. A `blocked` prune rolls back and retries on a later
-tick. If `pruned` and generation stop advancing, [sample lock holders](../../docs/troubleshooting.md#ring-prune-stays-blocked-under-claim-load).
+tick. `already_pruned` is healthy: this leader has pruned the oldest slot and the ring has
+not rotated since, because it is idle or its current slot is still filling. If `pruned` and generation stop advancing, [sample lock holders](../../docs/troubleshooting.md#ring-prune-stays-blocked-under-claim-load).
 Check long transactions and overlapping claimers. Bound or move reporting
 queries and check claim p99 before adjusting the timeout. Lengthening the
 rotation interval does not resolve lock contention. The pinned-ready gauge

@@ -18,7 +18,7 @@ use awa::{Client, ClientBuilder, JobArgs, JobContext, JobError, JobResult, Queue
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::env;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -125,6 +125,24 @@ fn released_python() -> PathBuf {
     } else {
         workspace_root().join(path)
     }
+}
+
+/// Whether the released artifact is `minimum` or later.
+fn released_version_at_least(minimum: [u32; 3]) -> bool {
+    let output = std::process::Command::new(released_python())
+        .args([
+            "-c",
+            "import importlib.metadata as m; print(m.version('awa-pg'))",
+        ])
+        .output()
+        .expect("read the released awa-pg version");
+    let version = String::from_utf8(output.stdout).expect("version is UTF-8");
+    let parts: Vec<u32> = version
+        .trim()
+        .split('.')
+        .map(|part| part.parse().expect("a final release such as 0.6.21"))
+        .collect();
+    parts.as_slice() >= minimum.as_slice()
 }
 
 fn mixed_fleet_helper() -> PathBuf {
@@ -292,13 +310,18 @@ impl Worker for OutputRecordingWorker {
 struct ReleasedWorker {
     child: Child,
     started: Arc<Mutex<HashSet<i64>>>,
-    completed: Arc<Mutex<HashSet<i64>>>,
+    /// In completion order. A job that ran twice is in it twice.
+    completed: Arc<Mutex<Vec<i64>>>,
     _stdout_reader: tokio::task::JoinHandle<()>,
 }
 
 impl ReleasedWorker {
     fn completed(&self) -> HashSet<i64> {
-        self.completed.lock().unwrap().clone()
+        self.completed.lock().unwrap().iter().copied().collect()
+    }
+
+    fn completions(&self) -> usize {
+        self.completed.lock().unwrap().len()
     }
 
     fn started(&self) -> HashSet<i64> {
@@ -386,7 +409,7 @@ async fn spawn_released_worker_with_env(
     let stdout = child.stdout.take().expect("released worker stdout");
     let started = Arc::new(Mutex::new(HashSet::new()));
     let started_reader = started.clone();
-    let completed = Arc::new(Mutex::new(HashSet::new()));
+    let completed = Arc::new(Mutex::new(Vec::new()));
     let completed_reader = completed.clone();
     let (ready_tx, ready_rx) = oneshot::channel();
     let reader = tokio::spawn(async move {
@@ -414,7 +437,7 @@ async fn spawn_released_worker_with_env(
                     .nth(1)
                     .and_then(|value| value.trim().parse::<i64>().ok())
                 {
-                    completed_reader.lock().unwrap().insert(seq);
+                    completed_reader.lock().unwrap().push(seq);
                 }
             }
         }
@@ -476,7 +499,11 @@ async fn wait_for_expired_compact_claim(pool: &sqlx::PgPool, job_id: i64, timeou
     }
 }
 
-async fn assert_released_worker_is_fenced(queue: &str) {
+/// A released worker that migrates at startup, as the helper does, is refused
+/// by the newer schema and exits. This says nothing about a released worker
+/// that does not migrate: it starts and runs jobs after the flip, but cannot
+/// rotate the rings.
+async fn assert_released_worker_cannot_migrate(queue: &str) {
     let output = tokio::time::timeout(Duration::from_secs(20), async {
         Command::new(released_python())
             .arg(mixed_fleet_helper())
@@ -505,7 +532,7 @@ async fn assert_released_worker_is_fenced(queue: &str) {
     );
     assert!(
         refusal.contains("schema") || refusal.contains("partition"),
-        "released worker must fail loudly after flip; output:\n{refusal}"
+        "released worker must fail loudly when it migrates; output:\n{refusal}"
     );
 }
 
@@ -796,6 +823,26 @@ async fn schema_version(pool: &sqlx::PgPool) -> i32 {
         .expect("read schema version")
 }
 
+/// Whether parked slots and compact claim routing are on.
+async fn parking_and_routing(pool: &sqlx::PgPool) -> (bool, bool) {
+    let enabled = async |table: &str| -> bool {
+        let installed: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(table)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        installed
+            && sqlx::query_scalar(audited_sql(format!("SELECT enabled FROM {table}")))
+                .fetch_one(pool)
+                .await
+                .unwrap()
+    };
+    (
+        enabled("awa.ring_parking_state").await,
+        enabled("awa.claim_route_state").await,
+    )
+}
+
 async fn ring_cursor_pair(pool: &sqlx::PgPool, ring: &str) -> ((i32, i64), (i32, i64)) {
     let (column_slot, column_generation, ledger_slot, ledger_generation) =
         sqlx::query_as::<_, (i32, i64, i32, i64)>(audited_sql(format!(
@@ -924,7 +971,7 @@ async fn wait_for_drain(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a released awa-pg 0.6.19 environment"]
+#[ignore = "requires a released awa-pg environment"]
 async fn test_migrate_first_mixed_fleet_flip_and_fence() {
     let _rehearsal_guard = REHEARSAL_LOCK.lock().await;
     let mut report = RehearsalReport::new("migrate_first_mixed_fleet_flip_and_fence");
@@ -951,8 +998,9 @@ async fn test_migrate_first_mixed_fleet_flip_and_fence() {
     // Apply all current migrations while the released runtime and producer remain live.
     migrations::run(&pool)
         .await
-        .expect("current migrations must accept a live 0.6.19 runtime");
+        .expect("current migrations must accept a live released runtime");
     assert_eq!(schema_version(&pool).await, migrations::CURRENT_VERSION);
+    assert_eq!(parking_and_routing(&pool).await, (false, false));
     let authority: String =
         sqlx::query_scalar("SELECT authority FROM awa.ring_cursor_authority WHERE singleton")
             .fetch_one(&pool)
@@ -1037,8 +1085,8 @@ async fn test_migrate_first_mixed_fleet_flip_and_fence() {
         );
     }
 
-    assert_released_worker_is_fenced(&queue).await;
-    report.phase("returning_released_artifact_fenced");
+    assert_released_worker_cannot_migrate(&queue).await;
+    report.phase("returning_released_artifact_refused_at_migrate");
 
     let current_after_flip = current_client(pool.clone(), &queue, current_completed.clone());
     current_after_flip
@@ -1093,7 +1141,7 @@ async fn test_migrate_first_mixed_fleet_flip_and_fence() {
 /// process is gone, and the job must complete on attempt 2. Which runtime
 /// rescued is recorded in the report, not asserted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a released awa-pg 0.6.19 environment"]
+#[ignore = "requires a released awa-pg environment"]
 async fn test_migrate_first_expired_deadline_claim_rescued_once_in_mixed_fleet() {
     let _rehearsal_guard = REHEARSAL_LOCK.lock().await;
     let mut report = RehearsalReport::new("migrate_first_deadline_rescue_handoff");
@@ -1415,7 +1463,7 @@ async fn wait_for_claim_cursor(
 /// it made could expire. Every runtime here is a real binary: the 0.6
 /// rotation is the released artifact's own, not SQL that emulates it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a released awa-pg 0.6.19 environment"]
+#[ignore = "requires a released awa-pg environment"]
 async fn test_compat_rescue_after_released_leader_rotates_claim_ring() {
     const CANARY_SEQ: i64 = 900_001;
     const DOOMED_SEQ: i64 = 900_002;
@@ -1437,7 +1485,7 @@ async fn test_compat_rescue_after_released_leader_rotates_claim_ring() {
     assert_eq!(schema_version(&pool).await, 40);
     migrations::run(&pool)
         .await
-        .expect("current migrations must accept a live 0.6.19 runtime");
+        .expect("current migrations must accept a live released runtime");
     assert_eq!(schema_version(&pool).await, migrations::CURRENT_VERSION);
     let authority: String =
         sqlx::query_scalar("SELECT authority FROM awa.ring_cursor_authority WHERE singleton")
@@ -1721,7 +1769,7 @@ async fn test_compat_rescue_after_released_leader_rotates_claim_ring() {
 /// migration lands; the released worker is then hard-killed (SIGKILL)
 /// mid-traffic, and the current fleet must rescue its in-flight work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a released awa-pg 0.6.19 environment"]
+#[ignore = "requires a released awa-pg environment"]
 async fn test_binary_first_current_refuses_v040_then_rolls_after_migration() {
     let _rehearsal_guard = REHEARSAL_LOCK.lock().await;
     let mut report = RehearsalReport::new("binary_first_refusal_then_roll");
@@ -1829,8 +1877,8 @@ async fn test_binary_first_current_refuses_v040_then_rolls_after_migration() {
     flip_after_released_heartbeats_stale(&pool).await;
     report.phase("authority_flipped_with_stamped_fleet_live");
 
-    assert_released_worker_is_fenced(&queue).await;
-    report.phase("returning_released_artifact_fenced");
+    assert_released_worker_cannot_migrate(&queue).await;
+    report.phase("returning_released_artifact_refused_at_migrate");
 
     // The same current runtime keeps operating across the flip, with no
     // restart, and drains post-flip traffic in ledger authority.
@@ -1882,7 +1930,7 @@ async fn test_binary_first_current_refuses_v040_then_rolls_after_migration() {
 /// designed terminal state and attempt, and the DLQ to hold exactly the
 /// designed failures.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a released awa-pg 0.6.19 environment"]
+#[ignore = "requires a released awa-pg environment"]
 async fn test_migrate_first_full_workload_reconciles_designed_outcomes() {
     let _rehearsal_guard = REHEARSAL_LOCK.lock().await;
     let mut report = RehearsalReport::new("migrate_first_full_workload");
@@ -2012,8 +2060,8 @@ async fn test_migrate_first_full_workload_reconciles_designed_outcomes() {
 
     report.phase("pre_flip_workload_drained");
     flip_after_released_heartbeats_stale(&pool).await;
-    assert_released_worker_is_fenced(&queue).await;
-    report.phase("flipped_and_fenced");
+    assert_released_worker_cannot_migrate(&queue).await;
+    report.phase("flipped_and_old_migrate_refused");
 
     // The same designed workload must reconcile identically in ledger
     // authority, including a post-flip cron fire.
@@ -2119,7 +2167,7 @@ async fn test_migrate_first_full_workload_reconciles_designed_outcomes() {
 /// must come up unaided the moment the current migrations commit. Both versions must then
 /// claim and complete work concurrently before any flip.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a released awa-pg 0.6.19 environment"]
+#[ignore = "requires a released awa-pg environment"]
 async fn test_overlap_current_roll_races_live_migration() {
     let _rehearsal_guard = REHEARSAL_LOCK.lock().await;
     let mut report = RehearsalReport::new("overlap_roll_races_migration");
@@ -2202,8 +2250,8 @@ async fn test_overlap_current_roll_races_live_migration() {
     // fleet still live, and fence the returning released artifact.
     old_worker.shutdown().await;
     flip_after_released_heartbeats_stale(&pool).await;
-    assert_released_worker_is_fenced(&queue).await;
-    report.phase("flipped_and_fenced");
+    assert_released_worker_cannot_migrate(&queue).await;
+    report.phase("flipped_and_old_migrate_refused");
 
     let mut all_accepted = accepted;
     let first_post_flip = all_accepted.iter().max().copied().unwrap_or(0) + 1;
@@ -2320,7 +2368,7 @@ fn error_outputs(row: &awa::model::JobRow) -> Vec<Option<serde_json::Value>> {
 /// artifact without loss; compact receipt batches with and without
 /// outputs coexist.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires a released awa-pg 0.6.19 environment"]
+#[ignore = "requires a released awa-pg environment"]
 async fn test_migrate_first_mixed_fleet_job_output() {
     let _rehearsal_guard = REHEARSAL_LOCK.lock().await;
     let mut report = RehearsalReport::new("migrate_first_mixed_fleet_job_output");
@@ -2570,6 +2618,8 @@ async fn test_released_producer_across_claim_route_activation() {
         if phase == "compact" {
             assert_eq!(schema_version(&pool).await, 40);
             migrations::run(&pool).await.unwrap();
+            // A runtime reported here, though no job was ever inserted.
+            assert_eq!(parking_and_routing(&pool).await, (false, false));
             sqlx::query("SELECT awa.configure_claim_routes('awa',true)")
                 .execute(&pool)
                 .await
@@ -2647,10 +2697,128 @@ async fn test_released_producer_across_claim_route_activation() {
     report.finish();
 }
 
+/// Released workers on a database that a newer build created, so parked slots
+/// and claim routing are on (v079). A released leader can't rotate there,
+/// because a new database starts on the ledger (v043), but its worker claims
+/// and completes jobs. Beside a current leader it keeps doing so while the
+/// queue ring wraps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires a released awa-pg environment"]
+async fn test_released_workers_on_a_new_database() {
+    let _guard = REHEARSAL_LOCK.lock().await;
+    let mut report = RehearsalReport::new("released_workers_on_a_new_database");
+    let pool = pool().await;
+    reset_database(&pool).await;
+    migrations::run(&pool).await.unwrap();
+    assert_eq!(parking_and_routing(&pool).await, (true, true));
+
+    let queue = format!("new_database_{}", Uuid::new_v4().simple());
+    let mut leader = spawn_released_worker_with(&queue, 5, None, true, None).await;
+    let producer = start_producer(pool.clone(), queue.clone());
+    let wait_until = async |what: &str, done: &mut dyn FnMut() -> bool| {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(30), "{what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    wait_until("the released leader completes jobs", &mut || {
+        leader.completed().len() >= 100
+    })
+    .await;
+    let (_, (_, generation)) = ring_cursor_pair(&pool, "queue").await;
+    assert_eq!(generation, 0, "a released leader rotated the ledger");
+    leader.shutdown().await;
+    report.phase("released_leader_completed_jobs");
+
+    let mut released = spawn_released_worker_with_env(
+        &queue,
+        5,
+        None,
+        true,
+        None,
+        &[("MIXED_MAINTENANCE_LEADER", "0")],
+    )
+    .await;
+    let current_completed = Arc::new(Mutex::new(Vec::new()));
+    let current = current_builder(pool.clone(), &queue, Duration::from_millis(100))
+        .ring_rotation_cadence(awa::model::RingRotationCadence::EAGER)
+        .register::<SimpleChaosJob, _, _>({
+            let completed = current_completed.clone();
+            move |job, _| {
+                completed.lock().unwrap().push(job.seq);
+                async { Ok(JobResult::Completed) }
+            }
+        })
+        .build()
+        .unwrap();
+    current.start().await.unwrap();
+    let slots: i32 = sqlx::query_scalar("SELECT slot_count FROM awa.queue_ring_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    // The ring reaches a slot again only after its leader has pruned it.
+    let start = Instant::now();
+    loop {
+        let (_, (_, generation)) = ring_cursor_pair(&pool, "queue").await;
+        if generation > i64::from(slots) + 1 {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the queue ring stopped at generation {generation}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let after_wrap = released.completed().len();
+    wait_until(
+        "the released worker completes jobs after the wrap",
+        &mut || released.completed().len() > after_wrap + 10,
+    )
+    .await;
+    report.phase("queue_ring_wrapped_beside_released_worker");
+
+    let accepted = producer.stop().await;
+    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
+    wait_for_drain(
+        &store,
+        &pool,
+        &queue,
+        accepted.len(),
+        Duration::from_secs(60),
+    )
+    .await;
+    released.shutdown().await;
+    current.shutdown(Duration::from_secs(5)).await;
+
+    // The first released worker may have been stopped between a job's end and
+    // its completion, so that job can run once more. Nothing else may.
+    let by_leader = leader.completed();
+    let by_released = released.completed();
+    let current_runs = current_completed.lock().unwrap().clone();
+    let by_current: HashSet<i64> = current_runs.iter().copied().collect();
+    assert_eq!(leader.completions(), by_leader.len());
+    assert_eq!(released.completions(), by_released.len());
+    assert_eq!(current_runs.len(), by_current.len());
+    report.fact("completed_by_released", by_leader.len() + by_released.len());
+    report.fact("completed_by_current", by_current.len());
+    assert!(by_released.is_disjoint(&by_current));
+    let later: HashSet<i64> = by_released.union(&by_current).copied().collect();
+    assert!(by_leader.intersection(&later).count() <= 1);
+    assert_eq!(
+        by_leader.union(&later).copied().collect::<HashSet<_>>(),
+        accepted
+    );
+    report.phase("reconciled_exact");
+    report.finish();
+}
+
 /// A released worker beside parked slots (v071, ADR-058). It works off rows
 /// that were parked before it joined. Its attempts stay put while its runtime
-/// is reported. If one moves because the report has lapsed, the released
-/// completion cannot end it, and the job is rescued and runs again.
+/// is reported. One can still move once the report has lapsed. A completion
+/// from 0.6.21 or later finds it by job and attempt and ends it. An earlier
+/// one looks for it under its old slot, cannot end it, and the job is rescued
+/// and runs again.
 #[tokio::test]
 #[ignore = "requires a released awa-pg environment"]
 async fn test_released_worker_beside_parked_slots() {
@@ -2762,21 +2930,372 @@ async fn test_released_worker_beside_parked_slots() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
-    wait_for(ids[3], JobState::Running, 1).await;
+    let released_ends_moved_attempts = released_version_at_least([0, 6, 21]);
+    let (state, phase) = if released_ends_moved_attempts {
+        (
+            JobState::Completed,
+            "unreported_attempt_moved_and_completed",
+        )
+    } else {
+        (
+            JobState::Running,
+            "unreported_attempt_moved_and_not_completed",
+        )
+    };
+    wait_for(ids[3], state, 1).await;
     released.shutdown().await;
-    report.phase("unreported_attempt_moved_and_not_completed");
+    report.phase(phase);
 
     let completed = Arc::new(Mutex::new(HashSet::new()));
     let current = current_client(pool.clone(), &queue, completed.clone());
     current.start().await.unwrap();
-    wait_for(ids[3], JobState::Completed, 2).await;
+    if released_ends_moved_attempts {
+        // Long enough for a rescue to hand the job out again, if one would.
+        // The finished job may be pruned in that time.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    } else {
+        wait_for(ids[3], JobState::Completed, 2).await;
+    }
     current.shutdown(Duration::from_secs(5)).await;
-    assert_eq!(*completed.lock().unwrap(), HashSet::from([3]));
+    let rerun = if released_ends_moved_attempts {
+        HashSet::new()
+    } else {
+        HashSet::from([3])
+    };
+    assert_eq!(*completed.lock().unwrap(), rerun);
     let open: i64 = sqlx::query_scalar("SELECT count(*) FROM awa.leases")
         .fetch_one(&pool)
         .await
         .unwrap();
     assert_eq!(open, 0);
     report.phase("rescued_and_reconciled");
+    report.finish();
+}
+
+/// The token of `job_id`'s first attempt, read from its claim because a
+/// released worker's job has no `attempt_token`.
+async fn first_attempt_token(pool: &sqlx::PgPool, job_id: i64) -> awa::AttemptToken {
+    let (claim_slot, receipt_id, batch_id, batch_index) = sqlx::query_as(
+        "SELECT claim_slot, receipt_id, NULL::bigint, NULL::int FROM awa.lease_claims \
+         WHERE job_id = $1 AND run_lease = 1 \
+         UNION ALL \
+         SELECT batches.claim_slot, item.receipt_id, batches.batch_id, item.index::int \
+         FROM awa.lease_claim_batches AS batches \
+         CROSS JOIN LATERAL unnest(batches.job_ids, batches.run_leases, batches.receipt_ids) \
+           WITH ORDINALITY AS item(job_id, run_lease, receipt_id, index) \
+         WHERE item.job_id = $1 AND item.run_lease = 1",
+    )
+    .bind(job_id)
+    .fetch_one(pool)
+    .await
+    .expect("find the attempt's claim");
+    let mut token = awa::AttemptToken::materialized(job_id, 1);
+    token.claim_slot = claim_slot;
+    token.receipt_id = receipt_id;
+    token.batch_id = batch_id;
+    token.batch_index = batch_index;
+    token
+}
+
+/// An attempt guard (v078, ADR-042) in a fleet with a released worker that
+/// knows nothing of it. While a guard is open, the released leader's rescue
+/// must skip that attempt and still rescue others, and the released worker's
+/// own completion of a guarded attempt must wait and then land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a released awa-pg environment"]
+async fn test_released_worker_beside_an_attempt_guard() {
+    let _guard = REHEARSAL_LOCK.lock().await;
+    let mut report = RehearsalReport::new("released_worker_attempt_guard");
+    let pool = pool().await;
+    reset_database(&pool).await;
+    migrations::run(&pool).await.unwrap();
+    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
+    let queue = format!("guard_{}", Uuid::new_v4().simple());
+    let current_queue = format!("{queue}_current");
+    // The first runtime makes queue storage active on a fresh database.
+    let first = current_client(pool.clone(), &queue, Arc::default());
+    first.start().await.unwrap();
+    first.shutdown(Duration::from_secs(5)).await;
+
+    let insert = async |queue: &str, seq: i64| {
+        let opts = InsertOpts {
+            queue: queue.to_string(),
+            ..Default::default()
+        };
+        insert_with(&pool, &SimpleChaosJob { seq }, opts)
+            .await
+            .unwrap()
+            .id
+    };
+    let state_of = async |id: i64| {
+        let job = admin::get_job(&pool, id).await.unwrap();
+        (job.state, job.attempt)
+    };
+
+    // Two attempts whose worker never heartbeats. A released leader does not
+    // rescue compact claims by deadline, so staleness is what ends them.
+    let guarded = insert(&current_queue, 0).await;
+    let other = insert(&current_queue, 1).await;
+    let claimed = store
+        .claim_runtime_batch(&pool, &current_queue, 2, Duration::from_secs(300))
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 2);
+    let token = first_attempt_token(&pool, guarded).await;
+    let mut held = pool.begin().await.unwrap();
+    let state = store
+        .assert_attempt_in_tx(&mut held, &token, None, None)
+        .await
+        .unwrap();
+    assert_eq!(state, JobState::Running);
+    report.phase("guard_open");
+
+    // The released runtime is the only one, so it leads and rescues.
+    let mut leader = spawn_released_worker_with(&queue, 1_500, None, true, None).await;
+    let rescued = wait_for_rescue(&store, &pool, other, Duration::from_secs(30))
+        .await
+        .expect("the guard must not hold up rescue of another attempt");
+    assert_eq!(
+        (rescued.state, rescued.attempt),
+        (JobState::Retryable, 1),
+        "rescued by the released leader"
+    );
+    // Many more passes of the released leader's 100 ms heartbeat rescue.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(state_of(guarded).await, (JobState::Running, 1));
+    report.phase("released_leader_skipped_guarded_attempt");
+
+    held.commit().await.unwrap();
+    let rescued = wait_for_rescue(&store, &pool, guarded, Duration::from_secs(30))
+        .await
+        .expect("rescue follows the guard");
+    assert_eq!((rescued.state, rescued.attempt), (JobState::Retryable, 1));
+    let mut late = pool.begin().await.unwrap();
+    let stale = store
+        .assert_attempt_in_tx(&mut late, &token, None, None)
+        .await;
+    assert!(
+        matches!(stale, Err(awa::AwaError::StaleAttempt { .. })),
+        "{stale:?}"
+    );
+    late.rollback().await.unwrap();
+    leader.shutdown().await;
+    report.phase("rescued_after_guard");
+
+    // Heartbeats skip a guarded attempt, so this runtime needs a staleness
+    // that the guard cannot reach.
+    let mut released = spawn_released_worker_with_env(
+        &queue,
+        1_500,
+        None,
+        true,
+        None,
+        &[("MIXED_HEARTBEAT_STALENESS_MS", "120000")],
+    )
+    .await;
+
+    let own = insert(&queue, 2).await;
+    wait_for_released_start(&released, 2, Duration::from_secs(20)).await;
+    let token = first_attempt_token(&pool, own).await;
+    let mut held = pool.begin().await.unwrap();
+    store
+        .assert_attempt_in_tx(&mut held, &token, None, None)
+        .await
+        .unwrap();
+    let start = Instant::now();
+    while !released.completed().contains(&2) {
+        assert!(start.elapsed() < Duration::from_secs(20), "handler ended");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(state_of(own).await, (JobState::Running, 1));
+    held.commit().await.unwrap();
+    let start = Instant::now();
+    while state_of(own).await != (JobState::Completed, 1) {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the released completion must land after the guard: {:?}",
+            state_of(own).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    released.shutdown().await;
+    report.phase("released_completion_waited_for_guard");
+    report.finish();
+}
+
+/// Every object in the `awa` schema, one line each: relations with their
+/// storage options, columns, constraints, indexes, views, triggers, types and
+/// functions. Column order is left out, because a column added by a later
+/// migration is last in an upgraded table.
+async fn schema_inventory(pool: &sqlx::PgPool) -> BTreeSet<String> {
+    let facts: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT format('relation %s kind=%s options=%s', c.relname, c.relkind,
+                      (SELECT string_agg(option, ',' ORDER BY option)
+                       FROM unnest(c.reloptions) AS option))
+        FROM pg_class AS c
+        WHERE c.relnamespace = 'awa'::regnamespace
+        UNION ALL
+        SELECT format('column %s.%s %s not_null=%s default=%s', c.relname, a.attname,
+                      format_type(a.atttypid, a.atttypmod), a.attnotnull,
+                      pg_get_expr(d.adbin, d.adrelid))
+        FROM pg_class AS c
+        JOIN pg_attribute AS a ON a.attrelid = c.oid
+        LEFT JOIN pg_attrdef AS d ON d.adrelid = c.oid AND d.adnum = a.attnum
+        WHERE c.relnamespace = 'awa'::regnamespace
+          AND c.relkind IN ('r', 'p', 'v', 'm')
+          AND a.attnum > 0 AND NOT a.attisdropped
+        UNION ALL
+        SELECT format('constraint %s.%s %s', conrelid::regclass, conname,
+                      pg_get_constraintdef(oid))
+        FROM pg_constraint WHERE connamespace = 'awa'::regnamespace
+        UNION ALL
+        SELECT format('index %s', indexdef) FROM pg_indexes WHERE schemaname = 'awa'
+        UNION ALL
+        SELECT format('view %s %s', viewname, md5(definition))
+        FROM pg_views WHERE schemaname = 'awa'
+        UNION ALL
+        SELECT format('trigger %s', pg_get_triggerdef(t.oid))
+        FROM pg_trigger AS t
+        JOIN pg_class AS c ON c.oid = t.tgrelid
+        WHERE c.relnamespace = 'awa'::regnamespace AND NOT t.tgisinternal
+        UNION ALL
+        SELECT format('type %s %s', t.typname,
+                      (SELECT string_agg(e.enumlabel, ',' ORDER BY e.enumsortorder)
+                       FROM pg_enum AS e WHERE e.enumtypid = t.oid))
+        FROM pg_type AS t
+        WHERE t.typnamespace = 'awa'::regnamespace AND t.typtype IN ('e', 'd')
+        UNION ALL
+        SELECT format('function %s %s', p.oid::regprocedure,
+                      CASE WHEN p.prokind = 'a' THEN 'aggregate'
+                           ELSE md5(pg_get_functiondef(p.oid)) END)
+        FROM pg_proc AS p WHERE p.pronamespace = 'awa'::regnamespace
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the awa schema's catalog");
+    facts.into_iter().collect()
+}
+
+/// Whether an upgraded schema is known to differ from a fresh one in `fact`.
+fn known_upgrade_difference(fact: &str) -> bool {
+    // 0.7 keeps the ring position in the rotation ledgers. A new schema
+    // leaves these compatibility columns empty; an upgraded one keeps 0.6's
+    // NOT NULL and has no default.
+    ["queue_ring", "lease_ring", "claim_ring"]
+        .iter()
+        .any(|ring| {
+            [
+                "_state.current_slot ",
+                "_state.generation ",
+                "_slots.generation ",
+            ]
+            .iter()
+            .any(|column| fact.starts_with(&format!("column {ring}{column}")))
+        })
+        // Added to a table that may already hold rows, so an upgrade does not
+        // scan them to validate it.
+        || (fact.starts_with("constraint ")
+            && fact.contains("receipt_completion_batches_outputs_cardinality"))
+}
+
+/// The facts only `upgraded` has, and those only `fresh` has.
+fn schema_drift<'a>(
+    upgraded: &'a BTreeSet<String>,
+    fresh: &'a BTreeSet<String>,
+) -> (Vec<&'a String>, Vec<&'a String>) {
+    let only_in = |left: &'a BTreeSet<String>, right: &'a BTreeSet<String>| {
+        left.difference(right)
+            .filter(|fact| !known_upgrade_difference(fact))
+            .collect()
+    };
+    (only_in(upgraded, fresh), only_in(fresh, upgraded))
+}
+
+/// Drop the `awa` schema and install the released version's.
+async fn install_released_schema(pool: &sqlx::PgPool) -> i32 {
+    reset_database(pool).await;
+    let released = Command::new(released_python())
+        .args([
+            "-c",
+            "import os, awa; awa.Client(os.environ['DATABASE_URL']).migrate()",
+        ])
+        .env("DATABASE_URL", database_url())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("run the released migrations");
+    assert!(
+        released.status.success(),
+        "released migrations failed:\n{}",
+        String::from_utf8_lossy(&released.stderr)
+    );
+    let version = schema_version(pool).await;
+    assert!(version < migrations::CURRENT_VERSION);
+    version
+}
+
+/// A database upgraded from the released version holds the same objects as a
+/// new one, whether awa applies the migrations or another tool runs their
+/// SQL. A 0.6 release can add a function or index outside the numbered
+/// migrations, and this fails when 0.7 neither adopts nor drops it.
+#[tokio::test]
+#[ignore = "requires a released awa-pg environment"]
+async fn test_upgraded_schema_matches_a_fresh_install() {
+    let _guard = REHEARSAL_LOCK.lock().await;
+    let mut report = RehearsalReport::new("schema_inventory");
+    let pool = pool().await;
+
+    let released_version = install_released_schema(&pool).await;
+    report.fact("released_schema_version", released_version);
+    migrations::run(&pool)
+        .await
+        .expect("upgrade the released schema");
+    let upgraded = schema_inventory(&pool).await;
+    report.phase("upgraded");
+
+    install_released_schema(&pool).await;
+    for (version, _, sql) in migrations::migration_sql_range(released_version, i32::MAX) {
+        sqlx::raw_sql(audited_sql(sql))
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|err| panic!("apply the SQL of v{version}: {err}"));
+    }
+    let upgraded_by_sql = schema_inventory(&pool).await;
+    report.phase("upgraded_by_sql");
+
+    reset_database(&pool).await;
+    migrations::run(&pool).await.expect("install a new schema");
+    let fresh = schema_inventory(&pool).await;
+    report.fact("fresh_objects", fresh.len());
+    report.phase("fresh_schema_installed");
+
+    let (left_over, absent) = schema_drift(&upgraded, &fresh);
+    assert!(
+        left_over.is_empty() && absent.is_empty(),
+        "only in the upgraded schema: {left_over:#?}\nonly in the fresh schema: {absent:#?}"
+    );
+    let (left_over, mut absent) = schema_drift(&upgraded_by_sql, &fresh);
+    // The upgrade guide has these built with `awa storage build-tag-index`.
+    absent.retain(|fact| !fact.contains("_tags_idx"));
+    assert!(
+        left_over.is_empty() && absent.is_empty(),
+        "only in the schema upgraded by SQL: {left_over:#?}\nonly in the fresh schema: {absent:#?}"
+    );
+
+    // The comparison notices an object that no migration knows about.
+    sqlx::raw_sql("CREATE FUNCTION awa.left_behind() RETURNS int LANGUAGE sql AS 'SELECT 1'")
+        .execute(&pool)
+        .await
+        .expect("create an orphaned function");
+    let orphaned = schema_inventory(&pool).await;
+    let (left_over, absent) = schema_drift(&orphaned, &fresh);
+    assert_eq!(left_over.len(), 1, "{left_over:?}");
+    assert!(left_over[0].starts_with("function awa.left_behind()"));
+    assert!(absent.is_empty(), "{absent:?}");
+
+    reset_database(&pool).await;
     report.finish();
 }

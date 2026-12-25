@@ -4,6 +4,7 @@
 use crate::dispatcher::{
     effective_rate_limit, override_rate_limit, QueueConfig, QueueRateControl, RateLimit,
 };
+use crate::snapshot_age::SnapshotAge;
 use awa_model::admin::{
     fleet_rate_share, live_queue_rate_weights, queue_runtime_override_states_for,
     QueueRuntimeOverrideState, QueueRuntimeOverrides,
@@ -11,7 +12,7 @@ use awa_model::admin::{
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -66,12 +67,25 @@ impl QueueRates {
 
     /// Enforce `state`'s limits, given the weights of the other live runtimes
     /// serving the queue. `None` means they could not be read: a queue with a
-    /// fleet limit then keeps the limit it has.
-    fn apply(&self, state: &QueueRuntimeOverrideState, others: Option<&[u32]>) {
+    /// fleet limit then keeps the limit it has. Without `may_raise_share`,
+    /// the share can shrink but not grow.
+    fn apply(
+        &self,
+        state: &QueueRuntimeOverrideState,
+        others: Option<&[u32]>,
+        may_raise_share: bool,
+    ) {
         let fleet = self.fleet_limit(&state.overrides);
         let share = match (&fleet, others) {
             (None, _) => None,
-            (Some(_), Some(others)) => Some(fleet_rate_share(self.weight, others.iter().copied())),
+            (Some(_), Some(others)) => {
+                let share = fleet_rate_share(self.weight, others.iter().copied());
+                let ceiling = self.control.snapshot().fleet_share;
+                Some(match ceiling {
+                    Some(current) if !may_raise_share => share.min(current),
+                    _ => share,
+                })
+            }
             (Some(_), None) => return,
         };
         let runtime = override_rate_limit(
@@ -98,6 +112,7 @@ pub(crate) async fn run_refresher(
     instance_id: Uuid,
     queues: HashMap<String, QueueRates>,
     overrides: watch::Sender<SharedOverrides>,
+    snapshot_age: Arc<SnapshotAge>,
     cancel: CancellationToken,
 ) {
     let names: Vec<String> = queues.keys().cloned().collect();
@@ -115,7 +130,7 @@ pub(crate) async fn run_refresher(
                     .map(|(queue, state)| (queue.clone(), state.overrides.clone()))
                     .collect()
             });
-            refresh_rates(&pool, instance_id, &queues, &states).await;
+            refresh_rates(&pool, instance_id, &queues, &states, &snapshot_age).await;
             read
         };
         let read = tokio::select! {
@@ -134,6 +149,7 @@ async fn refresh_rates(
     instance_id: Uuid,
     queues: &HashMap<String, QueueRates>,
     states: &HashMap<String, QueueRuntimeOverrideState>,
+    snapshot_age: &SnapshotAge,
 ) {
     let unset = QueueRuntimeOverrideState::default();
     let state = |queue: &str| states.get(queue).unwrap_or(&unset);
@@ -150,11 +166,12 @@ async fn refresh_rates(
     } else {
         None
     };
+    let may_raise_share = snapshot_age.can_judge_others(Instant::now());
     for (queue, rates) in queues {
         let others = weights
             .as_ref()
             .map(|weights| weights.get(queue).map_or(&[][..], Vec::as_slice));
-        rates.apply(state(queue), others);
+        rates.apply(state(queue), others, may_raise_share);
     }
 }
 
@@ -201,10 +218,10 @@ mod tests {
         let control = QueueRateControl::new(&config, 10);
         let rates = QueueRates::new(&config, 10, control.clone());
         let mut state = QueueRuntimeOverrideState::default();
-        rates.apply(&state, Some(&[10, 20]));
+        rates.apply(&state, Some(&[10, 20]), true);
         assert_eq!(control.snapshot().fleet_share, Some(0.25));
         state.revision = 1;
-        rates.apply(&state, None);
+        rates.apply(&state, None, true);
         let kept = control.snapshot();
         assert_eq!(kept.fleet_share, Some(0.25));
         assert_eq!(kept.applied_overrides_revision, 0);
@@ -212,10 +229,39 @@ mod tests {
         let config = QueueConfig::default();
         let control = QueueRateControl::new(&config, 10);
         state.overrides.rate_limit = Some(3.0);
-        QueueRates::new(&config, 10, control.clone()).apply(&state, None);
+        QueueRates::new(&config, 10, control.clone()).apply(&state, None, true);
         let applied = control.snapshot();
         assert_eq!(applied.effective_rate_limit.unwrap().max_rate, 3.0);
         assert_eq!(applied.applied_overrides_revision, 1);
+    }
+
+    #[test]
+    fn a_runtime_that_cannot_judge_others_does_not_raise_its_share() {
+        let config = QueueConfig {
+            fleet_rate_limit: Some(RateLimit {
+                max_rate: 40.0,
+                burst: 0,
+            }),
+            ..Default::default()
+        };
+        let control = QueueRateControl::new(&config, 10);
+        let rates = QueueRates::new(&config, 10, control.clone());
+        let mut state = QueueRuntimeOverrideState::default();
+        let share = || control.snapshot().fleet_share;
+        rates.apply(&state, Some(&[10, 20]), true);
+        rates.apply(&state, Some(&[]), false);
+        assert_eq!(share(), Some(0.25));
+        rates.apply(&state, Some(&[10, 20, 40]), false);
+        assert_eq!(share(), Some(0.125));
+
+        // A new limit still applies, on the share the runtime has.
+        state.overrides.fleet_rate_limit = Some(8.0);
+        rates.apply(&state, Some(&[]), false);
+        let limit = control.snapshot().effective_rate_limit.unwrap();
+        assert_eq!(limit.max_rate, 1.0);
+
+        rates.apply(&state, Some(&[]), true);
+        assert_eq!(share(), Some(1.0));
     }
 
     fn failure() -> awa_model::AwaError {

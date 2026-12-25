@@ -6,7 +6,9 @@ use crate::storage::{QueueStorageRuntime, RuntimeStorage};
 use crate::sync::MutexExt;
 use awa_model::isolation::BeginReadCommitted;
 use awa_model::reschedule::{Reschedule, RescheduleOutcome};
-use awa_model::{AwaError, ClaimedEntry, ClaimedRuntimeJob, JobRow, JobState, PreparedJobInsert};
+use awa_model::{
+    AttemptToken, AwaError, ClaimedEntry, ClaimedRuntimeJob, JobRow, JobState, PreparedJobInsert,
+};
 use sqlx::PgPool;
 use std::any::Any;
 use std::collections::HashMap;
@@ -174,6 +176,18 @@ impl DlqPolicy {
         self
     }
 
+    /// This policy with `reported` settings taking the place of its own for
+    /// the queues they name.
+    pub(crate) fn with_reported(&self, reported: impl IntoIterator<Item = (String, bool)>) -> Self {
+        let mut overrides = (*self.overrides).clone();
+        overrides.extend(reported);
+        Self {
+            enabled_default: self.enabled_default,
+            overrides: Arc::new(overrides),
+            queue_stripe_count: self.queue_stripe_count,
+        }
+    }
+
     /// Whether `queue` routes exhausted jobs to the DLQ. While the runtime
     /// stripes its queues, a stripe `q#N` takes the override of its logical
     /// queue `q` unless it has one of its own.
@@ -306,6 +320,7 @@ pub struct JobExecutor {
     finalize_cancel: CancellationToken,
     finalize_capacity: Arc<Semaphore>,
     finalize_gate: FinalizeGate,
+    attempt_guard_budget: Option<Duration>,
 }
 
 impl JobExecutor {
@@ -331,6 +346,7 @@ impl JobExecutor {
         finalize_cancel: CancellationToken,
         runtime_worker_capacity: u32,
         max_concurrent_finalizes: usize,
+        attempt_guard_budget: Option<Duration>,
     ) -> Self {
         let finalize_capacity = Arc::new(Semaphore::new(
             completion_batcher.finalizer_capacity(runtime_worker_capacity),
@@ -352,6 +368,7 @@ impl JobExecutor {
             finalize_cancel,
             finalize_capacity,
             finalize_gate,
+            attempt_guard_budget,
         }
     }
 
@@ -382,6 +399,7 @@ impl JobExecutor {
         let finalize_cancel = self.finalize_cancel.clone();
         let finalize_capacity = self.finalize_capacity.clone();
         let finalize_gate = self.finalize_gate.clone();
+        let attempt_guard_budget = self.attempt_guard_budget;
         let job_id = job.id;
         let job_run_lease = job.run_lease;
         let job_kind = job.kind.clone();
@@ -464,6 +482,10 @@ impl JobExecutor {
             let start = std::time::Instant::now();
             // ADR-048: the dispatch row carries no failed outputs, so an
             // attempt cannot resume from the previous attempt's output.
+            let attempt_token = queue_storage_claim.as_ref().map_or(
+                AttemptToken::materialized(job_id, job_run_lease),
+                |claim| AttemptToken::from_claim(job_id, job_run_lease, claim),
+            );
             let ctx = JobContext::new(
                 crate::output::without_outputs(&job).into_owned(),
                 cancel,
@@ -476,9 +498,11 @@ impl JobExecutor {
                 queue_storage_claim
                     .as_ref()
                     .and_then(ClaimedEntry::receipt_claim_slot),
-            );
+            )
+            .with_attempt_guard(attempt_token, attempt_guard_budget);
 
             let mut started_event = None;
+            let unreadable = unreadable_field(&job);
             let result = match workers.get(&job.kind) {
                 Some(_) if cancelled_before_start => {
                     info!(
@@ -488,6 +512,13 @@ impl JobExecutor {
                         "Skipping a handler whose attempt was cancelled before it started"
                     );
                     None
+                }
+                Some(_) if unreadable.is_some() => {
+                    let (field, reason) = unreadable.unwrap_or_default();
+                    error!(kind = %job.kind, job_id, field, reason, "Job can't be read");
+                    Some(Err(JobError::Terminal(format!(
+                        "the job's {field} can't be read: {reason}"
+                    ))))
                 }
                 Some(worker) => {
                     if has_lifecycle_handlers {
@@ -541,6 +572,9 @@ impl JobExecutor {
             };
 
             let duration = start.elapsed();
+
+            // Only the text is affected, so the attempt must still settle.
+            let result = result.map(with_storable_text);
 
             // Snapshot progress for state transition
             let progress_snapshot = {
@@ -1162,7 +1196,7 @@ fn is_completion_lock_contention(error: &AwaError) -> bool {
 
 /// Finalization retry budget measured from the first finalize attempt. Rescue
 /// can win before this expires; the lease guard then rejects the old result.
-const COMPLETION_RECONNECT_WINDOW: Duration = Duration::from_secs(120);
+pub(crate) const COMPLETION_RECONNECT_WINDOW: Duration = Duration::from_secs(120);
 
 /// Equal jitter between half and all of an exponentially increasing delay,
 /// capped at four seconds.
@@ -1212,6 +1246,31 @@ fn log_applied_outcome(job: &JobRow, result: &Result<JobResult, JobError>, termi
             tracing::Span::current().record("otel.status_code", "ERROR");
             warn!(job_id = job.id, kind = %job.kind, attempt = job.attempt, error = %error, "Job failed; retry scheduled");
         }
+    }
+}
+
+/// The first part of `job` that couldn't be read from the database, and why.
+fn unreadable_field(job: &JobRow) -> Option<(&'static str, &str)> {
+    use awa_model::readable::unreadable_reason;
+    [("args", &job.args), ("metadata", &job.metadata)]
+        .into_iter()
+        .find_map(|(field, value)| Some((field, unreadable_reason(value)?)))
+}
+
+/// `result` with any NUL character in its message replaced. PostgreSQL can't
+/// store one, and refusing the write would leave the job running.
+fn with_storable_text(result: Result<JobResult, JobError>) -> Result<JobResult, JobError> {
+    use awa_model::output::without_nul;
+    match result {
+        Ok(JobResult::Cancel(reason)) => Ok(JobResult::Cancel(without_nul(&reason).into_owned())),
+        Err(JobError::Terminal(message)) => {
+            Err(JobError::Terminal(without_nul(&message).into_owned()))
+        }
+        Err(JobError::Retryable(error)) => match without_nul(&error.to_string()) {
+            std::borrow::Cow::Owned(message) => Err(JobError::retryable_msg(message)),
+            std::borrow::Cow::Borrowed(_) => Err(JobError::Retryable(error)),
+        },
+        other => other,
     }
 }
 
@@ -4199,6 +4258,7 @@ mod tests {
                 cancel.clone(),
                 1,
                 4,
+                None,
             );
             executor
                 .execute_task(
@@ -5139,6 +5199,7 @@ false,
             cancel,
             1,
             4,
+            None,
         );
         executor.finalize_capacity = Arc::new(Semaphore::new(1));
         let dispatched = |job| DispatchedJob {
@@ -5231,6 +5292,7 @@ false,
             cancel.clone(),
             1,
             4,
+            None,
         );
         executor.finalize_capacity = Arc::new(Semaphore::new(1));
         let dispatched = |job| DispatchedJob {
@@ -5328,6 +5390,7 @@ false,
             cancel.clone(),
             1,
             4,
+            None,
         );
         let dispatched = |job| DispatchedJob {
             job,

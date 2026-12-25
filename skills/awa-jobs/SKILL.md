@@ -58,6 +58,11 @@ async def handle_email(job):
 Regardless of language, job args and metadata must not contain NUL bytes (`\u0000`) in string values
 or keys — they are rejected before reaching Postgres JSONB.
 
+Every insert path enforces the same limits and returns a validation error outside them: priority 1–4,
+`max_attempts` 1–1000, at most 20 tags, kind and queue names up to 200 characters, `metadata` a JSON
+object, and `args` and `metadata` nested at most 100 levels deep. Progress metadata, job outputs and
+callback payloads have the same nesting and NUL limits.
+
 ## Run A Worker
 
 **Rust** uses a builder; `start()` spawns background tasks and returns
@@ -110,6 +115,14 @@ applied it. A handler that meets an upstream 429 should return
 The executor is any `PgExecutor`, so pass `&pool` for a standalone enqueue or
 `&mut *tx` to enqueue inside your own transaction — the job commits or rolls back
 with your data. Batch inserts use `insert_many` / `insert_many_copy`.
+From 0.7, `insert_many` (Rust, and Python on a transaction) and
+`insert_many_skip_unique_conflicts` need migration v055 (0.6.15 and later). On
+an older schema they return an error that asks for `awa migrate`, and PostgreSQL
+aborts the caller's transaction, so migrate first or use `insert_many_copy`,
+which falls back to inserting row by row. Keep a
+batch to tens of megabytes: PostgreSQL needs 10 to 20 times its payload in
+memory while it runs, and awa refuses more than 1 GB. `insert_many_copy` needs
+far less for thousands of rows.
 
 ```rust
 awa::insert_with(&mut *tx, &SendEmail { to, subject },
@@ -154,13 +167,13 @@ out of tags: they are shown in the admin UI and logs.
 
 **Unique jobs** deduplicate on a BLAKE3 key over kind + optionally queue + args +
 a time-period bucket. Defaults: dedup by args, not by queue. Conflict handling
-depends on the API: a single-row `insert` / `insert_with` and the row-by-row
-`insert_many` **raise `AwaError::UniqueConflict`** (Python raises the
-corresponding error) on a duplicate — you must handle it, do not assume a silent
-no-op. Two batch paths skip duplicates instead: `insert_many_copy` (needs a
-connection) and Rust `insert_many_skip_unique_conflicts`, which takes any
-`PgExecutor` and needs migration v055. Both return only the inserted rows, in
-input order; a job whose key is already claimed is left out of the result.
+depends on the API: a duplicate makes a single-row `insert` / `insert_with`
+**return `AwaError::UniqueConflict`**, and fails a whole `insert_many` batch, in
+Rust as `AwaError::Database` with SQLSTATE `23505` (Python raises
+`UniqueConflict` for both) — you must handle it, do not assume a silent no-op. Two batch paths skip duplicates instead: `insert_many_copy`
+(needs a connection) and Rust `insert_many_skip_unique_conflicts`, which takes
+any `PgExecutor`. Both return only the inserted rows, in input order; a job
+whose key is already claimed is left out of the result.
 Cancel without storing the id via `cancel_by_unique_key(kind, queue=, args=,
 period_bucket=)` — the components must match those used at insert. It cancels
 the oldest live job holding the key. On queue storage, a `by_queue` key is
@@ -243,6 +256,11 @@ let job = PeriodicJob::builder("nightly-report", "0 0 * * *")
 client.periodic("nightly-report", "0 0 * * *", ReportArgs, ReportArgs(...),
                 timezone="Pacific/Auckland", queue="reports")
 ```
+
+In Rust, `build()` rejects an invalid expression or timezone. The built job's
+`cron_expr` and `timezone` are `CronExpr` and `Timezone`, not strings: read them
+with `as_str()`, and check text early, such as from configuration, with
+`CronExpr::new(text)?`.
 
 Timezone is an IANA name (default UTC), validated eagerly. `missed_fire_policy`
 is `coalesce` (default — enqueue only the latest missed fire after a delay) or
@@ -328,6 +346,26 @@ job; it does not resume an in-process `wait_for_callback` handler.
 with `DefaultAction` when nothing matches. Only the `payload` variable is
 available; any other variable is rejected at registration rather than failing
 open at resolve time.
+
+## Writes That Depend On The Attempt
+
+A rescued handler keeps running, so a write it makes after the rescue can land
+next to the retry's. For rows that must only land while the attempt is current
+(v078+, queue storage):
+
+- Open a READ COMMITTED transaction, call `ctx.assert_attempt_in_tx(&mut tx)`
+  (Rust) / `await job.assert_attempt(tx)` or `job.assert_attempt_sync(tx)`
+  (Python), write the rows in `tx`, commit.
+- `StaleAttempt` (`AwaError::StaleAttempt`, `awa.StaleAttempt`, SQLSTATE
+  `WA001`) means the attempt was rescued, completed or superseded: write
+  nothing. `55P03` means a closer held the attempt's row: run the transaction
+  again.
+- Rolling back to a savepoint set before the guard ends the guard.
+- Keep provider calls outside the guarded transaction; it is bounded by
+  `transaction_timeout` set to `min(staleness - 2 × heartbeat_interval - 2s,
+  118s)`, 28 s with the defaults. When that is not positive the guard is
+  refused. PostgreSQL 15 and 16 lack that setting: there the limit applies to
+  each statement and each idle gap, so keep the whole transaction short.
 
 ## Progress And Lifecycle Hooks
 

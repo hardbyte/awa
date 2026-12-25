@@ -53,10 +53,13 @@ pub mod names {
     pub const QUEUE_LAG: &str = "awa.queue.lag";
     pub const QUEUE_WORKER_IN_USE: &str = "awa.queue.worker.in_use";
     pub const QUEUE_WORKER_CAPACITY: &str = "awa.queue.worker.capacity";
+    pub const QUEUE_FLEET_SHARE_STALE: &str = "awa.queue.fleet_share.stale";
     pub const QUEUE_DUE_LAG: &str = "awa.queue.due.lag";
     pub const QUEUE_DUE_DEPTH: &str = "awa.queue.due.depth";
     pub const QUEUE_INFO: &str = "awa.queue.info";
     pub const JOB_KIND_INFO: &str = "awa.job_kind.info";
+    pub const RUNTIME_INFO: &str = "awa.runtime.info";
+    pub const CRON_FIRE_DELAY: &str = "awa.cron.fire.delay";
     pub const DISPATCH_CLAIM_BATCHES: &str = "awa.dispatch.claim_batches";
     pub const DISPATCH_WAKEUPS: &str = "awa.dispatch.wakeups";
     pub const DISPATCH_WAKE_TO_CLAIM_DURATION: &str = "awa.dispatch.wake_to_claim_duration";
@@ -73,6 +76,7 @@ pub mod names {
     pub const COMPLETION_FLUSH_BATCH_SIZE: &str = "awa.completion.flush_batch_size";
     pub const COMPLETION_FLUSH_DURATION: &str = "awa.completion.flush_duration";
     pub const HEARTBEAT_BATCHES: &str = "awa.heartbeat.batches";
+    pub const HEARTBEAT_PASS_DURATION: &str = "awa.heartbeat.pass.duration";
     pub const MAINTENANCE_RESCUES: &str = "awa.maintenance.rescues";
     pub const MAINTENANCE_RESCUE_PASS_SIZE: &str = "awa.maintenance.rescue.pass_size";
     pub const MAINTENANCE_RESCUE_OLDEST_AGE: &str = "awa.maintenance.rescue.oldest_attempt_age";
@@ -85,6 +89,7 @@ pub mod names {
     pub const MAINTENANCE_PROMOTE_DURATION: &str = "awa.maintenance.promote_duration";
     pub const MAINTENANCE_PROMOTE_LANE_CONTENTION: &str = "awa.maintenance.promote.lane_contention";
     pub const MAINTENANCE_BRANCH_DURATION: &str = "awa.maintenance.branch.duration";
+    pub const MAINTENANCE_BRANCH_RUNNING_AGE: &str = "awa.maintenance.branch.running_age";
     pub const MAINTENANCE_BRANCH_OVERRUN: &str = "awa.maintenance.branch.overrun";
     pub const MAINTENANCE_ROTATE_ATTEMPTS: &str = "awa.maintenance.rotate.attempts";
     pub const MAINTENANCE_ROTATE_SKIPPED_ROWS: &str = "awa.maintenance.rotate.skipped_rows";
@@ -227,6 +232,11 @@ pub struct AwaMetrics {
     pub jobs_in_flight: UpDownCounter<i64>,
     /// Total heartbeat batches sent.
     pub heartbeat_batches: Counter<u64>,
+    /// Time one pass takes to refresh every attempt the runtime holds; not
+    /// recorded when it holds none. An attempt can go without a heartbeat
+    /// for about the interval plus this, so rescue takes live attempts once
+    /// that passes the staleness.
+    pub heartbeat_pass_duration_seconds: Histogram<f64>,
     /// Total maintenance rescue operations.
     pub maintenance_rescues: Counter<u64>,
     /// Attempts rescued per queue-storage rescue pass, attributed by
@@ -259,6 +269,10 @@ pub struct AwaMetrics {
     /// Worker slots of a queue held by attempts in this runtime: a handler
     /// running, or a finished handler waiting for finalizer capacity.
     pub queue_worker_in_use: Gauge<i64>,
+    /// 1 while this runtime starts jobs on its share of the queue's fleet
+    /// rate limit although its snapshot is past the stale cutoff, so the
+    /// other runtimes have taken up that share too.
+    pub queue_fleet_share_stale: Gauge<i64>,
     /// Worker slots this runtime can give a queue: `max_workers` in
     /// hard-reserved mode, `min_workers` plus the whole overflow pool in
     /// weighted mode.
@@ -294,6 +308,10 @@ pub struct AwaMetrics {
     /// Info gauge for declared job-kind descriptors. Same pattern as
     /// [`queue_info`][Self::queue_info].
     pub job_kind_info: Gauge<i64>,
+    /// Always `1`, one series per runtime, with the awa version it runs.
+    pub runtime_info: Gauge<i64>,
+    /// Time from a periodic job's scheduled fire time to its enqueue.
+    pub cron_fire_delay_seconds: Histogram<f64>,
     /// Readiness gauge for storage transition actions such as
     /// `enter_mixed_transition` and `finalize` (1 = ready, 0 = blocked).
     pub storage_transition_ready: Gauge<i64>,
@@ -362,6 +380,9 @@ pub struct AwaMetrics {
     /// `histogram_quantile(0.99, ...)` per branch to see whether any one
     /// branch is dominating select-loop time. Issue #242.
     pub maintenance_branch_duration_seconds: Histogram<f64>,
+    /// Age of a maintenance branch's run in progress on the leader, `0`
+    /// between runs. The duration histogram only sees runs that end.
+    pub maintenance_branch_running_age_seconds: Gauge<f64>,
     /// Counter of "delayed tick" transitions per maintenance branch. One
     /// increment is emitted when a branch fires after running longer than
     /// its own tick interval in the previous iteration — i.e. the timer
@@ -598,6 +619,12 @@ impl AwaMetrics {
                 .with_description("Number of heartbeat batch updates sent")
                 .with_unit("{batch}")
                 .build(),
+            heartbeat_pass_duration_seconds: meter
+                .f64_histogram(names::HEARTBEAT_PASS_DURATION)
+                .with_description("Time to refresh the heartbeat of every in-flight attempt")
+                .with_unit("s")
+                .with_boundaries(WAIT_DURATION_BUCKETS_SECONDS.to_vec())
+                .build(),
             maintenance_rescues: meter
                 .u64_counter(names::MAINTENANCE_RESCUES)
                 .with_description("Number of jobs rescued by maintenance")
@@ -656,6 +683,12 @@ impl AwaMetrics {
                 .with_description("Worker slots per queue held by attempts in this runtime")
                 .with_unit("{worker}")
                 .build(),
+            queue_fleet_share_stale: meter
+                .i64_gauge(names::QUEUE_FLEET_SHARE_STALE)
+                .with_description(
+                    "Whether this runtime keeps a share of the queue's fleet rate limit that the others no longer count (1) or not (0)",
+                )
+                .build(),
             queue_worker_capacity: meter
                 .i64_gauge(names::QUEUE_WORKER_CAPACITY)
                 .with_description("Worker slots per queue this runtime can run at once")
@@ -712,6 +745,19 @@ impl AwaMetrics {
                     "Declared job-kind descriptors (always 1; use as a label-join target)",
                 )
                 .with_unit("{kind}")
+                .build(),
+            runtime_info: meter
+                .i64_gauge(names::RUNTIME_INFO)
+                .with_description("The awa version each runtime runs (always 1)")
+                .with_unit("{runtime}")
+                .build(),
+            cron_fire_delay_seconds: meter
+                .f64_histogram(names::CRON_FIRE_DELAY)
+                .with_description(
+                    "Time from a periodic job's scheduled fire time to its enqueue, or to a failed attempt at it",
+                )
+                .with_unit("s")
+                .with_boundaries(JOB_DURATION_BUCKETS_SECONDS.to_vec())
                 .build(),
             storage_transition_ready: meter
                 .i64_gauge(names::STORAGE_TRANSITION_READY)
@@ -804,6 +850,13 @@ impl AwaMetrics {
                 )
                 .with_unit("s")
                 .with_boundaries(WAIT_DURATION_BUCKETS_SECONDS.to_vec())
+                .build(),
+            maintenance_branch_running_age_seconds: meter
+                .f64_gauge(names::MAINTENANCE_BRANCH_RUNNING_AGE)
+                .with_description(
+                    "Age of a maintenance branch's run in progress on the leader, 0 between runs",
+                )
+                .with_unit("s")
                 .build(),
             maintenance_branch_overrun_total: meter
                 .u64_counter(names::MAINTENANCE_BRANCH_OVERRUN)
@@ -1215,6 +1268,19 @@ impl AwaMetrics {
             .record(i64::from(capacity), &attrs);
     }
 
+    /// Record whether this runtime's share of the queue's fleet rate limit is
+    /// one the other runtimes no longer count. Record 0 once the queue has no
+    /// fleet limit or the runtime stops, so the gauge does not stay at 1.
+    pub fn record_queue_fleet_share_stale(&self, queue: &str, stale: bool) {
+        self.queue_fleet_share_stale.record(
+            i64::from(stale),
+            &[opentelemetry::KeyValue::new(
+                "awa.job.queue",
+                queue.to_string(),
+            )],
+        );
+    }
+
     /// Record the due, unpromoted deferred jobs of one queue and state
     /// (`scheduled` or `retryable`): how many there are, and the age of the
     /// oldest, 0 when there are none. Record every known queue on each pass,
@@ -1432,6 +1498,38 @@ impl AwaMetrics {
         }
     }
 
+    /// Record the awa version the runtime `instance_id` runs.
+    pub fn record_runtime_info(&self, instance_id: &str, version: &str) {
+        self.runtime_info.record(
+            1,
+            &[
+                opentelemetry::KeyValue::new("awa.runtime.instance_id", instance_id.to_string()),
+                opentelemetry::KeyValue::new("awa.version", version.to_string()),
+            ],
+        );
+    }
+
+    /// Record how long after its scheduled fire time a periodic job was
+    /// enqueued. `error_type` marks an attempt that failed; the fire is tried
+    /// again, so one late fire can record several failures.
+    pub fn record_cron_fire_delay(
+        &self,
+        queue: &str,
+        kind: &str,
+        delay: Duration,
+        error_type: Option<&'static str>,
+    ) {
+        let mut attrs = vec![
+            opentelemetry::KeyValue::new("awa.job.queue", queue.to_string()),
+            opentelemetry::KeyValue::new("awa.job.kind", kind.to_string()),
+        ];
+        if let Some(error_type) = error_type {
+            attrs.push(opentelemetry::KeyValue::new("error.type", error_type));
+        }
+        self.cron_fire_delay_seconds
+            .record(delay.as_secs_f64(), &attrs);
+    }
+
     /// Record whether the runtime `instance_id` contends for maintenance
     /// leadership.
     pub fn record_maintenance_leader_eligible(&self, instance_id: &str, eligible: bool) {
@@ -1616,6 +1714,28 @@ impl AwaMetrics {
                 .maintenance_branch_duration_seconds
                 .record(duration.as_secs_f64(), &[branch]),
         }
+    }
+
+    /// Record how long `branch` has been running on the leader `instance_id`,
+    /// zero when it is not running.
+    pub fn record_maintenance_branch_running_age(
+        &self,
+        instance_id: Option<&str>,
+        branch: &'static str,
+        age: Duration,
+    ) {
+        let mut attrs = vec![opentelemetry::KeyValue::new(
+            "awa.maintenance.branch",
+            branch,
+        )];
+        if let Some(instance_id) = instance_id {
+            attrs.push(opentelemetry::KeyValue::new(
+                "awa.runtime.instance_id",
+                instance_id.to_string(),
+            ));
+        }
+        self.maintenance_branch_running_age_seconds
+            .record(age.as_secs_f64(), &attrs);
     }
 
     /// Record one maintenance branch overrun episode — a transition from
@@ -1836,8 +1956,47 @@ mod tests {
         metrics.record_queue_due("email", "scheduled", 3, 42.0);
         metrics.record_maintenance_leader(Some("leader"), true);
         metrics.record_maintenance_leader(Some("follower"), false);
+        metrics.record_maintenance_branch_running_age(
+            Some("leader"),
+            "promote_scheduled",
+            Duration::from_secs(90),
+        );
+        metrics.record_runtime_info("leader", "1.2.3");
+        metrics.record_cron_fire_delay("email", "digest", Duration::from_secs(1), None);
+        metrics.record_cron_fire_delay("email", "digest", Duration::from_secs(1), Some("timeout"));
         provider.force_flush().expect("flush metrics");
 
+        assert_eq!(
+            exported_points(&exporter, names::RUNTIME_INFO),
+            vec![(
+                attrs(&[
+                    ("awa.runtime.instance_id", "leader"),
+                    ("awa.version", "1.2.3"),
+                ]),
+                1.0
+            )]
+        );
+        let digest = [("awa.job.kind", "digest"), ("awa.job.queue", "email")];
+        assert_eq!(
+            exported_points(&exporter, names::CRON_FIRE_DELAY),
+            vec![
+                (attrs(&digest), 1.0),
+                (
+                    attrs(&[digest[0], digest[1], ("error.type", "timeout")]),
+                    1.0
+                ),
+            ]
+        );
+        assert_eq!(
+            exported_points(&exporter, names::MAINTENANCE_BRANCH_RUNNING_AGE),
+            vec![(
+                attrs(&[
+                    ("awa.maintenance.branch", "promote_scheduled"),
+                    ("awa.runtime.instance_id", "leader"),
+                ]),
+                90.0
+            )]
+        );
         assert_eq!(
             exported_points(&exporter, names::MAINTENANCE_BRANCH_DURATION),
             vec![

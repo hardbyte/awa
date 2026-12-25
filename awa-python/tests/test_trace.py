@@ -107,11 +107,13 @@ async def test_transaction_insert_captures_traceparent(client):
         expected_trace_id = f"{span.get_span_context().trace_id:032x}"
         tx = await client.transaction()
         job = await tx.insert(TracedJob(n=9), queue="trace_py")
+        batch = await tx.insert_many([TracedJob(n=10), TracedJob(n=11)], queue="trace_py")
         await tx.commit()
 
-    stored = await client.get_job(job.id)
-    assert stored.traceparent is not None, f"metadata: {stored.metadata}"
-    assert expected_trace_id in stored.traceparent
+    for inserted in [job, *batch]:
+        stored = await client.get_job(inserted.id)
+        assert stored.traceparent is not None, f"metadata: {stored.metadata}"
+        assert expected_trace_id in stored.traceparent
 
 
 async def test_insert_outside_span_stores_nothing(client):

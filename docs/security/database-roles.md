@@ -34,7 +34,7 @@ This makes the `awa` schema and the tables, sequences, functions, and standalone
 
 ## Runtime grants
 
-The 0.6 runtime and current 0.7 development runtime use `SECURITY INVOKER` triggers and maintenance helpers, so their grants are intentionally broader than an application's enqueue-only privileges:
+The 0.6 and 0.7 runtimes use `SECURITY INVOKER` triggers and maintenance helpers, so their grants are intentionally broader than an application's enqueue-only privileges:
 
 ```sql
 GRANT USAGE ON SCHEMA awa TO awa_runtime;
@@ -60,7 +60,7 @@ Run the last three statements again after any later grant on all tables or funct
 
 The runtime needs `TRUNCATE` for guarded ring-partition reclamation. Compatibility COPY through `InsertOpts::copy()` also needs `TEMP` on the database; direct queue-storage COPY does not use that temporary staging table.
 
-Set matching default privileges for every role that creates objects during migrations:
+Set matching default privileges for every role that creates objects during migrations, **before** you migrate. An upgrade can add functions that running workers need at once: without these, they stop claiming jobs until you grant access.
 
 ```sql
 ALTER DEFAULT PRIVILEGES FOR ROLE awa_owner IN SCHEMA awa
@@ -73,14 +73,15 @@ ALTER DEFAULT PRIVILEGES FOR ROLE awa_owner IN SCHEMA awa
 
 If an existing installation created objects as `awa_migrator` without first setting the owner role, transfer every existing schema object to `awa_owner` before relying on owner-scoped defaults. New migrations should use the effective-role command above.
 
-### Optional claim routing
+### Compact claim routing
 
-For [compact routing](../upgrade-0.6-to-0.7.md#optional-compact-claim-routing-v066),
+For [compact routing](../parked-slots-and-claim-routing.md#compact-claim-routing),
 keep producer-only roles off `route_ends`. The late-write trigger runs as
 the schema owner with a pinned search path and no public execute grant.
 Only maintenance needs to replace directory rows. Maintenance uses the
 schema owner's `sync_route_guards(boolean)` function for trigger DDL.
-Keep table ownership and `TRIGGER` with the owner.
+Keep table ownership and `TRIGGER` with the owner. Enabling routing grants the
+rest to each role that may `TRUNCATE` `ready_segments`.
 
 ## Runtime control privileges
 
@@ -175,6 +176,17 @@ FROM awa.lane_sequence_problems('awa') \gexec
 
 From schema v054 each queue-storage schema has `ensure_claim_batch_job_index(slot)`. Claim prune calls it right after truncating a claim slot to give that `lease_claim_batches` partition its GIN index on `job_ids`. It is `SECURITY DEFINER`, owned by the owner of `lease_claim_batches` (creating an index needs table ownership), with a pinned `search_path`. It only creates that one index, and only on a partition that is empty and unlocked. From v056 only a valid, non-partial GIN index on `job_ids` counts; a different index or relation already named `lease_claim_batches_<slot>_job_ids_idx` is left in place with a warning naming it, and that slot keeps scanning until it is dropped or renamed. `PUBLIC` cannot execute it. Each time the migration or installer runs, `EXECUTE` is reset to exactly the roles that then hold `TRUNCATE` on `lease_claim_batches`: a runtime role given `TRUNCATE` later gets it on the next run (or from `GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA` above until then), and a role that has lost `TRUNCATE` loses it. A runtime that cannot execute it skips the step and claims keep working.
 
+## Attempt guard
+
+From schema v078 each queue-storage schema has `assert_attempt(...)`, the attempt guard of [ADR-042](../adr/042-caller-owned-finalization-transactions.md). It is `SECURITY DEFINER`, owned by the owner of `leases`, with a pinned `search_path` and every table it reads schema-qualified. `PUBLIC` cannot execute it. Each time the migration or installer runs, `EXECUTE` is granted to every role that then holds `UPDATE` on `leases`, which includes `awa_runtime`; grants made by hand are kept. If the owner of `leases` cannot read the receipt and closure tables, the installer warns and leaves the function out.
+
+A handler calls the guard on its worker's pool, so the runtime role needs nothing more. A separate application role that guards attempts from its own connections needs `EXECUTE` on the function in each queue-storage schema it guards (the default is `awa`):
+
+```sql
+GRANT USAGE ON SCHEMA awa TO app_writer;
+GRANT EXECUTE ON FUNCTION awa.assert_attempt(BIGINT, BIGINT, INTEGER, BIGINT, BIGINT, INTEGER, UUID) TO app_writer;
+```
+
 ## Custom queue-storage schemas
 
 From schema v062 each queue-storage schema has `enqueue_ring_cursor()` and the sequence `queue_ring_generation_floor` (#847). Enqueues call the function to choose the queue-ring generation they write into; it raises the floor to the generation its caller can see and returns the newer of the two. It is `SECURITY DEFINER`, owned by the owner of `queue_ring_state`, with a pinned `search_path` and every table it reads schema-qualified, and `PUBLIC` may execute it, so the runtime needs no grant on the function or the sequence. It returns only the ring cursor and cannot move the floor past a committed generation. If the migration role can neither give the function to that owner nor read the ring itself, the installer warns and leaves the function out, and enqueues read the cursor directly as before v062.
@@ -185,7 +197,7 @@ Repeat the schema, table, sequence, function, and default-privilege grants for a
 
 Runtime triggers maintain queue counts, descriptors, uniqueness claims, and other metadata as the invoking role. The elected maintenance task promotes and rescues jobs, refreshes metadata, and reclaims eligible ring slots. Consequently a login holding `awa_runtime` is trusted Awa infrastructure: do not grant it to a producer-only application or a public callback service.
 
-[ADR-042](../adr/042-caller-owned-finalization-transactions.md) and [ADR-043](../adr/043-postgresql-capability-functions.md) describe accepted/proposed boundaries for a narrower application finalizer and capability-specific runtime roles. They are not implemented by the current 0.6 or 0.7 development runtime.
+[ADR-042](../adr/042-caller-owned-finalization-transactions.md) and [ADR-043](../adr/043-postgresql-capability-functions.md) describe accepted/proposed boundaries for a narrower application finalizer and capability-specific runtime roles. Neither 0.6 nor 0.7 implements them.
 
 ## Verify the split
 

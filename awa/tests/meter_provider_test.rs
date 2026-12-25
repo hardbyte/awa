@@ -51,7 +51,12 @@ async fn metrics_reach_the_provider_passed_to_the_builder() {
                 ..Default::default()
             },
         )
-        .register::<MeterProviderJob, _, _>(|_args, _ctx| async { Ok(JobResult::Completed) })
+        .register::<MeterProviderJob, _, _>(|_args, _ctx| async {
+            // Long enough for a heartbeat pass to cover the attempt.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Ok(JobResult::Completed)
+        })
+        .heartbeat_interval(Duration::from_millis(100))
         .meter_provider(&provider)
         .build()
         .expect("build client");
@@ -90,16 +95,19 @@ async fn metrics_reach_the_provider_passed_to_the_builder() {
 
     provider.force_flush().expect("flush metrics");
     let exported = exporter.get_finished_metrics().expect("read metrics");
-    let completed_metric = exported.iter().any(|resource| {
-        resource.scope_metrics().any(|scope| {
-            scope.scope().name() == "awa"
-                && scope
-                    .metrics()
-                    .any(|metric| metric.name() == "awa.job.completed")
-        })
-    });
-    assert!(
-        completed_metric,
-        "awa.job.completed should be exported through the provider passed to the builder"
-    );
+    for name in [
+        "awa.job.completed",
+        "awa.heartbeat.pass.duration",
+        "awa.runtime.info",
+    ] {
+        let exported = exported.iter().any(|resource| {
+            resource.scope_metrics().any(|scope| {
+                scope.scope().name() == "awa" && scope.metrics().any(|metric| metric.name() == name)
+            })
+        });
+        assert!(
+            exported,
+            "{name} should be exported through the provider passed to the builder"
+        );
+    }
 }

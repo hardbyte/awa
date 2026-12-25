@@ -280,6 +280,15 @@ def test_no_event_loop_required(client):
     assert job.id > 0
 
 
+def test_transaction_insert_many(client):
+    emails = [SyncEmail(to=f"{n}@example.com", subject="Bulk") for n in range(500)]
+    with client.transaction() as tx:
+        jobs = tx.insert_many(emails, queue="sync_tx_bulk", priority=3, tags=["bulk"])
+    assert [job.args["to"] for job in jobs] == [email.to for email in emails]
+    stored = client.get_job(jobs[-1].id)
+    assert (stored.queue, stored.priority, stored.tags) == ("sync_tx_bulk", 3, ["bulk"])
+
+
 # -- Test 24: insert_many_copy_sync --
 
 

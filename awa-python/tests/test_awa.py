@@ -6,6 +6,7 @@ Requires Postgres running at localhost:15432 (see docker command in test plan).
 import asyncio
 import os
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -312,6 +313,40 @@ async def test_transaction_insert_many(client):
     )
     await tx2.commit()
     assert row["cnt"] == 2
+
+
+@pytest.mark.asyncio
+async def test_transaction_insert_many_batch_options(client):
+    """Every option reaches every job of a batch, which rolls back as one."""
+    queue = "tx_bulk_options"
+    run_at = datetime.now(timezone.utc) + timedelta(hours=1)
+    emails = [SendEmail(to=f"{n}@example.com", subject="Bulk") for n in range(3_000)]
+    tx = await client.transaction()
+    assert await tx.insert_many([], queue=queue) == []
+    jobs = await tx.insert_many(
+        emails,
+        kind="bulk_email",
+        queue=queue,
+        priority=1,
+        max_attempts=7,
+        tags=["a", "b"],
+        metadata={"batch": 1},
+        run_at=run_at,
+        ordering_key="customer",
+    )
+    assert [job.args["to"] for job in jobs] == [email.to for email in emails]
+    assert len({job.id for job in jobs}) == len(emails)
+    for job in (jobs[0], jobs[-1]):
+        assert (job.kind, job.queue, job.priority) == ("bulk_email", queue, 1)
+        assert (job.max_attempts, job.tags) == (7, ["a", "b"])
+        assert job.metadata["batch"] == 1
+        assert job.state == awa.JobState.Scheduled
+    await tx.rollback()
+
+    tx = await client.transaction()
+    row = await tx.fetch_one("SELECT count(*)::bigint AS cnt FROM awa.jobs WHERE queue = $1", queue)
+    await tx.rollback()
+    assert row["cnt"] == 0
 
 
 @pytest.mark.asyncio

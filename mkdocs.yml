@@ -138,6 +138,8 @@ nav:
           - Migration overview: migrations.md
           - Upgrade 0.5 to 0.6: upgrade-0.5-to-0.6.md
           - Upgrade 0.6 to 0.7: upgrade-0.6-to-0.7.md
+          - 0.7 migration notes: migration-notes-0.7.md
+          - Parked slots and claim routing: parked-slots-and-claim-routing.md
       - Observability: grafana/README.md
       - Admin dashboard observation: admin-observation.md
       - Troubleshooting: troubleshooting.md

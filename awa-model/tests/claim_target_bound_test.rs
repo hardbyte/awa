@@ -495,6 +495,13 @@ async fn run_v064_capturing_warnings(pool: &PgPool) -> Result<String, Box<dyn st
 async fn v064_bounds_the_released_claim_functions_in_place(pool: PgPool) -> TestResult {
     let schema = "bound_migration";
     let store = install(&pool, schema).await?;
+    // v064 came before a new database had parked slots and claim routing.
+    sqlx::raw_sql(
+        "SELECT awa.configure_claim_routes('awa', false);
+         SELECT awa.configure_ring_parking('awa', false)",
+    )
+    .execute(&pool)
+    .await?;
     let installed = claim_functions(&pool, schema).await?;
     assert_eq!(installed.len(), 1 + SLOTS as usize);
     for (name, _, definition) in &installed {

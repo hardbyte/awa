@@ -14,11 +14,15 @@ pub mod isolation;
 pub mod job;
 mod job_query;
 pub mod kind;
+#[doc(hidden)]
+pub mod lock_retry;
 pub mod migrations;
 pub mod output;
 pub mod partitioned_queue;
 pub mod queue_storage;
 mod read_transaction;
+#[doc(hidden)]
+pub mod readable;
 pub mod reschedule;
 pub mod runtime_control;
 pub mod storage;
@@ -55,7 +59,9 @@ pub use batch_operations::{
 /// additional descriptor fields this alias predates.
 #[deprecated(since = "0.5.4", note = "use `QueueOverview` instead")]
 pub type QueueStats = QueueOverview;
-pub use cron::{CronJobRow, CronMissedFirePolicy, PeriodicJob, PeriodicJobBuilder};
+pub use cron::{
+    CronExpr, CronJobRow, CronMissedFirePolicy, PeriodicJob, PeriodicJobBuilder, Timezone,
+};
 pub use dlq::{DlqMetadata, DlqRow, ListDlqFilter, RetryFromDlqOpts};
 pub use error::{map_sqlx_error, sqlx_error_type, AwaError};
 pub use filter::{DlqPage, JobCount, JobFilter, JobPage};
@@ -69,11 +75,11 @@ pub use partitioned_queue::{
     partition_for_ordering_key, partition_hash64, PartitionedQueue, PartitionedQueueError,
 };
 pub use queue_storage::{
-    AttemptParkOutcome, ClaimedEntry, ClaimedRuntimeJob, LaneParkOutcome, ParkedSlots,
-    ParkedSlotsOutcome, ParkedSlotsUsage, PendingReadyLane, PromoteOutcome, PromotionLane,
-    PruneDurations, PruneOutcome, QueueCounts, QueueRingPin, QueueServingState, QueueStorage,
-    QueueStorageConfig, RescueBatch, RescueBatchOptions, RescueScanCursor, RescueScanProgress,
-    RescueSlotOrder, RingLedgerFoldOutcome, RingRotationCadence, RotateOutcome,
+    AttemptParkOutcome, AttemptToken, ClaimedEntry, ClaimedRuntimeJob, LaneParkOutcome,
+    ParkedSlots, ParkedSlotsOutcome, ParkedSlotsUsage, PendingReadyLane, PromoteOutcome,
+    PromotionLane, PruneDurations, PruneOutcome, QueueCounts, QueueRingPin, QueueServingState,
+    QueueStorage, QueueStorageConfig, RescueBatch, RescueBatchOptions, RescueScanCursor,
+    RescueScanProgress, RescueSlotOrder, RingLedgerFoldOutcome, RingRotationCadence, RotateOutcome,
     RuntimeBatchCompletion, SkipReason, SpentClaimHeadAdvance, SpentClaimHeadAdvances,
     SpentClaimHeadFailure, TerminalDeltaRollupOutcome, TerminalRollupFoldOutcome,
 };

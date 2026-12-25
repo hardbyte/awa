@@ -19,10 +19,12 @@ use super::super::abandon_oracle::{
 use super::super::config::{Persona, DEFAULT_HEARTBEAT_SECONDS, DEFAULT_STALENESS_SECONDS};
 use super::super::db::{connect_pool, connect_pool_with_timeout, ClientFactory};
 use super::super::fleet::Fleet;
+use super::super::intent::Intent;
 use super::super::ledger::{expect, flag, JobRecord};
 use super::super::rng::Rng;
 use super::super::shared::Shared;
 use super::{backoff, queue, register_rows, timings, tune};
+use awa::model::queue_storage::PARKED_LEASE_SLOT;
 use awa::model::{insert_many, insert_many_copy_from_pool};
 use awa::{
     Client, InsertOpts, InsertParams, JobArgs, JobContext, JobError, JobResult, QueueConfig, Worker,
@@ -643,7 +645,8 @@ async fn sample_heartbeats(
 }
 
 /// The open claims of the abandon queues taken at or after `since_epoch_ms`: how many, their
-/// oldest and newest heartbeat, and the server's clock. Reads each claim slot's own partitions
+/// oldest and newest heartbeat, and the server's clock. Includes the attempts that maintenance
+/// has parked, which have a lease instead of an open claim. Reads each claim slot's own partitions
 /// in turn, so that it holds one slot of the claim ring at a time.
 async fn read_heartbeats(
     pool: &sqlx::PgPool,
@@ -687,6 +690,26 @@ async fn read_heartbeats(
         sample.2 = [sample.2, newest].into_iter().flatten().reduce(f64::max);
         sample.3 = now;
     }
+    // Parking an attempt closes its claim and moves its lease out of the lease ring.
+    let (rows, oldest, newest): (i64, Option<f64>, Option<f64>) =
+        sqlx::query_as(awa::audited_sql(format!(
+            "SELECT count(*)::bigint,
+                EXTRACT(EPOCH FROM min(a.heartbeat_at))::float8,
+                EXTRACT(EPOCH FROM max(a.heartbeat_at))::float8
+            FROM {schema}.leases l
+            LEFT JOIN {schema}.attempt_state a
+              ON a.job_id = l.job_id AND a.run_lease = l.run_lease
+            WHERE l.lease_slot = {PARKED_LEASE_SLOT}
+              AND l.queue = ANY($1)
+              AND l.attempted_at >= to_timestamp($2::float8 / 1000.0)"
+        )))
+        .bind(vec![QUEUE_PLAIN, QUEUE_DEADLINE])
+        .bind(since_epoch_ms as f64)
+        .fetch_one(pool)
+        .await?;
+    sample.0 += rows;
+    sample.1 = [sample.1, oldest].into_iter().flatten().reduce(f64::min);
+    sample.2 = [sample.2, newest].into_iter().flatten().reduce(f64::max);
     Ok(sample)
 }
 
@@ -1014,6 +1037,9 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
             format!("process {generation} started with {workers_per_queue} workers on each queue"),
         );
         let mut unexpected_exit = false;
+        // From the second process on there are more jobs than it can hold, so the rest
+        // wait in the ring until the kill. No claim can move those lanes meanwhile.
+        let mut full = Vec::new();
         loop {
             importer.import(&shared);
             if shared.load_stop.sleep(Duration::from_secs(1)).await {
@@ -1044,6 +1070,20 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
                 shared
                     .stats(persona)
                     .observe("ramp_seconds", spawned.elapsed().as_secs() as i64);
+            }
+            if full.is_empty()
+                && shared.abandon.child_active.load(Ordering::Relaxed)
+                    >= i64::from(workers_per_queue) * 2
+            {
+                full = [QUEUE_PLAIN, QUEUE_DEADLINE]
+                    .map(|queue| {
+                        shared.declare(
+                            Some(queue),
+                            Intent::Unserved,
+                            format!("every worker of process {generation} holds a job"),
+                        )
+                    })
+                    .into();
             }
             if spawned.elapsed() >= config.abandon_kill_every {
                 break;
@@ -1087,6 +1127,7 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
                 }
             }
         };
+        drop(full);
         let signalled_run_ms = shared.now_ms();
         shared.abandon.child_alive.store(false, Ordering::Relaxed);
         shared.abandon.child_active.store(0, Ordering::Relaxed);

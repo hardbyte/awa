@@ -474,7 +474,10 @@ async fn invalid_follow_up_fails_the_stage(db: TestDatabase, canonical: bool) {
         .and_then(|errors| errors.last())
         .map(|error| error.to_string())
         .unwrap_or_default();
-    assert!(error.contains("priority 9"), "got {error}");
+    assert!(
+        error.contains("priority must be between 1 and 4, got 9"),
+        "got {error}"
+    );
     assert_eq!(
         exhausted, 1,
         "the exhausted spec fires for a poisoned attempt"

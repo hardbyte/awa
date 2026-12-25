@@ -66,7 +66,7 @@ What it intentionally does not model:
 - queue priorities and fairness
 - local worker-capacity accounting and completion-batcher scheduling
 - `queue_counts()` caching details such as the cold `{schema}.queue_terminal_rollups` table and the transitional `queue_lanes.pruned_completed_count` fallback; Rust keeps those as post-prune rollups rather than as part of the completion hot path
-- unique-claim key semantics; the Rust `retry_from_dlq` unique-conflict contract (see `awa-model/src/dlq.rs::retry_from_dlq`) is enforced at the SQL layer via `release_queue_storage_unique_claim` and is out of scope here
+- unique-claim key semantics; the Rust `retry_from_dlq` unique-conflict contract (see `awa-model/src/dlq.rs::retry_from_dlq`) is enforced at the SQL layer via `release_queue_storage_unique_claim` and is out of scope here. [`AwaUniqueClaimLifetime.tla`](./AwaUniqueClaimLifetime.tla) checks how long a key stays claimed
 - liveness/fairness properties; this spec is still safety-oriented
 
 Run it with:
@@ -269,6 +269,69 @@ Run:
 ```
 
 What this proves: the finalize and abort gates are captured at the same abstraction level as the migration SQL, and the mixed-transition gate needs to prove executor liveness rather than only queue-storage capability. The current implementation can require explicit operator discipline, but the SQL gate itself cannot distinguish a pre-mixed auto runtime from an explicit queue-storage target.
+
+## Claim closure companion spec
+
+[`AwaClaimSlotClosure.tla`](./AwaClaimSlotClosure.tla) checks the premise of claim prune's count proof. Prune truncates a claim slot when the closures recorded there number as many as its claims, and compact closures have no unique constraint, so a claim closed twice makes room for one that is still open. The passing configuration has two attempts in two reused slots, each ended by a completion or a rescue, with or without a lease, and possibly parked first. `NoLostAttempt`, `EndsOnce`, `CountExact` and `EndedIsClosed` hold.
+
+| Configuration | Guard removed | Result |
+| --- | --- | --- |
+| `StaleSnapshot` | the attempt lock is taken before the snapshot that finds the claim open | prune drops a running attempt |
+| `Unchecked` | an attempt that ends on its lease closes only a claim still open | prune drops a running attempt |
+| `FromMemory` | a completion closes only a claim it finds in the slot | prune drops a running attempt after the slot is reused |
+| `OtherSlot` | the closure goes to the slot of the claim | the attempt is ended twice |
+
+## Unique-claim lifetime companion spec
+
+[`AwaUniqueClaimLifetime.tla`](./AwaUniqueClaimLifetime.tla) checks ADR-057 for one key. `RetainedOwnsKey`, `OncePerPeriod` and `NoStrandedKey` hold for two jobs and two sweeps, and for three jobs and one sweep (`ThreeJobs`). The five other configurations remove the release at prune, the hold for a period, the match on the job id, the sweep's table lock and the check of the claim on a retry, and each breaks one of them. Purging a failed job from the DLQ frees its key even inside a period.
+
+## Fleet rate shares companion spec
+
+[`AwaFleetRateShares.tla`](./AwaFleetRateShares.tla) checks the tolerance stated in ADR-056 for three runtimes of equal weight. With snapshots on time, the settled runtimes together never exceed the limit, and one that has left is forgotten. `LateSnapshot` is the case the ADR excludes. In `Silence` every runtime stops publishing at once: the limit holds because a runtime whose snapshot is older than `JudgeAge` does not raise its share, and `SilenceRaise` removes that rule and breaks it.
+
+## Ring maintenance companion spec
+
+[`AwaRingMaintenance.tla`](./AwaRingMaintenance.tla) checks liveness: the ring loop keeps trying, a sealed slot is pruned, and a read held at the gate resumes. A hygiene branch may never end, admin reads overlap for ever, each runtime has three connections, and the leader changes once at any moment.
+
+| Configuration | Changed | Result |
+| --- | --- | --- |
+| `OneLoop` | rings share hygiene's loop | a branch that never ends stops the rings |
+| `NoGate` | a blocked prune holds nothing back | overlapping reads keep the slot locked |
+| `SecondConn` | the gated prune asks the pool for a second connection | the reads it holds back have them all |
+| `Orphan` | the gate request of a lost leader has no timeout | reads wait for ever |
+
+It assumes that every admin read ends within the gate's 30-second wait and that few reads slip past the gate as it closes.
+
+## Bounded lock waits companion spec
+
+[`AwaBoundedLockWaits.tla`](./AwaBoundedLockWaits.tla) runs any three of thirteen transactions at once: `park_lane`, `park_attempts` with and without the lock on `leases`, the unique-key sweep, prune of the queue and lease rings, a settings change, claim, completion, rescue, cancel, retry and the attempt guard. `NoUnboundedCycle` says that a waits-for cycle always contains a wait with a `lock_timeout`, and `WorkersNeverTimeOut` that only maintenance pays for it. `NoTimeout` shows `park_attempts` and a rescue in a deadlock.
+
+## Attempt guard companion spec
+
+[`AwaAttemptGuard.tla`](./AwaAttemptGuard.tla) models `assert_attempt` (ADR-042). An application calls it in its own transaction and may never commit. `HeldIsCurrent` says that the attempt of a held guard is open and the newest, so no newer attempt has started when the application commits. `RefusalIsTrue` says that `WA001` is only raised for an attempt that has ended. `OthersEnd`, `OthersPrune`, `ParkingRuns` and `GuardAnswers` say that a held guard stops only its own attempt and the prune of that attempt's partition.
+
+| Configuration | Changed | Result |
+| --- | --- | --- |
+| `NoKey` | the guard takes no advisory key | its receipt is closed |
+| `NoRow` | it takes no row lock | a rescue, which takes no key, ends its lease |
+| `MaterializeNoKey` | a receipt becomes a lease without the key | that lease is rescued |
+| `ParkNoKey` | parking takes no key | the guard refuses a current attempt |
+| `WaitForRow` | no `NOWAIT` on the row | a deadlock with a closer that deletes the lease first |
+| `KeepAll` | the lookup's table locks are kept | prune of every partition stops |
+| `KeepParent` | the row is locked through the `leases` parent | parking stops |
+| `RescueWaits` | rescue has no `SKIP LOCKED` | the rest of its batch waits |
+
+## Ready body joins companion spec
+
+[`AwaReadyBodyJoins.tla`](./AwaReadyBodyJoins.tla) gives rows the columns the SQL compares. An aged claim records a better priority than its lane's, two lanes reuse a `lane_seq`, and a moved job can land on the `lane_seq` it left. Every running or terminal job must find exactly the ready row it came from.
+
+| Configuration | Join | Result |
+| --- | --- | --- |
+| `ByPriority` | a lease matches on its priority | an aged job is not found (#969) |
+| `BySeq` | a lease matches on neither priority nor attempt | another job's row is found |
+| `Tombstoned` | tombstoned rows are kept | a moved job finds two rows |
+| `DoneByPriority` | a terminal row looks only in its own lane | a row from an older writer finds nothing |
+| `LiveFirst` | a terminal row prefers the row a claimed attempt ran from | a job cancelled after a retry and a move finds its first run's row, and is retried at its old priority |
 
 ## Dead-tuple architectural contract
 

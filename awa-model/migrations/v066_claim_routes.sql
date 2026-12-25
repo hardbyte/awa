@@ -231,6 +231,7 @@ SET quote_all_identifiers = off
 AS $configure$
 DECLARE
     slots integer;
+    runtime_role text;
 BEGIN
     IF p_enabled IS NULL OR current_setting('transaction_isolation') <> 'read committed' THEN
         RAISE EXCEPTION 'configure_claim_routes requires a mode and READ COMMITTED';
@@ -272,6 +273,19 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'live runtime lacks compact routing capability';
     END IF;
+    -- Claims read the directory from here on, and maintenance rewrites it, as
+    -- the runtime's role. Only a role that prunes may TRUNCATE the segments,
+    -- which tells it from one that only enqueues.
+    FOR runtime_role IN
+        SELECT DISTINCT CASE acl.grantee WHEN 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(acl.grantee)) END
+        FROM pg_class AS segments CROSS JOIN LATERAL aclexplode(segments.relacl) AS acl
+        WHERE segments.oid = to_regclass(format('%I.ready_segments', p_schema))
+          AND acl.grantee <> segments.relowner AND acl.privilege_type = 'TRUNCATE'
+    LOOP
+        EXECUTE format('GRANT SELECT, INSERT, DELETE ON %I.route_ends TO %s', p_schema, runtime_role);
+        EXECUTE format('GRANT SELECT, UPDATE ON %I.route_slots TO %s', p_schema, runtime_role);
+        EXECUTE format('GRANT EXECUTE ON FUNCTION %I.sync_route_guards(boolean) TO %s', p_schema, runtime_role);
+    END LOOP;
     EXECUTE format('UPDATE %I.claim_route_state SET enabled = true', p_schema);
 END
 $configure$;

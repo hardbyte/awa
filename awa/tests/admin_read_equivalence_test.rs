@@ -511,6 +511,79 @@ async fn job_kind_overviews_match_the_current_jobs_definition() -> TestResult {
     result
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn distinct_kinds_and_queues_match_the_current_jobs_definition() -> TestResult {
+    let mut fixture = Fixture::new().await?;
+    let result = async {
+        fixture.build_mix().await?;
+        // A queue and a kind each held only by one job, in each place a job
+        // can be, and a queue every job has left.
+        for (name, delay) in [
+            ("only_available", None),
+            ("only_scheduled", Some(chrono::Duration::hours(1))),
+        ] {
+            fixture.enqueue(name, name, 2, 1, &[], delay).await?;
+        }
+        for name in ["only_running", "only_completed"] {
+            fixture.enqueue(name, name, 2, 1, &[], None).await?;
+            let claimed = fixture.claim(name, 1).await?;
+            if name == "only_completed" {
+                fixture
+                    .store
+                    .complete_runtime_batch(&fixture.pool, &claimed)
+                    .await?;
+            }
+        }
+        for name in ["only_failed", "only_dead_lettered"] {
+            let job = fixture.enqueue(name, name, 2, 1, &[], None).await?[0].id;
+            let claimed = fixture.claim(name, 1).await?.remove(0);
+            fixture
+                .store
+                .fail_terminal(&fixture.pool, job, claimed.job.run_lease, "no", None)
+                .await?;
+            if name == "only_dead_lettered" {
+                awa::model::dlq::move_failed_to_dlq(&fixture.pool, job, "test")
+                    .await?
+                    .expect("dead-lettered");
+            }
+        }
+        let cancelled = fixture
+            .enqueue("only_cancelled", "only_cancelled", 2, 1, &[], None)
+            .await?[0]
+            .id;
+        admin::cancel(&fixture.pool, cancelled).await?;
+        let moved = fixture
+            .enqueue("moved", "moved_away", 2, 1, &[], None)
+            .await?[0]
+            .id;
+        assert!(
+            fixture
+                .store
+                .move_queue(&fixture.pool, moved, "moved_here", None)
+                .await?
+        );
+
+        for (column, actual) in [
+            ("kind", admin::distinct_kinds(&fixture.pool).await?),
+            ("queue", admin::distinct_queues(&fixture.pool).await?),
+        ] {
+            let expected: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "{} SELECT DISTINCT {column} COLLATE \"C\" FROM current_jobs ORDER BY 1",
+                admin::queue_storage_current_jobs_cte(fixture.store.schema())
+            )))
+            .fetch_all(&fixture.pool)
+            .await?;
+            assert!(expected.contains(&"only_dead_lettered".to_string()));
+            assert!(!expected.contains(&"moved_away".to_string()));
+            assert_eq!(actual, expected, "every {column}");
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }
+    .await;
+    fixture.close().await?;
+    result
+}
+
 /// The ids `list_jobs` selected before it stopped reading `current_jobs`,
 /// newest first, for a filter's state, kind, queue and `before_id`.
 async fn reference_job_ids(

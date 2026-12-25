@@ -76,7 +76,7 @@ CREATE TABLE awa.batch_operation_items (
 
 `state` is one of `pending`, `scanning`, `running`, `cancelling`, `completed`, `cancelled`, or `failed`. `retention_until` is set from configuration when the operation finalizes; the default retention is 90 days.
 
-`cursor` is retained for coarse progress/debugging, but resumability is item-table based. Scanning captures the eligible job ids into `batch_operation_items`, which freezes membership and lets the runner account each item exactly once as `processed`, `skipped`, or `errored`.
+`cursor` is the scan's checkpoint: the upper bound taken when the scan began, and the last job id whose page of items has committed. After the scan, resumability is item-table based. Scanning captures the eligible job ids into `batch_operation_items`, which freezes membership and lets the runner account each item exactly once as `processed`, `skipped`, or `errored`.
 
 For `0.6`, per-row errors are summarized by `errored` and `last_error`. A future `awa.batch_operation_errors` side table may be added if operators need full per-row audit trails.
 
@@ -90,7 +90,7 @@ pending -> scanning -> running -> completed
                             \-> failed
 ```
 
-Scanning compiles the filter, captures the upper scan bound, computes `total_matched`, and inserts the eligible job ids into `batch_operation_items`. `total_matched` is the number of operation-eligible rows at scan time, not all rows that satisfy the raw filter. For example, `set_priority` and `move_queue` count only `available` and `scheduled` rows because running, waiting, and terminal rows are not eligible for those operations.
+Scanning compiles the filter, records the upper scan bound, and inserts the eligible job ids into `batch_operation_items` a page at a time. Each page commits with its checkpoint, so a scan that is interrupted, or whose query times out, resumes after its last page with the same bound. Membership is therefore captured over the length of the scan, not in one snapshot: a job with an id above the bound is never included, while a job that starts or stops matching during the scan is judged when its page is read. `total_matched` is set when the scan ends, from the captured items. It is the number of operation-eligible rows at scan time, not all rows that satisfy the raw filter. For example, `set_priority` and `move_queue` count only `available` and `scheduled` rows because running, waiting, and terminal rows are not eligible for those operations.
 
 Running claims pending item rows in job-id order and processes each item in a short transaction. The row mutation and the item/accounting update commit together, so a leader failover cannot replay an already-accounted item. Rows that matched during scanning but are no longer eligible by execution time are counted as `skipped`; examples include rows claimed by a worker, cancelled by another operator, or already moved by an overlapping batch operation.
 

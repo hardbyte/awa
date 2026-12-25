@@ -13,13 +13,15 @@
 
 use awa::model::unique::compute_unique_key;
 use awa::model::{
-    insert_many, insert_many_copy_from_pool, insert_many_skip_unique_conflicts, AwaError,
-    QueueStorage,
+    insert_many, insert_many_copy_from_pool, insert_many_skip_unique_conflicts, insert_prepared,
+    AwaError, QueueStorage,
 };
-use awa::{InsertOpts, InsertParams, JobState, QueueStorageConfig, UniqueOpts};
+use awa::{
+    prepare_raw_job_insert, InsertOpts, InsertParams, JobState, QueueStorageConfig, UniqueOpts,
+};
 use awa_testing::setup;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::str::FromStr;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -104,17 +106,16 @@ async fn lane_lock_key(pool: &PgPool, queue: &str) -> i64 {
     .expect("derive lane lock key")
 }
 
-/// The producer entry points: generic `insert_many` on the per-row function,
-/// and the two that use the batch function.
+/// The producer entry points that use the batch function.
 #[derive(Debug, Clone, Copy)]
 enum Path {
-    PerRow,
+    FailOnConflict,
     SkipUniqueConflicts,
     Copy,
 }
 
 impl Path {
-    const ALL: [Path; 3] = [Path::PerRow, Path::SkipUniqueConflicts, Path::Copy];
+    const ALL: [Path; 3] = [Path::FailOnConflict, Path::SkipUniqueConflicts, Path::Copy];
 
     async fn try_insert(
         self,
@@ -122,7 +123,7 @@ impl Path {
         jobs: &[InsertParams],
     ) -> Result<Vec<awa::JobRow>, AwaError> {
         match self {
-            Path::PerRow => insert_many(pool, jobs).await,
+            Path::FailOnConflict => insert_many(pool, jobs).await,
             Path::SkipUniqueConflicts => insert_many_skip_unique_conflicts(pool, jobs).await,
             Path::Copy => insert_many_copy_from_pool(pool, jobs).await,
         }
@@ -132,16 +133,6 @@ impl Path {
         self.try_insert(pool, jobs)
             .await
             .unwrap_or_else(|err| panic!("{self:?} insert: {err:?}"))
-    }
-
-    /// Ready segments a batch of `rows` ready rows in one lane, sharing a
-    /// `run_at`, writes: one per row through the per-row function, one per
-    /// run through the batch function.
-    fn segments_for(self, rows: i64) -> i64 {
-        match self {
-            Path::PerRow => rows,
-            Path::SkipUniqueConflicts | Path::Copy => 1,
-        }
     }
 }
 
@@ -186,7 +177,7 @@ async fn assert_batch_lands_in_one_lane_in_input_order(pool: &PgPool, path: Path
     }
     assert_eq!(
         segment_count(pool, &queue).await,
-        path.segments_for(300),
+        1,
         "{path:?} wrote an unexpected number of ready segments"
     );
 
@@ -682,7 +673,7 @@ async fn old_and_new_producers_share_a_lane_without_reordering() {
     setup::activate_queue_storage(&pool).await;
     let queue = unique_queue("mixed_fleet");
 
-    // Provision the lane before mixing generic and batch producers.
+    // Provision the lane before mixing per-row and batch producers.
     insert_many(&pool, &[job(&queue, -1, false)])
         .await
         .expect("warm up");
@@ -764,7 +755,22 @@ async fn insert_through_row_function(pool: &PgPool, jobs: &[InsertParams]) {
     .expect("per-row function insert");
 }
 
-/// A per-row producer (as generic `insert_many` and released 0.6 binaries
+/// Inserts each job with its own statement, so the transaction takes each job's
+/// claim and lane together, in input order.
+async fn insert_per_row(
+    conn: &mut PgConnection,
+    jobs: &[InsertParams],
+) -> Result<Vec<awa::JobRow>, AwaError> {
+    let mut rows = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let prepared =
+            prepare_raw_job_insert(job.kind.clone(), job.args.clone(), job.opts.clone())?;
+        rows.push(insert_prepared(&mut *conn, &prepared).await?);
+    }
+    Ok(rows)
+}
+
+/// A per-row producer (as single-job inserts and released 0.6 binaries
 /// insert) holds lane A and then enqueues into lane B, which nobody has used
 /// yet; a batch for A and B is waiting for A meanwhile. The batch must not
 /// have registered B before it holds A, or the two wait on each other.
@@ -787,7 +793,7 @@ async fn assert_batch_does_not_hold_a_new_lane_while_waiting(pool: &PgPool, path
 
     // The per-row producer's transaction holds lane A's lock from here on.
     let mut per_row = pool.begin().await.expect("begin per-row producer");
-    insert_many(&mut *per_row, &[job(&lane_a, 100, false)])
+    insert_per_row(&mut per_row, &[job(&lane_a, 100, false)])
         .await
         .expect("per-row insert into lane A");
 
@@ -820,7 +826,7 @@ async fn assert_batch_does_not_hold_a_new_lane_while_waiting(pool: &PgPool, path
 
     let second = tokio::time::timeout(
         WAIT_DEADLINE,
-        insert_many(&mut *per_row, &[job(&lane_b, 100, false)]),
+        insert_per_row(&mut per_row, &[job(&lane_b, 100, false)]),
     )
     .await
     .unwrap_or_else(|_| panic!("{path:?}: per-row producer blocked on lane B"));
@@ -903,7 +909,7 @@ async fn assert_batch_gives_up_claims_while_waiting_for_a_lane(
         .expect("provision lane");
 
     let mut per_row = pool.begin().await.expect("begin per-row producer");
-    insert_many(&mut *per_row, &[job(&queue, 100, false)])
+    insert_per_row(&mut per_row, &[job(&queue, 100, false)])
         .await
         .expect("per-row insert takes the lane");
 
@@ -916,7 +922,7 @@ async fn assert_batch_gives_up_claims_while_waiting_for_a_lane(
 
     let per_row_insert = tokio::time::timeout(
         WAIT_DEADLINE,
-        insert_many(&mut *per_row, &[job(&queue, 0, true)]),
+        insert_per_row(&mut per_row, &[job(&queue, 0, true)]),
     )
     .await
     .unwrap_or_else(|_| panic!("{path:?}: per-row insert of the claimed key never finished"));
@@ -960,7 +966,7 @@ async fn multi_statement_producer_and_batch_in_opposite_lane_order_do_not_deadlo
             .expect("provision lanes");
 
         let mut producer = pool.begin().await.expect("begin producer");
-        insert_many(&mut *producer, &[job(&lane_b, 100, false)])
+        insert_per_row(&mut producer, &[job(&lane_b, 100, false)])
             .await
             .expect("producer takes lane B");
 
@@ -973,7 +979,7 @@ async fn multi_statement_producer_and_batch_in_opposite_lane_order_do_not_deadlo
 
         tokio::time::timeout(
             WAIT_DEADLINE,
-            insert_many(&mut *producer, &[job(&lane_a, 100, false)]),
+            insert_per_row(&mut producer, &[job(&lane_a, 100, false)]),
         )
         .await
         .unwrap_or_else(|_| panic!("{path:?}: producer never got lane A"))
@@ -1045,8 +1051,8 @@ async fn batch_gives_up_at_the_callers_lock_timeout() {
 }
 
 /// Batch and per-row producers race on the same unique keys and lanes, round
-/// after round. Per-row producers enqueue the last lane in one statement and
-/// the others in a second, so they hold a lane while they claim keys and wait
+/// after round. Per-row producers enqueue the last lane first and
+/// the others after it, so they hold a lane while they claim keys and wait
 /// for lanes that batches hold. No producer may fail with `deadlock
 /// detected`, every key lands exactly once, and the rows in the lanes are
 /// exactly the rows the committed producers returned.
@@ -1115,8 +1121,8 @@ async fn mixed_producers_on_shared_keys_and_lanes_never_deadlock() {
                             .partition(|job| &job.opts.queue == last_lane);
                         async {
                             let mut tx = pool.begin().await?;
-                            let mut rows = insert_many(&mut *tx, &first).await?;
-                            rows.extend(insert_many(&mut *tx, &second).await?);
+                            let mut rows = insert_per_row(&mut tx, &first).await?;
+                            rows.extend(insert_per_row(&mut tx, &second).await?);
                             tx.commit().await?;
                             Ok(rows)
                         }
@@ -1239,7 +1245,7 @@ async fn batch_in_a_transaction_that_already_holds_a_lane_ends_a_cycle() {
 
     // The per-row producer claims the key and holds lane 2.
     let mut per_row = patient_pool.begin().await.expect("begin per-row producer");
-    insert_many(&mut *per_row, &[job(&lane_2, 0, true)])
+    insert_per_row(&mut per_row, &[job(&lane_2, 0, true)])
         .await
         .expect("per-row producer claims the key");
 
@@ -1251,7 +1257,7 @@ async fn batch_in_a_transaction_that_already_holds_a_lane_ends_a_cycle() {
         let lane_2 = lane_2.clone();
         tokio::spawn(async move {
             let mut tx = pool.begin().await?;
-            insert_many(&mut *tx, &[job(&lane_1, 100, false)]).await?;
+            insert_per_row(&mut tx, &[job(&lane_1, 100, false)]).await?;
             let _ = holds_lane_1.send(());
             let inserted =
                 insert_many_skip_unique_conflicts(&mut *tx, &[job(&lane_2, 0, true)]).await?;
@@ -1261,7 +1267,7 @@ async fn batch_in_a_transaction_that_already_holds_a_lane_ends_a_cycle() {
     };
     lane_1_held.await.expect("the caller took lane 1");
     let per_row_outcome = tokio::time::timeout(WAIT_DEADLINE, async {
-        insert_many(&mut *per_row, &[job(&lane_1, 200, false)]).await?;
+        insert_per_row(&mut per_row, &[job(&lane_1, 200, false)]).await?;
         per_row.commit().await?;
         Ok::<_, AwaError>(())
     })
@@ -1402,7 +1408,7 @@ async fn large_batch_gives_way_while_its_claims_fit_the_wait_budget() {
         .clone();
 
     let mut per_row = pool.begin().await.expect("begin per-row producer");
-    insert_many(&mut *per_row, &[job(&queue, ROWS + 1, false)])
+    insert_per_row(&mut per_row, &[job(&queue, ROWS + 1, false)])
         .await
         .expect("per-row insert takes the lane");
     let batch = {
@@ -1412,7 +1418,7 @@ async fn large_batch_gives_way_while_its_claims_fit_the_wait_budget() {
     wait_until_lane_awaited(&pool, lane_lock_key(&pool, &queue).await, "batch").await;
 
     let per_row_outcome = tokio::time::timeout(WAIT_DEADLINE, async {
-        insert_many(&mut *per_row, &[last_in_key_order]).await?;
+        insert_per_row(&mut per_row, &[last_in_key_order]).await?;
         per_row.commit().await?;
         Ok::<_, AwaError>(())
     })
@@ -1539,7 +1545,7 @@ async fn per_row_producer_holding_a_lane_past_the_bounded_phase_meets_an_ordinar
         .expect("provision lane");
 
     let mut per_row = pool.begin().await.expect("begin per-row producer");
-    insert_many(&mut *per_row, &[job(&queue, 100, false)])
+    insert_per_row(&mut per_row, &[job(&queue, 100, false)])
         .await
         .expect("per-row insert takes the lane");
     let batch = {
@@ -1551,7 +1557,7 @@ async fn per_row_producer_holding_a_lane_past_the_bounded_phase_meets_an_ordinar
     };
     tokio::time::sleep(Duration::from_millis(3_000)).await;
     let per_row_outcome = tokio::time::timeout(WAIT_DEADLINE, async {
-        insert_many(&mut *per_row, &[job(&queue, 0, true)]).await?;
+        insert_per_row(&mut per_row, &[job(&queue, 0, true)]).await?;
         per_row.commit().await?;
         Ok::<_, AwaError>(())
     })

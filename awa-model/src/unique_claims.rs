@@ -76,14 +76,32 @@ pub(crate) async fn release_pruned_claims_tx(
         receipt_batches,
         receipt_tombstones,
     } = slot;
+    // Reading every finished job takes a while, and the slot's writers wait
+    // meanwhile. Most slots hold no keyed job, which reading the bodies once
+    // settles. The key claims' index settles it for a database without unique
+    // jobs before that.
+    let has_keyed_jobs: bool = sqlx::query_scalar(audited_sql(format!(
+        r#"
+        SELECT EXISTS (SELECT 1 FROM awa.job_unique_claims)
+           AND (EXISTS (SELECT 1 FROM {ready} WHERE unique_key IS NOT NULL)
+                OR EXISTS (SELECT 1 FROM {done} WHERE unique_key IS NOT NULL))
+        "#
+    )))
+    .fetch_one(tx.as_mut())
+    .await
+    .map_err(map_sqlx_error)?;
+    if !has_keyed_jobs {
+        return Ok((0, 0));
+    }
     let ready_until = unique_until_sql("ready");
     let done_until = unique_until_sql("done");
     // The slot is usually newer than any statistics, so the planner can take
     // `finished` for a few rows when it holds a hundred thousand, and rescan
-    // the whole of it for every row it joins to: 18 s for 50,000 jobs. The
-    // lateral subqueries fix the direction of those joins. `OFFSET 0` and
-    // `FOR UPDATE` keep the planner from flattening them, so each row costs one
-    // index probe whatever the estimates say.
+    // the whole of it for every row it joins to: 18 s for 50,000 jobs. So
+    // `keyed` finds the finished jobs that have a key by grouping, which costs
+    // one pass whatever the estimates say. The key can be in the job's ready
+    // row or its done row. `FOR UPDATE` keeps the planner from flattening the
+    // lateral subquery, so each key costs one index probe.
     sqlx::query_as(audited_sql(format!(
         r#"
         WITH completed AS (
@@ -110,24 +128,24 @@ pub(crate) async fn release_pruned_claims_tx(
             FROM completed
         ),
         keyed AS (
-            SELECT keyed_ready.unique_key, keyed_ready.job_id, keyed_ready.held_until
-            FROM finished
-            CROSS JOIN LATERAL (
-                SELECT ready.unique_key, ready.job_id, {ready_until} AS held_until
+            SELECT job_id,
+                   (array_agg(unique_key) FILTER (WHERE unique_key IS NOT NULL))[1]
+                       AS unique_key,
+                   max(held_until) AS held_until
+            FROM (
+                SELECT job_id, unique_key, held_until, TRUE AS is_finished
+                FROM finished
+                UNION ALL
+                SELECT ready.job_id, ready.unique_key, {ready_until}, FALSE
                 FROM {ready} AS ready
-                WHERE ready.job_id = finished.job_id
-                  AND ready.unique_key IS NOT NULL
-                OFFSET 0
-            ) AS keyed_ready
-            UNION ALL
-            SELECT finished.unique_key, finished.job_id, finished.held_until
-            FROM finished
-            WHERE finished.unique_key IS NOT NULL
+                WHERE ready.unique_key IS NOT NULL
+            ) AS evidence
+            GROUP BY job_id
+            HAVING bool_or(is_finished) AND bool_or(unique_key IS NOT NULL)
         ),
         ending AS MATERIALIZED (
-            SELECT unique_key, job_id, max(held_until) AS held_until
+            SELECT unique_key, job_id, held_until
             FROM keyed
-            GROUP BY unique_key, job_id
             ORDER BY unique_key
         ),
         locked AS MATERIALIZED (

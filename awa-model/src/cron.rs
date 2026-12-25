@@ -10,6 +10,8 @@ use chrono_tz::Tz;
 use croner::Cron;
 use serde::{Deserialize, Serialize};
 use sqlx::PgExecutor;
+use std::fmt;
+use std::str::FromStr;
 
 /// How AWA handles cron fires missed because evaluation was delayed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +42,120 @@ impl CronMissedFirePolicy {
     }
 }
 
+/// A cron expression that awa has checked it can evaluate.
+///
+/// It has five fields, or six when the first is seconds. The text is kept as
+/// given, so it is stored and serialized unchanged. Deserializing checks it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct CronExpr {
+    text: String,
+    // Private, so the parser's version is not part of awa's API.
+    cron: Cron,
+}
+
+impl CronExpr {
+    /// Parse an expression, or say why it is not valid.
+    pub fn new(expr: impl Into<String>) -> Result<Self, AwaError> {
+        let text = expr.into();
+        let cron = Cron::new(&text)
+            .with_seconds_optional()
+            .parse()
+            .map_err(|err| AwaError::Validation(format!("invalid cron expression: {err}")))?;
+        Ok(Self { text, cron })
+    }
+
+    /// The expression as it was given.
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+/// An IANA timezone name, such as `Pacific/Auckland`, that awa knows.
+/// Deserializing checks it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Timezone(Tz);
+
+impl Timezone {
+    /// Coordinated Universal Time, the default for a schedule.
+    pub const UTC: Self = Self(Tz::UTC);
+
+    /// Parse a timezone name, or say why it is not valid.
+    pub fn new(name: impl AsRef<str>) -> Result<Self, AwaError> {
+        name.as_ref()
+            .parse::<Tz>()
+            .map(Self)
+            .map_err(|err| AwaError::Validation(format!("invalid timezone: {err}")))
+    }
+
+    /// The timezone's name.
+    pub fn as_str(&self) -> &str {
+        self.0.name()
+    }
+}
+
+macro_rules! validated_text {
+    ($name:ident) => {
+        impl FromStr for $name {
+            type Err = AwaError;
+
+            fn from_str(value: &str) -> Result<Self, AwaError> {
+                Self::new(value)
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = AwaError;
+
+            fn try_from(value: String) -> Result<Self, AwaError> {
+                Self::new(value)
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(value: $name) -> Self {
+                value.as_str().to_owned()
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                self.as_str()
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl PartialEq for $name {
+            fn eq(&self, other: &Self) -> bool {
+                self.as_str() == other.as_str()
+            }
+        }
+
+        impl Eq for $name {}
+
+        impl PartialEq<str> for $name {
+            fn eq(&self, other: &str) -> bool {
+                self.as_str() == other
+            }
+        }
+
+        impl PartialEq<&str> for $name {
+            fn eq(&self, other: &&str) -> bool {
+                self.as_str() == *other
+            }
+        }
+    };
+}
+
+validated_text!(CronExpr);
+validated_text!(Timezone);
+
 /// A periodic job schedule definition.
 ///
 /// Created via `PeriodicJob::builder(name, cron_expr).build(args)`.
@@ -48,9 +164,9 @@ pub struct PeriodicJob {
     /// Unique name identifying this schedule (e.g., "daily_report").
     pub name: String,
     /// Cron expression (e.g., "0 9 * * *").
-    pub cron_expr: String,
+    pub cron_expr: CronExpr,
     /// IANA timezone (e.g., "Pacific/Auckland"). Defaults to "UTC".
-    pub timezone: String,
+    pub timezone: Timezone,
     /// Job kind (derived from JobArgs trait).
     pub kind: String,
     /// Target queue. Defaults to "default".
@@ -73,7 +189,8 @@ impl PeriodicJob {
     /// Start building a periodic job with a name and cron expression.
     ///
     /// The cron expression is validated eagerly — invalid expressions
-    /// cause `build()` to return an error.
+    /// cause `build()` to return an error. A [`CronExpr`] checked earlier can
+    /// be passed as it is.
     pub fn builder(name: impl Into<String>, cron_expr: impl Into<String>) -> PeriodicJobBuilder {
         PeriodicJobBuilder {
             name: name.into(),
@@ -93,56 +210,20 @@ impl PeriodicJob {
     /// Returns `None` if no fire time exists in the range (after, now].
     /// This handles both "first registration" (after=None → find latest past fire)
     /// and "regular evaluation" (after=Some(last_enqueued_at)).
-    ///
-    /// Also returns `None`, with a warning, when the schedule's cron
-    /// expression or timezone does not parse, as for a `PeriodicJob` built
-    /// or deserialized without the builder's validation.
     pub fn latest_fire_time(
         &self,
         now: DateTime<Utc>,
         after: Option<DateTime<Utc>>,
     ) -> Option<DateTime<Utc>> {
-        let cron = match Cron::new(&self.cron_expr).with_seconds_optional().parse() {
-            Ok(cron) => cron,
-            Err(err) => {
-                tracing::warn!(
-                    name = %self.name,
-                    cron_expr = %self.cron_expr,
-                    error = %err,
-                    "Skipping periodic job with an invalid cron expression"
-                );
-                return None;
-            }
-        };
-
-        let tz: chrono_tz::Tz = match self.timezone.parse() {
-            Ok(tz) => tz,
-            Err(err) => {
-                tracing::warn!(
-                    name = %self.name,
-                    timezone = %self.timezone,
-                    error = %err,
-                    "Skipping periodic job with an invalid timezone"
-                );
-                return None;
-            }
-        };
-
-        let now_tz = now.with_timezone(&tz);
-
-        // Walk backwards from now to find the most recent fire time.
         // croner doesn't have a "previous" iterator, so we find the fire time
-        // by iterating forward from a start point.
-        let search_start = match after {
-            Some(after_time) => after_time.with_timezone(&tz),
-            // For first registration, search from 24h ago to avoid unbounded iteration
-            None => now_tz - chrono::Duration::hours(24),
-        };
+        // by iterating forward from a start point. For a first registration
+        // that is 24h ago, to avoid unbounded iteration.
+        let search_start = after.unwrap_or(now - chrono::Duration::hours(24));
 
         let mut latest_fire: Option<DateTime<Utc>> = None;
 
         // Iterate forward from search_start, collecting fire times <= now
-        for fire_utc in fire_times_from(&cron, search_start) {
+        for fire_utc in fire_times_from(&self.cron_expr, self.timezone, search_start) {
             // Stop once we've passed now
             if fire_utc > now {
                 break;
@@ -229,35 +310,34 @@ impl PeriodicJobBuilder {
 
     /// Build from raw kind and args JSON (used by Python bindings).
     pub fn build_raw(self, kind: String, args: serde_json::Value) -> Result<PeriodicJob, AwaError> {
-        parse_schedule(&self.cron_expr, &self.timezone)?;
+        let cron_expr = CronExpr::new(self.cron_expr)?;
+        let timezone = Timezone::new(&self.timezone)?;
 
-        // Validate priority
-        if !(1..=4).contains(&self.priority) {
-            return Err(AwaError::Validation(format!(
-                "priority must be between 1 and 4, got {}",
-                self.priority
-            )));
-        }
-
-        // Validate max_attempts
-        if !(1..=1000).contains(&self.max_attempts) {
-            return Err(AwaError::Validation(format!(
-                "max_attempts must be between 1 and 1000, got {}",
-                self.max_attempts
-            )));
-        }
+        let metadata = match self.metadata {
+            serde_json::Value::Null => serde_json::json!({}),
+            metadata => metadata,
+        };
+        crate::insert::check_job_fields(
+            &kind,
+            &self.queue,
+            &args,
+            self.priority,
+            self.max_attempts,
+            &metadata,
+            &self.tags,
+        )?;
 
         Ok(PeriodicJob {
             name: self.name,
-            cron_expr: self.cron_expr,
-            timezone: self.timezone,
+            cron_expr,
+            timezone,
             kind,
             queue: self.queue,
             args,
             priority: self.priority,
             max_attempts: self.max_attempts,
             tags: self.tags,
-            metadata: self.metadata,
+            metadata,
             missed_fire_policy: self.missed_fire_policy,
         })
     }
@@ -275,10 +355,15 @@ pub struct CronJobRow {
     pub timezone: String,
     pub kind: String,
     pub queue: String,
+    // One schedule with a value that can't be read must not stop the others,
+    // which are read by the same statement.
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     pub args: serde_json::Value,
     pub priority: i16,
     pub max_attempts: i16,
+    #[sqlx(try_from = "crate::readable::ReadableTexts")]
     pub tags: Vec<String>,
+    #[sqlx(try_from = "crate::readable::ReadableJson")]
     pub metadata: serde_json::Value,
     pub missed_fire_policy: String,
     pub last_enqueued_at: Option<DateTime<Utc>>,
@@ -331,8 +416,8 @@ where
 {
     let accepted: bool = sqlx::query_scalar(UPSERT_CRON_JOB_SQL)
         .bind(&job.name)
-        .bind(&job.cron_expr)
-        .bind(&job.timezone)
+        .bind(job.cron_expr.as_str())
+        .bind(job.timezone.as_str())
         .bind(&job.kind)
         .bind(&job.queue)
         .bind(&job.args)
@@ -437,20 +522,10 @@ pub fn next_fire_time_after(
     timezone: &str,
     after: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
-    let (cron, tz) = parse_schedule(cron_expr, timezone).ok()?;
-    let next = fire_times_from(&cron, after.with_timezone(&tz)).next();
+    let cron = CronExpr::new(cron_expr).ok()?;
+    let timezone = Timezone::new(timezone).ok()?;
+    let next = fire_times_from(&cron, timezone, after).next();
     next
-}
-
-fn parse_schedule(cron_expr: &str, timezone: &str) -> Result<(Cron, Tz), AwaError> {
-    let cron = Cron::new(cron_expr)
-        .with_seconds_optional()
-        .parse()
-        .map_err(|err| AwaError::Validation(format!("invalid cron expression: {err}")))?;
-    let tz = timezone
-        .parse::<Tz>()
-        .map_err(|err| AwaError::Validation(format!("invalid timezone: {err}")))?;
-    Ok((cron, tz))
 }
 
 /// Preview up to `count` fires strictly after `after`.
@@ -460,8 +535,9 @@ pub fn next_fire_times_after(
     after: DateTime<Utc>,
     count: usize,
 ) -> Result<Vec<DateTime<Utc>>, AwaError> {
-    let (cron, tz) = parse_schedule(cron_expr, timezone)?;
-    let times = fire_times_from(&cron, after.with_timezone(&tz))
+    let cron = CronExpr::new(cron_expr)?;
+    let timezone = Timezone::new(timezone)?;
+    let times = fire_times_from(&cron, timezone, after)
         .filter(|time| *time > after)
         .take(count)
         .collect();
@@ -471,9 +547,12 @@ pub fn next_fire_times_after(
 /// Iterate in increasing UTC order, including the starting second.
 /// Ambiguous local times fire on their first occurrence only.
 pub fn fire_times_from(
-    cron: &Cron,
-    mut cursor: DateTime<Tz>,
+    expr: &CronExpr,
+    timezone: Timezone,
+    start: DateTime<Utc>,
 ) -> impl Iterator<Item = DateTime<Utc>> + '_ {
+    let cron = &expr.cron;
+    let mut cursor = start.with_timezone(&timezone.0);
     std::iter::from_fn(move || {
         let mut next = cron.find_next_occurrence(&cursor, true).ok()?;
         if next.timestamp() < cursor.timestamp() {
@@ -746,8 +825,8 @@ mod tests {
     fn make_periodic(cron_expr: &str, timezone: &str) -> PeriodicJob {
         PeriodicJob {
             name: "test".to_string(),
-            cron_expr: cron_expr.to_string(),
-            timezone: timezone.to_string(),
+            cron_expr: cron_expr.parse().unwrap(),
+            timezone: timezone.parse().unwrap(),
             kind: "test_job".to_string(),
             queue: "default".to_string(),
             args: serde_json::json!({}),
@@ -760,22 +839,37 @@ mod tests {
     }
 
     #[test]
-    fn latest_fire_time_skips_an_unvalidated_cron_expression() {
-        let mut pj = make_periodic("0 9 * * *", "UTC");
-        pj.cron_expr = "not a cron".to_string();
-        let now = Utc::now();
-        assert_eq!(pj.latest_fire_time(now, None), None);
-        assert_eq!(
-            pj.latest_fire_time(now, Some(now - chrono::Duration::hours(1))),
-            None
-        );
+    fn deserializing_a_periodic_job_checks_its_schedule() {
+        let job = make_periodic("*/5 * * * * *", "Pacific/Auckland");
+        let value = serde_json::to_value(&job).unwrap();
+        assert_eq!(value["cron_expr"], "*/5 * * * * *");
+        assert_eq!(value["timezone"], "Pacific/Auckland");
+        let read: PeriodicJob = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(read.cron_expr, job.cron_expr);
+        assert_eq!(read.timezone, job.timezone);
+
+        for (field, message) in [
+            ("cron_expr", "invalid cron expression"),
+            ("timezone", "invalid timezone"),
+        ] {
+            let mut bad = value.clone();
+            bad[field] = "nonsense".into();
+            let err = serde_json::from_value::<PeriodicJob>(bad).unwrap_err();
+            assert!(err.to_string().contains(message), "got: {err}");
+        }
     }
 
     #[test]
-    fn latest_fire_time_skips_an_unvalidated_timezone() {
-        let mut pj = make_periodic("* * * * *", "UTC");
-        pj.timezone = "Not/AZone".to_string();
-        assert_eq!(pj.latest_fire_time(Utc::now(), None), None);
+    fn a_checked_schedule_keeps_its_text_through_the_builder() {
+        // Two spaces and an alias name: neither is rewritten, since a stored
+        // schedule whose text changes counts as edited.
+        let expr = CronExpr::new("0  9 * * *").unwrap();
+        let job = PeriodicJob::builder("test", expr)
+            .timezone(Timezone::new("US/Eastern").unwrap())
+            .build_raw("test_job".to_string(), serde_json::json!({}))
+            .unwrap();
+        assert_eq!(job.cron_expr, "0  9 * * *");
+        assert_eq!(job.timezone, "US/Eastern");
     }
 
     #[test]

@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use awa_model::insert::params_with;
-use awa_model::queue_storage::ClaimHeartbeatRef;
+use awa_model::queue_storage::{ClaimHeartbeatRef, PARK_ATTEMPT_BATCH};
 use awa_model::unique_claims::release_stale_unique_claims;
 use awa_model::{
     admin::{self, ListJobsFilter},
@@ -47,6 +47,22 @@ async fn prepare(pool: &PgPool, schema: &str, receipts: bool) -> TestResult<Queu
         ..Default::default()
     })?;
     store.install(pool).await?;
+    // Parking and prune give up at once on a table that something else has
+    // locked, and autovacuum locks tables as it likes.
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT oid::regclass::text FROM pg_class
+         WHERE relkind = 'r' AND relnamespace = to_regnamespace($1)",
+    )
+    .bind(schema)
+    .fetch_all(pool)
+    .await?;
+    for table in tables {
+        sqlx::query(audited_sql(format!(
+            "ALTER TABLE {table} SET (autovacuum_enabled = off)"
+        )))
+        .execute(pool)
+        .await?;
+    }
     Ok(store)
 }
 
@@ -1247,6 +1263,12 @@ async fn an_attempt_waits_for_the_cursor_to_pass_it(pool: PgPool) -> TestResult 
         let refused = store.park_attempts(&pool, Duration::ZERO).await?;
         // The refused call moved the cursor, so the next one parks them.
         let parked = store.park_attempts(&pool, Duration::ZERO).await?;
+        // A lease that was only ever parked leaves the lease ring nothing to
+        // reclaim.
+        assert!(matches!(
+            store.rotate_leases(&pool).await?,
+            RotateOutcome::SkippedIdle { .. }
+        ));
         for _ in 1..SLOTS {
             store.rotate(&pool).await?;
         }
@@ -1363,6 +1385,275 @@ async fn an_aged_attempt_with_a_lease_completes(pool: PgPool) -> TestResult {
             "{schema}"
         );
     }
+    Ok(())
+}
+
+/// A job claimed from the parked slots has its ready row where parking would
+/// put it. Its claim must still be closed, or the claim ring waits for it.
+#[sqlx::test(migrations = false)]
+async fn a_long_attempt_claimed_from_a_parked_slot_is_parked(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_again").await?;
+    enqueue(&pool, &store, LANE, 0..3).await?;
+    wrap_ring(&pool, &store).await?;
+    assert_eq!(park_all(&pool, &store, LANE, 0).await?, 3);
+    let claimed = store
+        .claim_runtime_batch(&pool, LANE, 3, Duration::from_secs(600))
+        .await?;
+    assert_eq!(claimed.len(), 3);
+    assert_eq!(
+        store.park_attempts(&pool, Duration::ZERO).await?,
+        AttemptParkOutcome::Parked {
+            attempts: 3,
+            more: false
+        }
+    );
+    assert_eq!(
+        store.park_attempts(&pool, Duration::ZERO).await?,
+        AttemptParkOutcome::Nothing
+    );
+    store.rotate_claims(&pool).await?;
+    let pruned = store.prune_oldest_claims(&pool).await?;
+    assert!(
+        matches!(pruned, PruneOutcome::Pruned { slot: 0, .. }),
+        "{pruned:?}"
+    );
+    assert_eq!(
+        store.complete_runtime_batch(&pool, &claimed).await?.len(),
+        claimed.len()
+    );
+    Ok(())
+}
+
+/// Each claim slot is searched by itself, and the leases after them.
+#[sqlx::test(migrations = false)]
+async fn the_oldest_attempts_are_found_first_across_claim_slots(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_oldest").await?;
+    enqueue(&pool, &store, LANE, 0..6).await?;
+    let mut started = Vec::new();
+    for round in 0..3 {
+        let claimed = store
+            .claim_runtime_batch(&pool, LANE, 2, Duration::from_secs(600))
+            .await?;
+        assert_eq!(claimed.len(), 2);
+        started.extend(claimed.iter().map(|job| (job.job.id, job.job.run_lease)));
+        if round < 2 {
+            store.rotate_claims(&pool).await?;
+        }
+    }
+    for (job_id, run_lease) in [started[0], started[3]] {
+        store
+            .register_callback(&pool, job_id, run_lease, Duration::from_secs(600))
+            .await?;
+    }
+    for limit in [1, 3, 5, 6, 100] {
+        let found = store
+            .long_attempts_in_rings(&pool, Duration::ZERO, limit)
+            .await?;
+        assert_eq!(found, started[..limit.min(6)]);
+    }
+    Ok(())
+}
+
+/// The search runs while a ring is full, so it must not wait for, or hold, a
+/// queue slot that none of its attempts came from.
+#[sqlx::test(migrations = false)]
+async fn looking_for_long_attempts_leaves_other_queue_slots_alone(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_search_locks").await?;
+    enqueue(&pool, &store, LANE, 0..4).await?;
+    let claimed = store
+        .claim_runtime_batch(&pool, LANE, 4, Duration::from_secs(600))
+        .await?;
+    assert_eq!(claimed.len(), 4);
+    let home = slots_holding(&pool, &store, LANE).await?;
+    assert_eq!(home.len(), 1);
+
+    let mut truncating = pool.begin().await?;
+    for slot in 0..store.queue_slot_count() as i32 {
+        if slot != home[0] {
+            for table in ["ready_entries", "done_entries"] {
+                sqlx::query(audited_sql(format!(
+                    "LOCK TABLE parking_search_locks.{table}_{slot} IN ACCESS EXCLUSIVE MODE"
+                )))
+                .execute(&mut *truncating)
+                .await?;
+            }
+        }
+    }
+    let found = tokio::time::timeout(
+        Duration::from_secs(20),
+        store.long_attempts_in_rings(&pool, Duration::ZERO, 100),
+    )
+    .await
+    .expect("the search reads only the slot its attempts came from")?;
+    assert_eq!(found.len(), 4);
+    truncating.rollback().await?;
+    Ok(())
+}
+
+/// A terminal row can precede its claim's closure. Such claims are the oldest
+/// ones, and however many there are, the search goes on to the running ones.
+#[sqlx::test(migrations = false)]
+async fn finished_claims_do_not_hide_running_ones_from_the_search(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_search_done").await?;
+    enqueue(&pool, &store, LANE, 0..6).await?;
+    let mut claimed = Vec::new();
+    for _ in 0..3 {
+        claimed.extend(
+            store
+                .claim_runtime_batch(&pool, LANE, 2, Duration::from_secs(600))
+                .await?,
+        );
+    }
+    assert_eq!(claimed.len(), 6);
+    store.complete_runtime_batch(&pool, &claimed[..4]).await?;
+    for table in ["lease_claim_closures", "lease_claim_closure_batches"] {
+        sqlx::query(audited_sql(format!(
+            "DELETE FROM parking_search_done.{table}"
+        )))
+        .execute(&pool)
+        .await?;
+    }
+    let running: Vec<_> = claimed[4..]
+        .iter()
+        .map(|job| (job.job.id, job.job.run_lease))
+        .collect();
+    for limit in [1, 2, 3, 100] {
+        let found = store
+            .long_attempts_in_rings(&pool, Duration::ZERO, limit)
+            .await?;
+        assert_eq!(found, running[..limit.min(2)], "limit {limit}");
+    }
+    Ok(())
+}
+
+/// Moves fill the parked partition faster than statistics are gathered on it.
+/// A heartbeat must look its attempts up one by one even so: comparing every
+/// one of them with every parked lease takes seconds once there are thousands.
+/// Nor may it keep the plan of its first heartbeats: with few leases parked,
+/// reading them all is the cheapest lookup.
+#[sqlx::test(migrations = false)]
+async fn a_heartbeat_reads_only_its_own_parked_leases(pool: PgPool) -> TestResult {
+    const PARKED: usize = 1_000;
+    const NAMED: usize = 20;
+    let store = install(&pool, "parking_heartbeat").await?;
+    enqueue(&pool, &store, LANE, 0..PARKED as i64).await?;
+    let mut claimed = Vec::new();
+    while claimed.len() < PARKED {
+        let batch = store
+            .claim_runtime_batch(&pool, LANE, 200, Duration::from_secs(600))
+            .await?;
+        assert!(!batch.is_empty());
+        claimed.extend(batch);
+    }
+    let found = store
+        .long_attempts_in_rings(&pool, Duration::ZERO, PARKED)
+        .await?;
+    let refs: Vec<_> = claimed[..NAMED]
+        .iter()
+        .map(|job| {
+            ClaimHeartbeatRef::from_claim(job.job.id, job.job.run_lease, &job.claim)
+                .expect("a compact claim")
+        })
+        .collect();
+    let (first, rest): (Vec<_>, Vec<_>) = found
+        .into_iter()
+        .partition(|attempt| refs.iter().any(|named| named.job_id == attempt.0));
+    store.park_attempts_found(&pool, &first).await?;
+    // PostgreSQL settles on one plan for a prepared statement after five uses
+    // on a connection.
+    for _ in 0..10 * pool.size() {
+        assert_eq!(store.heartbeat_claims_batch(&pool, &refs).await?, NAMED);
+    }
+    for batch in rest.chunks(PARK_ATTEMPT_BATCH) {
+        store.park_attempts_found(&pool, batch).await?;
+    }
+
+    let parked: i64 = sqlx::query_scalar("SELECT count(*) FROM parking_heartbeat.leases_1000")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(parked as usize, PARKED);
+    let rows_read = || async {
+        // A backend reports what it read at most once a second.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        for _ in 0..pool.size() {
+            sqlx::query("SELECT pg_stat_force_next_flush()")
+                .execute(&pool)
+                .await?;
+        }
+        TestResult::Ok(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_all_tables \
+                 WHERE schemaname = 'parking_heartbeat' AND relname = 'leases_1000'",
+            )
+            .fetch_one(&pool)
+            .await?,
+        )
+    };
+    let before = rows_read().await?;
+    assert_eq!(store.heartbeat_claims_batch(&pool, &refs).await?, NAMED);
+    let read = rows_read().await? - before;
+    assert!(
+        (1..=5 * NAMED as i64).contains(&read),
+        "{NAMED} heartbeats read {read} of {PARKED} parked leases"
+    );
+    Ok(())
+}
+
+/// Under load some transaction nearly always has a lock on `leases`. Only an
+/// attempt that has a lease needs the table to itself, and the ones that wait
+/// for it do not hold up the ones behind them.
+#[sqlx::test(migrations = false)]
+async fn attempts_without_a_lease_are_parked_while_leases_is_in_use(pool: PgPool) -> TestResult {
+    const LEASED: usize = 250;
+    let store = install(&pool, "parking_busy").await?;
+    enqueue(&pool, &store, LANE, 0..LEASED as i64 + 50).await?;
+    let mut claimed = Vec::new();
+    while claimed.len() < LEASED + 50 {
+        let batch = store
+            .claim_runtime_batch(&pool, LANE, 100, Duration::from_secs(600))
+            .await?;
+        assert!(!batch.is_empty());
+        claimed.extend(batch);
+    }
+    claimed.sort_by_key(|entry| (entry.job.attempted_at, entry.job.id));
+    for entry in &claimed[..LEASED] {
+        store
+            .register_callback(
+                &pool,
+                entry.job.id,
+                entry.job.run_lease,
+                Duration::from_secs(600),
+            )
+            .await?;
+    }
+    let park = || async {
+        let found = store
+            .long_attempts_in_rings(&pool, Duration::ZERO, 1_000)
+            .await?;
+        let mut outcomes = Vec::new();
+        for batch in found.chunks(PARK_ATTEMPT_BATCH) {
+            outcomes.push(store.park_attempts_found(&pool, batch).await?);
+        }
+        TestResult::Ok(outcomes)
+    };
+    let parked = |attempts, more| AttemptParkOutcome::Parked { attempts, more };
+
+    let mut writer = pool.begin().await?;
+    sqlx::query("LOCK TABLE parking_busy.leases IN ROW EXCLUSIVE MODE")
+        .execute(&mut *writer)
+        .await?;
+    assert_eq!(
+        park().await?,
+        [AttemptParkOutcome::Blocked, parked(50, true)]
+    );
+    assert_eq!(park().await?, [AttemptParkOutcome::Blocked; 2]);
+    writer.commit().await?;
+    assert_eq!(park().await?, [parked(200, true), parked(50, false)]);
+    assert_eq!(park().await?, []);
+    assert_eq!(
+        store.complete_runtime_batch(&pool, &claimed).await?.len(),
+        claimed.len()
+    );
     Ok(())
 }
 

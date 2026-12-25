@@ -958,6 +958,15 @@ async fn claim_batch_releases_keys_in_key_order() {
 async fn rescue_releases_keys_in_key_order(to_dlq: bool) {
     let _guard = GUARD.lock().await;
     let pool = queue_storage_pool().await;
+    // One rescue takes a bounded number of jobs. Expired claims that other
+    // tests left in this database would use that up before these jobs' turn.
+    let storage = QueueStorage::new(QueueStorageConfig::default()).expect("queue storage");
+    while !storage
+        .rescue_expired_deadlines_with_dlq(&pool, &|_| false)
+        .await
+        .expect("rescue leftover claims")
+        .is_empty()
+    {}
     for round in 0..ROUNDS {
         let queue = unique_queue("claim_order_rescue");
         let max_attempts = if to_dlq { 1 } else { 25 };
@@ -1104,8 +1113,8 @@ fn unique_key_of(params: &InsertParams) -> Vec<u8> {
     .to_vec()
 }
 
-/// `insert_many` reserves its rows' lane before it claims the second row's
-/// key unless it takes every key first.
+/// `insert_many` takes every key of its batch before it reserves a lane, so a
+/// fresh enqueue that holds one of the keys is never waiting for that lane.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn insert_many_and_fresh_enqueue_of_one_key_do_not_deadlock() {
     let _guard = GUARD.lock().await;

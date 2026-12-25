@@ -137,6 +137,22 @@ pub async fn recreate_database(config: &SoakConfig) -> Result<(), String> {
         .await
         .map_err(|error| format!("migrate: {error}"))?;
     awa_testing::setup::activate_queue_storage(&pool).await;
+    for (enabled, statement) in [
+        (
+            config.ring_parking,
+            "SELECT awa.configure_ring_parking('awa', $1)",
+        ),
+        (
+            config.claim_routes,
+            "SELECT awa.configure_claim_routes('awa', $1)",
+        ),
+    ] {
+        sqlx::query(statement)
+            .bind(enabled)
+            .execute(&pool)
+            .await
+            .map_err(|error| format!("{statement}: {error}"))?;
+    }
     pool.close().await;
     if restricted_roles {
         let superuser = connect_pool(&config.database_url, "awa_soak_setup_grants", 1)

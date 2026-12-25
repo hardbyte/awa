@@ -28,31 +28,40 @@ Cancelled rows are dropped rather than moved. Their terminal rows stay in the so
 
 **Long-running attempts move too.** When a full queue, claim or lease ring is held by an open attempt, the leader moves every attempt that is at least 60 seconds old. Moving an attempt puts its lease in `leases_1000`, a partition outside the lease ring, puts its ready row in the active parked slot, and closes its claim with the outcome `parked`. An attempt moves only once its lane's claim cursor has passed it: a claim commits before the cursor moves, and the fold that moves it otherwise looks for evidence in the slot the lane now routes to, where a moved row has none. If the cursor lags, the leader advances it and moves the attempt on a later tick. The attempt keeps its `run_lease`, heartbeat, deadline and callback, and its handler is not interrupted. It ends through the same calls, which find it by `job_id` and `run_lease`.
 
-One transaction moves at most 200 attempts. It holds the ring serializer, each attempt's advisory lock and `EXCLUSIVE` on the `leases` parent. It never queues for an attempt lock and waits at most 100 ms for the table; whatever it cannot have, it leaves for the next tick.
+One transaction moves at most 200 attempts. It holds the ring serializer, each attempt's advisory lock and, if any of them already has a lease, `EXCLUSIVE` on the `leases` parent. It never queues for an attempt lock and waits at most 100 ms for the table; whatever it cannot have, it leaves for the next tick. Under load the table is rarely free. Most long attempts have only a claim, and those move without the table lock: nothing gives an attempt a lease without its advisory lock, and a call that ends one takes that lock before it looks for the claim and looks for a lease after it.
+
+One tick looks for such attempts once and moves them batch by batch for up to 2 seconds, because the ring cannot turn before every such attempt in its oldest slot has moved. A batch it has to leave does not stop the ones behind it. The search runs with JIT compilation off, which otherwise took seconds once the rings were full. It reads one claim slot at a time and checks each claim it finds for a terminal row only in the queue slot the claim came from, each read in its own transaction, so that it never holds the queue slots prune wants to free. While none of them is old enough, prune looks at the ring again every 5 seconds instead of backing off for up to 32.
 
 - A completion, cancel or rescue that waited on a lease row would find it gone after the move and report a running attempt as lost. The table lock makes it wait before its statement takes a snapshot, so it finds the row in its new partition.
 - A heartbeat normally finds an attempt by its claim. One that finds no open claim looks in `leases_1000` and locks the row before it writes, so it cannot bring back the state of an attempt that has just ended.
+- A heartbeat does not wait for an attempt that is being moved. It skips it, and the next pass comes back to it. For compact claims, the default, the same pass already tries again, up to five times, 200 ms apart, or less when heartbeats are frequent.
 - An attempt that had no lease gets one whose heartbeat is its start time, unless `attempt_state` holds a newer one, so moving it cannot make a dead worker look alive.
+- An attempt claimed from the active parked slot keeps its ready row where it is. Its lease and its claim still move out of their rings.
+- A lease made for the move is made in `leases_1000` directly. Made in the lease ring first, each move would leave a dead row there for the ring to rotate and prune.
 
-`leases_1000` is never truncated. It holds one row per long attempt and relies on autovacuum.
+`leases_1000` is never truncated. It holds one row per long attempt and relies on autovacuum. The lease ring's idle check leaves it out; otherwise one parked attempt would keep an unused lease ring rotating and pruning.
 
 **The parked slots take turns.** Moved rows go to the active slot. When nothing in it is pending or running, it is truncated in place. When at least 1,000 of its positions, and at least half of them, are spent, the two swap roles, what is still pending or running moves to the new active slot, and the old one is truncated. Each swap copies at most as many rows as were spent, so parked storage stays within a constant factor of the parked backlog. Emptying a parked slot uses the same checks, retention of failed jobs and counter folding as pruning a ring slot.
 
 `AwaParkedSlots` models the lane with evidence that commits before the cursor moves, two-step cancels, batched moves, slot swaps and prune. It also moves claimed rows, as the attempt mover does. No row is skipped, lost or run twice, a job reported cancelled never runs, and maintenance can always free a full ring slot without waiting for a claim. Dropping the evidence check, or the attempt mover's cursor check, runs a job twice; dropping the lock on the source partition runs a cancelled job.
 
-`AwaParkedAttempts` models one attempt against the calls that end it, its heartbeat and prune. It ends once, is never reported lost while it runs, keeps its ready row until it ends, can always be heartbeaten, and leaves no state behind. Each of the four guards (the table lock, completion by identity, the heartbeat's second look and its row lock) breaks one of these when removed.
+`AwaParkedAttempts` models one attempt against the calls that end it, its heartbeat and prune. It ends once, is never reported lost while it runs, keeps its ready row until it ends, can always be heartbeaten, leaves no state behind, and once parked holds nothing in the claim ring. It may have been claimed from a ring slot or from a parked one. Each of the five guards (the table lock, completion by identity, the heartbeat's second look, its row lock, and closing the claim of an attempt whose row is already in place) breaks one of these when removed.
 
-### Opt-in, and mixed versions
+`AwaBoundedLockWaits` runs both movers beside claims, completions, rescues and prune. They can meet in a cycle, but a mover's 100 ms `lock_timeout` always ends it.
 
-The migration installs functions only. A schema that does not enable parking keeps its partitions, claim functions and plans.
+### On in new databases, opt-in elsewhere, and mixed versions
 
-A binary before 0.7.0 claims, completes and cancels parked rows correctly, but as maintenance leader it never empties a parked slot, so enabling is refused while one is live, by the fleet check v066 uses. That check covers only the moment of enabling. Its completion also cannot end an attempt whose row has moved, so attempts stay where they are while an older runtime that joined later is live, and move again once it is gone. The check reads runtime snapshots, so it misses an older runtime that has not reported for 90 seconds but still works. If an attempt of such a runtime moves, its completion and heartbeats no longer find it, and the job is rescued and runs again. `test_released_worker_beside_parked_slots` runs a released 0.6 worker through these cases. Turning parking off stops new moves; rows already parked are still claimed and their slots still emptied.
+Migration v071 installs functions only. A schema that does not enable parking keeps its partitions, claim functions and plans.
+
+From v079 a database starts with parking and compact claim routing on if no job ID was ever drawn from it and no runtime ever reported. Without parking, one stalled queue stops reclamation for all of them, and nothing warns a new user of that until it happens. In five one-hour mixed soaks, parking cut the longest gap between queue prunes from about 360 to 180 seconds and the peak database size by 37%, and routing cut the database time of claims by 45%; neither lost or repeated a job. A database that was used before keeps both off, even with no runtime live, because an older binary may come back to it. Its owner enables them once the fleet runs 0.7.
+
+A binary before 0.7.0 claims, completes and cancels parked rows correctly, but as maintenance leader it never empties a parked slot, so enabling is refused while one is live, by the fleet check v066 uses. That check covers only the moment of enabling. Before 0.6.21 its completion also cannot end an attempt whose row has moved, so attempts stay where they are while an older runtime that joined later is live, and move again once it is gone. The check reads runtime snapshots, so it misses an older runtime that has not reported for 90 seconds but still works. If an attempt of such a runtime moves, its heartbeats no longer find it, and the job is rescued and runs again. A completion that comes before the rescue ends the job from 0.6.21 on, and is lost before that. `test_released_worker_beside_parked_slots` runs a released 0.6 worker through these cases. Turning parking off stops new moves; rows already parked are still claimed and their slots still emptied.
 
 Parking needs receipt mode.
 
 ### With compact claim routing
 
-[Compact claim routing](../upgrade-0.6-to-0.7.md#optional-compact-claim-routing-v066) keeps claims from locking every slot, which holds up prune ([#721](https://github.com/hardbyte/awa/issues/721)). Parking frees a slot that nothing else will. A busy schema can need both, and from v076 they work together, enabled in either order.
+[Compact claim routing](../parked-slots-and-claim-routing.md#compact-claim-routing) keeps claims from locking every slot, which holds up prune ([#721](https://github.com/hardbyte/awa/issues/721)). Parking frees a slot that nothing else will. A busy schema can need both, and from v076 they work together, enabled in either order.
 
 The directory covers the parked slots as it does a sealed ring slot: the insert trigger on their segments records a bound for each segment a move writes, and a refresh summarises them. They are never opened, so the trigger stays. A slot that is not summarised yet is probed by every claim, as in the ring, so enabling either feature on a live schema hides no row.
 
@@ -65,7 +74,7 @@ The directory covers the parked slots as it does a sealed ring slot: the insert 
 - A stalled backlog costs its own size, copied once, instead of the write rate of every queue for as long as it stalls. Copying writes WAL for each moved row and leaves dead rows in a slot that is about to be truncated.
 - Without compact routing, a claim on a schema with parking plans against two more partitions. Reads that visit every slot visit two more.
 - A migration that adds a per-slot object to a queue-ring table must also add it to slots 1000 and 1001 where `parked_slots` exists. A loop over `queue_ring_state.slot_count` misses them.
-- While up to 200 attempts move, completions, callbacks and progress writes of attempts that have a lease wait. Short jobs complete through their claim and do not.
+- While a batch moves that contains an attempt with a lease, completions, callbacks and progress writes of attempts that have a lease wait. Short jobs complete through their claim and do not.
 - A steady flow of attempts longer than a minute is written once more each, and only while a ring is full.
 
 ## Alternatives considered

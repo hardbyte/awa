@@ -7,6 +7,7 @@ use crate::heartbeat::HeartbeatService;
 use crate::maintenance::{MaintenanceService, RetentionPolicy};
 use crate::runtime::{InFlightMap, InFlightRegistry};
 use crate::runtime_control::{MaintenanceBranch, PruneControl};
+use crate::snapshot_age::SnapshotAge;
 use crate::storage::{QueueStorageRuntime, RuntimeStorage};
 use awa_model::admin::{
     self, JobKindDescriptor, NamedJobKindDescriptor, NamedQueueDescriptor, QueueDescriptor,
@@ -14,6 +15,7 @@ use awa_model::admin::{
     RuntimeSnapshotInput, StorageCapability, TransitionRole,
 };
 use awa_model::audited_sql;
+use awa_model::begin_with_step;
 use awa_model::isolation::BeginReadCommitted;
 use awa_model::{
     storage as transition, JobArgs, PartitionedQueue, PeriodicJob, QueueStorageConfig,
@@ -67,6 +69,10 @@ pub enum BuildError {
     InvalidTerminalCountRollupInterval,
     #[error("heartbeat_interval must be > 0")]
     InvalidHeartbeatInterval,
+    /// A timer set to run every zero seconds. The field is the builder
+    /// setting's name.
+    #[error("{0} must be > 0")]
+    ZeroInterval(&'static str),
     #[error("invalid queue storage config: {0}")]
     InvalidQueueStorage(String),
     #[error("invalid AWA_HEALTH_ADDR '{0}': expected a socket address like 0.0.0.0:8321")]
@@ -173,6 +179,7 @@ pub struct ClientBuilder {
     callback_rescue_interval: Option<Duration>,
     rescue_pass_budget: Option<Duration>,
     rescue_pass_max_rows: Option<usize>,
+    ring_authority_auto_flip: bool,
     periodic_jobs: Vec<PeriodicJob>,
     periodic_reconciliation: Option<awa_model::PeriodicReconciliation>,
     global_max_workers: Option<u32>,
@@ -207,6 +214,53 @@ pub struct ClientBuilder {
 }
 
 impl ClientBuilder {
+    /// Hold every configured time to what PostgreSQL can add to a timestamp,
+    /// so that `Duration::MAX` works as "never".
+    fn hold_durations(&mut self) {
+        let queues = self.queues.iter_mut().flat_map(|(_, queue)| {
+            [
+                &mut queue.deadline_duration,
+                &mut queue.priority_aging_interval,
+            ]
+        });
+        let overrides = self
+            .queue_retention_overrides
+            .values_mut()
+            .flat_map(|policy| {
+                [&mut policy.completed, &mut policy.failed]
+                    .into_iter()
+                    .chain(policy.dlq.as_mut())
+            });
+        let optional = [
+            &mut self.heartbeat_rescue_interval,
+            &mut self.heartbeat_staleness,
+            &mut self.deadline_rescue_interval,
+            &mut self.callback_rescue_interval,
+            &mut self.priority_aging_interval,
+            &mut self.terminal_count_rollup_interval,
+            &mut self.completed_retention,
+            &mut self.failed_retention,
+            &mut self.descriptor_retention,
+            &mut self.cleanup_interval,
+            &mut self.queue_stats_interval,
+            &mut self.dlq_retention,
+        ]
+        .into_iter()
+        .filter_map(Option::as_mut);
+        let required = [
+            &mut self.runtime_snapshot_interval,
+            &mut self.heartbeat_interval,
+        ];
+        for duration in required
+            .into_iter()
+            .chain(queues)
+            .chain(overrides)
+            .chain(optional)
+        {
+            *duration = (*duration).min(awa_model::reschedule::MAX_DELAY);
+        }
+    }
+
     pub fn new(pool: PgPool) -> Self {
         // #169: keep lease rotation on the same conservative cadence as
         // queue / claim rotation. Faster lease rotation only advances a
@@ -243,6 +297,7 @@ impl ClientBuilder {
             callback_rescue_interval: None,
             rescue_pass_budget: None,
             rescue_pass_max_rows: None,
+            ring_authority_auto_flip: true,
             periodic_jobs: Vec::new(),
             periodic_reconciliation: None,
             global_max_workers: None,
@@ -833,6 +888,20 @@ impl ClientBuilder {
         self
     }
 
+    /// Whether this runtime, as maintenance leader, may finish an upgrade from
+    /// 0.6 on its own (default: true).
+    ///
+    /// Once every live runtime has been on 0.7 for 10 minutes, the leader moves
+    /// the ring cursors to their append-only ledger. After that a 0.6 worker
+    /// can no longer turn the storage rings, so rolling back to 0.6 is not
+    /// possible. Pass `false` to keep that option open, on every runtime that
+    /// may lead, and run `awa storage flip-ring-authority` when you no longer
+    /// need it.
+    pub fn ring_authority_auto_flip(mut self, enabled: bool) -> Self {
+        self.ring_authority_auto_flip = enabled;
+        self
+    }
+
     /// Set the deadline rescue interval (default: 30s).
     pub fn deadline_rescue_interval(mut self, interval: Duration) -> Self {
         self.deadline_rescue_interval = Some(interval);
@@ -1181,6 +1250,7 @@ impl ClientBuilder {
 
     /// Build the client.
     pub fn build(mut self) -> Result<Client, BuildError> {
+        self.hold_durations();
         let periodic_manifest = if let Some(config) = &self.periodic_reconciliation {
             config
                 .validate()
@@ -1262,7 +1332,9 @@ impl ClientBuilder {
                 .into_iter()
                 .flatten()
             {
-                if rl.max_rate <= 0.0 {
+                // NaN compares false with everything, and a bucket that
+                // refills at NaN never limits.
+                if rl.max_rate.is_nan() || rl.max_rate <= 0.0 {
                     return Err(BuildError::InvalidRateLimit);
                 }
             }
@@ -1297,10 +1369,43 @@ impl ClientBuilder {
         if self.heartbeat_interval.is_zero() {
             return Err(BuildError::InvalidHeartbeatInterval);
         }
+        // Tokio's timers panic on a zero period, which would end the
+        // maintenance task and leave the client running without one.
+        let mut intervals = vec![
+            ("promote_interval", Some(self.promote_interval)),
+            ("heartbeat_rescue_interval", self.heartbeat_rescue_interval),
+            ("deadline_rescue_interval", self.deadline_rescue_interval),
+            ("callback_rescue_interval", self.callback_rescue_interval),
+            ("leader_election_interval", self.leader_election_interval),
+            ("leader_check_interval", self.leader_check_interval),
+            ("cleanup_interval", self.cleanup_interval),
+            (
+                "runtime_snapshot_interval",
+                Some(self.runtime_snapshot_interval),
+            ),
+            ("priority_aging_interval", self.priority_aging_interval),
+            ("queue_stats_interval", self.queue_stats_interval),
+        ];
+        if let Some(runtime) = self.storage.queue_storage() {
+            intervals.extend([
+                ("queue_rotate_interval", Some(runtime.queue_rotate_interval)),
+                ("lease_rotate_interval", Some(runtime.lease_rotate_interval)),
+                ("claim_rotate_interval", Some(runtime.claim_rotate_interval)),
+            ]);
+        }
+        if let Some((name, _)) = intervals
+            .into_iter()
+            .find(|(_, interval)| interval.is_some_and(|interval| interval.is_zero()))
+        {
+            return Err(BuildError::ZeroInterval(name));
+        }
 
         // Validate weighted mode constraints
         let overflow_pool = if let Some(global_max) = self.global_max_workers {
-            let total_min: u32 = self.queues.iter().map(|(_, c)| c.min_workers).sum();
+            let total_min = self
+                .queues
+                .iter()
+                .fold(0u32, |sum, (_, c)| sum.saturating_add(c.min_workers));
             if total_min > global_max {
                 return Err(BuildError::MinWorkersExceedGlobal {
                     total_min,
@@ -1320,7 +1425,7 @@ impl ClientBuilder {
 
         // Warn if heartbeat_staleness is less than 3× heartbeat_interval
         if let Some(staleness) = self.heartbeat_staleness {
-            let min_safe = self.heartbeat_interval * 3;
+            let min_safe = self.heartbeat_interval.saturating_mul(3);
             if staleness < min_safe {
                 tracing::warn!(
                     heartbeat_staleness_ms = staleness.as_millis() as u64,
@@ -1403,6 +1508,7 @@ impl ClientBuilder {
             callback_rescue_interval: self.callback_rescue_interval,
             rescue_pass_budget: self.rescue_pass_budget,
             rescue_pass_max_rows: self.rescue_pass_max_rows,
+            ring_authority_auto_flip: self.ring_authority_auto_flip,
             periodic_jobs: Arc::new(self.periodic_jobs),
             periodic_reconciliation: self.periodic_reconciliation,
             periodic_manifest,
@@ -1427,6 +1533,7 @@ impl ClientBuilder {
             leader_check_interval: self.leader_check_interval,
             maintenance_leader: self.maintenance_leader,
             leader_visibility: Arc::new(LeaderVisibility::default()),
+            snapshot_age: Arc::new(SnapshotAge::new(self.runtime_snapshot_interval)),
             priority_aging_interval: self.priority_aging_interval,
             terminal_count_rollup_interval: self.terminal_count_rollup_interval,
             completed_retention: self.completed_retention,
@@ -1512,6 +1619,7 @@ pub struct Client {
     callback_rescue_interval: Option<Duration>,
     rescue_pass_budget: Option<Duration>,
     rescue_pass_max_rows: Option<usize>,
+    ring_authority_auto_flip: bool,
     periodic_jobs: Arc<Vec<PeriodicJob>>,
     periodic_reconciliation: Option<awa_model::PeriodicReconciliation>,
     periodic_manifest: Option<Arc<awa_model::cron_reconciliation::PeriodicManifest>>,
@@ -1546,6 +1654,7 @@ pub struct Client {
     leader_check_interval: Option<Duration>,
     maintenance_leader: bool,
     leader_visibility: Arc<LeaderVisibility>,
+    snapshot_age: Arc<SnapshotAge>,
     priority_aging_interval: Option<Duration>,
     terminal_count_rollup_interval: Option<Duration>,
     completed_retention: Option<Duration>,
@@ -1614,7 +1723,11 @@ struct RuntimeReporterState {
     runtime_control: Arc<PruneControl>,
     maintenance_leader: bool,
     leader_visibility: Arc<LeaderVisibility>,
+    snapshot_age: Arc<SnapshotAge>,
 }
+
+/// How often a runtime checks that the others still count its fleet shares.
+const FLEET_SHARE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// What an opted-out runtime last saw of the runtimes that may lead, so it
 /// warns when that count reaches zero rather than on every snapshot.
@@ -1910,6 +2023,7 @@ impl Client {
             metrics: self.metrics.clone(),
             maintenance_leader: self.maintenance_leader,
             leader_visibility: self.leader_visibility.clone(),
+            snapshot_age: self.snapshot_age.clone(),
         }
     }
 
@@ -2062,6 +2176,12 @@ impl Client {
             warn!(error = %err, "Initial prune control read unavailable; reclamation stays closed");
         }
         let effective_storage = self.resolve_effective_storage().await?;
+        // Checked on canonical storage too: maintenance uses the configured
+        // store as soon as routing flips.
+        if let Some(runtime) = self.storage.queue_storage() {
+            let mut conn = self.pool.acquire().await?;
+            runtime.store.check_ring_slot_counts(&mut conn).await?;
+        }
         {
             let mut guard = self.effective_storage.write().await;
             *guard = effective_storage.clone();
@@ -2141,6 +2261,12 @@ impl Client {
             runtime_worker_capacity,
         );
 
+        let heartbeat_staleness = self
+            .heartbeat_staleness
+            .unwrap_or(crate::maintenance::DEFAULT_HEARTBEAT_STALENESS);
+        let attempt_guard_budget =
+            attempt_guard_budget(heartbeat_staleness, self.heartbeat_interval);
+
         // Create executor with metrics
         let executor = Arc::new(JobExecutor::new(
             self.pool.clone(),
@@ -2160,6 +2286,7 @@ impl Client {
             self.max_concurrent_finalizes.unwrap_or_else(|| {
                 (self.pool.options().get_max_connections() as usize / 4).clamp(4, 64)
             }),
+            attempt_guard_budget,
         ));
 
         // Admin cancellation listener: fires the in-flight cancel flag
@@ -2202,7 +2329,8 @@ impl Client {
             self.heartbeat_alive.clone(),
             self.service_cancel.clone(),
             self.metrics.clone(),
-        );
+        )
+        .staleness(heartbeat_staleness);
         service_handles.push(tokio::spawn(async move {
             heartbeat.run().await;
         }));
@@ -2264,7 +2392,9 @@ impl Client {
         if let Some(interval) = self.leader_check_interval {
             maintenance = maintenance.leader_check_interval(interval);
         }
-        maintenance = maintenance.leader_eligible(self.maintenance_leader);
+        maintenance = maintenance
+            .leader_eligible(self.maintenance_leader)
+            .ring_authority_auto_flip(self.ring_authority_auto_flip);
         if let Some(interval) = self.priority_aging_interval {
             maintenance = maintenance.priority_aging_interval(interval);
         }
@@ -2355,6 +2485,7 @@ impl Client {
                 self.runtime_instance_id,
                 rates,
                 overrides_tx,
+                self.snapshot_age.clone(),
                 self.dispatch_cancel.clone(),
             )));
         }
@@ -2502,7 +2633,12 @@ impl Client {
 
         // Claim queries can still be blocked in PostgreSQL after cancellation.
         // Dispatcher exit and worker drain share the caller's time budget.
-        let drain_deadline = tokio::time::Instant::now() + timeout;
+        // An `Instant` can't hold `Duration::MAX`, the usual way to write "for
+        // as long as it takes".
+        let now = tokio::time::Instant::now();
+        let drain_deadline = now
+            .checked_add(timeout)
+            .unwrap_or(now + awa_model::reschedule::MAX_DELAY);
         // Phase 3: Wait for dispatchers to exit their poll loops
         let mut dispatcher_handles: Vec<_> = {
             let mut guard = self.dispatcher_handles.write().await;
@@ -2603,10 +2739,16 @@ impl Client {
         default_action: awa_model::DefaultAction,
         run_lease: Option<i64>,
     ) -> Result<awa_model::ResolveOutcome, awa_model::AwaError> {
-        let mut tx = self.pool.begin_read_committed().await?;
-        let outcome =
-            admin::resolve_callback_in_tx(&mut tx, callback_id, payload, default_action, run_lease)
-                .await?;
+        let (mut tx, outcome) = begin_with_step!(&self.pool, |tx| {
+            admin::resolve_callback_in_tx(
+                tx,
+                callback_id,
+                payload.clone(),
+                default_action,
+                run_lease,
+            )
+            .await
+        });
         // ADR-029: dispatch follow-up specs in the same transaction. A
         // spec failure rolls the transition back together with the
         // follow-up, so callers can retry the external callback rather
@@ -2663,8 +2805,9 @@ impl Client {
         payload: Option<serde_json::Value>,
         run_lease: Option<i64>,
     ) -> Result<awa_model::JobRow, awa_model::AwaError> {
-        let mut tx = self.pool.begin_read_committed().await?;
-        let job = admin::complete_external_in_tx(&mut tx, callback_id, payload, run_lease).await?;
+        let (mut tx, job) = begin_with_step!(&self.pool, |tx| {
+            admin::complete_external_in_tx(tx, callback_id, payload.clone(), run_lease).await
+        });
         self.dispatch_callback_followups_in_tx(
             &mut tx,
             &job,
@@ -2691,9 +2834,9 @@ impl Client {
         callback_id: Uuid,
         opts: awa_model::ExternalCompletion,
     ) -> Result<awa_model::JobRow, awa_model::AwaError> {
-        let mut tx = self.pool.begin_read_committed().await?;
-        let (job, dropped) =
-            admin::complete_external_reporting_output_in_tx(&mut tx, callback_id, opts).await?;
+        let (mut tx, (job, dropped)) = begin_with_step!(&self.pool, |tx| {
+            admin::complete_external_reporting_output_in_tx(tx, callback_id, opts.clone()).await
+        });
         self.dispatch_callback_followups_in_tx(
             &mut tx,
             &job,
@@ -2725,8 +2868,9 @@ impl Client {
         error: &str,
         run_lease: Option<i64>,
     ) -> Result<awa_model::JobRow, awa_model::AwaError> {
-        let mut tx = self.pool.begin_read_committed().await?;
-        let job = admin::fail_external_in_tx(&mut tx, callback_id, error, run_lease).await?;
+        let (mut tx, job) = begin_with_step!(&self.pool, |tx| {
+            admin::fail_external_in_tx(tx, callback_id, error, run_lease).await
+        });
         let outcome_ctx = crate::enqueue_specs::OutcomeContext::Exhausted {
             error: error.to_string(),
             attempt: job.attempt,
@@ -2767,18 +2911,19 @@ impl Client {
         callback_id: Uuid,
         run_lease: Option<i64>,
     ) -> Result<awa_model::JobRow, awa_model::AwaError> {
-        let mut tx = self.pool.begin_read_committed().await?;
-        let parked_attempt: Option<i16> = sqlx::query_scalar(
-            "SELECT attempt FROM awa.jobs \
-             WHERE callback_id = $1 AND state = 'waiting_external' \
-               AND ($2::bigint IS NULL OR run_lease = $2)",
-        )
-        .bind(callback_id)
-        .bind(run_lease)
-        .fetch_optional(&mut *tx)
-        .await?;
-
-        let job = admin::retry_external_in_tx(&mut tx, callback_id, run_lease).await?;
+        let (mut tx, (parked_attempt, job)) = begin_with_step!(&self.pool, |tx| {
+            let parked_attempt: Option<i16> = sqlx::query_scalar(
+                "SELECT attempt FROM awa.jobs \
+                 WHERE callback_id = $1 AND state = 'waiting_external' \
+                   AND ($2::bigint IS NULL OR run_lease = $2)",
+            )
+            .bind(callback_id)
+            .bind(run_lease)
+            .fetch_optional(tx.as_mut())
+            .await?;
+            let job = admin::retry_external_in_tx(tx, callback_id, run_lease).await?;
+            Ok((parked_attempt, job))
+        });
         let attempt = parked_attempt.unwrap_or(job.attempt);
         let error_msg = latest_error_message(&job);
         let outcome_ctx = crate::enqueue_specs::OutcomeContext::Retried {
@@ -2953,6 +3098,9 @@ impl RuntimeReporterState {
 
     async fn publish_evidence_checked(&self, check: bool) -> Result<(), awa_model::AwaError> {
         let snapshot = self.snapshot_input().await;
+        // The row's timestamp is the start of the transaction, which can then
+        // wait on the reconciliation lock.
+        let began = std::time::Instant::now();
         let mut tx = self.pool.begin_read_committed().await?;
         awa_model::cron_reconciliation::lock(&mut tx).await?;
         admin::upsert_runtime_snapshot_on(&mut tx, &snapshot).await?;
@@ -2980,7 +3128,50 @@ impl RuntimeReporterState {
             }
         }
         tx.commit().await?;
+        self.snapshot_age.record(began);
         Ok(())
+    }
+
+    /// Record, for every queue with a fleet rate limit (ADR-056), whether the
+    /// other runtimes have stopped counting this one while it keeps its share.
+    /// `reported` holds the queues last recorded.
+    fn check_fleet_shares(&self, reported: &mut HashMap<String, bool>) {
+        let stale = self.snapshot_age.is_stale(std::time::Instant::now());
+        for (queue, control) in self.queue_rate_controls.iter() {
+            let limited = control.snapshot().fleet_share.is_some();
+            if !limited && !reported.contains_key(queue) {
+                continue;
+            }
+            let share_stale = limited && stale;
+            self.metrics
+                .record_queue_fleet_share_stale(queue, share_stale);
+            if reported.insert(queue.clone(), share_stale) != Some(share_stale) && share_stale {
+                warn!(
+                    queue,
+                    cutoff_secs = self.snapshot_age.cutoff().as_secs(),
+                    "No runtime snapshot published within the stale cutoff: runtimes that still \
+                     publish have taken up this one's share of the fleet rate limit, so the fleet \
+                     can exceed it until this runtime publishes again"
+                );
+            }
+        }
+    }
+
+    /// Keep the fleet share gauges current. Separate from publishing, which
+    /// can be what is stuck.
+    async fn watch_fleet_shares(&self) {
+        let mut interval = tokio::time::interval(FLEET_SHARE_CHECK_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut reported = HashMap::new();
+        loop {
+            tokio::select! {
+                _ = self.dispatch_cancel.cancelled() => break,
+                _ = interval.tick() => self.check_fleet_shares(&mut reported),
+            }
+        }
+        for queue in reported.keys() {
+            self.metrics.record_queue_fleet_share_stale(queue, false);
+        }
     }
 
     /// Count the other live runtimes that may take maintenance leadership,
@@ -3285,6 +3476,8 @@ impl RuntimeReporterState {
         if let Err(err) = self.publish_evidence().await {
             warn!(error = %err, "Failed to publish runtime snapshot");
         }
+        self.metrics
+            .record_runtime_info(&self.instance_id.to_string(), self.version);
         self.metrics.record_maintenance_leader(
             Some(&self.instance_id.to_string()),
             self.leader.load(Ordering::SeqCst),
@@ -3348,6 +3541,10 @@ impl RuntimeReporterState {
     }
 
     async fn run(self) {
+        tokio::join!(self.publish_snapshots(), self.watch_fleet_shares());
+    }
+
+    async fn publish_snapshots(&self) {
         let mut interval = tokio::time::interval(self.snapshot_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         interval.tick().await;
@@ -3363,6 +3560,18 @@ impl RuntimeReporterState {
             }
         }
     }
+}
+
+/// Longest an attempt guard may hold its transaction open before a live
+/// attempt could look stale to rescue: the staleness window less two missed
+/// heartbeats and a margin, capped by the finalization deadline.
+fn attempt_guard_budget(staleness: Duration, heartbeat_interval: Duration) -> Option<Duration> {
+    const MARGIN: Duration = Duration::from_secs(2);
+    let budget = staleness
+        .checked_sub(heartbeat_interval * 2)?
+        .checked_sub(MARGIN)?
+        .min(crate::executor::COMPLETION_RECONNECT_WINDOW - MARGIN);
+    (!budget.is_zero()).then_some(budget)
 }
 
 #[cfg(test)]
@@ -3388,6 +3597,14 @@ mod tests {
             .expect("lazy pool should build")
     }
 
+    #[test]
+    fn attempt_guard_budget_leaves_room_for_two_missed_heartbeats() {
+        let secs = Duration::from_secs;
+        assert_eq!(attempt_guard_budget(secs(90), secs(30)), Some(secs(28)));
+        assert_eq!(attempt_guard_budget(secs(600), secs(30)), Some(secs(118)));
+        assert_eq!(attempt_guard_budget(secs(60), secs(30)), None);
+        assert_eq!(attempt_guard_budget(secs(62), secs(30)), None);
+    }
     #[test]
     fn queue_config_defaults_use_throughput_oriented_claim_batch() {
         let config = QueueConfig::default();
@@ -3497,6 +3714,14 @@ mod tests {
             .build()
             .unwrap();
         assert!(client.storage.queue_storage().is_none());
+    }
+
+    #[tokio::test]
+    async fn ring_authority_auto_flip_is_on_unless_turned_off() {
+        let builder = || Client::builder(lazy_pool()).queue("q", QueueConfig::default());
+        assert!(builder().build().unwrap().ring_authority_auto_flip);
+        let off = builder().ring_authority_auto_flip(false).build().unwrap();
+        assert!(!off.ring_authority_auto_flip);
     }
 
     #[tokio::test]
@@ -4133,6 +4358,92 @@ mod tests {
             .build();
 
         assert!(matches!(result, Err(BuildError::InvalidDlqBatchSize)));
+    }
+
+    #[tokio::test]
+    async fn settings_that_would_stop_a_timer_or_a_limit_are_refused() {
+        let builder = || Client::builder(lazy_pool()).queue("default", QueueConfig::default());
+        let zero = Duration::ZERO;
+        let storage =
+            |queue, lease| builder().queue_storage(QueueStorageConfig::default(), queue, lease);
+        let second = Duration::from_secs(1);
+        for (name, builder) in [
+            ("promote_interval", builder().promote_interval(zero)),
+            (
+                "heartbeat_rescue_interval",
+                builder().heartbeat_rescue_interval(zero),
+            ),
+            (
+                "deadline_rescue_interval",
+                builder().deadline_rescue_interval(zero),
+            ),
+            (
+                "callback_rescue_interval",
+                builder().callback_rescue_interval(zero),
+            ),
+            (
+                "leader_election_interval",
+                builder().leader_election_interval(zero),
+            ),
+            (
+                "leader_check_interval",
+                builder().leader_check_interval(zero),
+            ),
+            ("cleanup_interval", builder().cleanup_interval(zero)),
+            (
+                "runtime_snapshot_interval",
+                builder().runtime_snapshot_interval(zero),
+            ),
+            (
+                "priority_aging_interval",
+                builder().priority_aging_interval(zero),
+            ),
+            ("queue_stats_interval", builder().queue_stats_interval(zero)),
+            ("queue_rotate_interval", storage(zero, second)),
+            ("lease_rotate_interval", storage(second, zero)),
+            (
+                "claim_rotate_interval",
+                storage(second, second).claim_rotate_interval(zero),
+            ),
+        ] {
+            assert_eq!(
+                builder.build().err(),
+                Some(BuildError::ZeroInterval(name)),
+                "{name}"
+            );
+        }
+
+        let limited = |max_rate| {
+            Client::builder(lazy_pool())
+                .queue(
+                    "default",
+                    QueueConfig {
+                        rate_limit: Some(crate::RateLimit { max_rate, burst: 1 }),
+                        ..Default::default()
+                    },
+                )
+                .build()
+        };
+        for rate in [f64::NAN, 0.0, -1.0, f64::NEG_INFINITY] {
+            assert!(
+                matches!(limited(rate), Err(BuildError::InvalidRateLimit)),
+                "{rate}"
+            );
+        }
+
+        let floor = QueueConfig {
+            min_workers: u32::MAX,
+            ..Default::default()
+        };
+        let floors = Client::builder(lazy_pool())
+            .queue("a", floor.clone())
+            .queue("b", floor)
+            .global_max_workers(10)
+            .build();
+        assert!(matches!(
+            floors,
+            Err(BuildError::MinWorkersExceedGlobal { .. })
+        ));
     }
 
     #[tokio::test]

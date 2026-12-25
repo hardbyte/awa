@@ -70,6 +70,12 @@ async fn run_migrations_offthread(pool: PgPool) -> PyResult<()> {
         .map_err(map_awa_error)
 }
 
+/// `seconds` as a duration. Anything too long to hold becomes the longest one,
+/// and a negative or NaN value becomes zero.
+pub(crate) fn saturating_secs(seconds: f64) -> Duration {
+    Duration::try_from_secs_f64(seconds.max(0.0)).unwrap_or(Duration::MAX)
+}
+
 fn validate_timeout_seconds(timeout_seconds: f64) -> PyResult<Duration> {
     if !timeout_seconds.is_finite() || timeout_seconds.is_sign_negative() {
         return Err(map_awa_error(awa_model::AwaError::Validation(
@@ -77,7 +83,7 @@ fn validate_timeout_seconds(timeout_seconds: f64) -> PyResult<Duration> {
         )));
     }
 
-    Ok(Duration::from_secs_f64(timeout_seconds))
+    Ok(saturating_secs(timeout_seconds))
 }
 
 /// Default pool connection lifetime, equal to sqlx's own default.
@@ -639,8 +645,8 @@ pub fn cron_job_bind_values(
     )?;
     Ok((
         job.name,
-        job.cron_expr,
-        job.timezone,
+        job.cron_expr.into(),
+        job.timezone.into(),
         job.kind,
         job.queue,
         job.args.to_string(),
@@ -692,6 +698,9 @@ impl PyClient {
         max_connections: u32,
         max_lifetime_seconds: Option<f64>,
     ) -> PyResult<Self> {
+        if max_connections == 0 {
+            return Err(validation_error("max_connections must be > 0"));
+        }
         let max_lifetime = max_lifetime_seconds
             .map(validate_max_lifetime_seconds)
             .transpose()?;
@@ -2245,7 +2254,7 @@ impl PyClient {
         })
     }
 
-    #[pyo3(signature = (queues=None, *, poll_interval_ms=200, global_max_workers=None, completed_retention_hours=None, failed_retention_hours=None, descriptor_retention_days=None, cleanup_batch_size=None, leader_election_interval_ms=None, maintenance_leader=true, heartbeat_interval_ms=None, promote_interval_ms=None, heartbeat_rescue_interval_ms=None, heartbeat_staleness_ms=None, deadline_rescue_interval_ms=None, callback_rescue_interval_ms=None, rescue_pass_budget_ms=None, rescue_pass_max_rows=None, terminal_count_rollup_interval_ms=None, queue_storage_schema=None, queue_storage_queue_slot_count=16, queue_storage_lease_slot_count=8, queue_storage_claim_slot_count=8, queue_storage_queue_stripe_count=1, queue_storage_queue_rotate_interval_ms=1000, queue_storage_lease_rotate_interval_ms=1000, queue_storage_claim_rotate_interval_ms=None, queue_storage_prune_lock_timeout_ms=None, queue_storage_rotate_min_slot_age_ms=None, queue_storage_rotate_target_slot_bytes=None, queue_storage_rotate_min_slot_rows=None, queue_storage_rotate_max_slot_age_ms=None, storage_transition_role=None))]
+    #[pyo3(signature = (queues=None, *, poll_interval_ms=200, global_max_workers=None, completed_retention_hours=None, failed_retention_hours=None, dlq_enabled_by_default=false, descriptor_retention_days=None, cleanup_batch_size=None, leader_election_interval_ms=None, maintenance_leader=true, heartbeat_interval_ms=None, promote_interval_ms=None, heartbeat_rescue_interval_ms=None, heartbeat_staleness_ms=None, deadline_rescue_interval_ms=None, callback_rescue_interval_ms=None, rescue_pass_budget_ms=None, rescue_pass_max_rows=None, terminal_count_rollup_interval_ms=None, ring_authority_auto_flip=true, queue_storage_schema=None, queue_storage_queue_slot_count=16, queue_storage_lease_slot_count=8, queue_storage_claim_slot_count=8, queue_storage_queue_stripe_count=1, queue_storage_queue_rotate_interval_ms=1000, queue_storage_lease_rotate_interval_ms=1000, queue_storage_claim_rotate_interval_ms=None, queue_storage_prune_lock_timeout_ms=None, queue_storage_rotate_min_slot_age_ms=None, queue_storage_rotate_target_slot_bytes=None, queue_storage_rotate_min_slot_rows=None, queue_storage_rotate_max_slot_age_ms=None, storage_transition_role=None))]
     #[allow(clippy::too_many_arguments)]
     fn start<'py>(
         &self,
@@ -2255,6 +2264,7 @@ impl PyClient {
         global_max_workers: Option<u32>,
         completed_retention_hours: Option<f64>,
         failed_retention_hours: Option<f64>,
+        dlq_enabled_by_default: bool,
         descriptor_retention_days: Option<f64>,
         cleanup_batch_size: Option<i64>,
         leader_election_interval_ms: Option<u64>,
@@ -2268,6 +2278,7 @@ impl PyClient {
         rescue_pass_budget_ms: Option<u64>,
         rescue_pass_max_rows: Option<usize>,
         terminal_count_rollup_interval_ms: Option<u64>,
+        ring_authority_auto_flip: bool,
         queue_storage_schema: Option<String>,
         queue_storage_queue_slot_count: u32,
         queue_storage_lease_slot_count: u32,
@@ -2333,7 +2344,7 @@ impl PyClient {
                     "completed_retention_hours must be a non-negative finite number",
                 ));
             }
-            builder = builder.completed_retention(Duration::from_secs_f64(hours * 3600.0));
+            builder = builder.completed_retention(saturating_secs(hours * 3600.0));
         }
         if let Some(hours) = failed_retention_hours {
             if !hours.is_finite() || hours < 0.0 {
@@ -2341,7 +2352,7 @@ impl PyClient {
                     "failed_retention_hours must be a non-negative finite number",
                 ));
             }
-            builder = builder.failed_retention(Duration::from_secs_f64(hours * 3600.0));
+            builder = builder.failed_retention(saturating_secs(hours * 3600.0));
         }
         if let Some(days) = descriptor_retention_days {
             if !days.is_finite() || days < 0.0 {
@@ -2349,7 +2360,7 @@ impl PyClient {
                     "descriptor_retention_days must be a non-negative finite number (0 disables)",
                 ));
             }
-            builder = builder.descriptor_retention(Duration::from_secs_f64(days * 86400.0));
+            builder = builder.descriptor_retention(saturating_secs(days * 86400.0));
         }
         if let Some(batch_size) = cleanup_batch_size {
             if batch_size <= 0 {
@@ -2358,6 +2369,11 @@ impl PyClient {
                 ));
             }
             builder = builder.cleanup_batch_size(batch_size);
+        }
+
+        builder = builder.dlq_enabled_by_default(dlq_enabled_by_default);
+        for (queue_name, enabled) in parse_queue_dlq_overrides(py, queues.as_ref())? {
+            builder = builder.queue_dlq_enabled(queue_name, enabled);
         }
 
         // Apply per-queue retention overrides collected from queue config dicts
@@ -2399,6 +2415,7 @@ impl PyClient {
         if let Some(max_rows) = rescue_pass_max_rows {
             builder = builder.rescue_pass_max_rows(max_rows);
         }
+        builder = builder.ring_authority_auto_flip(ring_authority_auto_flip);
         if let Some(ms) = terminal_count_rollup_interval_ms {
             if ms == 0 {
                 return Err(pyo3::exceptions::PyValueError::new_err(
@@ -4575,6 +4592,43 @@ fn resolve_outcome_to_py(outcome: awa_model::admin::ResolveOutcome) -> PyResolve
     }
 }
 
+/// The `dlq_enabled` setting of each queue config dict that has one.
+fn parse_queue_dlq_overrides(
+    py: Python<'_>,
+    queues: Option<&Py<PyAny>>,
+) -> PyResult<Vec<(String, bool)>> {
+    let Some(queues) = queues else {
+        return Ok(Vec::new());
+    };
+    let Ok(list) = queues.bind(py).extract::<Vec<Bound<'_, PyAny>>>() else {
+        return Ok(Vec::new());
+    };
+
+    let mut overrides = Vec::new();
+    for item in &list {
+        // The (name, max_workers) form has no per-queue settings.
+        let Ok(dict) = item.cast::<PyDict>() else {
+            continue;
+        };
+        let enabled = match dict.get_item("dlq_enabled")? {
+            Some(value) if !value.is_none() => value.extract::<bool>().map_err(|_| {
+                pyo3::exceptions::PyTypeError::new_err("dlq_enabled must be a bool")
+            })?,
+            _ => continue,
+        };
+        let name = dict
+            .get_item("name")?
+            .ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(
+                    "queue config dict with dlq_enabled must have 'name' key",
+                )
+            })?
+            .extract()?;
+        overrides.push((name, enabled));
+    }
+    Ok(overrides)
+}
+
 /// Parse per-queue retention overrides from the queue config dicts.
 ///
 /// Looks for an optional `"retention"` key in each dict, expecting:
@@ -4648,8 +4702,8 @@ fn parse_queue_retention_overrides(
         overrides.push((
             name,
             awa_worker::RetentionPolicy {
-                completed: Duration::from_secs_f64(completed_hours * 3600.0),
-                failed: Duration::from_secs_f64(failed_hours * 3600.0),
+                completed: saturating_secs(completed_hours * 3600.0),
+                failed: saturating_secs(failed_hours * 3600.0),
                 dlq: None,
             },
         ));
