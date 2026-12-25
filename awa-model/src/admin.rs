@@ -557,9 +557,7 @@ fn queue_storage_current_open_claims_sql(schema: &str) -> String {
               )
               AND NOT EXISTS (
                   SELECT 1 FROM {schema}.lease_claim_closure_batches AS cb
-                  -- "+ 0" keeps the planner on the receipt_ranges index: the
-                  -- primary key would read the whole slot for each receipt.
-                  WHERE cb.claim_slot + 0 = batches.claim_slot
+                  WHERE cb.claim_slot = batches.claim_slot
                     AND cb.receipt_ranges @> items.receipt_id
               )
               AND NOT EXISTS (
