@@ -164,8 +164,6 @@ dependencies = [
  "awa-metrics",
  "awa-model",
  "chrono",
- "chrono-tz",
- "croner",
  "opentelemetry",
  "pg-session-lock",
  "serde",

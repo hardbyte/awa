@@ -361,7 +361,7 @@ for timezone and missed-fire (`coalesce`/`catch_up`) semantics, see the
 Use current operator clients. `awa cron plan OWNER` explains fleet capability,
 manifest disagreement, zero-live refusal, conflicts, grace, and retirement
 candidates. `--manifest PATH` previews a JSON array of proposed definitions
-without publishing it. `cron adopt NAME OWNER` (optionally
+without publishing it; an invalid schedule in it is an error. `cron adopt NAME OWNER` (optionally
 `--expected-owner OLD` for transfer), `cron retire NAME`,
 `cron retire-owner OWNER`, `cron restore NAME`, and `cron restore-owner OWNER`
 default to dry-run; `--apply`

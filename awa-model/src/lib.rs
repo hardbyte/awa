@@ -59,7 +59,9 @@ pub use batch_operations::{
 /// additional descriptor fields this alias predates.
 #[deprecated(since = "0.5.4", note = "use `QueueOverview` instead")]
 pub type QueueStats = QueueOverview;
-pub use cron::{CronJobRow, CronMissedFirePolicy, PeriodicJob, PeriodicJobBuilder};
+pub use cron::{
+    CronExpr, CronJobRow, CronMissedFirePolicy, PeriodicJob, PeriodicJobBuilder, Timezone,
+};
 pub use dlq::{DlqMetadata, DlqRow, ListDlqFilter, RetryFromDlqOpts};
 pub use error::{map_sqlx_error, sqlx_error_type, AwaError};
 pub use filter::{DlqPage, JobCount, JobFilter, JobPage};
