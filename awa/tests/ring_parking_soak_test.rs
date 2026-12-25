@@ -3,7 +3,7 @@
 //! minutes, on the default `awa` schema and its default rings.
 //!
 //! `AWA_PARKING_SOAK_ENABLED` turns parked slots on (default 1) and
-//! `AWA_PARKING_SOAK_ROUTES` compact claim routing (default 0). Run each
+//! `AWA_PARKING_SOAK_ROUTES` compact claim routing (default 1). Run each
 //! combination to compare. `AWA_PARKING_SOAK_RUNTIMES` (default 1) serves the
 //! queues from several runtimes: claims that overlap are what holds up prune
 //! without routing (#721).
@@ -213,7 +213,7 @@ fn percentile(sorted: &[f64], q: f64) -> f64 {
 #[ignore = "soak: minutes long, needs its own database"]
 async fn parked_slots_soak() {
     let enabled = env("AWA_PARKING_SOAK_ENABLED", 1) == 1;
-    let routes = env("AWA_PARKING_SOAK_ROUTES", 0) == 1;
+    let routes = env("AWA_PARKING_SOAK_ROUTES", 1) == 1;
     let runtimes = env("AWA_PARKING_SOAK_RUNTIMES", 1).max(1);
     let duration = Duration::from_secs(env("AWA_PARKING_SOAK_SECS", 1200));
     let rate = env("AWA_PARKING_SOAK_RATE", 1000) as usize;
@@ -222,18 +222,17 @@ async fn parked_slots_soak() {
     let backlog = env("AWA_PARKING_SOAK_BACKLOG", 20_000) as usize;
 
     let pool = fresh_database().await;
-    if enabled {
-        sqlx::query("SELECT awa.configure_ring_parking('awa', true)")
-            .execute(&pool)
-            .await
-            .expect("enable parked slots");
-    }
-    if routes {
-        sqlx::query("SELECT awa.configure_claim_routes('awa', true)")
-            .execute(&pool)
-            .await
-            .expect("enable compact claim routing");
-    }
+    // A new database starts with both on.
+    sqlx::query("SELECT awa.configure_ring_parking('awa', $1)")
+        .bind(enabled)
+        .execute(&pool)
+        .await
+        .expect("configure parked slots");
+    sqlx::query("SELECT awa.configure_claim_routes('awa', $1)")
+        .bind(routes)
+        .execute(&pool)
+        .await
+        .expect("configure compact claim routing");
     let ledger = Arc::new(Ledger::default());
     let queue_config = |max_workers| QueueConfig {
         max_workers,

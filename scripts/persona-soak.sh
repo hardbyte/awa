@@ -20,8 +20,8 @@
 #                             the schema, so lanes are created on the fly; 0 withholds schema
 #                             CREATE and has the operator provision lanes before raising a count
 #   AWA_SOAK_RING_PARKING, AWA_SOAK_CLAIM_ROUTES
-#                             1 turns on parked slots or compact claim routing before the load
-#                             starts (default 0, the library's default for both)
+#                             0 turns off parked slots or compact claim routing before the load
+#                             starts (default 1, the library's default for a new database)
 #   AWA_SOAK_ABANDON_CLAIMS   claims held by each killed process of the abandon persona (default 4000;
 #                             25000 or more reproduces a large abandoned-claim backlog)
 #   AWA_SOAK_ABANDON_KILLS, AWA_SOAK_ABANDON_KILL_SECONDS
