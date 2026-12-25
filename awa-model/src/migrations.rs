@@ -5,7 +5,7 @@ use sqlx::PgPool;
 use tracing::{info, warn};
 
 /// Current schema version.
-pub const CURRENT_VERSION: i32 = 78;
+pub const CURRENT_VERSION: i32 = 79;
 
 /// Migrations that require an exclusive (no-live-runtime) upgrade window.
 ///
@@ -409,6 +409,11 @@ const MIGRATIONS: &[(i32, &str, &[&str])] = &[
         "Attempt guard: <schema>.assert_attempt",
         &[V23_UP, V78_UP],
     ),
+    (
+        79,
+        "Start new databases with parked slots and compact claim routing",
+        &[V23_UP, V66_UP, V79_UP],
+    ),
 ];
 
 const V1_UP: &str = include_str!("../migrations/v001_canonical_schema.sql");
@@ -495,6 +500,7 @@ const V75_UP: &str = include_str!("../migrations/v075_new_databases_use_queue_st
 const V76_UP: &str = include_str!("../migrations/v076_route_parked_slots.sql");
 const V77_UP: &str = include_str!("../migrations/v077_jobs_compat_linear_reads.sql");
 const V78_UP: &str = include_str!("../migrations/v078_attempt_guard.sql");
+const V79_UP: &str = include_str!("../migrations/v079_new_databases_park_and_route.sql");
 
 /// Old version numbers from pre-0.4 releases that used V3/V4/V5 numbering.
 /// Also tolerates the unreleased inline-V6 branch numbering used during review.

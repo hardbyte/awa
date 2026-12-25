@@ -49,9 +49,11 @@ One tick looks for such attempts once and moves them batch by batch for up to 2 
 
 `AwaBoundedLockWaits` runs both movers beside claims, completions, rescues and prune. They can meet in a cycle, but a mover's 100 ms `lock_timeout` always ends it.
 
-### Opt-in, and mixed versions
+### On in new databases, opt-in elsewhere, and mixed versions
 
-The migration installs functions only. A schema that does not enable parking keeps its partitions, claim functions and plans.
+Migration v071 installs functions only. A schema that does not enable parking keeps its partitions, claim functions and plans.
+
+From v079 a database starts with parking and compact claim routing on if no job ID was ever drawn from it and no runtime ever reported. Without parking, one stalled queue stops reclamation for all of them, and nothing warns a new user of that until it happens. In five one-hour mixed soaks, parking cut the longest gap between queue prunes from about 360 to 180 seconds and the peak database size by 37%, and routing cut the database time of claims by 45%; neither lost or repeated a job. A database that was used before keeps both off, even with no runtime live, because an older binary may come back to it. Its owner enables them once the fleet runs 0.7.
 
 A binary before 0.7.0 claims, completes and cancels parked rows correctly, but as maintenance leader it never empties a parked slot, so enabling is refused while one is live, by the fleet check v066 uses. That check covers only the moment of enabling. Before 0.6.21 its completion also cannot end an attempt whose row has moved, so attempts stay where they are while an older runtime that joined later is live, and move again once it is gone. The check reads runtime snapshots, so it misses an older runtime that has not reported for 90 seconds but still works. If an attempt of such a runtime moves, its heartbeats no longer find it, and the job is rescued and runs again. A completion that comes before the rescue ends the job from 0.6.21 on, and is lost before that. `test_released_worker_beside_parked_slots` runs a released 0.6 worker through these cases. Turning parking off stops new moves; rows already parked are still claimed and their slots still emptied.
 

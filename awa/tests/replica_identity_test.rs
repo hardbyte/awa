@@ -66,7 +66,9 @@ fn full_identity_is_expected(schema: &str, table: &str) -> bool {
                         !slot.is_empty() && slot.bytes().all(|b| b.is_ascii_digit())
                     })
             });
+    // The claim directory holds a few rows per lane and may repeat one.
     delta_table
+        || table == "route_ends"
         || (schema == "awa"
             && matches!(table, "admin_dirty_queue_marks" | "admin_dirty_kind_marks"))
 }

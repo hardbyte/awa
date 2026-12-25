@@ -31,14 +31,14 @@ What each schema version from v041 to v077 changes, which locks it takes, and ho
 | [v062](#v062-ring-generation-floor) | Lane order above `READ COMMITTED` | Producers above `READ COMMITTED` |
 | [v063](#v063-bulk-action-batch-operations) | New batch operations | |
 | [v065](#v065-runtime-attempt-lists) | Lists of long attempts | Grants, if you have no default privileges |
-| [v066, v071, v076](parked-slots-and-claim-routing.md) | Optional claim routing and parked slots | |
+| [v066, v071, v076](parked-slots-and-claim-routing.md) | Claim routing and parked slots, off after an upgrade | |
 | [v067](#v067-runtime-controls) | Halting maintenance | Grants, if you have no default privileges |
 | [v068](#v068-aged-running-jobs-in-awajobs), [v077](#v077-faster-reads-of-awajobs) | `awa.jobs` view | Read-only roles with grants on chosen tables |
 | [v069](#v069-fleet-rate-limit-overrides) | Fleet rate limits | |
 | [v070](#v070-repeat-installs-beside-a-live-fleet) | Storage installer | |
 | [v073](#v073-who-may-create-lanes) | Who may create lanes | New roles |
 | [v074](#v074-long-queue-names) | Long queue names | |
-| [v075](#v075-new-databases-start-on-queue-storage) | New databases | |
+| [v075](#v075-new-databases-start-on-queue-storage), [v079](#v079-new-databases-start-with-parked-slots-and-claim-routing) | New databases | |
 
 There is no v072.
 
@@ -311,3 +311,11 @@ GRANT SELECT ON awa.receipt_completion_batches, awa.receipt_completion_tombstone
 v078 installs `<schema>.assert_attempt` in the default and every custom storage schema ([ADR-042](adr/042-caller-owned-finalization-transactions.md#amendment-attempt-guard)). It creates one function per schema and grants `EXECUTE` on it to the roles that hold `UPDATE` on `leases`. It changes no table and takes no lock on one. If the owner of `leases` cannot read the claim and closure tables, the migration warns and leaves the function out of that schema. A guard also holds in a fleet that still has 0.6 workers: a 0.6 leader's rescue skips the guarded attempt, and a 0.6 worker's completion of it waits until the guard's transaction ends, along with the rest of that completion batch.
 
 Binaries before v078 never call the function, and they respect a guard that another process holds. On storage without receipts, an older runtime that completes a guarded attempt holds up its whole completion batch until the guard's transaction ends; from this version it defers that one attempt. External migration runners apply `awa migrate --sql --from 77 --to 78`. See [database roles](security/database-roles.md#attempt-guard) for granting the function to an application role.
+
+## v079: new databases start with parked slots and claim routing
+
+`awa migrate` turns on [parked slots and compact claim routing](parked-slots-and-claim-routing.md) in a database that never held a job or a worker. A database that was used before is not changed: turn them on yourself once every worker runs 0.7.0 or later. A custom storage schema is not changed either.
+
+An external migration tool has to run v079 in a `READ COMMITTED` transaction, PostgreSQL's default. Otherwise it warns and leaves both off.
+
+Turning on claim routing now also grants the runtime roles what they need.

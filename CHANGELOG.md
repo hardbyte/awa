@@ -20,6 +20,12 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   configured for a custom storage schema takes over a new database that has
   not been used yet. See the
   [migration notes](docs/migration-notes-0.7.md#v075-new-databases-start-on-queue-storage).
+- **A new database starts with [parked slots and compact claim routing](docs/parked-slots-and-claim-routing.md) on**
+  (v079, #779), so one stalled queue or long job no longer stops storage
+  cleanup for the others. A database that was used before keeps both off. We
+  recommend turning them on once every worker runs 0.7.0 or later. Turning on
+  routing now also grants the runtime roles what they need. See the
+  [migration notes](docs/migration-notes-0.7.md#v079-new-databases-start-with-parked-slots-and-claim-routing).
 - **Only roles that write lanes may create them** (v073, #677). A role given
   the lane table privileges after the migration also needs `EXECUTE` on
   `provision_lane` and `provision_lane_sequences`. See the
@@ -30,7 +36,7 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   callback for a long time no longer stop storage reclamation for every other
   queue. When a ring is full, the maintenance leader moves the stalled jobs
   out of it, in order, and the attempts without interrupting them. The
-  migration leaves parking off. New metrics
+  migration leaves parking off in a database that was used before. New metrics
   `awa.maintenance.prune.parked_rows` and
   `awa.maintenance.prune.parked_attempts`.
 - **Parked slots and [compact claim routing](docs/parked-slots-and-claim-routing.md#compact-claim-routing)
@@ -238,8 +244,8 @@ step.
   after `awa migrate`. See the
   [migration notes](docs/migration-notes-0.7.md#cron-on-06-runtimes-still-running-after-v045).
 - Schema v066 adds [optional compact claim routing](docs/parked-slots-and-claim-routing.md#compact-claim-routing)
-  for receipt-mode queues. The migration leaves routing off. Enable it
-  separately after rollout to avoid opening unrelated sealed children
+  for receipt-mode queues. The migration leaves routing off in a
+  database that was used before. Enable it separately after rollout to avoid opening unrelated sealed children
   during claims. Activation leaves segment writers running. Maintenance
   summarizes cold slots and captures late writes there.
 

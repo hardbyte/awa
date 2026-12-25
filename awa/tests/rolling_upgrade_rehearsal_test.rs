@@ -310,13 +310,18 @@ impl Worker for OutputRecordingWorker {
 struct ReleasedWorker {
     child: Child,
     started: Arc<Mutex<HashSet<i64>>>,
-    completed: Arc<Mutex<HashSet<i64>>>,
+    /// In completion order. A job that ran twice is in it twice.
+    completed: Arc<Mutex<Vec<i64>>>,
     _stdout_reader: tokio::task::JoinHandle<()>,
 }
 
 impl ReleasedWorker {
     fn completed(&self) -> HashSet<i64> {
-        self.completed.lock().unwrap().clone()
+        self.completed.lock().unwrap().iter().copied().collect()
+    }
+
+    fn completions(&self) -> usize {
+        self.completed.lock().unwrap().len()
     }
 
     fn started(&self) -> HashSet<i64> {
@@ -404,7 +409,7 @@ async fn spawn_released_worker_with_env(
     let stdout = child.stdout.take().expect("released worker stdout");
     let started = Arc::new(Mutex::new(HashSet::new()));
     let started_reader = started.clone();
-    let completed = Arc::new(Mutex::new(HashSet::new()));
+    let completed = Arc::new(Mutex::new(Vec::new()));
     let completed_reader = completed.clone();
     let (ready_tx, ready_rx) = oneshot::channel();
     let reader = tokio::spawn(async move {
@@ -432,7 +437,7 @@ async fn spawn_released_worker_with_env(
                     .nth(1)
                     .and_then(|value| value.trim().parse::<i64>().ok())
                 {
-                    completed_reader.lock().unwrap().insert(seq);
+                    completed_reader.lock().unwrap().push(seq);
                 }
             }
         }
@@ -818,6 +823,26 @@ async fn schema_version(pool: &sqlx::PgPool) -> i32 {
         .expect("read schema version")
 }
 
+/// Whether parked slots and compact claim routing are on.
+async fn parking_and_routing(pool: &sqlx::PgPool) -> (bool, bool) {
+    let enabled = async |table: &str| -> bool {
+        let installed: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(table)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        installed
+            && sqlx::query_scalar(audited_sql(format!("SELECT enabled FROM {table}")))
+                .fetch_one(pool)
+                .await
+                .unwrap()
+    };
+    (
+        enabled("awa.ring_parking_state").await,
+        enabled("awa.claim_route_state").await,
+    )
+}
+
 async fn ring_cursor_pair(pool: &sqlx::PgPool, ring: &str) -> ((i32, i64), (i32, i64)) {
     let (column_slot, column_generation, ledger_slot, ledger_generation) =
         sqlx::query_as::<_, (i32, i64, i32, i64)>(audited_sql(format!(
@@ -975,6 +1000,7 @@ async fn test_migrate_first_mixed_fleet_flip_and_fence() {
         .await
         .expect("current migrations must accept a live released runtime");
     assert_eq!(schema_version(&pool).await, migrations::CURRENT_VERSION);
+    assert_eq!(parking_and_routing(&pool).await, (false, false));
     let authority: String =
         sqlx::query_scalar("SELECT authority FROM awa.ring_cursor_authority WHERE singleton")
             .fetch_one(&pool)
@@ -2592,6 +2618,8 @@ async fn test_released_producer_across_claim_route_activation() {
         if phase == "compact" {
             assert_eq!(schema_version(&pool).await, 40);
             migrations::run(&pool).await.unwrap();
+            // A runtime reported here, though no job was ever inserted.
+            assert_eq!(parking_and_routing(&pool).await, (false, false));
             sqlx::query("SELECT awa.configure_claim_routes('awa',true)")
                 .execute(&pool)
                 .await
@@ -2666,6 +2694,122 @@ async fn test_released_producer_across_claim_route_activation() {
         report.fact(&format!("{phase}_matched_markers"), markers.len());
     }
     report.fact("unique_completed", seen.len());
+    report.finish();
+}
+
+/// Released workers on a database that a newer build created, so parked slots
+/// and claim routing are on (v079). A released leader can't rotate there,
+/// because a new database starts on the ledger (v043), but its worker claims
+/// and completes jobs. Beside a current leader it keeps doing so while the
+/// queue ring wraps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires a released awa-pg environment"]
+async fn test_released_workers_on_a_new_database() {
+    let _guard = REHEARSAL_LOCK.lock().await;
+    let mut report = RehearsalReport::new("released_workers_on_a_new_database");
+    let pool = pool().await;
+    reset_database(&pool).await;
+    migrations::run(&pool).await.unwrap();
+    assert_eq!(parking_and_routing(&pool).await, (true, true));
+
+    let queue = format!("new_database_{}", Uuid::new_v4().simple());
+    let mut leader = spawn_released_worker_with(&queue, 5, None, true, None).await;
+    let producer = start_producer(pool.clone(), queue.clone());
+    let wait_until = async |what: &str, done: &mut dyn FnMut() -> bool| {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(30), "{what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    wait_until("the released leader completes jobs", &mut || {
+        leader.completed().len() >= 100
+    })
+    .await;
+    let (_, (_, generation)) = ring_cursor_pair(&pool, "queue").await;
+    assert_eq!(generation, 0, "a released leader rotated the ledger");
+    leader.shutdown().await;
+    report.phase("released_leader_completed_jobs");
+
+    let mut released = spawn_released_worker_with_env(
+        &queue,
+        5,
+        None,
+        true,
+        None,
+        &[("MIXED_MAINTENANCE_LEADER", "0")],
+    )
+    .await;
+    let current_completed = Arc::new(Mutex::new(Vec::new()));
+    let current = current_builder(pool.clone(), &queue, Duration::from_millis(100))
+        .ring_rotation_cadence(awa::model::RingRotationCadence::EAGER)
+        .register::<SimpleChaosJob, _, _>({
+            let completed = current_completed.clone();
+            move |job, _| {
+                completed.lock().unwrap().push(job.seq);
+                async { Ok(JobResult::Completed) }
+            }
+        })
+        .build()
+        .unwrap();
+    current.start().await.unwrap();
+    let slots: i32 = sqlx::query_scalar("SELECT slot_count FROM awa.queue_ring_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    // The ring reaches a slot again only after its leader has pruned it.
+    let start = Instant::now();
+    loop {
+        let (_, (_, generation)) = ring_cursor_pair(&pool, "queue").await;
+        if generation > i64::from(slots) + 1 {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the queue ring stopped at generation {generation}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let after_wrap = released.completed().len();
+    wait_until(
+        "the released worker completes jobs after the wrap",
+        &mut || released.completed().len() > after_wrap + 10,
+    )
+    .await;
+    report.phase("queue_ring_wrapped_beside_released_worker");
+
+    let accepted = producer.stop().await;
+    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
+    wait_for_drain(
+        &store,
+        &pool,
+        &queue,
+        accepted.len(),
+        Duration::from_secs(60),
+    )
+    .await;
+    released.shutdown().await;
+    current.shutdown(Duration::from_secs(5)).await;
+
+    // The first released worker may have been stopped between a job's end and
+    // its completion, so that job can run once more. Nothing else may.
+    let by_leader = leader.completed();
+    let by_released = released.completed();
+    let current_runs = current_completed.lock().unwrap().clone();
+    let by_current: HashSet<i64> = current_runs.iter().copied().collect();
+    assert_eq!(leader.completions(), by_leader.len());
+    assert_eq!(released.completions(), by_released.len());
+    assert_eq!(current_runs.len(), by_current.len());
+    report.fact("completed_by_released", by_leader.len() + by_released.len());
+    report.fact("completed_by_current", by_current.len());
+    assert!(by_released.is_disjoint(&by_current));
+    let later: HashSet<i64> = by_released.union(&by_current).copied().collect();
+    assert!(by_leader.intersection(&later).count() <= 1);
+    assert_eq!(
+        by_leader.union(&later).copied().collect::<HashSet<_>>(),
+        accepted
+    );
+    report.phase("reconciled_exact");
     report.finish();
 }
 
