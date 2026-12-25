@@ -23490,7 +23490,7 @@ async fn test_queue_prune_releases_segment_lock_on_every_tail_conflict() {
 async fn test_queue_prune_retries_a_busy_done_child_without_pinning_claims() {
     let (_guard, pool) = setup_pool(8).await;
     let schema = "awa_qs_prune_retry_done";
-    let store = sealed_prune_store(&pool, schema).await;
+    let store = Arc::new(sealed_prune_store(&pool, schema).await);
     let mut reader = pool.begin().await.unwrap();
     sqlx::query(audited_sql(format!(
         "LOCK TABLE {schema}.done_entries_0 IN ACCESS SHARE MODE"
@@ -23499,8 +23499,11 @@ async fn test_queue_prune_retries_a_busy_done_child_without_pinning_claims() {
     .await
     .unwrap();
 
-    let prune_pool = pool.clone();
-    let prune = tokio::spawn(async move { store.prune_oldest(&prune_pool, Duration::ZERO).await });
+    let spawn_prune = || {
+        let (store, pool) = (store.clone(), pool.clone());
+        tokio::spawn(async move { store.prune_oldest(&pool, Duration::ZERO).await })
+    };
+    let mut prune = spawn_prune();
     let deadline = Instant::now() + ci_timing::scaled_timeout(Duration::from_secs(10));
     loop {
         let between_attempts: bool = sqlx::query_scalar(
@@ -23519,9 +23522,19 @@ async fn test_queue_prune_retries_a_busy_done_child_without_pinning_claims() {
             break;
         }
         assert!(
-            !prune.is_finished() && Instant::now() < deadline,
+            Instant::now() < deadline,
             "no retry after a busy done child"
         );
+        // The statements before the upgrade are not retried, so another
+        // session's brief lock on the slot ends the prune before it gets there.
+        if prune.is_finished() {
+            let outcome = prune.await.unwrap().unwrap();
+            assert!(
+                matches!(outcome, PruneOutcome::Blocked { slot: 0 }),
+                "prune got past a busy done child: {outcome:?}"
+            );
+            prune = spawn_prune();
+        }
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     sqlx::query(audited_sql(format!(
