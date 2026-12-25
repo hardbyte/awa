@@ -478,8 +478,8 @@ impl SoakConfig {
             shardops_schema_create: env_parse::<u8>("AWA_SOAK_SHARDOPS_SCHEMA_CREATE")
                 .map(|value| value != 0)
                 .unwrap_or(true),
-            ring_parking: env_parse::<u8>("AWA_SOAK_RING_PARKING").is_some_and(|value| value != 0),
-            claim_routes: env_parse::<u8>("AWA_SOAK_CLAIM_ROUTES").is_some_and(|value| value != 0),
+            ring_parking: env_parse::<u8>("AWA_SOAK_RING_PARKING").is_none_or(|value| value != 0),
+            claim_routes: env_parse::<u8>("AWA_SOAK_CLAIM_ROUTES").is_none_or(|value| value != 0),
             abandon_claims: env_parse("AWA_SOAK_ABANDON_CLAIMS").unwrap_or(4_000),
             abandon_kill_every: Duration::from_secs(
                 env_parse("AWA_SOAK_ABANDON_KILL_SECONDS").unwrap_or(180),

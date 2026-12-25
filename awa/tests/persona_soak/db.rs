@@ -140,19 +140,18 @@ pub async fn recreate_database(config: &SoakConfig) -> Result<(), String> {
     for (enabled, statement) in [
         (
             config.ring_parking,
-            "SELECT awa.configure_ring_parking('awa', true)",
+            "SELECT awa.configure_ring_parking('awa', $1)",
         ),
         (
             config.claim_routes,
-            "SELECT awa.configure_claim_routes('awa', true)",
+            "SELECT awa.configure_claim_routes('awa', $1)",
         ),
     ] {
-        if enabled {
-            sqlx::query(statement)
-                .execute(&pool)
-                .await
-                .map_err(|error| format!("{statement}: {error}"))?;
-        }
+        sqlx::query(statement)
+            .bind(enabled)
+            .execute(&pool)
+            .await
+            .map_err(|error| format!("{statement}: {error}"))?;
     }
     pool.close().await;
     if restricted_roles {
