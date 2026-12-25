@@ -3468,6 +3468,110 @@ async fn test_rotation_age_ceiling_falls_back_without_a_ledger_time() {
     );
 }
 
+/// Each turn of the queue ring writes the failed rows it retains again, so
+/// neither they nor empty slots may keep it turning at full speed. New work
+/// still seals a slot as usual.
+#[tokio::test]
+async fn test_retained_failures_do_not_keep_the_queue_ring_turning() {
+    const RETENTION: Duration = Duration::from_secs(3600);
+    let (_db_guard, pool) = setup_pool(4).await;
+    let schema = "awa_qs_cadence_retained_failures";
+    let store = create_store_with_config(
+        &pool,
+        QueueStorageConfig {
+            schema: schema.to_string(),
+            queue_slot_count: 4,
+            lease_slot_count: 2,
+            claim_slot_count: 2,
+            ..Default::default()
+        },
+    )
+    .await;
+    sqlx::query(audited_sql(format!(
+        "INSERT INTO {schema}.done_entries (
+            ready_slot, ready_generation, job_id, kind, queue, state,
+            priority, attempt, run_lease, lane_seq, enqueue_shard,
+            attempted_at, finalized_at, args, payload
+        ) SELECT 0, 0, 9000000 + n, 'cadence_job', 'cadence_failed_q',
+                 'failed'::awa.job_state, 2::smallint, 1::smallint,
+                 1::bigint, 1000 + n, 0::smallint, now(), now(), '{{}}'::jsonb, '{{}}'::jsonb
+          FROM generate_series(1, 300) AS n"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let cadence = RingRotationCadence::EAGER
+        .with_min_slot_age(Duration::from_millis(1))
+        .with_target_slot_bytes(1)
+        .with_min_slot_rows(50)
+        .with_max_slot_age(Duration::from_secs(60));
+    let rotate = || async { store.rotate_with_cadence(&pool, cadence).await.unwrap() };
+
+    assert!(matches!(
+        rotate().await,
+        RotateOutcome::Rotated { slot: 1, .. }
+    ));
+    match prune_retrying_blocked(&store, &pool, RETENTION, 0).await {
+        PruneOutcome::Pruned {
+            slot: 0,
+            carried_failed_rows: 300,
+            ..
+        } => {}
+        other => panic!("the failed rows must move to slot 1, got {other:?}"),
+    }
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(
+        matches!(
+            rotate().await,
+            RotateOutcome::SkippedFilling { slot: 1, .. }
+        ),
+        "carried rows do not seal the slot they moved to"
+    );
+
+    let age_slot = |generation: i64| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(audited_sql(format!(
+                "UPDATE {schema}.queue_ring_rotations \
+                 SET rotated_at = clock_timestamp() - interval '2 minutes' WHERE generation = $1"
+            )))
+            .bind(generation)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    age_slot(1).await;
+    assert!(matches!(
+        rotate().await,
+        RotateOutcome::Rotated { slot: 2, .. }
+    ));
+    assert!(
+        matches!(
+            rotate().await,
+            RotateOutcome::SkippedFilling { slot: 2, .. }
+        ),
+        "an empty slot stays open while the ring carries failed rows"
+    );
+
+    for id in 0..60 {
+        enqueue_job(
+            &pool,
+            &store,
+            &CompleteJob { id },
+            InsertOpts {
+                queue: "cadence_failed_q".to_string(),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    assert!(
+        matches!(rotate().await, RotateOutcome::Rotated { slot: 3, .. }),
+        "new work seals the slot without waiting for the age ceiling"
+    );
+}
+
 /// A new maintenance leader starts its local fill timers afresh, so the age
 /// ceiling also counts from when the slot opened on the database clock;
 /// otherwise leadership that moves more often than the ceiling keeps a

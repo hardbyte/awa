@@ -84,6 +84,9 @@ const DRAIN_BATCH_SIZE: i64 = 1_000;
 const DRAIN_TRANSACTION_BEGIN: &str =
     crate::isolation::begin_read_committed_with!("SET LOCAL jit = off");
 const DRAIN_CLAIM_CHECK_ROWS: i64 = 64;
+/// Failed rows retained in the queue ring from which on a slot stays open for
+/// [`RingRotationCadence::max_slot_age`] unless new work fills it.
+const PACED_FAILED_ROWS: u64 = 256;
 /// How long a maintenance claim-cursor advance waits for any lock it does
 /// not take with `SKIP LOCKED` or `NOWAIT`.
 const CLAIM_CURSOR_ADVANCE_LOCK_TIMEOUT: Duration = Duration::from_millis(100);
@@ -638,6 +641,11 @@ pub enum RotateOutcome {
 /// when the slot opened on the database clock, so a change of maintenance
 /// leader does not restart it. Observing an empty slot clears its timer and
 /// lets the existing busy, idle and reclamation gates decide rotation.
+///
+/// Prune carries failed rows inside their retention into the current slot, so
+/// each turn of the queue ring writes them again. While it carries at least a
+/// few hundred, they count neither as rows nor as bytes, and a slot without
+/// enough new work stays open until `max_slot_age`, even an empty one.
 ///
 /// The byte target includes heap, indexes, TOAST and auxiliary forks. It is
 /// sampled on rotate calls and is not a storage limit: batches, delayed ticks,
@@ -6447,6 +6455,10 @@ pub struct QueueStorage {
     /// first enqueue after v062 commits rather than some time later.
     enqueue_ring_cursor_present: AtomicBool,
     slot_fill_observations: Mutex<HashMap<RingFamily, SlotFillObservation>>,
+    /// Failed rows that this store's prunes carried into each queue slot and
+    /// that no later prune has moved on, as carried: a retry or an expiry since
+    /// is not subtracted.
+    carried_failures: Mutex<HashMap<i32, u64>>,
     prune_lock_timeout: Duration,
     cancel_phase_hook: CancelPhaseHookSlot,
     /// Whether this schema has migration v052's output columns (ADR-048),
@@ -6551,6 +6563,7 @@ impl QueueStorage {
             lane_provisioner_warned: AtomicBool::new(false),
             enqueue_ring_cursor_present: AtomicBool::new(false),
             slot_fill_observations: Mutex::new(HashMap::new()),
+            carried_failures: Mutex::new(HashMap::new()),
             prune_lock_timeout: DEFAULT_PRUNE_LOCK_TIMEOUT,
             cancel_phase_hook: CancelPhaseHookSlot(None),
             job_output_columns: Mutex::new(None),
@@ -6793,6 +6806,7 @@ impl QueueStorage {
     /// Start fresh fill-age windows after acquiring maintenance leadership.
     pub fn reset_rotation_observations(&self) {
         self.slot_fill_observations.lock_unpoisoned().clear();
+        self.carried_failures.lock_unpoisoned().clear();
     }
 
     fn uses_queue_striping(&self) -> bool {
@@ -25229,6 +25243,27 @@ impl QueueStorage {
         if cadence.min_slot_age.is_zero() {
             return Ok(false);
         }
+        // Every turn of the queue ring rewrites the failed rows it retains.
+        // Sealing empty slots, or slots that only those rows fill, would keep
+        // the ring turning at full speed for nothing but that.
+        let paced = family == RingFamily::Queue
+            && !cadence.max_slot_age.is_zero()
+            && self
+                .carried_failures
+                .lock_unpoisoned()
+                .values()
+                .sum::<u64>()
+                >= PACED_FAILED_ROWS;
+        // New work shows up in the other children too: a finished job's ready
+        // row stays in its slot until prune.
+        let carried_into = [
+            done_child_name(self.schema(), cursor.0 as usize),
+            terminal_delta_child_name(self.schema(), cursor.0 as usize),
+        ];
+        let children: Vec<&String> = children
+            .iter()
+            .filter(|child| !(paced && carried_into.contains(child)))
+            .collect();
         // Sample at most `min_slot_rows` rows per child so the probe stays
         // bounded on a full slot; one row is enough to know it is non-empty.
         let sample_limit = cadence.min_slot_rows.clamp(1, i64::MAX as u64);
@@ -25260,7 +25295,7 @@ impl QueueStorage {
             .fetch_one(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
-        let has_rows = sampled_rows > 0;
+        let has_rows = paced || sampled_rows > 0;
         let mut observations = self.slot_fill_observations.lock_unpoisoned();
         if !has_rows {
             observations.remove(&family);
@@ -26983,6 +27018,13 @@ impl QueueStorage {
         {
             durations.commit = commit_started.elapsed();
             let carried_failed_rows = *carried_failed_rows;
+            {
+                let mut carried = self.carried_failures.lock_unpoisoned();
+                carried.remove(&slot);
+                if carried_failed_rows > 0 {
+                    *carried.entry(current_slot).or_default() += carried_failed_rows;
+                }
+            }
             if carried_failed_rows > 0 {
                 tracing::info!(
                     slot,
