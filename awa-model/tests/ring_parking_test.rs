@@ -1438,6 +1438,78 @@ async fn the_oldest_attempts_are_found_first_across_claim_slots(pool: PgPool) ->
     Ok(())
 }
 
+/// The search runs while a ring is full, so it must not wait for, or hold, a
+/// queue slot that none of its attempts came from.
+#[sqlx::test(migrations = false)]
+async fn looking_for_long_attempts_leaves_other_queue_slots_alone(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_search_locks").await?;
+    enqueue(&pool, &store, LANE, 0..4).await?;
+    let claimed = store
+        .claim_runtime_batch(&pool, LANE, 4, Duration::from_secs(600))
+        .await?;
+    assert_eq!(claimed.len(), 4);
+    let home = slots_holding(&pool, &store, LANE).await?;
+    assert_eq!(home.len(), 1);
+
+    let mut truncating = pool.begin().await?;
+    for slot in 0..store.queue_slot_count() as i32 {
+        if slot != home[0] {
+            for table in ["ready_entries", "done_entries"] {
+                sqlx::query(audited_sql(format!(
+                    "LOCK TABLE parking_search_locks.{table}_{slot} IN ACCESS EXCLUSIVE MODE"
+                )))
+                .execute(&mut *truncating)
+                .await?;
+            }
+        }
+    }
+    let found = tokio::time::timeout(
+        Duration::from_secs(20),
+        store.long_attempts_in_rings(&pool, Duration::ZERO, 100),
+    )
+    .await
+    .expect("the search reads only the slot its attempts came from")?;
+    assert_eq!(found.len(), 4);
+    truncating.rollback().await?;
+    Ok(())
+}
+
+/// A terminal row can precede its claim's closure. Such claims are the oldest
+/// ones, and however many there are, the search goes on to the running ones.
+#[sqlx::test(migrations = false)]
+async fn finished_claims_do_not_hide_running_ones_from_the_search(pool: PgPool) -> TestResult {
+    let store = install(&pool, "parking_search_done").await?;
+    enqueue(&pool, &store, LANE, 0..6).await?;
+    let mut claimed = Vec::new();
+    for _ in 0..3 {
+        claimed.extend(
+            store
+                .claim_runtime_batch(&pool, LANE, 2, Duration::from_secs(600))
+                .await?,
+        );
+    }
+    assert_eq!(claimed.len(), 6);
+    store.complete_runtime_batch(&pool, &claimed[..4]).await?;
+    for table in ["lease_claim_closures", "lease_claim_closure_batches"] {
+        sqlx::query(audited_sql(format!(
+            "DELETE FROM parking_search_done.{table}"
+        )))
+        .execute(&pool)
+        .await?;
+    }
+    let running: Vec<_> = claimed[4..]
+        .iter()
+        .map(|job| (job.job.id, job.job.run_lease))
+        .collect();
+    for limit in [1, 2, 3, 100] {
+        let found = store
+            .long_attempts_in_rings(&pool, Duration::ZERO, limit)
+            .await?;
+        assert_eq!(found, running[..limit.min(2)], "limit {limit}");
+    }
+    Ok(())
+}
+
 /// Moves fill the parked partition faster than statistics are gathered on it.
 /// A heartbeat must look its attempts up one by one even so: comparing every
 /// one of them with every parked lease takes seconds once there are thousands.

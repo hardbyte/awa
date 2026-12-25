@@ -2887,17 +2887,11 @@ pub(crate) fn open_receipt_running_claims_sql_in_slot(schema: &str, slot: usize)
     open_receipt_running_claims_sql_from(schema, None, Some(slot), ClaimRead::Identity)
 }
 
-/// [`open_receipt_running_claims_sql_in_slot`] with each claim's
-/// `deadline_at` and `claimed_at` after `job_id`, `run_lease` and `queue`. A
-/// compact batch's deadline and claim time are its members'.
-pub(crate) fn open_receipt_running_claim_times_sql_in_slot(schema: &str, slot: usize) -> String {
-    open_receipt_running_claims_sql_from(schema, None, Some(slot), ClaimRead::Times)
-}
-
-/// [`open_receipt_running_claim_times_sql_in_slot`] with each claim's
-/// `ready_slot` last, and without the check for a `done_entries` row. Reads
-/// no queue-ring partition; the caller settles each claim against its ready
-/// slot with [`claim_settlement_sql`].
+/// The open claims of one physical claim slot, each with its `deadline_at`,
+/// `claimed_at` and `ready_slot` after `job_id`, `run_lease` and `queue`, and
+/// without the check for a `done_entries` row. A compact batch's deadline and
+/// claim time are its members'. Reads no queue-ring partition; the caller
+/// settles each claim against its ready slot with [`claim_settlement_sql`].
 pub(crate) fn unsettled_receipt_claims_sql_in_slot(schema: &str, slot: usize) -> String {
     open_receipt_running_claims_sql_from(schema, None, Some(slot), ClaimRead::Unsettled)
 }
@@ -3280,9 +3274,8 @@ impl JobsInSlotSql {
 enum ClaimRead {
     /// `job_id`, `run_lease` and `queue`.
     Identity,
-    /// And `deadline_at` and `claimed_at`.
-    Times,
-    /// And `ready_slot`, without the check for a `done_entries` row.
+    /// And `deadline_at`, `claimed_at` and `ready_slot`, without the check for
+    /// a `done_entries` row.
     Unsettled,
 }
 
@@ -3319,10 +3312,6 @@ fn open_receipt_running_claims_sql_from(
 ) -> String {
     let (row_columns, batch_columns) = match read {
         ClaimRead::Identity => ("", ""),
-        ClaimRead::Times => (
-            ", claims.deadline_at, claims.claimed_at",
-            ", batches.deadline_at, batches.claimed_at",
-        ),
         ClaimRead::Unsettled => (
             ", claims.deadline_at, claims.claimed_at, claims.ready_slot",
             ", batches.deadline_at, batches.claimed_at, batches.ready_slot",

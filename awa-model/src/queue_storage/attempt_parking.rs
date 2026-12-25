@@ -46,6 +46,23 @@ struct MovableAttempt {
     unleased: bool,
 }
 
+/// A claim without a lease, as [`unsettled_receipt_claims_sql_in_slot`] finds
+/// it.
+#[derive(sqlx::FromRow)]
+struct LongClaim {
+    job_id: i64,
+    run_lease: i64,
+    claimed_at: DateTime<Utc>,
+    ready_slot: i32,
+}
+
+/// Compiling the plans of these reads can take far longer than running them.
+async fn begin_drain(pool: &PgPool) -> Result<sqlx::Transaction<'static, Postgres>, AwaError> {
+    pool.begin_with(DRAIN_TRANSACTION_BEGIN)
+        .await
+        .map_err(map_sqlx_error)
+}
+
 impl QueueStorage {
     /// Move up to [`PARK_ATTEMPT_BATCH`] attempts that started at least
     /// `min_age` ago out of the queue, claim and lease rings.
@@ -115,6 +132,9 @@ impl QueueStorage {
         self.park_attempts_batch(pool, &attempts, false).await
     }
 
+    /// Reads one claim slot or one queue slot at a time, each in its own
+    /// transaction. The search runs while a ring is full, so locks held on the
+    /// partitions of the other slots would keep prune from freeing them.
     async fn attempts_in_rings(
         &self,
         pool: &PgPool,
@@ -122,51 +142,149 @@ impl QueueStorage {
         limit: usize,
     ) -> Result<Vec<(i64, i64)>, AwaError> {
         let schema = self.schema();
-        // Compiling the plans can take far longer than running them.
-        let mut tx = pool
-            .begin_with(DRAIN_TRANSACTION_BEGIN)
-            .await
-            .map_err(map_sqlx_error)?;
-        // Each claim slot's search names every partition of eight tables. One
-        // statement for all slots took PostgreSQL 24 MB to plan, which the
-        // connection's backend then kept. Leases come last, so an attempt that
-        // gets its lease meanwhile is found twice rather than missed.
-        let searches = (0..self.claim_slot_count())
-            .map(|slot| {
-                format!(
-                    "SELECT job_id, run_lease, claimed_at AS started_at FROM ({}) AS slot_claims",
-                    open_receipt_running_claim_times_sql_in_slot(schema, slot)
-                )
-            })
-            .chain(std::iter::once(format!(
-                "SELECT job_id, run_lease, attempted_at AS started_at FROM {schema}.leases \
-                 WHERE lease_slot <> {PARKED_LEASE_SLOT}"
-            )));
         let mut attempts = BTreeMap::new();
-        for search in searches {
-            let found: Vec<(i64, i64, DateTime<Utc>)> = sqlx::query_as(audited_sql(format!(
+        for slot in 0..self.claim_slot_count() {
+            for claim in self.long_claims_in_slot(pool, slot, min_age, limit).await? {
+                attempts.insert((claim.job_id, claim.run_lease), claim.claimed_at);
+            }
+        }
+        // Leases come last, so an attempt that gets its lease meanwhile is
+        // found twice rather than missed.
+        let mut tx = begin_drain(pool).await?;
+        let leased: Vec<(i64, i64, DateTime<Utc>)> = sqlx::query_as(audited_sql(format!(
+            r#"
+            SELECT job_id, run_lease, attempted_at FROM {schema}.leases
+            WHERE lease_slot <> {PARKED_LEASE_SLOT}
+              AND attempted_at < clock_timestamp() - make_interval(secs => $1)
+            ORDER BY attempted_at, job_id
+            LIMIT $2
+            "#
+        )))
+        .persistent(false)
+        .bind(min_age.as_secs_f64())
+        .bind(limit as i64)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        for (job_id, run_lease, attempted_at) in leased {
+            attempts.insert((job_id, run_lease), attempted_at);
+        }
+        let mut attempts: Vec<_> = attempts.into_iter().collect();
+        attempts.sort_by_key(|&((job_id, _), started_at)| (started_at, job_id));
+        attempts.truncate(limit);
+        Ok(attempts.into_iter().map(|(attempt, _)| attempt).collect())
+    }
+
+    /// The oldest claims of one claim slot that are at least `min_age` old and
+    /// still run without a lease, at most `limit` of them.
+    async fn long_claims_in_slot(
+        &self,
+        pool: &PgPool,
+        slot: usize,
+        min_age: Duration,
+        limit: usize,
+    ) -> Result<Vec<LongClaim>, AwaError> {
+        let search = unsettled_receipt_claims_sql_in_slot(self.schema(), slot);
+        let mut open: Vec<LongClaim> = Vec::new();
+        let mut after: Option<(DateTime<Utc>, i64)> = None;
+        loop {
+            let mut tx = begin_drain(pool).await?;
+            let page: Vec<LongClaim> = sqlx::query_as(audited_sql(format!(
                 r#"
-                SELECT job_id, run_lease, started_at FROM ({search}) AS attempts
-                WHERE started_at < clock_timestamp() - make_interval(secs => $1)
-                ORDER BY started_at, job_id
+                SELECT job_id, run_lease, claimed_at, ready_slot FROM ({search}) AS claims
+                WHERE claimed_at < clock_timestamp() - make_interval(secs => $1)
+                  AND ($3::timestamptz IS NULL OR (claimed_at, job_id) > ($3, $4))
+                ORDER BY claimed_at, job_id
                 LIMIT $2
                 "#
             )))
             .persistent(false)
             .bind(min_age.as_secs_f64())
             .bind(limit as i64)
+            .bind(after.map(|(claimed_at, _)| claimed_at))
+            .bind(after.map(|(_, job_id)| job_id))
             .fetch_all(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
-            for (job_id, run_lease, started_at) in found {
-                attempts.insert((job_id, run_lease), started_at);
+            tx.commit().await.map_err(map_sqlx_error)?;
+            after = page.last().map(|claim| (claim.claimed_at, claim.job_id));
+            let last_page = page.len() < limit;
+            open.extend(self.without_done_claims(pool, page).await?);
+            // Claims that a terminal row settles must not hide newer ones.
+            if last_page || open.len() >= limit {
+                open.sort_by_key(|claim| (claim.claimed_at, claim.job_id));
+                open.truncate(limit);
+                return Ok(open);
             }
         }
+    }
+
+    /// `claims` without those whose attempt has a terminal row.
+    async fn without_done_claims(
+        &self,
+        pool: &PgPool,
+        claims: Vec<LongClaim>,
+    ) -> Result<Vec<LongClaim>, AwaError> {
+        let mut by_slot: BTreeMap<i32, Vec<LongClaim>> = BTreeMap::new();
+        for claim in claims {
+            by_slot.entry(claim.ready_slot).or_default().push(claim);
+        }
+        let mut open = Vec::new();
+        let mut moved = Vec::new();
+        for (ready_slot, claims) in by_slot {
+            let slot = ring_slot_number(ready_slot, "queue")?;
+            for (claim, done, ready) in self.settle_long_claims(pool, Some(slot), claims).await? {
+                match (done, ready) {
+                    (true, _) => {}
+                    (false, true) => open.push(claim),
+                    (false, false) => moved.push(claim),
+                }
+            }
+        }
+        if !moved.is_empty() {
+            let settled = self.settle_long_claims(pool, None, moved).await?;
+            open.extend(
+                settled
+                    .into_iter()
+                    .filter(|(_, done, _)| !done)
+                    .map(|(claim, ..)| claim),
+            );
+        }
+        Ok(open)
+    }
+
+    /// Each claim with whether [`claim_settlement_sql`] finds a terminal row
+    /// for it, and a ready row.
+    async fn settle_long_claims(
+        &self,
+        pool: &PgPool,
+        slot: Option<usize>,
+        claims: Vec<LongClaim>,
+    ) -> Result<Vec<(LongClaim, bool, bool)>, AwaError> {
+        let job_ids: Vec<i64> = claims.iter().map(|claim| claim.job_id).collect();
+        let run_leases: Vec<i64> = claims.iter().map(|claim| claim.run_lease).collect();
+        let mut tx = begin_drain(pool).await?;
+        let settled: HashMap<i64, (bool, bool)> = sqlx::query_as::<_, (i64, bool, Option<String>)>(
+            audited_sql(claim_settlement_sql(self.schema(), slot)),
+        )
+        .persistent(false)
+        .bind(&job_ids)
+        .bind(&run_leases)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?
+        .into_iter()
+        .map(|(ord, done, kind)| (ord, (done, kind.is_some())))
+        .collect();
         tx.commit().await.map_err(map_sqlx_error)?;
-        let mut attempts: Vec<_> = attempts.into_iter().collect();
-        attempts.sort_by_key(|&((job_id, _), started_at)| (started_at, job_id));
-        attempts.truncate(limit);
-        Ok(attempts.into_iter().map(|(attempt, _)| attempt).collect())
+        Ok((1..)
+            .zip(claims)
+            .map(|(ord, claim)| {
+                let (done, ready) = settled.get(&ord).copied().unwrap_or_default();
+                (claim, done, ready)
+            })
+            .collect())
     }
 
     async fn park_attempts_batch(
