@@ -1612,6 +1612,25 @@ async fn a_heartbeat_reads_the_parked_leases_at_most_once(pool: PgPool) -> TestR
         (1..=PARKED as i64).contains(&read),
         "{NAMED} heartbeats read {read} of {PARKED} parked leases"
     );
+
+    // A batch that names an attempt which has been replaced leaves the lease of
+    // the job's running attempt alone, even if another job is named with the
+    // same run lease. A lock taken on a row shows in its xmax.
+    let [running, other] = [&claimed[NAMED].job, &claimed[NAMED + 1].job];
+    assert_eq!(running.run_lease, other.run_lease);
+    let batch = [
+        (running.id, running.run_lease - 1),
+        (other.id, other.run_lease),
+    ];
+    assert_eq!(store.heartbeat_batch(&pool, &batch).await?, 1);
+    let locked: Vec<i64> = sqlx::query_scalar(
+        "SELECT job_id FROM parking_heartbeat.leases_1000 \
+         WHERE job_id = ANY($1) AND xmax <> 0",
+    )
+    .bind([running.id, other.id])
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(locked, [other.id]);
     Ok(())
 }
 

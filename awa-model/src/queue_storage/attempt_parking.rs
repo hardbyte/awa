@@ -656,19 +656,25 @@ impl QueueStorage {
         progress: Option<&HashMap<(i64, i64), serde_json::Value>>,
     ) -> Result<usize, AwaError> {
         let schema = self.schema();
-        let (job_ids, run_leases): (Vec<i64>, Vec<i64>) = jobs.iter().copied().unzip();
+        let job_ids: Vec<i64> = jobs.iter().map(|(job_id, _)| *job_id).collect();
+        let attempts: Vec<String> = jobs
+            .iter()
+            .map(|(job_id, run_lease)| format!("{job_id}:{run_lease}"))
+            .collect();
         // Moves fill the partition faster than statistics are gathered on it,
         // so the planner may take it for nearly empty and pick any index, or
         // none. As a condition on one scan, the attempts cost at most one pass
         // over the partition; joined to it, one pass each. The statement is not
         // kept prepared: only values known to the planner are matched by hash.
-        let mut live: Vec<(i64, i64)> = sqlx::query_as(audited_sql(format!(
+        // The pairs are matched here, not in the result, so that no attempt is
+        // locked that the caller did not name.
+        let live: Vec<(i64, i64)> = sqlx::query_as(audited_sql(format!(
             r#"
             SELECT job_id, run_lease
             FROM {schema}.leases
             WHERE lease_slot = {PARKED_LEASE_SLOT}
               AND job_id = ANY($1::bigint[])
-              AND run_lease = ANY($2::bigint[])
+              AND job_id::text || ':' || run_lease::text = ANY($2::text[])
               AND state = 'running'
             ORDER BY job_id, run_lease
             FOR UPDATE SKIP LOCKED
@@ -676,13 +682,10 @@ impl QueueStorage {
         )))
         .persistent(false)
         .bind(&job_ids)
-        .bind(&run_leases)
+        .bind(&attempts)
         .fetch_all(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
-        // The two conditions also match a job's id with another's run lease.
-        let named: BTreeSet<_> = jobs.iter().copied().collect();
-        live.retain(|attempt| named.contains(attempt));
         if live.is_empty() {
             return Ok(0);
         }
