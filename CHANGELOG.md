@@ -16,6 +16,15 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ### Fixed
 
+- **The same unique job now has the same key in every build.** The key hashed
+  whatever `serde_json` printed, and any crate in an application's build can
+  change that with the `preserve_order` or `arbitrary_precision` feature. One
+  application then stored a job that another had already enqueued. awa now
+  writes the JSON it hashes, [ADR-002](docs/adr/002-blake3-uniqueness.md#exact-key-bytes)
+  defines it, and shared test keys hold the Rust and Python clients to it.
+  **Keys change for Rust applications that build with `preserve_order`**, and
+  for a few others, so their jobs can be enqueued twice around the upgrade:
+  [check whether yours is one](docs/upgrade-0.6-to-0.7.md#unique-keys-that-change).
 - **Completing jobs stays fast while many long-running jobs are parked.** The
   check that a finished job has no lease could read every parked one for each
   job, under a plan PostgreSQL had kept from when none were parked. With 4,000

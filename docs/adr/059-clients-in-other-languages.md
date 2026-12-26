@@ -41,7 +41,7 @@ Rust and Python are supported. The [client table](../start/index.md) lists the p
 
 **The less a client has to repeat, the better.** Work moves into the SQL contract where it can, and clients follow. `awa.insert_job` is the intended form of that contract. A client may start on `awa.insert_job_compat` for as long as the stability policy covers it, and moves over once `awa.insert_job` is available.
 
-**The vectors belong to Awa, not to a client.** They live in `awa-model/tests/fixtures/unique_key_vectors.jsonl`, and a Rust test in the main CI holds Awa to them. A key that changes breaks deduplication between any two clients, and between two versions of one client during a rolling upgrade. Any other value that clients must compute alike gets vectors too.
+**The vectors belong to Awa, not to a client.** [ADR-002](002-blake3-uniqueness.md#exact-key-bytes) defines the bytes and names the files, and the main CI holds Rust and Python to them. A key that changes breaks deduplication between any two clients, and between two versions of one client during a rolling upgrade. Any other value that clients must compute alike gets vectors too.
 
 **A preview becomes supported** when it uses `awa.insert_job`, the language and the libraries the client depends on have stable releases, people use the client, and its maintainer accepts the stability policy for it. That takes a change to the policy.
 
