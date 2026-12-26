@@ -30,7 +30,10 @@ pub fn insert_prepared(mut conn: pg.Conn, job: Prepared) -> Inserted needs { std
 /// Inserts every job in one round trip, all or none, and returns them in the order given.
 ///
 /// Awa locks each `(queue, priority)` lane until the transaction ends, so jobs are sent in lane order
-/// to keep two callers from deadlocking on lanes. Unique keys and shards are not ordered.
+/// to keep two batches from deadlocking on lanes. Unique keys and shards are not ordered: a batch that
+/// holds a lane and waits for a key can deadlock with any transaction that holds the key and waits for
+/// the lane, a single `insert` included. Postgres aborts one of them with `40P01`, and its caller
+/// should run its whole transaction again.
 pub fn insert_all(mut conn: pg.Conn, jobs: [Prepared]) -> Vec<Inserted> needs { std.sys.Net, std.sys.Poll } fails { Error } {
     let order: Vec<u64> = []
     for i in 0..jobs.len() { order.push(i) }

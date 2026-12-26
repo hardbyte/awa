@@ -27,6 +27,8 @@ pub const WAITING_EXTERNAL: u8 = 128
 @derive(Copy)
 pub struct Unique {
     pub by_queue: bool = false,
+    /// Use `f64` and not `f32` in the arguments. Rust hashes an `f32` widened, as 0.10000000149011612
+    /// for 0.1, so its key differs from the one computed here.
     pub by_args: bool = true,
     /// Fixed windows of this many seconds, counted from the Unix epoch. The key stays claimed until
     /// the window ends, even once the job is finished and pruned.

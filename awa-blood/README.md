@@ -4,6 +4,8 @@ Adds jobs to an [Awa](https://github.com/hardbyte/awa) queue from [Blood](https:
 
 **This may change or be removed in any release.** Blood is pre-alpha, and its cryptography, which signs in to PostgreSQL, is unaudited. [ADR-059](../docs/adr/059-clients-in-other-languages.md) has the terms for every preview client, and [the guide](../docs/getting-started-blood.md) shows how to install and use it.
 
+[hardbyte](https://github.com/hardbyte) maintains it.
+
 | File | Holds |
 | --- | --- |
 | `client.blood` | `insert`, `insert_prepared` and `insert_all`, over `awa.insert_job_compat` |
