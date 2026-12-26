@@ -1,0 +1,26 @@
+/// The key vectors that `awa-model/tests/unique_key_vectors_test.rs` holds Awa's Rust code to, so
+/// neither side can change how it prints JSON or hashes without a test failing.
+///
+/// Run from this folder: the path is relative to it.
+namespace awa
+
+@derive(std.Json)
+priv struct Vector {
+    args: str, canonical: str, kind: str, queue: Option<str>, by_args: bool, bucket: Option<i64>, key: str,
+}
+
+test "keys and canonical JSON match Awa's" {
+    provide { std.sys.Host } {
+        let lines = std.sys.Fs.read_text("../awa-model/tests/fixtures/unique_key_vectors.jsonl")?.lines()
+        let checked: u64 = 0
+        for line in lines {
+            let v: Vector = std.json.decode(line)?
+            let canonical = canonical_json(std.json.Value.parse(v.args)?)
+            assert canonical == v.canonical
+            let args: Option<str> = if v.by_args { .Some(canonical) } else { .None }
+            assert std.enc.hex_str(unique_key(v.kind, v.queue, args, v.bucket)) == v.key
+            checked += 1
+        }
+        assert checked == 300
+    }
+}

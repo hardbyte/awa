@@ -1,0 +1,83 @@
+/// The part of Awa's producer contract that SQL leaves to the client: the `unique_key` bytes.
+///
+/// Mirrors `awa-model/src/unique.rs`; the vectors in `awa-model/tests/fixtures` hold the two together.
+/// The key is the first 16 bytes of a BLAKE3 hash over the job kind and, each after a zero byte, the
+/// queue, the canonical JSON arguments and the period bucket.
+namespace awa
+
+/// Writes `v` as Rust's `serde_json` prints a `serde_json::Value`, because those bytes are hashed.
+///
+/// Object keys are sorted bytewise and the last of a repeated key wins. An integer that fits `i64`
+/// or `u64` is printed as an integer; any other number goes through the nearest `f64`.
+pub fn canonical_json(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    push_canonical(mut out, v)
+    out.to_str() ?? ""
+}
+
+priv fn push_canonical(mut out: std.bytes.Bytes, v: std.json.Value) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Number(n) => push_number(mut out, n.text),
+        .Str(s) => std.json.push_str(mut out, s),
+        .List(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                push_canonical(mut out, items[i])
+            }
+            out.push_byte(']')
+        }
+        .Object { keys, values } => {
+            let order: Vec<u64> = []
+            for i in 0..keys.len() { order.push(i) }
+            order.sort_by { (a: u64, b: u64) -> Ordering =>
+                let by_key = std.Ord.cmp(keys[a], keys[b])
+                if by_key is .Equal { std.Ord.cmp(a, b) } else { by_key }
+            }
+            out.push_byte('{')
+            let first = true
+            for i in 0..order.len() {
+                let repeated = i + 1 < order.len() && keys[order[i]] == keys[order[i + 1]]
+                if !repeated {
+                    if !first { out.push_byte(',') }
+                    first = false
+                    std.json.push_str(mut out, keys[order[i]])
+                    out.push_byte(':')
+                    push_canonical(mut out, values[order[i]])
+                }
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn push_number(mut out: std.bytes.Bytes, text: str) {
+    // `serde_json` reads `-0` as the float -0.0.
+    if text != "-0" {
+        let signed: Option<i64> = try std.num.parse_i64(text)
+        if signed is .Some(n) { out.push_i64(n); return }
+        let unsigned: Option<u64> = try std.num.parse_u64(text)
+        if unsigned is .Some(n) { out.push_u64(n); return }
+    }
+    let scratch: [u8; 32] = [0u8; 32]
+    let end: u64 = 0
+    std.json.put_f64(mut scratch, mut end, std.num.parse_f64(text) ?? 0.0)
+    out.push_bytes(scratch[0..end])
+}
+
+/// The key two jobs share when Awa should treat them as duplicates.
+pub fn unique_key(kind: str, queue: Option<str>, args: Option<str>, bucket: Option<i64>) -> Vec<u8> {
+    let h = std.hash.Blake3.new()
+    h.update(kind)
+    if queue is .Some(q) { h.update([0u8]); h.update(q) }
+    if args is .Some(a) { h.update([0u8]); h.update(a) }
+    if bucket is .Some(b) {
+        let le: [u8; 8] = [0u8; 8]
+        std.bytes.store_u64_le_slice(mut le, 0, b.to_u64())
+        h.update([0u8])
+        h.update(le)
+    }
+    h.finish()[0..16].to_vec()
+}

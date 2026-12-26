@@ -4,6 +4,16 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ## [Unreleased]
 
+### Added
+
+- **Clients in other languages can now ship as early previews**, and the first
+  is for Blood. A preview may change or be removed in any release.
+  [ADR-059](docs/adr/059-clients-in-other-languages.md) sets what a client needs
+  and when it becomes supported. `awa-blood` adds jobs, singly or in batches, in
+  your own transactions and with the same unique keys as Rust. It doesn't work
+  them, and Blood itself is pre-alpha. See
+  [the guide](docs/getting-started-blood.md).
+
 ### Fixed
 
 - **Completing jobs stays fast while many long-running jobs are parked.** The

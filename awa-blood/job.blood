@@ -1,0 +1,176 @@
+/// What a job is before it reaches Postgres: options, limits and the values Awa derives from them.
+namespace awa
+
+/// The job state metadata key that keeps a period's unique key claimed until the period ends.
+priv const UNIQUE_UNTIL: str = "awa:unique_until"
+/// Workers can't read back JSON nested deeper than this.
+priv const MAX_JSON_DEPTH: u64 = 100
+
+/// Job arguments. `kind` picks the handler, so it must match the worker's name for the job.
+pub trait Job {
+    fn kind() -> str
+}
+
+/// The states in which a job holds its unique key, as Awa's bitmask with `Scheduled` lowest.
+@derive(Copy, Eq, Show)
+pub struct States { pub bits: u8 }
+pub const SCHEDULED: u8 = 1
+pub const AVAILABLE: u8 = 2
+pub const RUNNING: u8 = 4
+pub const COMPLETED: u8 = 8
+pub const RETRYABLE: u8 = 16
+pub const FAILED: u8 = 32
+pub const CANCELLED: u8 = 64
+pub const WAITING_EXTERNAL: u8 = 128
+
+/// Refuses a job while an equal one holds the key.
+@derive(Copy)
+pub struct Unique {
+    pub by_queue: bool = false,
+    /// Use `f64` and not `f32` in the arguments. Rust hashes an `f32` widened, as 0.10000000149011612
+    /// for 0.1, so its key differs from the one computed here.
+    pub by_args: bool = true,
+    /// Fixed windows of this many seconds, counted from the Unix epoch. The key stays claimed until
+    /// the window ends, even once the job is finished and pruned.
+    pub period_seconds: Option<i64> = .None,
+    pub states: States = States { bits: 31 },
+}
+
+/// Defaults match `awa::InsertOpts`.
+pub struct Options {
+    pub queue: str = "default",
+    /// 1 runs first, 4 last.
+    pub priority: i16 = 2,
+    pub max_attempts: i16 = 25,
+    /// Unset means as soon as a worker is free.
+    pub run_at: Option<std.time.Timestamp> = .None,
+    /// A JSON object, empty when unset. Keys that start with `awa:` belong to Awa.
+    pub metadata: Option<std.json.Value> = .None,
+    pub tags: Vec<str> = [],
+    pub unique: Option<Unique> = .None,
+    /// Jobs that share this keep their order when the queue is sharded.
+    pub ordering_key: Option<Vec<u8>> = .None,
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The job is outside Awa's limits, so nothing was sent.
+    Invalid(str),
+    /// A job with the same unique key already holds it. Inside a transaction this aborts it, as any
+    /// failed statement does; wrap the insert in `Conn.savepoint` to carry on.
+    Duplicate,
+    Postgres(pg.Error),
+}
+
+/// A checked job, with the derived values Postgres expects.
+pub struct Prepared {
+    pub kind: str,
+    pub queue: str,
+    pub args: str,
+    pub priority: i16,
+    pub max_attempts: i16,
+    pub run_at: Option<std.time.Timestamp>,
+    pub metadata: str,
+    pub tags: Vec<str>,
+    pub unique_key: Option<Vec<u8>>,
+    pub unique_states: Option<str>,
+    pub ordering_key: Option<Vec<u8>>,
+}
+
+pub fn prepare<T: Job + std.Json>(args: T, move options: Options) -> Prepared needs { std.sys.Clock } fails { Error } {
+    let value: std.json.Value = try { std.json.decode<std.json.Value>(std.json.encode(args))? } catch {
+        std.json.Bad { .. } => fail .Invalid("job args are not valid JSON")
+    }
+    prepare_raw(Job.kind<T>(), value, move options)?
+}
+
+/// `prepare` for a kind and arguments that have no Blood type.
+pub fn prepare_raw(kind: str, args: std.json.Value, move options: Options) -> Prepared needs { std.sys.Clock } fails { Error } {
+    let Options { queue, priority, max_attempts, run_at, metadata: given, tags, unique, ordering_key } = move options
+    let metadata = (move given).unwrap_or(std.json.object().finish())
+    check_name("job kind", kind)?
+    check_name("queue name", queue)?
+    if priority < 1 || priority > 4 { fail .Invalid("priority must be between 1 and 4, got $priority") }
+    if max_attempts < 1 || max_attempts > 1000 {
+        fail .Invalid("max_attempts must be between 1 and 1000, got $max_attempts")
+    }
+    if tags.len() > 20 { fail .Invalid("a job must have at most 20 tags, got ${tags.len()}") }
+    for tag in tags {
+        if has_nul(tag) { fail .Invalid("job tags must not contain null bytes") }
+    }
+    if !metadata.is_object() { fail .Invalid("job metadata must be a JSON object") }
+    check_storable("job args", args, 0)?
+    check_storable("job metadata", metadata, 0)?
+
+    let args_json = canonical_json(args)
+    let key: Option<Vec<u8>> = .None
+    let states: Option<str> = .None
+    if unique is .Some(u) {
+        let bucket: Option<i64> = .None
+        if u.period_seconds is .Some(period) {
+            if period < 1 { fail .Invalid("a unique period must be at least one second") }
+            let now = std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000_000)
+            let n = std.i64.div_floor(now, period)
+            bucket = .Some(n)
+            metadata = with_field(metadata, UNIQUE_UNTIL, std.json.Value.from_i64((n + 1) * period))
+        }
+        key = .Some(unique_key(
+            kind,
+            if u.by_queue { .Some(queue.clone()) } else { .None },
+            if u.by_args { .Some(args_json.clone()) } else { .None },
+            bucket,
+        ))
+        states = .Some(bit_string(u.states))
+    }
+    Prepared {
+        kind: kind.clone(), queue, args: args_json, priority, max_attempts, run_at,
+        metadata: canonical_json(metadata), tags, unique_key: key, unique_states: states, ordering_key,
+    }
+}
+
+/// Postgres reads `bit(8)` from the left and Awa gives `scheduled` the first bit.
+pub fn bit_string(s: States) -> str {
+    let out = ""
+    for i in 0..8u8 { out.push(if (s.bits >> i) & 1 == 1 { "1" } else { "0" }) }
+    out
+}
+
+/// `object` with `key` set to `value`.
+priv fn with_field(object: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key { out.push(keys[i], values[i]) }
+        }
+    }
+    out.push(key, value)
+    out.finish()
+}
+
+priv fn has_nul(s: str) -> bool { s.contains("\0") }
+
+priv fn check_name(what: str, name: str) fails { Error } {
+    let length: u64 = 0
+    for _ in name.chars() { length += 1 }
+    if length > 200 { fail .Invalid("$what must be at most 200 characters, got $length") }
+    if has_nul(name) { fail .Invalid("$what must not contain null bytes") }
+}
+
+/// Refuses JSON that Postgres can't store or a worker can't read back.
+priv fn check_storable(what: str, v: std.json.Value, depth: u64) fails { Error } {
+    match v {
+        .Str(s) => { if has_nul(s) { fail .Invalid("$what must not contain null bytes") } }
+        .List(items) => {
+            if depth == MAX_JSON_DEPTH { fail .Invalid("$what must not nest more than $MAX_JSON_DEPTH levels deep") }
+            for i in 0..items.len() { check_storable(what, items[i], depth + 1)? }
+        }
+        .Object { keys, values } => {
+            if depth == MAX_JSON_DEPTH { fail .Invalid("$what must not nest more than $MAX_JSON_DEPTH levels deep") }
+            for i in 0..keys.len() {
+                if has_nul(keys[i]) { fail .Invalid("$what must not contain null bytes") }
+                check_storable(what, values[i], depth + 1)?
+            }
+        }
+        _ => {}
+    }
+}
