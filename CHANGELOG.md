@@ -97,6 +97,10 @@ the 0.7.0-alpha.2 and 0.7.0-alpha.1 sections below too.
 
 ### Fixed
 
+- **Queue prune no longer gives up when another table of the slot is busy for a
+  few milliseconds.** After winning the lock it waits longest for, it dropped
+  it at once if, for example, a heartbeat was reading the slot's completed
+  jobs. It now asks again for up to about 40 ms (#721).
 - **`awa serve` no longer grows to gigabytes when many workers have stopped.**
   `/api/runtime` returned every worker seen in the last 24 hours, copied and
   serialized again for each request. After thousands of worker restarts in a

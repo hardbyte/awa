@@ -107,6 +107,16 @@ const DEFAULT_PRUNE_LOCK_TIMEOUT: Duration = Duration::from_millis(10);
 const QUEUE_PRUNE_UPGRADE_CEILING: Duration = Duration::from_millis(310);
 const QUEUE_PRUNE_RETRY_GAPS: [Duration; 2] =
     [QUEUE_PRUNE_UPGRADE_CEILING, Duration::from_millis(450)];
+/// Pauses before queue prune asks again for the other partitions once it holds
+/// the segment. Statements that name a partitioned parent, such as receipt
+/// heartbeats, hold them for a few milliseconds. New claims wait meanwhile, so
+/// the total stays short.
+const QUEUE_PRUNE_REMAINING_GAPS: [Duration; 4] = [
+    Duration::from_millis(2),
+    Duration::from_millis(5),
+    Duration::from_millis(10),
+    Duration::from_millis(20),
+];
 const PRUNE_UPGRADE_CEILING: Duration = Duration::from_millis(320);
 const CLAIM_PRUNE_PARTITIONS: u32 = 4;
 
@@ -1229,6 +1239,38 @@ enum PruneUpgrade<'a> {
     },
 }
 
+/// Runs `sql`, a `NOWAIT` lock of the partitions other than the segment, until
+/// it succeeds or [`QUEUE_PRUNE_REMAINING_GAPS`] runs out. It must not wait in
+/// the lock queue: the segment is held, and a producer locks the two in the
+/// opposite order.
+async fn lock_remaining_partitions_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    sql: &str,
+) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+    let mut gaps = QUEUE_PRUNE_REMAINING_GAPS.iter();
+    loop {
+        let mut attempt = tx.begin().await?;
+        let result = sqlx::query(audited_sql(sql))
+            .persistent(false)
+            .execute(attempt.as_mut())
+            .await;
+        match result {
+            Ok(done) => {
+                attempt.commit().await?;
+                return Ok(done);
+            }
+            Err(err) if is_lock_contention_error(&err) => {
+                let Some(&gap) = gaps.next() else {
+                    return Err(err);
+                };
+                attempt.rollback().await?;
+                tokio::time::sleep(gap).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 // A queued ACCESS EXCLUSIVE request blocks new readers. Roll back the
 // whole request (including any earlier partitions it locked) and let
 // readers run between attempts, retaining the outer transaction's locks.
@@ -1265,10 +1307,7 @@ async fn acquire_prune_exclusive_tx(
             .execute(attempt.as_mut())
             .await;
         if let (Ok(_), Some(remaining)) = (&result, &nowait) {
-            result = sqlx::query(audited_sql(remaining))
-                .persistent(false)
-                .execute(attempt.as_mut())
-                .await;
+            result = lock_remaining_partitions_tx(&mut attempt, remaining).await;
         }
         match result {
             Ok(_) => {
