@@ -484,7 +484,8 @@ pub async fn status_report(pool: &PgPool) -> Result<StorageStatusReport, AwaErro
         None => false,
     };
 
-    let instances = admin::list_runtime_instances(pool).await?;
+    let (instances, _) =
+        admin::runtime_instances(pool, Some(admin::STALE_INSTANCES_LISTED)).await?;
     let mut live_runtime_capability_counts = BTreeMap::new();
     let mut live_queue_storage_targets = 0usize;
     for instance in instances.into_iter().filter(|instance| !instance.stale) {

@@ -4,6 +4,15 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ## [Unreleased]
 
+### Fixed
+
+- **`awa serve` no longer grows to gigabytes when many workers have stopped.**
+  `/api/runtime` returned every worker seen in the last 24 hours, copied and
+  serialized again for each request. After thousands of worker restarts in a
+  day the server took several gigabytes and gave none back. It now lists the
+  100 workers that stopped last beside every live one, and requests for a
+  cached answer share one copy. The counts still cover them all.
+
 ## [0.7.0-rc.1] — 2026-12-26
 
 A candidate for 0.7.0: only fixes follow it. When you upgrade from 0.6, read

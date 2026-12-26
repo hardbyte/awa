@@ -3,6 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use axum::body::Bytes;
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -54,28 +56,79 @@ where
 pub trait CacheKey: Clone + Eq + std::hash::Hash + Send + Sync + 'static {}
 impl<K: Clone + Eq + std::hash::Hash + Send + Sync + 'static> CacheKey for K {}
 
-#[derive(Clone)]
+/// A cached value, shared by every request it answers.
 pub struct Observed<V> {
-    pub data: V,
+    pub data: Arc<V>,
     pub observed_at: DateTime<Utc>,
     observed_since: Instant,
+    /// `data` as JSON, written for the first response that needs it. Copying
+    /// and serializing a large value for each request leaves memory that the
+    /// allocator doesn't return.
+    body: Arc<OnceLock<Bytes>>,
+}
+
+impl<V> Clone for Observed<V> {
+    fn clone(&self) -> Self {
+        Self {
+            data: self.data.clone(),
+            observed_at: self.observed_at,
+            observed_since: self.observed_since,
+            body: self.body.clone(),
+        }
+    }
 }
 
 impl<V> Observed<V> {
+    fn new(data: V, observed_at: DateTime<Utc>, observed_since: Instant) -> Self {
+        Self {
+            data: Arc::new(data),
+            observed_at,
+            observed_since,
+            body: Arc::default(),
+        }
+    }
+
+    /// The same observation with its value changed for one response.
+    pub fn map(self, change: impl FnOnce(&mut V)) -> Self
+    where
+        V: Clone,
+    {
+        let mut data = Arc::unwrap_or_clone(self.data);
+        change(&mut data);
+        Self::new(data, self.observed_at, self.observed_since)
+    }
+
     pub fn age_ms(&self) -> u128 {
         self.observed_since.elapsed().as_millis()
     }
 }
 
+impl<V: serde::Serialize> Observed<V> {
+    fn body(&self) -> Result<Bytes, serde_json::Error> {
+        if let Some(body) = self.body.get() {
+            return Ok(body.clone());
+        }
+        let body = Bytes::from(serde_json::to_vec(&*self.data)?);
+        Ok(self.body.get_or_init(|| body).clone())
+    }
+}
+
 impl<V: serde::Serialize> IntoResponse for Observed<V> {
     fn into_response(self) -> Response {
+        let body = match self.body() {
+            Ok(body) => body,
+            Err(error) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+            }
+        };
         let headers = [
             ("x-awa-observed-at", self.observed_at.to_rfc3339()),
             ("x-awa-served-at", Utc::now().to_rfc3339()),
             ("x-awa-cache-age-ms", self.age_ms().to_string()),
             ("cache-control", "private, no-store".to_string()),
+            ("content-type", "application/json".to_string()),
         ];
-        (headers, axum::Json(self.data)).into_response()
+        (headers, body).into_response()
     }
 }
 
@@ -171,11 +224,7 @@ impl<V: Clone + Send + Sync + 'static, K: CacheKey> FencedCache<V, K> {
                     let observed_since = Instant::now();
                     fetch()
                         .await
-                        .map(|data| Observed {
-                            data,
-                            observed_at,
-                            observed_since,
-                        })
+                        .map(|data| Observed::new(data, observed_at, observed_since))
                         .map_err(CacheError::from)
                 })
                 .await;
@@ -270,25 +319,42 @@ mod tests {
         // Does not join the old blocked fill.
         let current = cache.get(|| async { Ok(2) }).await.unwrap();
         release_tx.send(()).unwrap();
-        assert_eq!(old.await.unwrap().data, 2);
-        assert_eq!(current.data, 2);
+        assert_eq!(*old.await.unwrap().data, 2);
+        assert_eq!(*current.data, 2);
         let hit = cache
             .get(|| async { panic!("must be a cache hit") })
             .await
             .unwrap();
-        assert_eq!(hit.data, 2);
+        assert_eq!(*hit.data, 2);
         assert_eq!(hit.observed_at, current.observed_at);
         assert_eq!(hit.observed_since, current.observed_since);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
     #[test]
     fn cache_age_does_not_become_fresh_when_wall_time_moves_backwards() {
-        let sample = Observed {
-            data: (),
-            observed_at: Utc::now() + chrono::Duration::hours(1),
-            observed_since: Instant::now() - Duration::from_secs(2),
-        };
+        let sample = Observed::new(
+            (),
+            Utc::now() + chrono::Duration::hours(1),
+            Instant::now() - Duration::from_secs(2),
+        );
         assert!(sample.age_ms() >= 2000);
+    }
+    #[tokio::test]
+    async fn cached_responses_share_one_body() {
+        let cache = FencedCache::new(Duration::from_secs(60));
+        let get = || cache.get(|| async { Ok(vec![1, 2, 3]) });
+        let first = get().await.unwrap();
+        let second = get().await.unwrap();
+        assert_eq!(
+            first.body().unwrap().as_ptr(),
+            second.body().unwrap().as_ptr()
+        );
+
+        let changed = second.map(|data| data.push(4));
+        assert_eq!(&changed.body().unwrap()[..], b"[1,2,3,4]");
+        assert_eq!(&first.body().unwrap()[..], b"[1,2,3]");
+        let response = first.into_response();
+        assert_eq!(response.headers()["content-type"], "application/json");
     }
     #[tokio::test]
     async fn admission_bounds_waiters_and_cancellation_releases_capacity() {
