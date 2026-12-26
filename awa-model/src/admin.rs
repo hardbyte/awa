@@ -2995,8 +2995,12 @@ pub struct RuntimeOverview {
     /// Zero while runtimes are live means none of them will take leadership.
     #[serde(default)]
     pub leader_eligible_instances: usize,
+    /// Every live instance, and up to [`STALE_INSTANCES_LISTED`] stale ones.
     pub instances: Vec<RuntimeInstance>,
 }
+
+/// How many stale instances [`runtime_overview`] lists, those seen last.
+pub const STALE_INSTANCES_LISTED: i64 = 100;
 
 /// Queue-centric runtime/config summary aggregated across worker instances.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3504,8 +3508,35 @@ pub async fn list_runtime_instances<'a, A>(conn: A) -> Result<Vec<RuntimeInstanc
 where
     A: Acquire<'a, Database = Postgres>,
 {
+    let (instances, _) = runtime_instances(conn, None).await?;
+    Ok(instances)
+}
+
+/// Runtime instances, live ones first with the leader ahead, and how many the
+/// table holds. With `stale_limit`, only that many stale ones are read, those
+/// seen last: a stale row is kept for a day, so a fleet that restarts often
+/// can have thousands beside a few live ones.
+pub(crate) async fn runtime_instances<'a, A>(
+    conn: A,
+    stale_limit: Option<i64>,
+) -> Result<(Vec<RuntimeInstance>, usize), AwaError>
+where
+    A: Acquire<'a, Database = Postgres>,
+{
+    // `RuntimeInstance::stale_cutoff`, by the database's clock.
+    const STALE_SQL: &str = "(last_seen_at \
+         + make_interval(secs => GREATEST(30.0, snapshot_interval_ms * 0.003)) < now())";
+
     let mut conn = conn.acquire().await?;
     let maintenance_leader = maintenance_leader_sql(&mut conn).await?;
+    let total: i64 = match stale_limit {
+        Some(_) => {
+            sqlx::query_scalar("SELECT count(*) FROM awa.runtime_instances")
+                .fetch_one(&mut *conn)
+                .await?
+        }
+        None => 0,
+    };
     let rows = sqlx::query_as::<_, RuntimeInstanceRow>(audited_sql(format!(
         r#"
         SELECT
@@ -3533,27 +3564,44 @@ where
             (to_jsonb(runtime) ->> 'attempts_unpublished_since')::timestamptz
                 AS attempts_unpublished_since
         FROM awa.runtime_instances AS runtime
+        WHERE $1::bigint IS NULL
+           OR NOT {STALE_SQL}
+           OR instance_id IN (
+               SELECT instance_id FROM awa.runtime_instances
+               WHERE {STALE_SQL}
+               ORDER BY last_seen_at DESC
+               LIMIT $1
+           )
         ORDER BY leader DESC, last_seen_at DESC, started_at DESC
         "#
     )))
+    .bind(stale_limit)
     .fetch_all(&mut *conn)
     .await?;
 
     let now = Utc::now();
-    rows.into_iter()
+    let instances = rows
+        .into_iter()
         .map(|row| RuntimeInstance::from_db_row(row, now))
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    // Without a limit the list is the count. With one, a runtime can register
+    // between the two statements.
+    let total = usize::try_from(total).unwrap_or(0).max(instances.len());
+    Ok((instances, total))
 }
 
 /// Cluster runtime overview with instance list.
+///
+/// The counts cover every instance. The list has every live one and the
+/// [`STALE_INSTANCES_LISTED`] stale ones seen last.
 pub async fn runtime_overview<'a, A>(conn: A) -> Result<RuntimeOverview, AwaError>
 where
     A: Acquire<'a, Database = Postgres>,
 {
-    let instances = list_runtime_instances(conn).await?;
-    let total_instances = instances.len();
-    let stale_instances = instances.iter().filter(|i| i.stale).count();
-    let live_instances = total_instances.saturating_sub(stale_instances);
+    let (instances, total_instances) =
+        runtime_instances(conn, Some(STALE_INSTANCES_LISTED)).await?;
+    let live_instances = instances.iter().filter(|i| !i.stale).count();
+    let stale_instances = total_instances.saturating_sub(live_instances);
     let healthy_instances = instances.iter().filter(|i| !i.stale && i.healthy).count();
     let leader_instances = instances.iter().filter(|i| !i.stale && i.leader).count();
     let leader_eligible_instances = instances.iter().filter(|i| i.can_take_leadership()).count();

@@ -97,6 +97,12 @@ the 0.7.0-alpha.2 and 0.7.0-alpha.1 sections below too.
 
 ### Fixed
 
+- **`awa serve` no longer grows to gigabytes when many workers have stopped.**
+  `/api/runtime` returned every worker seen in the last 24 hours, copied and
+  serialized again for each request. After thousands of worker restarts in a
+  day the server took several gigabytes and gave none back. It now lists the
+  100 workers that stopped last beside every live one, and requests for a
+  cached answer share one copy. The counts still cover them all.
 - **Heartbeats of parked long-running jobs stay fast when many are parked at
   once.** PostgreSQL could plan them for the few jobs that were parked before,
   and then read every parked job for each heartbeat: with 4,000 parked, a

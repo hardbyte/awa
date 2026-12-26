@@ -233,8 +233,11 @@ export function RuntimePage() {
   // Live filter: hide stale instances unless the user explicitly asked
   // for them via lifecycle=all in the URL.
   const visibleInstances = lifecycle === "all" ? allInstances : liveInstances;
-  const hiddenStoppedCount =
-    lifecycle === "all" ? 0 : staleInstances.length;
+  const stoppedCount = runtime?.stale_instances ?? 0;
+  const hiddenStoppedCount = lifecycle === "all" ? 0 : stoppedCount;
+  // The server lists only the instances that stopped last.
+  const unlistedStoppedCount =
+    lifecycle === "all" ? stoppedCount - staleInstances.length : 0;
 
   const instanceList = useSteppedList(visibleInstances, lifecycle);
   // A config mismatch needs a decision, so it is never past the first step.
@@ -411,8 +414,8 @@ export function RuntimePage() {
                 ? "Loading instances…"
                 : runtimeQuery.isError
                   ? "Failed to load runtime snapshots."
-                  : lifecycle === "live" && staleInstances.length > 0
-                    ? `Switch to All to include ${staleInstances.length} recently stopped instance${staleInstances.length === 1 ? "" : "s"}.`
+                  : lifecycle === "live" && stoppedCount > 0
+                    ? `Switch to All to include ${stoppedCount} recently stopped instance${stoppedCount === 1 ? "" : "s"}.`
                     : "No worker instances recorded."}
             </div>
           ) : (
@@ -494,11 +497,11 @@ export function RuntimePage() {
                 // The "no live workers" problem is already surfaced by the
                 // Attention card above; this empty state only talks about
                 // the Live/All filter.
-                const hasStale = staleInstances.length > 0;
+                const hasStale = stoppedCount > 0;
                 return (
                   <div className="p-6 text-center text-sm text-muted-fg">
                     {lifecycle === "live" && hasStale
-                      ? `Switch to All to include ${staleInstances.length} recently stopped instance${staleInstances.length === 1 ? "" : "s"}.`
+                      ? `Switch to All to include ${stoppedCount} recently stopped instance${stoppedCount === 1 ? "" : "s"}.`
                       : "No worker instances recorded."}
                   </div>
                 );
@@ -580,6 +583,11 @@ export function RuntimePage() {
             </TableBody>
           </Table>
           <ShowMore list={instanceList} noun="instances" />
+          {unlistedStoppedCount > 0 && (
+            <p className="mt-3 text-sm text-muted-fg">
+              Of {stoppedCount} recently stopped instances, only the last {staleInstances.length} to stop are listed.
+            </p>
+          )}
           {hiddenStoppedCount > 0 && (
             <div className="mt-3 flex items-center justify-between rounded-md border border-dashed bg-secondary/30 px-4 py-2 text-sm text-muted-fg">
               <span>

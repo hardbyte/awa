@@ -119,7 +119,7 @@ pub async fn get_storage(
         // accumulate samples. We still return the field — as an empty
         // vector — so clients can rely on its presence to detect the
         // contract and start their own client-side accumulation.
-        report.data.history = Some(Vec::new());
+        report = report.map(|report| report.history = Some(Vec::new()));
     }
     Ok(report.into_response())
 }
