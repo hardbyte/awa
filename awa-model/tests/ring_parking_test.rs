@@ -1526,13 +1526,14 @@ async fn finished_claims_do_not_hide_running_ones_from_the_search(pool: PgPool) 
     Ok(())
 }
 
-/// Moves fill the parked partition faster than statistics are gathered on it.
-/// A heartbeat must look its attempts up one by one even so: comparing every
-/// one of them with every parked lease takes seconds once there are thousands.
-/// Nor may it keep the plan of its first heartbeats: with few leases parked,
-/// reading them all is the cheapest lookup.
+/// Moves fill the parked partition faster than statistics are gathered on it,
+/// and the last ones may date from when it was nearly empty. Whatever plan that
+/// gives a heartbeat, it must read the partition no more than once: comparing
+/// every attempt it names with every parked lease takes seconds once there are
+/// thousands. Nor may it keep the plan of its first heartbeats, made while few
+/// leases were parked.
 #[sqlx::test(migrations = false)]
-async fn a_heartbeat_reads_only_its_own_parked_leases(pool: PgPool) -> TestResult {
+async fn a_heartbeat_reads_the_parked_leases_at_most_once(pool: PgPool) -> TestResult {
     const PARKED: usize = 1_000;
     const NAMED: usize = 20;
     let store = install(&pool, "parking_heartbeat").await?;
@@ -1555,15 +1556,30 @@ async fn a_heartbeat_reads_only_its_own_parked_leases(pool: PgPool) -> TestResul
                 .expect("a compact claim")
         })
         .collect();
-    let (first, rest): (Vec<_>, Vec<_>) = found
-        .into_iter()
-        .partition(|attempt| refs.iter().any(|named| named.job_id == attempt.0));
-    store.park_attempts_found(&pool, &first).await?;
+    let named: Vec<_> = refs.iter().map(|claim| claim.job_id).collect();
+    let first = found.iter().position(|found| named.contains(&found.0));
+    let mut rest = found;
+    let first = rest.remove(first.expect("a named attempt"));
+    store.park_attempts_found(&pool, &[first]).await?;
     // PostgreSQL settles on one plan for a prepared statement after five uses
     // on a connection.
     for _ in 0..10 * pool.size() {
         assert_eq!(store.heartbeat_claims_batch(&pool, &refs).await?, NAMED);
     }
+    // Statistics from when nearly every parked attempt had ended.
+    sqlx::raw_sql(
+        "INSERT INTO parking_heartbeat.leases \
+             (lease_slot, lease_generation, ready_slot, ready_generation, job_id, queue, \
+              priority, lane_seq) \
+         SELECT 1000, 0, 1000, 0, -ended, 'ended', 2, ended \
+         FROM generate_series(1, 4000) AS ended; \
+         DELETE FROM parking_heartbeat.leases WHERE queue = 'ended';",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query("VACUUM (ANALYZE, TRUNCATE off) parking_heartbeat.leases_1000")
+        .execute(&pool)
+        .await?;
     for batch in rest.chunks(PARK_ATTEMPT_BATCH) {
         store.park_attempts_found(&pool, batch).await?;
     }
@@ -1593,7 +1609,7 @@ async fn a_heartbeat_reads_only_its_own_parked_leases(pool: PgPool) -> TestResul
     assert_eq!(store.heartbeat_claims_batch(&pool, &refs).await?, NAMED);
     let read = rows_read().await? - before;
     assert!(
-        (1..=5 * NAMED as i64).contains(&read),
+        (1..=PARKED as i64).contains(&read),
         "{NAMED} heartbeats read {read} of {PARKED} parked leases"
     );
     Ok(())

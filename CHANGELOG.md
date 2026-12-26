@@ -7,9 +7,10 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 ### Fixed
 
 - **Heartbeats of parked long-running jobs stay fast when many are parked at
-  once.** A connection could keep a query plan from when few jobs were parked,
+  once.** PostgreSQL could plan them for the few jobs that were parked before,
   and then read every parked job for each heartbeat: with 4,000 parked, a
-  heartbeat pass took about 3 seconds instead of 0.2.
+  heartbeat pass took about 3 seconds instead of 0.2. Now a batch of
+  heartbeats reads the parked jobs at most once.
 
 ## [0.7.0-rc.1] — 2026-12-26
 
