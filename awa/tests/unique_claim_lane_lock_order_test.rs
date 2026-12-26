@@ -23,7 +23,7 @@ mod ci_timing;
 
 use awa::audited_sql;
 use awa::model::queue_storage::{ClaimedRuntimeJob, PromotionLane};
-use awa::model::{admin, dlq, JobFilter};
+use awa::model::{admin, dlq, insert_many_skip_unique_conflicts, JobFilter};
 use awa::{insert_many, insert_many_copy_from_pool, JobRow, UniqueOpts};
 use awa::{AwaError, InsertOpts, InsertParams, JobState, QueueStorage, QueueStorageConfig};
 use awa_testing::setup;
@@ -1157,6 +1157,64 @@ async fn insert_many_and_fresh_enqueue_of_one_key_do_not_deadlock() {
 
     drop_claim(&pool, &key).await;
     setup::clean_queue(&pool, &queue).await;
+}
+
+/// Two batches that share unique keys in opposite orders don't deadlock,
+/// whichever batch insert sends them: each claims its keys in key order. Here
+/// the other batch holds the first key and then takes the rest, so this one
+/// loses every key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_inserts_claim_keys_in_key_order() {
+    let _guard = GUARD.lock().await;
+    let pool = queue_storage_pool().await;
+    for producer in [
+        "insert_many",
+        "insert_many_skip_unique_conflicts",
+        "insert_many_copy",
+        "enqueue_params_batch",
+        "enqueue_params_copy",
+    ] {
+        let queue = unique_queue("claim_order_insert");
+        provision_lane(&pool, &queue).await;
+        let mut rows: Vec<_> = (0..JOBS as i64).map(|n| unique_insert(&queue, n)).collect();
+        rows.sort_by_key(|row| std::cmp::Reverse(unique_key_of(row)));
+        let keys: Vec<_> = rows.iter().rev().map(unique_key_of).collect();
+
+        let holder = FreshEnqueue::claim(&pool, &keys[0]).await;
+        let insert = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                let store = QueueStorage::new(QueueStorageConfig::default())?;
+                Ok::<_, AwaError>(match producer {
+                    "insert_many" => insert_many(&pool, &rows).await?.len(),
+                    "insert_many_skip_unique_conflicts" => {
+                        insert_many_skip_unique_conflicts(&pool, &rows).await?.len()
+                    }
+                    "insert_many_copy" => insert_many_copy_from_pool(&pool, &rows).await?.len(),
+                    "enqueue_params_batch" => store.enqueue_params_batch(&pool, &rows).await?,
+                    _ => store.enqueue_params_copy(&pool, &rows).await?,
+                })
+            }
+        });
+        holder.wait_for_waiter(&pool).await;
+        holder
+            .upsert_and_commit(&keys[1..])
+            .await
+            .unwrap_or_else(|err| panic!("{producer} deadlocked the other batch: {err:?}"));
+        match insert.await.expect("join the insert") {
+            Ok(inserted) => assert_eq!(inserted, 0, "{producer}"),
+            Err(AwaError::UniqueConflict { .. }) => {}
+            Err(AwaError::Database(sqlx::Error::Database(err))) => {
+                assert_eq!(err.code().as_deref(), Some("23505"), "{producer}: {err:?}");
+            }
+            Err(err) => panic!("{producer}: {err:?}"),
+        }
+
+        for key in &keys {
+            drop_claim(&pool, key).await;
+        }
+        setup::clean_queue(&pool, &queue).await;
+    }
 }
 
 /// Without a conflict, `insert_many` inserts every unique row, holding each
