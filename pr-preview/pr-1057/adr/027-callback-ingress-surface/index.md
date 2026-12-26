@@ -66,11 +66,9 @@ The worker-side signer and receiver-side verifier must use the same implementati
 Expose a callback-only axum router, for example:
 
 ```rust
-let router = awa_callbacks::router(pool, CallbackReceiverConfig {
-    secret: Some(callback_secret),
-    path_prefix: "/api/callbacks".into(),
-    ..Default::default()
-});
+let config = CallbackReceiverConfig::new(CallbackAuth::Signed(callback_secret))
+    .with_path_prefix("/api/callbacks");
+let router = awa_ui::callback_router(pool, config).await?;
 ```
 
 The callback-only router should:

@@ -713,7 +713,7 @@ If you want to reproduce the behavior locally before changing settings, run the 
 For a cancel that must be fast:
 
 - **Cancel by job ID.** Store the ID that the insert returned, and pass it to `cancel`.
-- **Or put the queue in the key.** Insert with `by_queue` and pass the same `queue` to `cancel_by_unique_key`. The cost then follows that queue's own rows, not the backlog of the others. The queue is part of the key, so the same job in another queue counts as a different one, and jobs inserted without `by_queue` are not found this way.
+- **Or put the queue in the key.** Insert with `by_queue` and pass the same `queue` to `cancel_by_unique_key`. The cost then follows that queue's own rows, not the backlog of the others. The queue is part of the key, so the same job in another queue counts as a different one, and jobs inserted without `by_queue` are not found this way. Neither is a job that was moved to another queue while it was available: cancel it by ID. On the deprecated canonical engine, naming the queue does not make the lookup faster.
 
 ## Something's In The DLQ
 
