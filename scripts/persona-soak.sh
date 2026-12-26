@@ -46,6 +46,8 @@
 #                             memory growth gate: largest accepted growth of the soak process's
 #                             resident memory per 100k executions after the warm-up (default 64 MiB,
 #                             120 s warm-up, evaluated from 20000 executions, sampled every 5 s)
+#   AWA_SOAK_SERVER_MEMORY_MIB
+#                             resident memory the awa serve process may reach (default 512)
 #   AWA_SOAK_COMPLETION_STALL_SECONDS, AWA_SOAK_COMPLETION_STALL_MEMORY_MIB
 #                             halfway through the load, hold back queue-storage completions for this
 #                             many seconds while claims continue (default 0: off); resident memory

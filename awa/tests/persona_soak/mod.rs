@@ -26,6 +26,7 @@ pub mod ring_locks;
 pub mod rng;
 pub mod roles;
 pub mod run;
+pub mod sample_file;
 pub mod sampling;
 pub mod shard_oracle;
 pub mod shared;

@@ -165,6 +165,7 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
     let load_started_ms = shared.now_ms();
     let memory_sampler = tokio::spawn(super::memory::sample(
         shared.clone(),
+        super::memory::ServerMemory::new(&shared, admin_server.as_ref().map(AdminServer::pid)),
         shared.drain_stop.clone(),
     ));
     let resource_pool = db::connect_sampler_pool(
@@ -290,7 +291,7 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
     completion_stall
         .await
         .map_err(|error| format!("completion stall task: {error}"))?;
-    memory_sampler
+    let mut server_memory = memory_sampler
         .await
         .map_err(|error| format!("memory sampler task: {error}"))?;
     resource_sampler
@@ -336,6 +337,7 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
         .map_err(|error| format!("terminal observer task: {error}"))?;
     personas::ui::analyse(&shared);
     if let Some(mut server) = admin_server {
+        server_memory.sample(&shared);
         if !server.is_running() {
             shared.violation(
                 "admin_server_died",

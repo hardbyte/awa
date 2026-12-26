@@ -309,6 +309,17 @@ pub fn render(shared: &Shared, outcome: &Outcome) -> String {
             let _ = writeln!(out, "- not sampled");
         }
     }
+    let server = shared.memory.server_samples();
+    if let (Some(first), Some(last)) = (server.first(), server.last()) {
+        let _ = writeln!(
+            out,
+            "- awa serve: start {:.0} MiB, end {:.0} MiB, peak {:.0} MiB (limit {:.0}; [awa-serve-memory.csv](awa-serve-memory.csv))",
+            first.rss_kib as f64 / 1024.0,
+            last.rss_kib as f64 / 1024.0,
+            last.hwm_kib as f64 / 1024.0,
+            shared.config.server_memory_limit_mib
+        );
+    }
     let _ = writeln!(out);
 
     render_maintenance(&mut out, &outcome.maintenance);
@@ -418,14 +429,6 @@ pub fn write(shared: &Shared, outcome: &Outcome) -> std::io::Result<()> {
         "findings": shared.findings.lock().expect("findings").clone(),
         "timeline": timeline,
     });
-    std::fs::write(
-        dir.join("memory.csv"),
-        super::memory::csv(&shared.memory.samples()),
-    )?;
-    std::fs::write(
-        dir.join("pg-backends.csv"),
-        super::resources::backends_csv(&shared.resources.backends()),
-    )?;
     std::fs::write(
         dir.join("report.json"),
         serde_json::to_string_pretty(&summary).unwrap_or_default(),
