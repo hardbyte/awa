@@ -70,6 +70,7 @@ jobs:
       - name: Check, test and build the client
         working-directory: awa-blood
         run: |
+          blood pkg fetch
           blood check
           blood test
           blood build awa.example.main -o "$RUNNER_TEMP/enqueue"

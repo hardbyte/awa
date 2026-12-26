@@ -18,6 +18,7 @@ Needs Blood 0.0.23, which `workspace.blood` pins, and Clang 16 or newer. The dat
 ```sh
 cd awa-blood
 export DATABASE_URL=postgres://postgres:test@localhost:15432/awa_test
+blood pkg fetch
 blood check
 blood test
 
