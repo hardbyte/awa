@@ -1,0 +1,10 @@
+/// `toolchain` is the one release this preview is tested with. Blood is pre-alpha, so others may not
+/// compile it.
+Workspace {
+    members: [".", "example"]
+    toolchain: "0.0.23"
+    grants: [
+        Grant { via: ["pg", "tls"], caps: [.Fs] }
+        Grant { via: ["pg", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

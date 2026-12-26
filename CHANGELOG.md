@@ -4,6 +4,15 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ## [Unreleased]
 
+### Added
+
+- **An early preview of a client for the Blood language.** It adds jobs from
+  Blood, singly or in batches, in your own transactions and with the same
+  unique keys as Rust. It doesn't work them. It may change or be removed in any
+  release, and Blood itself is pre-alpha. See
+  [the guide](docs/getting-started-blood.md) and
+  [ADR-059](docs/adr/059-blood-client-preview.md).
+
 ### Fixed
 
 - **Completing jobs stays fast while many long-running jobs are parked.** The

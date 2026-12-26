@@ -9,6 +9,7 @@ All AWA clients use the same PostgreSQL schema and job model. Choose by where th
 | A Python producer and worker | [`awa-pg`](../getting-started-python.md) | Async and sync clients plus the compiled worker runtime |
 | A Python web request with an open transaction | [`awa.bridge`](../bridge-adapters.md) | Enqueue on the application's asyncpg, psycopg, SQLAlchemy, or Django transaction |
 | An operator or migration job | [`awa-cli`](cli.md) | Migrations, health checks, queue/job inspection, DLQ administration, and the web UI |
+| A producer in Blood | [`awa-blood`](../getting-started-blood.md) | Early preview: adds jobs only, and may change or be removed in any release |
 
 ## What every deployment needs
 

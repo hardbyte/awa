@@ -1,0 +1,10 @@
+/// A program of its own, so that adding the `awa` package doesn't bring a `main` with it.
+Package {
+    name: "awa-example"
+    entry: "awa.example.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    deps: [
+        Dep { name: "awa", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}
