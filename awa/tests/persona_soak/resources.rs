@@ -11,6 +11,7 @@
 //! run once the run is over.
 
 use super::intent::{Intent, IntentSpan};
+use super::sample_file::SampleFile;
 use super::shared::Shared;
 use super::stop::Stop;
 use serde::Serialize;
@@ -238,8 +239,9 @@ pub async fn sample(shared: Arc<Shared>, pool: PgPool, stop: Stop) {
     );
     let every = shared.config.checks.resource_sample_every;
     let mut own_xacts = 0i64;
+    let mut file = SampleFile::create(&shared, "pg-backends.csv");
     loop {
-        own_xacts += sample_once(&shared, &pool, reader.as_ref().ok()).await;
+        own_xacts += sample_once(&shared, &pool, reader.as_ref().ok(), &mut file).await;
         own_xacts = sample_idle(&shared, &pool, own_xacts).await;
         if stop.sleep(every).await {
             return;
@@ -251,7 +253,12 @@ type ActivityRow = (i32, String, String, String);
 
 /// One sample of backends, their memory, connections per fleet and prepared statements.
 /// Returns the transactions it ran on the soak database.
-async fn sample_once(shared: &Shared, pool: &PgPool, reader: Option<&MemoryReader>) -> i64 {
+async fn sample_once(
+    shared: &Shared,
+    pool: &PgPool,
+    reader: Option<&MemoryReader>,
+    file: &mut SampleFile,
+) -> i64 {
     let at_ms = shared.now_ms();
     let mut own = 0;
     let activity: Result<Vec<ActivityRow>, _> = sqlx::query_as(
@@ -306,17 +313,24 @@ async fn sample_once(shared: &Shared, pool: &PgPool, reader: Option<&MemoryReade
         None => HashMap::new(),
     };
     {
-        let mut backends = shared.resources.backends.lock().expect("backend samples");
-        for (pid, application, backend_start, state) in &activity {
-            backends.push(BackendSample {
+        let samples: Vec<BackendSample> = activity
+            .iter()
+            .map(|(pid, application, backend_start, state)| BackendSample {
                 at_ms,
                 pid: *pid,
                 application: application.clone(),
                 backend_start: backend_start.clone(),
                 state: state.clone(),
                 rss_anon_kib: memory.get(pid).copied(),
-            });
-        }
+            })
+            .collect();
+        file.append(&backends_csv(&samples));
+        shared
+            .resources
+            .backends
+            .lock()
+            .expect("backend samples")
+            .extend(samples);
     }
 
     let fleets: Vec<Arc<super::fleet::Fleet>> = shared

@@ -169,6 +169,8 @@ pub struct SoakConfig {
     pub memory_min_executions: i64,
     /// Largest accepted growth of resident memory, in MiB per 100k executions.
     pub memory_slope_limit_mib_per_100k: f64,
+    /// Resident memory the `awa serve` process may reach.
+    pub server_memory_limit_mib: f64,
     /// How long completions are held back halfway through the load; zero skips it.
     pub completion_stall: Duration,
     /// Largest accepted rise of resident memory, in MiB, during and after that stall.
@@ -506,6 +508,7 @@ impl SoakConfig {
             memory_min_executions: env_parse("AWA_SOAK_MEMORY_MIN_EXECUTIONS").unwrap_or(20_000),
             memory_slope_limit_mib_per_100k: env_parse("AWA_SOAK_MEMORY_SLOPE_MIB_PER_100K")
                 .unwrap_or(64.0),
+            server_memory_limit_mib: env_parse("AWA_SOAK_SERVER_MEMORY_MIB").unwrap_or(512.0),
             completion_stall,
             completion_stall_memory_limit_mib: env_parse("AWA_SOAK_COMPLETION_STALL_MEMORY_MIB")
                 .unwrap_or(128.0),

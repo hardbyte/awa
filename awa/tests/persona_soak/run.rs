@@ -165,6 +165,7 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
     let load_started_ms = shared.now_ms();
     let memory_sampler = tokio::spawn(super::memory::sample(
         shared.clone(),
+        admin_server.as_ref().map(AdminServer::pid),
         shared.drain_stop.clone(),
     ));
     let resource_pool = db::connect_sampler_pool(

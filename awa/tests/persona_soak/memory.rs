@@ -15,8 +15,12 @@
 //! The harness's own ledger also lives here and grows with every job enqueued. When the
 //! runtimes fall behind the producers, as on a host short of CPU, that growth lands on few
 //! executions and would read as a leak, so the slope is then reported as not evaluated.
+//!
+//! The `awa serve` process is sampled too. Its work does not grow with the jobs executed,
+//! so it is held to a fixed ceiling, judged at each sample.
 
 use super::config::Persona;
+use super::sample_file::SampleFile;
 use super::shared::Shared;
 use super::stop::Stop;
 use sqlx::Connection;
@@ -34,9 +38,35 @@ pub struct MemorySample {
     pub rss_anon_kib: i64,
 }
 
+/// One sample of the `awa serve` process.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct ServerSample {
+    pub at_ms: i64,
+    pub rss_kib: i64,
+    pub hwm_kib: i64,
+}
+
+impl ServerSample {
+    /// `None` when `status` reports no resident memory, as for a process that has exited.
+    fn parse(at_ms: i64, status: &str) -> Option<Self> {
+        let rss_kib = status_kib(status, "VmRSS:");
+        (rss_kib > 0).then(|| Self {
+            at_ms,
+            rss_kib,
+            hwm_kib: status_kib(status, "VmHWM:"),
+        })
+    }
+
+    /// The high-water mark, so a spike between two samples counts.
+    fn exceeds(&self, limit_mib: f64) -> bool {
+        self.hwm_kib as f64 / 1024.0 > limit_mib
+    }
+}
+
 #[derive(Default)]
 pub struct MemoryLog {
     samples: Mutex<Vec<MemorySample>>,
+    server_samples: Mutex<Vec<ServerSample>>,
     verdict: Mutex<Option<MemoryVerdict>>,
     stall: Mutex<Option<Stall>>,
     stall_started: Mutex<Option<std::time::Duration>>,
@@ -145,6 +175,10 @@ impl MemoryLog {
         self.samples.lock().expect("memory samples").clone()
     }
 
+    pub fn server_samples(&self) -> Vec<ServerSample> {
+        self.server_samples.lock().expect("server samples").clone()
+    }
+
     /// Length of the completion stall once it has started, zero otherwise.
     pub fn stalled_for(&self) -> std::time::Duration {
         match *self.stall_started.lock().expect("stall start") {
@@ -179,12 +213,41 @@ fn executions(shared: &Shared) -> i64 {
         .sum()
 }
 
-/// Samples until `stop`. `/proc/self/status` exists only on Linux; elsewhere nothing is
-/// recorded and the gate reports that it could not evaluate.
-pub async fn sample(shared: Arc<Shared>, stop: Stop) {
+/// Samples this process and `awa serve` until `stop`, appending each sample to its file so
+/// that a run that is stopped keeps them. `/proc/self/status` exists only on Linux;
+/// elsewhere nothing is recorded and the gate reports that it could not evaluate.
+pub async fn sample(shared: Arc<Shared>, server_pid: Option<u32>, stop: Stop) {
+    let mut own_file = SampleFile::create(&shared, "memory.csv");
+    let mut server_file = SampleFile::create(&shared, "awa-serve-memory.csv");
+    let mut over_limit = false;
     loop {
+        let server_sample = server_pid
+            .and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/status")).ok())
+            .and_then(|status| ServerSample::parse(shared.now_ms(), &status));
+        if let Some(sample) = server_sample {
+            server_file.append(&server_csv(&[sample]));
+            shared
+                .memory
+                .server_samples
+                .lock()
+                .expect("server samples")
+                .push(sample);
+            let limit = shared.config.server_memory_limit_mib;
+            if !over_limit && sample.exceeds(limit) {
+                over_limit = true;
+                shared.violation(
+                    "admin_server_memory",
+                    format!(
+                        "awa serve reached {:.0} MiB of resident memory (limit {limit:.0}); \
+                         see awa-serve-memory.csv",
+                        sample.hwm_kib as f64 / 1024.0
+                    ),
+                    vec![],
+                );
+            }
+        }
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-            shared.memory.push(MemorySample {
+            let sample = MemorySample {
                 at_ms: shared.now_ms(),
                 load: !shared.load_stop.is_stopped(),
                 executions: executions(&shared),
@@ -192,7 +255,9 @@ pub async fn sample(shared: Arc<Shared>, stop: Stop) {
                 rss_kib: status_kib(&status, "VmRSS:"),
                 hwm_kib: status_kib(&status, "VmHWM:"),
                 rss_anon_kib: status_kib(&status, "RssAnon:"),
-            });
+            };
+            own_file.append(&csv(&[sample]));
+            shared.memory.push(sample);
         }
         if stop.sleep(shared.config.memory_sample_every).await {
             return;
@@ -471,6 +536,20 @@ pub fn evaluate(shared: &Shared, load_started_ms: i64) {
     *shared.memory.verdict.lock().expect("memory verdict") = Some(verdict);
 }
 
+pub fn server_csv(samples: &[ServerSample]) -> String {
+    let mut out = String::from("at_s,rss_kib,hwm_kib\n");
+    for sample in samples {
+        let _ = writeln!(
+            out,
+            "{:.1},{},{}",
+            sample.at_ms as f64 / 1000.0,
+            sample.rss_kib,
+            sample.hwm_kib
+        );
+    }
+    out
+}
+
 pub fn csv(samples: &[MemorySample]) -> String {
     let mut out = String::from("at_s,phase,executions,ledger_jobs,rss_kib,hwm_kib,rss_anon_kib\n");
     for sample in samples {
@@ -491,7 +570,7 @@ pub fn csv(samples: &[MemorySample]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{slope, stall_verdict, Stall, StallVerdict};
+    use super::{slope, stall_verdict, ServerSample, Stall, StallVerdict};
     use std::time::Duration;
 
     const ASKED: Duration = Duration::from_secs(60);
@@ -508,6 +587,16 @@ mod tests {
             }
             other => panic!("expected the stall gate to fail, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_server_sample_is_judged_by_its_peak() {
+        let status = "Name:\tawa\nVmHWM:\t  614400 kB\nVmRSS:\t  102400 kB\n";
+        let sample = ServerSample::parse(5_000, status).expect("a running process");
+        assert_eq!(sample.rss_kib, 102_400);
+        assert!(sample.exceeds(512.0));
+        assert!(!sample.exceeds(600.0));
+        assert_eq!(ServerSample::parse(5_000, "Name:\tawa\nState:\tZ\n"), None);
     }
 
     #[test]
