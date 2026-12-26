@@ -518,6 +518,8 @@
       
         
       
+        
+      
     
     
     
@@ -615,6 +617,34 @@
     
   
     Python
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../getting-started-blood/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Blood (early preview)
   
 
     
@@ -2980,6 +3010,12 @@
 <td style="text-align: right;">058</td>
 <td><a href="058-parked-slots/">Stalled lanes and long attempts are moved out of the rings</a></td>
 <td>On in new databases, opt-in after an upgrade: when a lane nobody claims pins a full queue ring, the maintenance leader moves its unclaimed rows, in short batches that keep their order, into one of two slots outside the ring. An attempt older than a minute that holds a full ring moves too, without interrupting it. The rings keep reclaiming storage for every other queue (#779).</td>
+<td><span class="awa-status awa-status--accepted">Accepted</span></td>
+</tr>
+<tr>
+<td style="text-align: right;">059</td>
+<td><a href="059-clients-in-other-languages/">Clients in other languages</a></td>
+<td>Awa takes clients in other languages as previews, with no compatibility promise and no say over a release, or as supported ones with a row in the stability policy. A client adds jobs; one that works them runs the Rust runtime. Clients that compute <code>unique_key</code> themselves are held to shared vectors.</td>
 <td><span class="awa-status awa-status--accepted">Accepted</span></td>
 </tr>
 </tbody>

@@ -13,6 +13,7 @@ These links are curated for agents. Each target is the Markdown representation o
 - [Choose a client](start/index.md): All AWA clients use the same PostgreSQL schema and job model. Choose by where the code runs, not by a separate server protocol.
 - [Rust](getting-started-rust/index.md): This guide takes you from cargo add to a job reaching completed.
 - [Python](getting-started-python/index.md): This guide takes you from uv init to a job reaching completed.
+- [Blood (early preview)](getting-started-blood/index.md): This guide adds a job to an AWA queue from Blood, in the same transaction as a row of your own.
 - [CLI](start/cli/index.md): The awa command runs migrations, inspects and administers queues, and can host the optional web dashboard.
 
 ## Concepts

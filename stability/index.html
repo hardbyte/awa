@@ -518,6 +518,8 @@
       
         
       
+        
+      
     
     
     
@@ -615,6 +617,34 @@
     
   
     Python
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../getting-started-blood/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Blood (early preview)
   
 
     
@@ -2821,6 +2851,11 @@ changelog will say so explicitly.</p>
 <td><strong>SQL producer contract</strong></td>
 <td>The currently shipped <code>awa.insert_job_compat(...)</code> contract: signature, semantics, BLAKE3 <code>unique_key</code> derivation, and <code>ordering_key</code> shard hash, versioned against <code>awa.schema_version</code>. It remains covered until <a href="https://github.com/hardbyte/awa/issues/342">#342</a> ships <code>awa.insert_job(...)</code> with its contract artifacts and completes the documented migration/deprecation step.</td>
 <td>Other internal functions and direct DML against storage tables. The physical implementation behind the compatibility entry point may change without changing its covered contract.</td>
+</tr>
+<tr>
+<td><strong>Preview clients</strong> (<a href="../adr/059-clients-in-other-languages/">ADR-059</a>; today <code>awa-blood</code>)</td>
+<td>Nothing. Any release may change or remove one without notice.</td>
+<td>All of it. The SQL producer contract they call is covered by the row above.</td>
 </tr>
 <tr>
 <td><strong>Terminal read surface</strong></td>

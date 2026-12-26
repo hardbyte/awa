@@ -57,6 +57,10 @@
          <lastmod>2026-12-26</lastmod>
     </url>
     <url>
+         <loc>https://hardbyte.github.io/awa/getting-started-blood/</loc>
+         <lastmod>2026-12-26</lastmod>
+    </url>
+    <url>
          <loc>https://hardbyte.github.io/awa/getting-started-python/</loc>
          <lastmod>2026-12-26</lastmod>
     </url>
@@ -346,6 +350,10 @@
     </url>
     <url>
          <loc>https://hardbyte.github.io/awa/adr/058-parked-slots/</loc>
+         <lastmod>2026-12-26</lastmod>
+    </url>
+    <url>
+         <loc>https://hardbyte.github.io/awa/adr/059-clients-in-other-languages/</loc>
          <lastmod>2026-12-26</lastmod>
     </url>
     <url>
