@@ -4,6 +4,15 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ## [Unreleased]
 
+### Fixed
+
+- **Completing jobs stays fast while many long-running jobs are parked.** The
+  check that a finished job has no lease could read every parked one for each
+  job, under a plan PostgreSQL had kept from when none were parked. With 4,000
+  parked, completing 100 jobs could take 0.9 s; it now takes less than 0.1 s.
+  Ordinary completions no longer look among the parked jobs, and completing
+  parked ones reads them at most once.
+
 ## [0.7.0-rc.1] — 2026-12-26
 
 A candidate for 0.7.0: only fixes follow it. When you upgrade from 0.6, read

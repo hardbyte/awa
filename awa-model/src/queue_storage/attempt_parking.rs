@@ -460,6 +460,7 @@ impl QueueStorage {
               )
             "#
             )))
+            .persistent(false)
             .bind(&job_ids)
             .bind(&run_leases)
             .bind(active_slot)
@@ -507,6 +508,7 @@ impl QueueStorage {
              JOIN unnest($1::bigint[], $2::bigint[]) AS input(job_id, run_lease) \
                ON lease.job_id = input.job_id AND lease.run_lease = input.run_lease"
         )))
+        .persistent(false)
         .bind(&job_ids)
         .bind(&run_leases)
         .fetch_all(tx.as_mut())

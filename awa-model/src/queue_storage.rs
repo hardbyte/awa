@@ -11985,6 +11985,11 @@ impl QueueStorage {
                 ("", "", "", "")
             };
 
+            // The lease checks leave out the parked leases: parking closes the
+            // claim in the transaction that makes one, so the closure checks
+            // cover them. This statement is kept prepared, and a plan made
+            // while nothing was parked would read all of them for each job.
+            //
             // Planning the row-receipt branch locks every done partition
             // even when the input contains only batch receipts.
             let row_claim_refs = if claim_batch_ids.iter().any(Option::is_none) {
@@ -12007,6 +12012,7 @@ impl QueueStorage {
                           FROM {schema}.leases AS lease
                           WHERE lease.job_id = claims.job_id
                             AND lease.run_lease = claims.run_lease
+                            AND lease.lease_slot <> {PARKED_LEASE_SLOT}
                       )
                     UNION ALL"#
                 )
@@ -12096,6 +12102,7 @@ impl QueueStorage {
                           FROM {schema}.leases AS lease
                           WHERE lease.job_id = items.job_id
                             AND lease.run_lease = items.run_lease
+                            AND lease.lease_slot <> {PARKED_LEASE_SLOT}
                       )
                 ),
                 claim_refs AS (
@@ -12483,6 +12490,7 @@ impl QueueStorage {
         } = self.claim_rels(Some(claim_slot))?;
         let closed_evidence =
             receipt_evidence_without_done_sql(schema, &closure_rel, &closure_batch_rel, "claims");
+        // Parked leases are left out as in `complete_receipt_runtime_batch_fast`.
         sqlx::query_as(audited_sql(format!(
             r#"
             WITH completed(claim_slot, job_id, run_lease, receipt_id, claim_batch_id, claim_batch_index) AS (
@@ -12502,6 +12510,7 @@ impl QueueStorage {
                       FROM {schema}.leases AS lease
                       WHERE lease.job_id = claims.job_id
                         AND lease.run_lease = claims.run_lease
+                        AND lease.lease_slot <> {PARKED_LEASE_SLOT}
                       )
                 FOR UPDATE OF claims
             ),
@@ -12546,6 +12555,7 @@ impl QueueStorage {
                       FROM {schema}.leases AS lease
                       WHERE lease.job_id = items.job_id
                         AND lease.run_lease = items.run_lease
+                        AND lease.lease_slot <> {PARKED_LEASE_SLOT}
                   )
                   AND NOT EXISTS (
                       SELECT 1
@@ -12749,6 +12759,8 @@ impl QueueStorage {
                 // holds another priority than its lane's. Match on the
                 // attempt's identity, which never changes, and write the
                 // terminal row where the lease says the ready row is.
+                // The statement is not kept prepared: a plan made while nothing
+                // was parked reads every parked lease for each attempt.
                 let deleted: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
                     r#"
                     WITH completed(job_id, run_lease) AS (
@@ -12804,6 +12816,7 @@ impl QueueStorage {
                     FROM deleted
                     "#
                 )))
+                .persistent(false)
                 .bind(&job_ids)
                 .bind(&run_leases)
                 .fetch_all(tx.as_mut())
@@ -12993,6 +13006,8 @@ impl QueueStorage {
             .map(|(_, run_lease)| *run_lease)
             .collect();
 
+        // Not kept prepared, for the reason given in
+        // `complete_runtime_batch_slow_in_tx`.
         let deleted: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
             r#"
             WITH completed(job_id, run_lease) AS (
@@ -13021,6 +13036,7 @@ impl QueueStorage {
                 leases.callback_timeout_at
             "#
         )))
+        .persistent(false)
         .bind(&job_ids)
         .bind(&run_leases)
         .fetch_all(tx.as_mut())
