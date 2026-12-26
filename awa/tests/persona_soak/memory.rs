@@ -17,7 +17,8 @@
 //! executions and would read as a leak, so the slope is then reported as not evaluated.
 //!
 //! The `awa serve` process is sampled too. Its work does not grow with the jobs executed,
-//! so it is held to a fixed ceiling, judged at each sample.
+//! so it is held to a fixed ceiling, judged at each sample
+//! and once more just before the server is stopped.
 
 use super::config::Persona;
 use super::sample_file::SampleFile;
@@ -213,39 +214,79 @@ fn executions(shared: &Shared) -> i64 {
         .sum()
 }
 
+/// Watches the resident memory of `awa serve`, and does nothing without a server.
+pub struct ServerMemory {
+    pid: Option<u32>,
+    file: SampleFile,
+    over_limit: bool,
+    unreadable_noted: bool,
+}
+
+impl ServerMemory {
+    pub fn new(shared: &Shared, pid: Option<u32>) -> Self {
+        Self {
+            pid,
+            file: SampleFile::create(shared, "awa-serve-memory.csv"),
+            over_limit: false,
+            unreadable_noted: false,
+        }
+    }
+
+    /// Records one sample and judges its high-water mark, which covers all of the
+    /// server's life so far.
+    pub fn sample(&mut self, shared: &Shared) {
+        let Some(pid) = self.pid else { return };
+        let status = match std::fs::read_to_string(format!("/proc/{pid}/status")) {
+            Ok(status) => status,
+            Err(error) => {
+                if !self.unreadable_noted {
+                    self.unreadable_noted = true;
+                    shared.note(
+                        "memory",
+                        format!(
+                            "awa serve's memory is not evaluated while /proc/{pid}/status \
+                             cannot be read: {error}"
+                        ),
+                    );
+                }
+                return;
+            }
+        };
+        let Some(sample) = ServerSample::parse(shared.now_ms(), &status) else {
+            return;
+        };
+        self.file.append(shared, &server_csv(&[sample]));
+        shared
+            .memory
+            .server_samples
+            .lock()
+            .expect("server samples")
+            .push(sample);
+        let limit = shared.config.server_memory_limit_mib;
+        if !self.over_limit && sample.exceeds(limit) {
+            self.over_limit = true;
+            shared.violation(
+                "admin_server_memory",
+                format!(
+                    "awa serve reached {:.0} MiB of resident memory (limit {limit:.0}); \
+                     see awa-serve-memory.csv",
+                    sample.hwm_kib as f64 / 1024.0
+                ),
+                vec![],
+            );
+        }
+    }
+}
+
 /// Samples this process and `awa serve` until `stop`, appending each sample to its file so
 /// that a run that is stopped keeps them. `/proc/self/status` exists only on Linux;
 /// elsewhere nothing is recorded and the gate reports that it could not evaluate.
-pub async fn sample(shared: Arc<Shared>, server_pid: Option<u32>, stop: Stop) {
+///
+/// Returns the server's watch, for a last sample before the server is stopped.
+pub async fn sample(shared: Arc<Shared>, mut server: ServerMemory, stop: Stop) -> ServerMemory {
     let mut own_file = SampleFile::create(&shared, "memory.csv");
-    let mut server_file = SampleFile::create(&shared, "awa-serve-memory.csv");
-    let mut over_limit = false;
     loop {
-        let server_sample = server_pid
-            .and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/status")).ok())
-            .and_then(|status| ServerSample::parse(shared.now_ms(), &status));
-        if let Some(sample) = server_sample {
-            server_file.append(&server_csv(&[sample]));
-            shared
-                .memory
-                .server_samples
-                .lock()
-                .expect("server samples")
-                .push(sample);
-            let limit = shared.config.server_memory_limit_mib;
-            if !over_limit && sample.exceeds(limit) {
-                over_limit = true;
-                shared.violation(
-                    "admin_server_memory",
-                    format!(
-                        "awa serve reached {:.0} MiB of resident memory (limit {limit:.0}); \
-                         see awa-serve-memory.csv",
-                        sample.hwm_kib as f64 / 1024.0
-                    ),
-                    vec![],
-                );
-            }
-        }
+        server.sample(&shared);
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
             let sample = MemorySample {
                 at_ms: shared.now_ms(),
@@ -256,11 +297,11 @@ pub async fn sample(shared: Arc<Shared>, server_pid: Option<u32>, stop: Stop) {
                 hwm_kib: status_kib(&status, "VmHWM:"),
                 rss_anon_kib: status_kib(&status, "RssAnon:"),
             };
-            own_file.append(&csv(&[sample]));
+            own_file.append(&shared, &csv(&[sample]));
             shared.memory.push(sample);
         }
         if stop.sleep(shared.config.memory_sample_every).await {
-            return;
+            return server;
         }
     }
 }

@@ -373,6 +373,17 @@ fn memory_sample_interval(seconds: Option<u64>) -> Result<Duration, String> {
     }
 }
 
+/// A limit that is not a finite number would never be exceeded.
+fn server_memory_limit_mib(value: Option<&str>) -> Result<f64, String> {
+    let Some(value) = value else { return Ok(512.0) };
+    match value.trim().parse::<f64>() {
+        Ok(limit) if limit.is_finite() && limit >= 0.0 => Ok(limit),
+        _ => Err(format!(
+            "AWA_SOAK_SERVER_MEMORY_MIB must be a number of MiB, got {value:?}"
+        )),
+    }
+}
+
 /// The completion stall starts halfway through the load and ends early when the load
 /// does, so a stall must be shorter than half of the load to hold for its whole length.
 fn completion_stall(stall: Duration, load: Duration) -> Result<Duration, String> {
@@ -436,6 +447,8 @@ impl SoakConfig {
         let load = Duration::from_secs(env_parse("AWA_SOAK_SECONDS").unwrap_or(900));
         let memory_sample_every =
             memory_sample_interval(env_parse("AWA_SOAK_MEMORY_SAMPLE_SECONDS"))?;
+        let server_memory_limit_mib =
+            server_memory_limit_mib(env_string("AWA_SOAK_SERVER_MEMORY_MIB").as_deref())?;
         let completion_stall = completion_stall(
             Duration::from_secs(env_parse("AWA_SOAK_COMPLETION_STALL_SECONDS").unwrap_or(0)),
             load,
@@ -508,7 +521,7 @@ impl SoakConfig {
             memory_min_executions: env_parse("AWA_SOAK_MEMORY_MIN_EXECUTIONS").unwrap_or(20_000),
             memory_slope_limit_mib_per_100k: env_parse("AWA_SOAK_MEMORY_SLOPE_MIB_PER_100K")
                 .unwrap_or(64.0),
-            server_memory_limit_mib: env_parse("AWA_SOAK_SERVER_MEMORY_MIB").unwrap_or(512.0),
+            server_memory_limit_mib,
             completion_stall,
             completion_stall_memory_limit_mib: env_parse("AWA_SOAK_COMPLETION_STALL_MEMORY_MIB")
                 .unwrap_or(128.0),
@@ -592,7 +605,7 @@ pub fn replace_credentials(url: &str, user: &str, password: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{completion_stall, memory_sample_interval};
+    use super::{completion_stall, memory_sample_interval, server_memory_limit_mib};
     use std::time::Duration;
 
     #[test]
@@ -602,6 +615,15 @@ mod tests {
         assert!(memory_sample_interval(Some(0))
             .expect_err("a zero interval spins the sampler")
             .contains("AWA_SOAK_MEMORY_SAMPLE_SECONDS"));
+    }
+
+    #[test]
+    fn a_server_memory_limit_must_be_a_finite_number() {
+        assert_eq!(server_memory_limit_mib(None), Ok(512.0));
+        assert_eq!(server_memory_limit_mib(Some("10")), Ok(10.0));
+        for value in ["NaN", "inf", "-1", "10MiB"] {
+            assert!(server_memory_limit_mib(Some(value)).is_err(), "{value}");
+        }
     }
 
     #[test]

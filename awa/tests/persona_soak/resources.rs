@@ -324,7 +324,7 @@ async fn sample_once(
                 rss_anon_kib: memory.get(pid).copied(),
             })
             .collect();
-        file.append(&backends_csv(&samples));
+        file.append(shared, &backends_csv(&samples));
         shared
             .resources
             .backends
