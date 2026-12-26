@@ -446,7 +446,7 @@ The #383 tracker opens with these as live checklists (the #197 template, six gat
 ## 9. Explicitly out of scope for 0.7
 
 - **Workflow engine features**: DAGs, fan-in/fan-out, sagas, workflow state (D7; #81 guards).
-- **Official non-Rust/Python client libraries** (#342 ships the contract, not clients). [ADR-059](../adr/059-blood-client-preview/index.md) makes one exception, an unsupported preview for Blood.
+- **Supported non-Rust/Python client libraries** (#342 ships the contract, not clients). [ADR-059](../adr/059-clients-in-other-languages/index.md) allows previews without a compatibility promise, and sets what one needs to become supported.
 - **Replica-aware topologies / read-replica routing** (unchanged from the 0.6 decision).
 - **Authz granularity tiers** on the admin surface (auth ships; roles deferred, per #343).
 - **Strict PostgreSQL capability roles for the ordinary runtime** (#452 / ADR-043). #401 ships the

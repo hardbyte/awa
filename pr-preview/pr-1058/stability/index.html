@@ -2853,9 +2853,9 @@ changelog will say so explicitly.</p>
 <td>Other internal functions and direct DML against storage tables. The physical implementation behind the compatibility entry point may change without changing its covered contract.</td>
 </tr>
 <tr>
-<td><strong>Blood client</strong> (<code>awa-blood</code>, <a href="../adr/059-blood-client-preview/">ADR-059</a>)</td>
-<td>Nothing. It is an early preview, and any release may change or remove it without notice.</td>
-<td>All of it. The <code>awa.insert_job_compat(...)</code> contract it calls is covered by the row above.</td>
+<td><strong>Preview clients</strong> (<a href="../adr/059-clients-in-other-languages/">ADR-059</a>; today <code>awa-blood</code>)</td>
+<td>Nothing. Any release may change or remove one without notice.</td>
+<td>All of it. The SQL producer contract they call is covered by the row above.</td>
 </tr>
 <tr>
 <td><strong>Terminal read surface</strong></td>

@@ -10,7 +10,7 @@
       
       
       
-        <link rel="canonical" href="https://hardbyte.github.io/awa/adr/059-blood-client-preview/">
+        <link rel="canonical" href="https://hardbyte.github.io/awa/adr/059-clients-in-other-languages/">
       
       
       
@@ -23,7 +23,7 @@
     
     
       
-        <title>ADR-059: An Early Preview of a Blood Client That Only Adds Jobs - AWA</title>
+        <title>ADR-059: Clients in Other Languages - AWA</title>
       
     
     
@@ -68,10 +68,10 @@
   
   
   <meta name="theme-color" content="#17633e">
-  <meta property="og:title" content="ADR-059: An Early Preview of a Blood Client That Only Adds Jobs — AWA">
+  <meta property="og:title" content="ADR-059: Clients in Other Languages — AWA">
   <meta property="og:description" content="Postgres-native background jobs for Rust and Python">
   <meta property="og:type" content="website">
-  <meta property="og:url" content="https://hardbyte.github.io/awa/adr/059-blood-client-preview/">
+  <meta property="og:url" content="https://hardbyte.github.io/awa/adr/059-clients-in-other-languages/">
   
     <link rel="alternate" type="text/markdown" href="index.md">
   
@@ -96,7 +96,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#adr-059-an-early-preview-of-a-blood-client-that-only-adds-jobs" class="md-skip">
+        <a href="#adr-059-clients-in-other-languages" class="md-skip">
           Skip to content
         </a>
       
@@ -142,7 +142,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              ADR-059: An Early Preview of a Blood Client That Only Adds Jobs
+              ADR-059: Clients in Other Languages
             
           </span>
         </div>
@@ -2532,6 +2532,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#the-first-preview-blood" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The first preview: Blood
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#alternatives" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2581,42 +2592,92 @@
   
 
 
-<h1 id="adr-059-an-early-preview-of-a-blood-client-that-only-adds-jobs">ADR-059: An Early Preview of a Blood Client That Only Adds Jobs<a class="headerlink" href="#adr-059-an-early-preview-of-a-blood-client-that-only-adds-jobs" title="Permanent link">&para;</a></h1>
+<h1 id="adr-059-clients-in-other-languages">ADR-059: Clients in Other Languages<a class="headerlink" href="#adr-059-clients-in-other-languages" title="Permanent link">&para;</a></h1>
 <h2 id="status">Status<a class="headerlink" href="#status" title="Permanent link">&para;</a></h2>
-<p>Accepted</p>
+<p>Accepted. The first client under it is <code>awa-blood</code>, a preview.</p>
+<p>Replaces the line in <a href="https://github.com/hardbyte/awa/issues/342">#342</a> that puts official client libraries for other languages out of scope. The rest of #342 stands.</p>
 <h2 id="context">Context<a class="headerlink" href="#context" title="Permanent link">&para;</a></h2>
-<p><a href="https://github.com/anomalyco/blood">Blood</a> is a young systems language with a PostgreSQL driver of its own. Someone writing a service in it has no way to use Awa short of calling SQL functions by hand.</p>
-<p>Adding a job by hand is harder than it looks. <code>awa.insert_job_compat</code> takes care of storage routing, lanes, shards and wake-ups, but it leaves these to the caller:</p>
+<p>Awa has Rust and Python clients. A common fleet has a third language that only adds jobs: a Go, Node or JVM service that hands work to Rust or Python workers. #342 answers that with a SQL contract, <code>awa.insert_job(...)</code>, and no clients. It has moved to 0.8. Until it ships, the <a href="../../stability/">stability policy</a> covers <code>awa.insert_job_compat(...)</code> as the SQL producer contract. (The 0.7 roadmap calls the SQL enqueue functions unstable in 0.7. The policy is the normative document, so this decision follows it.)</p>
+<p>The function takes care of storage routing, lanes, shards and wake-ups. It leaves these to the caller:</p>
 <ul>
-<li>the <code>unique_key</code>, a BLAKE3 hash over the kind, queue, period and arguments, where the arguments are hashed in exactly the form Rust's <code>serde_json</code> prints them</li>
-<li>the period bucket and the <code>awa:unique_until</code> metadata that goes with it</li>
+<li>the <code>unique_key</code>, a BLAKE3 hash over the kind, queue, period and arguments, where the arguments are hashed in exactly the form Rust's <code>serde_json</code> prints them (<a href="../002-blake3-uniqueness/">ADR-002</a>)</li>
+<li>the period bucket, and the <code>awa:unique_until</code> metadata that goes with it (<a href="../057-unique-claim-lifetime/">ADR-057</a>)</li>
 <li>the initial state, the unique-state mask and the JSON depth limit</li>
 </ul>
-<p>A client that gets the first one wrong fails quietly: the job is stored, and a duplicate from another language is stored beside it.</p>
-<p><a href="https://github.com/hardbyte/awa/issues/342">#342</a> plans <code>awa.insert_job(...)</code>, which gives producers in any language a cleaner contract. It has moved to 0.8, and it puts official client libraries for other languages out of scope. Until it ships, the <a href="../../stability/">stability policy</a> covers <code>insert_job_compat</code> as the SQL producer contract. The 0.7 roadmap says that the SQL enqueue functions aren't stable in 0.7; the policy is the normative document, so this decision relies on the policy.</p>
-<p>A trial client in Blood worked: a Rust worker finished every job it added, Rust refused a duplicate of its unique job, and 2,000 generated keys matched. That leaves the question of whether to publish it and on what terms.</p>
+<p>A client that gets the key wrong fails quietly: its job is stored, and a duplicate from another language is stored beside it. A contract described in prose doesn't prevent that. Shared tests do.</p>
+<p>Working jobs is a different size of problem. SQL offers claiming and <code>assert_attempt</code>, but completion, retries, heartbeats, claimer leases and cursor advances are statements the Rust runtime builds, and they change between releases.</p>
+<p>So the question is not only whether to accept a client for one language. It is what any client must do, what users may expect of it, and what it may cost Awa.</p>
 <h2 id="decision">Decision<a class="headerlink" href="#decision" title="Permanent link">&para;</a></h2>
-<p><strong>Ship the client as an early preview in 0.7.</strong> It lives in <code>awa-blood/</code> and is installed from an Awa release tag. Blood has no package registry, so there is no artifact to publish and no release step to add.</p>
-<p><strong>It only adds jobs.</strong> It covers single inserts, batches in one round trip, scheduling, metadata, tags, ordering keys, unique jobs with or without a period, and the caller's own transactions. It calls <code>insert_job_compat</code> and nothing else.</p>
-<p><strong>It carries no compatibility promise.</strong> Any release, patches included, may change it, move it to a newer Blood, or remove it. The deprecation policy doesn't apply. The documentation says so wherever the client appears, along with Blood being pre-alpha and its cryptography, SCRAM sign-in included, being unaudited. Users decide whether that suits them.</p>
-<p><strong>It can't hold up Awa.</strong> Its checks run in a workflow of their own, on one pinned Blood release, and are not part of the CI run that a release requires. If a change to Awa breaks the client and the fix isn't quick, the change goes ahead.</p>
-<p><strong>Unique keys get shared test vectors.</strong> <code>awa-model/tests/fixtures/unique_key_vectors.jsonl</code> holds 300 keys. A Rust test holds Awa to them and a Blood test holds the client to them. The Rust test does run in the main CI, because a key that changes breaks deduplication for every client during a rolling upgrade, whether or not Blood is involved.</p>
-<p><strong>#342's scope otherwise stands.</strong> This is one exception, not a policy of official clients. It doesn't make <code>insert_job_compat</code> a longer commitment than the stability policy already does, and the client moves to <code>awa.insert_job</code> when that ships.</p>
+<p><strong>Awa takes clients in other languages, at one of two levels.</strong> A client starts as a preview.</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Preview</th>
+<th>Supported</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Compatibility</td>
+<td>None. Any release, patches included, may change or remove it, and the deprecation policy doesn't apply.</td>
+<td>Has its own row in the stability policy</td>
+</tr>
+<tr>
+<td>CI</td>
+<td>A workflow of its own, which can't hold up a release</td>
+<td>Part of the CI run that a release requires</td>
+</tr>
+<tr>
+<td>When a change to Awa breaks it</td>
+<td>The change goes ahead, and the client is fixed afterwards or removed</td>
+<td>The change waits for the client</td>
+</tr>
+<tr>
+<td>Documentation</td>
+<td>Marked as an early preview wherever it appears, with the language's own risks stated</td>
+<td>Like Rust and Python</td>
+</tr>
+<tr>
+<td>Today</td>
+<td>Blood</td>
+<td>Rust, Python</td>
+</tr>
+</tbody>
+</table>
+<p>Users decide whether a preview suits them. Awa's part is to say plainly what it is.</p>
+<p><strong>A client adds jobs. A client that works them runs Awa's Rust runtime.</strong> Python does this through PyO3, and another language can do it through a C interface. Nobody reimplements claiming, completion or rescue, because a mistake there puts every client's jobs at risk. This can be reconsidered when SQL has a covered worker surface, of which <a href="../042-caller-owned-finalization-transactions/">ADR-042</a>'s <code>complete_job</code> would be a part.</p>
+<p><strong>What a preview needs before it is merged:</strong></p>
+<ol>
+<li>It uses only the covered SQL producer contract, or Awa's Rust crates. It never touches storage tables.</li>
+<li>It can add a job inside a transaction the caller already has open.</li>
+<li>It passes the shared <code>unique_key</code> vectors, or gets its keys from Awa's Rust code.</li>
+<li>A test in this repository has a real worker finish jobs that the client added, and has Rust refuse a duplicate of its unique job.</li>
+<li>It lives in <code>awa-&lt;language&gt;/</code>, installs without a new step in Awa's release, and pins the toolchain it is tested with.</li>
+<li>A guide says what it leaves out.</li>
+<li>Someone has agreed to keep it working.</li>
+</ol>
+<p><strong>The vectors belong to Awa, not to a client.</strong> <code>awa-model/tests/fixtures/unique_key_vectors.jsonl</code> holds 300 keys, and a Rust test in the main CI holds Awa to them. A key that changes breaks deduplication between any two clients, and between two versions of one client during a rolling upgrade. When #342 ships, its concurrency-key and shard vectors join them, and producers move to <code>awa.insert_job</code>.</p>
+<p><strong>A preview becomes supported</strong> when <code>awa.insert_job</code> has shipped, the language and the libraries the client depends on have stable releases, people use the client, and its maintainer accepts the stability policy for it. That takes a change to the policy.</p>
+<p><strong>A preview is removed</strong> when it is broken and nobody has fixed it by the next release, when nobody maintains it, or when a minor release is prepared and nobody has said they use it.</p>
+<p><strong>A client doesn't have to live here.</strong> Anyone can build one in their own repository on the producer contract and the vectors, without asking.</p>
+<h2 id="the-first-preview-blood">The first preview: Blood<a class="headerlink" href="#the-first-preview-blood" title="Permanent link">&para;</a></h2>
+<p><a href="https://github.com/anomalyco/blood">Blood</a> is a young systems language with a PostgreSQL driver of its own. <code>awa-blood</code> covers single jobs, batches in one round trip, scheduling, metadata, tags, ordering keys, unique jobs with or without a period, and the caller's own transactions. It is a native client on <code>insert_job_compat</code> and has no worker. Blood installs it from an Awa release tag, because the language has no package registry.</p>
+<p>Its own risks are that Blood is pre-alpha and its cryptography, SCRAM sign-in included, is unaudited. That rules out support until both change. It doesn't propagate traces (<a href="../039-trace-propagation/">ADR-039</a>). A batch that shares unique keys or shards with another can deadlock, in which case PostgreSQL aborts one of them.</p>
 <h2 id="alternatives">Alternatives<a class="headerlink" href="#alternatives" title="Permanent link">&para;</a></h2>
-<p><strong>Document the SQL function and ship no client.</strong> This is what #342 asks for, and it is right for languages in general. The key derivation is the part people would get wrong, and prose doesn't test it.</p>
-<p><strong>Keep the client in its own repository.</strong> It would be plainer that Awa doesn't support it. But the client depends on details that change with Awa, and only a check in this repository notices when one does.</p>
-<p><strong>Wait for <code>awa.insert_job</code> in 0.8.</strong> The client would be smaller. The preview exists to learn whether anyone wants it, and that doesn't need the final contract.</p>
-<p><strong>Include a worker.</strong> SQL offers claiming and <code>assert_attempt</code>, but completion, retries, heartbeats, claimer leases and cursor advances are statements that the Rust runtime builds, and they change between releases. A second implementation of them would put jobs at risk for users who never touch Blood. <a href="../042-caller-owned-finalization-transactions/">ADR-042</a>'s <code>complete_job</code> would remove part of that.</p>
-<p><strong>Bind Awa's Rust code through Blood's C interface</strong>, as the Python package does. That would bring a worker and remove the second key implementation. It would also bring Tokio, a second connection pool and a compiled library per platform, and inserts could no longer join a transaction on the caller's <code>pg</code> connection.</p>
+<p><strong>Ship the contract and no clients</strong>, as #342 proposed. This costs least, and it remains the answer for any language nobody steps up for. But each user would then write the key derivation again, which is the part that fails quietly.</p>
+<p><strong>Keep every client in its own repository.</strong> It would be plainer that Awa doesn't support them. But a client depends on details that change with Awa, and a check in this repository notices on the pull request that changes them.</p>
+<p><strong>Give each language its own ADR.</strong> The terms would drift apart, and each new language would reopen the same questions. A language now needs an ADR only if it departs from this one.</p>
+<p><strong>Accept only supported clients.</strong> Every client would then have to be ready for a compatibility promise on its first day. Awa would either refuse useful work or promise more than it can keep.</p>
+<p><strong>Bind Awa's Rust code for every language.</strong> There would be one implementation of the keys, and workers would come with it. It also brings Tokio, a second connection pool and a compiled library per platform, and an insert can't join a transaction on the caller's own connection without a bridge like <a href="../017-python-transaction-bridging/">ADR-017</a>'s. That is the right cost for a worker, and too much for a service that only adds jobs.</p>
 <h2 id="consequences">Consequences<a class="headerlink" href="#consequences" title="Permanent link">&para;</a></h2>
 <ul>
-<li>Blood programs can add a job in the same transaction as their own rows, and a Rust or Python worker runs it.</li>
-<li>Awa has a second implementation of the key derivation and the producer's limits to keep in step. The vectors and the end-to-end test show when it falls behind.</li>
-<li>The vectors serve any other producer too, and are a start on the conformance artifacts #342 asks for.</li>
-<li>Moving to a newer Blood is manual, and may need source changes each time while the language is pre-alpha.</li>
-<li>The client doesn't propagate traces (<a href="../039-trace-propagation/">ADR-039</a>), and a batch that shares unique keys or shards with another can deadlock, in which case PostgreSQL aborts one of them.</li>
+<li>A new language has a known path in, and its users can tell what they are getting.</li>
+<li>Each native client is another implementation of the key derivation and the producer's limits. The vectors and the worker test show when one falls behind.</li>
+<li>Previews add workflows and pull request noise. The rule that Awa's change goes first keeps that from becoming a veto.</li>
+<li>Users may lean on a preview despite the label, and removing one will cost them. Naming the removal conditions in advance is the mitigation.</li>
+<li>The conformance script #342 asks for has its first pieces: the vectors, and a worker test to copy.</li>
 </ul>
-<p><strong>What would change its status.</strong> It becomes a supported surface, with a row of promises in the stability policy, once <code>awa.insert_job</code> has shipped, Blood has a stable release with reviewed cryptography, and people use it. It is removed if keeping it working costs more than an occasional small fix, or if nobody has said they use it by the time 0.8 is prepared.</p>
 
 
 

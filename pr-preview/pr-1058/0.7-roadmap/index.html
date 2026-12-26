@@ -3219,7 +3219,7 @@ is the original baseline; #383 holds the current checklist.</p>
 <h2 id="9-explicitly-out-of-scope-for-07">9. Explicitly out of scope for 0.7<a class="headerlink" href="#9-explicitly-out-of-scope-for-07" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Workflow engine features</strong>: DAGs, fan-in/fan-out, sagas, workflow state (D7; #81 guards).</li>
-<li><strong>Official non-Rust/Python client libraries</strong> (#342 ships the contract, not clients). <a href="../adr/059-blood-client-preview/">ADR-059</a> makes one exception, an unsupported preview for Blood.</li>
+<li><strong>Supported non-Rust/Python client libraries</strong> (#342 ships the contract, not clients). <a href="../adr/059-clients-in-other-languages/">ADR-059</a> allows previews without a compatibility promise, and sets what one needs to become supported.</li>
 <li><strong>Replica-aware topologies / read-replica routing</strong> (unchanged from the 0.6 decision).</li>
 <li><strong>Authz granularity tiers</strong> on the admin surface (auth ships; roles deferred, per #343).</li>
 <li><strong>Strict PostgreSQL capability roles for the ordinary runtime</strong> (#452 / ADR-043). #401 ships the
