@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed, not planned. [#14](https://github.com/hardbyte/awa/issues/14) is closed until someone needs declared dependencies; [durable follow-up jobs](../lifecycle-hooks.md#durable-follow-up-jobs-on__enqueue) cover "when A completes, run B". The notes below are kept for that case.
+Proposed, not planned. [#14](https://github.com/hardbyte/awa/issues/14) is closed until someone needs declared dependencies; [durable follow-up jobs](../lifecycle-hooks.md#durable-follow-up-jobs-on__enqueue) cover "when A completes, run B" when A finishes through a worker `Client`. They do not run when A is completed by the callback-only receiver (see [ADR-027](027-callback-ingress-surface.md#lifecycle-hooks)). The notes below are kept for that case.
 
 ## Context
 
