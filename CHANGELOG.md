@@ -4,6 +4,15 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ## [Unreleased]
 
+### Fixed
+
+- **Completing jobs stays fast while many long-running jobs are parked.** The
+  check that a finished job has no lease could read every parked one for each
+  job, under a plan PostgreSQL had kept from when none were parked. With 4,000
+  parked, completing 100 jobs could take 0.9 s; it now takes less than 0.1 s.
+  Ordinary completions no longer look among the parked jobs, and completing
+  parked ones reads them at most once.
+
 ## [0.7.0-rc.1] — 2026-12-26
 
 A candidate for 0.7.0: only fixes follow it. When you upgrade from 0.6, read
@@ -112,12 +121,6 @@ the 0.7.0-alpha.2 and 0.7.0-alpha.1 sections below too.
   and then read every parked job for each heartbeat: with 4,000 parked, a
   heartbeat pass took about 3 seconds instead of 0.2. Now a batch of
   heartbeats reads the parked jobs at most once.
-- **Completing jobs stays fast while many long-running jobs are parked.** The
-  check that a finished job has no lease could read every parked one for each
-  job, under a plan PostgreSQL had kept from when none were parked. With 4,000
-  parked, completing 100 jobs could take 0.9 s; it now takes less than 0.1 s.
-  Ordinary completions no longer look among the parked jobs, and completing
-  parked ones reads them at most once.
 - **A fleet rate limit holds when no runtime can publish its snapshot** (#992). Something that stopped every runtime from publishing for 30 seconds, such as an open transaction holding the lock they all take, made each count itself alone and take the whole limit. A runtime whose own snapshot is old no longer raises its share.
 - **Cancelling jobs by ID costs far less** (#802, queue storage). Bulk cancels ran about 15 statements for each job, and in large cancels held ring slots and lane locks for seconds at a time. Waiting, scheduled and retryable jobs are now cancelled a call at a time with a few statements: in a local test, 0.07 ms a job instead of 2.2 ms. Running jobs still cost the same each. No migration.
 - **A completion that meets a heartbeat is no longer lost on the canonical engine.** If a heartbeat was updating a job when its completion arrived, the completion found no row to update and was taken for a stale one. The finished job stayed `running` until rescue, about 90 seconds later by default, and ran again. Queue storage was not affected. No migration.
