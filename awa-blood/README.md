@@ -2,7 +2,7 @@
 
 Adds jobs to an [Awa](https://github.com/hardbyte/awa) queue from [Blood](https://github.com/anomalyco/blood). It doesn't work them: that takes a Rust or Python worker on the same database.
 
-**This may change or be removed in any release.** Blood is pre-alpha, and its cryptography, which signs in to PostgreSQL, is unaudited. [ADR-059](../docs/adr/059-blood-client-preview.md) has the terms and the reasons, and [the guide](../docs/getting-started-blood.md) shows how to install and use it.
+**This may change or be removed in any release.** Blood is pre-alpha, and its cryptography, which signs in to PostgreSQL, is unaudited. [ADR-059](../docs/adr/059-clients-in-other-languages.md) has the terms for every preview client, and [the guide](../docs/getting-started-blood.md) shows how to install and use it.
 
 | File | Holds |
 | --- | --- |

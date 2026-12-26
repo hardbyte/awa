@@ -4,7 +4,7 @@ This guide adds a job to an AWA queue from [Blood](https://github.com/anomalyco/
 
 !!! warning "Early preview"
 
-    The Blood client only adds jobs, and it may change or be removed in any release: the [stability policy](stability.md) doesn't cover it. Blood is pre-alpha, and its cryptography, which signs in to PostgreSQL, is unaudited. Decide for yourself whether that suits what you're building. [ADR-059](adr/059-blood-client-preview.md) explains the terms.
+    The Blood client only adds jobs, and it may change or be removed in any release: the [stability policy](stability.md) doesn't cover it. Blood is pre-alpha, and its cryptography, which signs in to PostgreSQL, is unaudited. Decide for yourself whether that suits what you're building. [ADR-059](adr/059-clients-in-other-languages.md) explains the terms for every preview client.
 
 ## Prerequisites
 

@@ -1,7 +1,7 @@
 name: Blood client
 
-# The early-preview Blood client (ADR-059). It has a workflow of its own because a release needs a
-# green `CI` run, and a problem in a pre-alpha toolchain must not hold one up.
+# A preview client (ADR-059), so it has a workflow of its own: a release needs a green `CI` run, and a
+# problem in a preview must not hold one up.
 
 on:
   push:
