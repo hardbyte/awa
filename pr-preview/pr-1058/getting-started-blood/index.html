@@ -746,6 +746,28 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#unique-jobs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Unique jobs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#retry-deadlocks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Retry deadlocks
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#what-it-doesnt-do" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2656,6 +2678,28 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#unique-jobs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Unique jobs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#retry-deadlocks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Retry deadlocks
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#what-it-doesnt-do" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2785,7 +2829,7 @@
 </tr>
 <tr>
 <td><code>unique</code></td>
-<td>Refuses a job while an equal one holds its key, and can hold the key until a period ends. Rust and Blood compute the same key.</td>
+<td>Refuses a job while an equal one holds its key, and can hold the key until a period ends. See <a href="#unique-jobs">Unique jobs</a>.</td>
 </tr>
 <tr>
 <td><code>ordering_key</code></td>
@@ -2793,8 +2837,27 @@
 </tr>
 </tbody>
 </table>
+<p><code>awa.insert_all</code> adds jobs made with <code>awa.prepare</code> in one round trip, all or none.</p>
+<h2 id="unique-jobs">Unique jobs<a class="headerlink" href="#unique-jobs" title="Permanent link">&para;</a></h2>
+<p>Rust and Blood compute the same key for the same arguments, so either one refuses the other's duplicate.</p>
+<div class="admonition warning">
+<p class="admonition-title">Use <code>f64</code>, not <code>f32</code>, in the arguments of a unique job</p>
+<p>Rust widens an <code>f32</code> before it hashes the arguments, so <code>0.1</code> becomes <code>0.10000000149011612</code>. Blood hashes <code>0.1</code>. The keys then differ, and the same job sent from both languages is stored twice without an error. Use <code>f64</code> in the job's Rust type too.</p>
+</div>
 <p>A refused duplicate fails with <code>awa.Error.Duplicate</code>. PostgreSQL then aborts the transaction it was in, so wrap the insert in <code>conn.savepoint</code> to carry on.</p>
-<p><code>awa.insert_all</code> adds jobs made with <code>awa.prepare</code> in one round trip, all or none. It locks queues and priorities in a fixed order, but not unique keys or shards. Two batches that share those can deadlock, and PostgreSQL aborts one of them.</p>
+<h2 id="retry-deadlocks">Retry deadlocks<a class="headerlink" href="#retry-deadlocks" title="Permanent link">&para;</a></h2>
+<p>An insert takes the job's unique key and then a lock on its queue and priority, and holds both until the transaction ends. <code>insert_all</code>, or a transaction with several inserts, can hold a queue while it waits for a key. If another transaction holds that key and waits for the queue, they deadlock. That other transaction can be a single <code>insert</code>, from any client. PostgreSQL aborts one of the two, and it can be either.</p>
+<p><code>insert_all</code> sends its jobs in queue and priority order, so batches don't deadlock over those alone. It doesn't order unique keys or enqueue shards.</p>
+<p>Retry when this happens. The abort undoes everything in the transaction, so run all of it again, your own statements included, and not only the insert. Here <code>place_order</code> is a function that holds the whole <code>conn.tx</code> block:</p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>for attempt in 1..4u32 {
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>    let again = try { place_order(mut conn)?; false } catch {
+</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>        awa.Error.Postgres(.Server(e)) if e.is_deadlock() &amp;&amp; attempt &lt; 3 =&gt; true
+</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>        _ =&gt; ?
+</span><span id="__span-5-5"><a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a>    }
+</span><span id="__span-5-6"><a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a>    if !again { break }
+</span><span id="__span-5-7"><a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a>}
+</span></code></pre></div>
+<p>The retry can fail with <code>Duplicate</code>, if the other transaction added the same unique job.</p>
 <h2 id="what-it-doesnt-do">What it doesn't do<a class="headerlink" href="#what-it-doesnt-do" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Work jobs, or read, cancel or retry them.</li>

@@ -94,12 +94,40 @@ A worker that handles `send_email` on the `email` queue picks the job up. Withou
 | `queue`, `priority`, `max_attempts` | `"default"`, 2 and 25 when unset |
 | `run_at` | Schedules the job |
 | `metadata`, `tags` | A JSON object, and up to 20 tags |
-| `unique` | Refuses a job while an equal one holds its key, and can hold the key until a period ends. Rust and Blood compute the same key. |
+| `unique` | Refuses a job while an equal one holds its key, and can hold the key until a period ends. See [Unique jobs](#unique-jobs). |
 | `ordering_key` | Keeps order when the queue has several [enqueue shards](../configuration/index.md) |
+
+`awa.insert_all` adds jobs made with `awa.prepare` in one round trip, all or none.
+
+## Unique jobs
+
+Rust and Blood compute the same key for the same arguments, so either one refuses the other's duplicate.
+
+!!! warning "Use `f64`, not `f32`, in the arguments of a unique job"
+
+    Rust widens an `f32` before it hashes the arguments, so `0.1` becomes `0.10000000149011612`. Blood hashes `0.1`. The keys then differ, and the same job sent from both languages is stored twice without an error. Use `f64` in the job's Rust type too.
 
 A refused duplicate fails with `awa.Error.Duplicate`. PostgreSQL then aborts the transaction it was in, so wrap the insert in `conn.savepoint` to carry on.
 
-`awa.insert_all` adds jobs made with `awa.prepare` in one round trip, all or none. It locks queues and priorities in a fixed order, but not unique keys or shards. Two batches that share those can deadlock, and PostgreSQL aborts one of them.
+## Retry deadlocks
+
+An insert takes the job's unique key and then a lock on its queue and priority, and holds both until the transaction ends. `insert_all`, or a transaction with several inserts, can hold a queue while it waits for a key. If another transaction holds that key and waits for the queue, they deadlock. That other transaction can be a single `insert`, from any client. PostgreSQL aborts one of the two, and it can be either.
+
+`insert_all` sends its jobs in queue and priority order, so batches don't deadlock over those alone. It doesn't order unique keys or enqueue shards.
+
+Retry when this happens. The abort undoes everything in the transaction, so run all of it again, your own statements included, and not only the insert. Here `place_order` is a function that holds the whole `conn.tx` block:
+
+```blood
+for attempt in 1..4u32 {
+    let again = try { place_order(mut conn)?; false } catch {
+        awa.Error.Postgres(.Server(e)) if e.is_deadlock() && attempt < 3 => true
+        _ => ?
+    }
+    if !again { break }
+}
+```
+
+The retry can fail with `Duplicate`, if the other transaction added the same unique job.
 
 ## What it doesn't do
 
