@@ -2542,7 +2542,7 @@
 
 <h1 id="adr-034-job-dependencies-single-parent-ab-on-adr-029">ADR-034: Job dependencies (single-parent A→B on ADR-029)<a class="headerlink" href="#adr-034-job-dependencies-single-parent-ab-on-adr-029" title="Permanent link">&para;</a></h1>
 <h2 id="status">Status<a class="headerlink" href="#status" title="Permanent link">&para;</a></h2>
-<p>Proposed — number claimed; full design tracked in <a href="https://github.com/hardbyte/awa/issues/14">#14</a> per roadmap decision D7 in <a href="../../0.7-roadmap/">the 0.7 roadmap</a>.</p>
+<p>Proposed, not planned. <a href="https://github.com/hardbyte/awa/issues/14">#14</a> is closed until someone needs declared dependencies; <a href="../../lifecycle-hooks/#durable-follow-up-jobs-on__enqueue">durable follow-up jobs</a> cover "when A completes, run B" when A finishes through a worker <code>Client</code>. They do not run when A is completed by the callback-only receiver (see <a href="../027-callback-ingress-surface/#lifecycle-hooks">ADR-027</a>). The notes below are kept for that case.</p>
 <h2 id="context">Context<a class="headerlink" href="#context" title="Permanent link">&para;</a></h2>
 <p>"Run B after A completes" currently requires the handler to insert the next job manually.
 ADR-029 already delivers transactional follow-up enqueues atomically with the parent's guarded

@@ -17,7 +17,6 @@ themes from this document: **operations** (WS-3, D3, D5), **observability** (WS-
 
 | Moved to 0.8 | Was |
 | --- | --- |
-| #14 job dependencies | M4, D7 |
 | #340 per-key execution control | M4, D4 |
 | #341 backpressure | M4 |
 | #342 SQL producer contract | M4, D6. The SQL enqueue functions are not a stable surface in 0.7. |
@@ -27,6 +26,9 @@ themes from this document: **operations** (WS-3, D3, D5), **observability** (WS-
 | #303 maintenance task split, #418 fragmented-backlog drain | M5 / evidence track |
 | #360 residual triage | M0. The harness core (#362) and its `queue_storage` CI leg stay in 0.7 and already run green; only triage of leftover canonical-only test artifacts moves, and nothing in M0 depends on it. |
 | #377 versioned docs site, #385 hot reload | WS-6 / not scheduled |
+
+#14 job dependencies (M4, D7) is not planned for any release: the issue was closed on 2026-12-26.
+See [ADR-034](../adr/034-job-dependencies/index.md).
 
 Consequences for the sections below:
 

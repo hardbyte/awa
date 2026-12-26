@@ -2725,7 +2725,13 @@
 
 <h1 id="adr-027-callback-ingress-as-a-deployable-surface">ADR-027: Callback ingress as a deployable surface<a class="headerlink" href="#adr-027-callback-ingress-as-a-deployable-surface" title="Permanent link">&para;</a></h1>
 <h2 id="status">Status<a class="headerlink" href="#status" title="Permanent link">&para;</a></h2>
-<p>Proposed</p>
+<p>Accepted. <code>awa callbacks serve</code> and the callback-only router ship, and the worker and every receiver share the signing and URL helpers in <code>callback_contract</code>. The surface split below is the normative one; <a href="../../security/deployable-surfaces/">Deployable surfaces</a> turns it into deployment advice.</p>
+<p>Three details differ from the text below:</p>
+<ul>
+<li>The router is <code>awa_ui::callback_router</code>, not a crate of its own.</li>
+<li>The framework-neutral layer is the <code>callback_contract</code> helpers plus the existing <code>complete_external</code>, <code>fail_external</code> and <code>heartbeat_callback</code> functions. There are no separate receiver functions. <a href="../../callback-receivers/">Callback receivers</a> shows how to combine them.</li>
+<li>The callback-only process does not dispatch registered follow-up jobs yet (see <a href="#lifecycle-hooks">Lifecycle hooks</a>).</li>
+</ul>
 <h2 id="context">Context<a class="headerlink" href="#context" title="Permanent link">&para;</a></h2>
 <p>Awa currently exposes HTTP-worker callback endpoints through <code>awa-ui</code>. <code>awa serve</code> builds one axum router that contains:</p>
 <ul>
@@ -2790,11 +2796,9 @@
 <p>The worker-side signer and receiver-side verifier must use the same implementation. The option name <code>hmac_secret</code> may remain for compatibility, but docs and new APIs should describe the algorithm precisely as BLAKE3 keyed hashing.</p>
 <h3 id="callback-only-axum-router">Callback-only axum router<a class="headerlink" href="#callback-only-axum-router" title="Permanent link">&para;</a></h3>
 <p>Expose a callback-only axum router, for example:</p>
-<div class="language-rust highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kd">let</span><span class="w"> </span><span class="n">router</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">awa_callbacks</span><span class="p">::</span><span class="n">router</span><span class="p">(</span><span class="n">pool</span><span class="p">,</span><span class="w"> </span><span class="n">CallbackReceiverConfig</span><span class="w"> </span><span class="p">{</span>
-</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="w">    </span><span class="n">secret</span><span class="p">:</span><span class="w"> </span><span class="nb">Some</span><span class="p">(</span><span class="n">callback_secret</span><span class="p">),</span>
-</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="w">    </span><span class="n">path_prefix</span><span class="p">:</span><span class="w"> </span><span class="s">"/api/callbacks"</span><span class="p">.</span><span class="n">into</span><span class="p">(),</span>
-</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="w">    </span><span class="o">..</span><span class="nb">Default</span><span class="p">::</span><span class="n">default</span><span class="p">()</span>
-</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="p">});</span>
+<div class="language-rust highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kd">let</span><span class="w"> </span><span class="n">config</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">CallbackReceiverConfig</span><span class="p">::</span><span class="n">new</span><span class="p">(</span><span class="n">CallbackAuth</span><span class="p">::</span><span class="n">Signed</span><span class="p">(</span><span class="n">callback_secret</span><span class="p">))</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="w">    </span><span class="p">.</span><span class="n">with_path_prefix</span><span class="p">(</span><span class="s">"/api/callbacks"</span><span class="p">);</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="kd">let</span><span class="w"> </span><span class="n">router</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">awa_ui</span><span class="p">::</span><span class="n">callback_router</span><span class="p">(</span><span class="n">pool</span><span class="p">,</span><span class="w"> </span><span class="n">config</span><span class="p">).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
 </span></code></pre></div>
 <p>The callback-only router should:</p>
 <ul>

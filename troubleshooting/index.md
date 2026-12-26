@@ -706,6 +706,15 @@ Pay particular attention to:
 
 If you want to reproduce the behavior locally before changing settings, run the MVCC benchmark documented in [Benchmarking](../benchmarking/index.md). Preventative guidance — reader placement, session timeouts, alerting, and autovacuum capacity flags — lives in [Managed Postgres: MVCC discipline](../deploying-on-managed-postgres/index.md#mvcc-discipline-long-running-readers-pin-the-whole-database).
 
+## Cancel By Unique Key Is Slow
+
+`cancel_by_unique_key` without a `queue` has to look through available jobs in every queue and through every open claim record, including those of finished jobs that cleanup has not removed yet. It gets slower as that history grows, and it can take seconds on a large backlog.
+
+For a cancel that must be fast:
+
+- **Cancel by job ID.** Store the ID that the insert returned, and pass it to `cancel`.
+- **Or put the queue in the key.** Insert with `by_queue` and pass the same `queue` to `cancel_by_unique_key`. The cost then follows that queue's own rows, not the backlog of the others. The queue is part of the key, so the same job in another queue counts as a different one, and jobs inserted without `by_queue` are not found this way. Neither is a job that was moved to another queue while it was available: cancel it by ID. On the deprecated canonical engine, naming the queue does not make the lookup faster.
+
 ## Something's In The DLQ
 
 The Dead Letter Queue is where terminal failures land when a queue has DLQ enabled. These rows are never claimed. Operators retry them, purge them, or let retention remove them.

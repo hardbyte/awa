@@ -2401,6 +2401,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#cancel-by-unique-key-is-slow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Cancel By Unique Key Is Slow
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#somethings-in-the-dlq" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3621,6 +3632,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#cancel-by-unique-key-is-slow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Cancel By Unique Key Is Slow
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#somethings-in-the-dlq" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4371,6 +4393,13 @@ engine wedges identically but logs <code>error: unique conflict</code> instead):
 <li>review autovacuum settings if lease churn is expected continuously</li>
 </ul>
 <p>If you want to reproduce the behavior locally before changing settings, run the MVCC benchmark documented in <a href="../benchmarking/">Benchmarking</a>. Preventative guidance — reader placement, session timeouts, alerting, and autovacuum capacity flags — lives in <a href="../deploying-on-managed-postgres/#mvcc-discipline-long-running-readers-pin-the-whole-database">Managed Postgres: MVCC discipline</a>.</p>
+<h2 id="cancel-by-unique-key-is-slow">Cancel By Unique Key Is Slow<a class="headerlink" href="#cancel-by-unique-key-is-slow" title="Permanent link">&para;</a></h2>
+<p><code>cancel_by_unique_key</code> without a <code>queue</code> has to look through available jobs in every queue and through every open claim record, including those of finished jobs that cleanup has not removed yet. It gets slower as that history grows, and it can take seconds on a large backlog.</p>
+<p>For a cancel that must be fast:</p>
+<ul>
+<li><strong>Cancel by job ID.</strong> Store the ID that the insert returned, and pass it to <code>cancel</code>.</li>
+<li><strong>Or put the queue in the key.</strong> Insert with <code>by_queue</code> and pass the same <code>queue</code> to <code>cancel_by_unique_key</code>. The cost then follows that queue's own rows, not the backlog of the others. The queue is part of the key, so the same job in another queue counts as a different one, and jobs inserted without <code>by_queue</code> are not found this way. Neither is a job that was moved to another queue while it was available: cancel it by ID. On the deprecated canonical engine, naming the queue does not make the lookup faster.</li>
+</ul>
 <h2 id="somethings-in-the-dlq">Something's In The DLQ<a class="headerlink" href="#somethings-in-the-dlq" title="Permanent link">&para;</a></h2>
 <p>The Dead Letter Queue is where terminal failures land when a queue has DLQ enabled. These rows are never claimed. Operators retry them, purge them, or let retention remove them.</p>
 <p>Quick checks:</p>
