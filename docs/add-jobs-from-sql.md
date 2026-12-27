@@ -12,7 +12,7 @@ FROM awa.insert_job(
 );
 ```
 
-It is available from schema version 80, which AWA 0.7.0 installs. This page is its contract, and the [stability policy](stability.md#surfaces) covers what it says. The Rust and Python clients don't need it: they have the same options and store the same jobs.
+It is available from schema version 80. To add several jobs at once, use [`awa.insert_jobs`](#add-many-jobs), from schema version 81. This page is the contract of both, and the [stability policy](stability.md#surfaces) covers what it says. The Rust and Python clients don't need them: they have the same options and store the same jobs.
 
 ## Signature
 
@@ -80,6 +80,38 @@ Call it in `FROM`, as above. PostgreSQL expands `SELECT (awa.insert_job(...)).*`
 
 The job exists once your transaction commits, and that commit also wakes the workers. If the transaction rolls back, there was no job.
 
+## Add many jobs
+
+`awa.insert_jobs` takes a JSON array of jobs and adds them all, or none:
+
+```sql
+SELECT position, id, state
+FROM awa.insert_jobs('[
+    {"kind": "send_email", "queue": "email", "args": {"to": "ada@example.com"}},
+    {"kind": "send_email", "queue": "email", "args": {"to": "bob@example.com"},
+     "opts": {"unique": {"period_seconds": 3600}}}
+]');
+```
+
+```sql
+awa.insert_jobs(
+    jobs jsonb,
+    opts jsonb DEFAULT '{}'
+) → setof (position bigint, id bigint, state text, run_at timestamptz, unique_key bytea)
+```
+
+Each job is an object with the keys `kind`, `queue`, `args` and `opts`. They mean what they mean to `awa.insert_job`, with the same defaults, and only `kind` is required. An `args` of `null` is the JSON value `null`. An empty array adds nothing.
+
+The function's own `opts` has one key:
+
+| Key | Value | When it isn't given |
+| --- | --- | --- |
+| `skip_duplicates` | `true` leaves out a job whose unique key is taken, by a stored job or by an earlier one in the array, and adds the rest | A duplicate is an error, `23505`, and no job is added |
+
+The result has one row for each job in the array, in the same order. `position` counts from 1. A job that was skipped has its `unique_key`, and `NULL` for its `id`, `state` and `run_at`.
+
+Prefer this function whenever a transaction adds more than one job. It is one round trip, and it takes every unique key before it locks a queue, which avoids most [deadlocks](#deadlocks).
+
 ## Errors
 
 An error adds no job, and like any PostgreSQL error it aborts your transaction. To carry on after one, call the function inside a savepoint.
@@ -88,20 +120,24 @@ An error adds no job, and like any PostgreSQL error it aborts your transaction. 
 | --- | --- | --- |
 | `23505` | Another job holds the unique key | Treat the job as already added |
 | `22023`, or another code in class `22` | The request is wrong: an unknown option, a value out of range, a date that doesn't exist, or JSON a worker couldn't read | Fix the request. A retry fails the same way |
+| `40P01` | PostgreSQL ended a [deadlock](#deadlocks) | Run the whole transaction again |
 | `42883` | The function isn't there | Run `awa migrate` |
 | `42501` | The role lacks a privilege | See [Privileges](#privileges) |
 
-The text of the message may change between releases. Handle any other code as you do for your own statements.
+`awa.insert_jobs` starts the message of a wrong request with the job it is about, such as `job 3:`. The text of a message may change between releases. Handle any other code as you do for your own statements.
 
 ## Privileges
 
-The function runs as its caller, who needs the [runtime grants](security/database-roles.md#runtime-grants). Those also let a role read, change and delete every job, so give them only to an application you would trust to run workers. AWA has no narrower role for producers yet. For one you can't trust that far, such as a public callback service, let a trusted service of yours add the jobs.
+Both functions run as their caller, who needs the [runtime grants](security/database-roles.md#runtime-grants). Those also let a role read, change and delete every job, so give them only to an application you would trust to run workers. AWA has no narrower role for producers yet. For one you can't trust that far, such as a public callback service, let a trusted service of yours add the jobs.
 
-## Several jobs in one transaction
+## Deadlocks
 
-Several calls in one transaction can deadlock with another producer. Add the jobs in the same order everywhere, for example by queue, priority and then arguments, and be ready to run the whole transaction again on `40P01`, above all when jobs are unique.
+Two transactions that each add several jobs can wait for each other's unique keys and queues, until PostgreSQL ends one of them with `40P01`.
 
-For many jobs, [`awa.insert_jobs_compat_batch`](reference/sql-producer-contract.md#add-many-jobs) is faster and deadlocks far less. You then work out the state and the unique key yourself, as [its page](reference/sql-producer-contract.md) describes. To have PostgreSQL compute the keys, add the jobs one at a time.
+- Add all of a transaction's jobs in one call to `awa.insert_jobs`. It gives way to another transaction that holds a key or a queue it needs. A few deadlocks [remain possible](migration-notes-0.7.md#v057-batch-inserts-give-way-to-per-row-producers), above all if your transaction holds other locks.
+- If you must call `awa.insert_job` several times, add the jobs in the same order everywhere, for example by queue, priority and then arguments.
+
+Either way, be ready to run the whole transaction again, your own statements included.
 
 ## Check your producer
 
@@ -166,5 +202,6 @@ The key is the first 16 bytes of the BLAKE3 hash of these parts, joined by a zer
 | `p_unique_key`, `p_unique_states` | `unique`. If your keys aren't AWA's own, stay on `insert_job_compat` for now |
 | `awa:unique_until` in `p_metadata` | `unique.period_seconds` |
 | `p_ordering_key` | `ordering_key` or `ordering_key_hex` |
+| `insert_jobs_compat_batch` | `insert_jobs`. The shard hash in `p_ordering_hash` is worked out from the key, and `p_skip_unique_conflicts` is `skip_duplicates` |
 
 Both can run side by side, and they refuse each other's duplicates when the keys were made as described above. An out-of-range value was `23514` and is now `22023`.

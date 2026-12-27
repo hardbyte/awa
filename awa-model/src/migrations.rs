@@ -5,7 +5,7 @@ use sqlx::PgPool;
 use tracing::{info, warn};
 
 /// Current schema version.
-pub const CURRENT_VERSION: i32 = 80;
+pub const CURRENT_VERSION: i32 = 81;
 
 /// Migrations that require an exclusive (no-live-runtime) upgrade window.
 ///
@@ -419,6 +419,11 @@ const MIGRATIONS: &[(i32, &str, &[&str])] = &[
         "awa.insert_job: the public SQL function for adding a job",
         &[V80_UP],
     ),
+    (
+        81,
+        "awa.insert_jobs: the public SQL function for adding many jobs",
+        &[V81_UP],
+    ),
 ];
 
 const V1_UP: &str = include_str!("../migrations/v001_canonical_schema.sql");
@@ -507,6 +512,7 @@ const V77_UP: &str = include_str!("../migrations/v077_jobs_compat_linear_reads.s
 const V78_UP: &str = include_str!("../migrations/v078_attempt_guard.sql");
 const V79_UP: &str = include_str!("../migrations/v079_new_databases_park_and_route.sql");
 const V80_UP: &str = include_str!("../migrations/v080_insert_job.sql");
+const V81_UP: &str = include_str!("../migrations/v081_insert_jobs.sql");
 
 /// Old version numbers from pre-0.4 releases that used V3/V4/V5 numbering.
 /// Also tolerates the unreleased inline-V6 branch numbering used during review.

@@ -13,6 +13,13 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   your own transactions and with the same unique keys as Rust. It doesn't work
   them, and Blood itself is pre-alpha. See
   [the guide](docs/getting-started-blood.md).
+- **`awa.insert_jobs` adds many jobs from SQL in one call** (migration v081). It
+  takes a JSON array of the jobs that `awa.insert_job` would take one at a
+  time, and adds them all or none. `skip_duplicates` leaves out the jobs whose
+  unique key is taken and says which they were. It takes every unique key before
+  it locks a queue, so prefer it when a transaction adds more than one job. See
+  [Add many jobs](docs/add-jobs-from-sql.md#add-many-jobs). The Blood client now
+  uses both functions, and needs schema v081.
 - **`awa.insert_job` adds a job from SQL, so any language can be a producer**
   (migration v080). It takes a kind, a queue, arguments and a JSON object of
   options, and works out the rest in PostgreSQL: the starting state, the unique

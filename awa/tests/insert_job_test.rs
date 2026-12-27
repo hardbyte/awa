@@ -1,5 +1,5 @@
-//! `awa.insert_job`, the SQL function for adding a job, against its contract
-//! in `docs/add-jobs-from-sql.md` and against the Rust client.
+//! `awa.insert_job` and `awa.insert_jobs`, the SQL functions for adding jobs,
+//! against their contract in `docs/add-jobs-from-sql.md` and against the Rust client.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -20,6 +20,9 @@ const CASES: &str = include_str!("../../scripts/sql-producer-conformance/cases.j
 const INSERT_JOB: &str =
     "SELECT id, state, run_at, encode(unique_key, 'hex') FROM awa.insert_job($1, $2, $3, $4)";
 
+const INSERT_JOBS: &str = "SELECT position, id, state, run_at, encode(unique_key, 'hex')
+     FROM awa.insert_jobs($1, $2)";
+
 type Inserted = (i64, String, DateTime<Utc>, Option<String>);
 
 async fn insert_job(pool: &PgPool, job: &Value) -> Result<Inserted, String> {
@@ -36,6 +39,37 @@ async fn insert_job(pool: &PgPool, job: &Value) -> Result<Inserted, String> {
         })
 }
 
+type Placed = (
+    i64,
+    Option<i64>,
+    Option<String>,
+    Option<DateTime<Utc>>,
+    Option<String>,
+);
+
+async fn insert_jobs(pool: &PgPool, jobs: &Value, opts: Value) -> Result<Vec<Placed>, String> {
+    sqlx::query_as(INSERT_JOBS)
+        .bind(jobs)
+        .bind(opts)
+        .fetch_all(pool)
+        .await
+        .map_err(|err| {
+            let err = err.into_database_error().expect("a database error");
+            format!("{} {}", err.code().unwrap(), err.message())
+        })
+}
+
+/// One job through the batch function, answered as `insert_job` answers.
+async fn insert_batch_of_one(pool: &PgPool, job: &Value) -> Result<Inserted, String> {
+    let rows = insert_jobs(pool, &json!([job]), json!({}))
+        .await
+        .map_err(|err| err[..5].to_string())?;
+    let [(1, Some(id), Some(state), Some(run_at), key)] = &rows[..] else {
+        panic!("{rows:?}");
+    };
+    Ok((*id, state.clone(), *run_at, key.clone()))
+}
+
 /// What a worker or an operator sees of a job, apart from its id and times
 /// the database chose.
 async fn stored(pool: &PgPool, id: i64) -> Value {
@@ -50,7 +84,14 @@ async fn stored(pool: &PgPool, id: i64) -> Value {
     .unwrap()
 }
 
-async fn holds_the_contract(pool: &PgPool) {
+async fn holds_the_contract(pool: &PgPool, in_a_batch: bool) {
+    let insert_job = async |pool: &PgPool, job: &Value| {
+        if in_a_batch {
+            insert_batch_of_one(pool, job).await
+        } else {
+            insert_job(pool, job).await
+        }
+    };
     let cases: Vec<Value> = serde_json::from_str(CASES).unwrap();
     assert!(cases.len() > 30);
     for case in cases {
@@ -89,13 +130,194 @@ async fn holds_the_contract(pool: &PgPool) {
 #[tokio::test]
 async fn insert_job_holds_the_contract_on_queue_storage() {
     let db = TestDatabase::queue_storage().await;
-    holds_the_contract(db.pool()).await;
+    holds_the_contract(db.pool(), false).await;
 }
 
 #[tokio::test]
 async fn insert_job_holds_the_contract_on_canonical_storage() {
     let db = TestDatabase::canonical().await;
-    holds_the_contract(db.pool()).await;
+    holds_the_contract(db.pool(), false).await;
+}
+
+#[tokio::test]
+async fn insert_jobs_holds_the_contract_on_queue_storage() {
+    let db = TestDatabase::queue_storage().await;
+    holds_the_contract(db.pool(), true).await;
+}
+
+#[tokio::test]
+async fn insert_jobs_holds_the_contract_on_canonical_storage() {
+    let db = TestDatabase::canonical().await;
+    holds_the_contract(db.pool(), true).await;
+}
+
+async fn count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM awa.jobs")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Every job has its own row, in order, and a duplicate's row has no id.
+async fn answers_for_every_job(pool: &PgPool) {
+    let unique = |n: u32| json!({"kind": "u", "args": {"n": n}, "opts": {"unique": {}}});
+    insert_job(pool, &unique(1)).await.unwrap();
+    // The same key as job 1's, but not held while the job is available.
+    let mut unclaimed = unique(1);
+    unclaimed["opts"]["unique"] = json!({"states": ["running"]});
+    let jobs = json!([
+        unique(2),
+        {"kind": "plain"},
+        unique(1),
+        unique(2),
+        unclaimed,
+        {"kind": "later", "queue": "q", "opts": {"run_at": "2099-05-01T00:00:00Z"}},
+        unique(3),
+        unclaimed,
+        {"kind": "plain"},
+    ]);
+
+    let before = count(pool).await;
+    let err = insert_jobs(pool, &jobs, json!({})).await.unwrap_err();
+    assert!(err.starts_with("23505"), "{err}");
+    assert_eq!(count(pool).await, before);
+
+    let rows = insert_jobs(pool, &jobs, json!({"skip_duplicates": true}))
+        .await
+        .unwrap();
+    let positions: Vec<_> = rows.iter().map(|row| row.0).collect();
+    assert_eq!(positions, (1..=9).collect::<Vec<_>>());
+    for (position, id, state, run_at, key) in &rows {
+        let job = &jobs[*position as usize - 1];
+        let is_unique = job["kind"] == "u";
+        assert_eq!(key.is_some(), is_unique, "{position}");
+        if [3, 4].contains(position) {
+            assert_eq!((id, state, run_at), (&None, &None, &None), "{position}");
+            continue;
+        }
+        let stored = stored(pool, id.unwrap()).await;
+        assert_eq!(stored["kind"], job["kind"], "{position}");
+        assert_eq!(stored["state"], json!(state), "{position}");
+        if is_unique {
+            assert_eq!(stored["args"], job["args"], "{position}");
+            let states = if [5, 8].contains(position) {
+                "00100000"
+            } else {
+                "11111000"
+            };
+            assert_eq!(stored["unique_states"], states, "{position}");
+        }
+    }
+    assert_eq!(rows[5].2.as_deref(), Some("scheduled"));
+    assert_eq!(count(pool).await, before + 7);
+    assert_eq!(rows[0].4, rows[3].4);
+}
+
+#[tokio::test]
+async fn insert_jobs_answers_for_every_job_on_queue_storage() {
+    let db = TestDatabase::queue_storage().await;
+    answers_for_every_job(db.pool()).await;
+}
+
+#[tokio::test]
+async fn insert_jobs_answers_for_every_job_on_canonical_storage() {
+    let db = TestDatabase::canonical().await;
+    answers_for_every_job(db.pool()).await;
+}
+
+#[tokio::test]
+async fn insert_jobs_names_the_job_it_refuses() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool();
+    let good = json!({"kind": "k"});
+    for (bad, message) in [
+        (json!(1), "22023 job 2: a job must be a JSON object"),
+        (json!({}), "22023 job 2: kind must not be null"),
+        (json!({"kind": 1}), "22023 job 2: kind must be a string"),
+        (
+            json!({"kind": "k", "queue": []}),
+            "22023 job 2: queue must be a string",
+        ),
+        (
+            json!({"kind": "k", "priority": 1}),
+            "22023 job 2: unknown key \"priority\"",
+        ),
+        (
+            json!({"kind": "k", "opts": {"tag": []}}),
+            "22023 job 2: opts has an unknown key \"tag\"",
+        ),
+        (
+            json!({"kind": "k", "opts": {"run_at": "2027-02-30T00:00:00Z"}}),
+            "22008 job 2: ",
+        ),
+    ] {
+        let err = insert_jobs(pool, &json!([good, bad, good]), json!({}))
+            .await
+            .unwrap_err();
+        assert!(err.starts_with(message), "{bad}: {err}");
+    }
+    for (jobs, opts) in [
+        (Value::Null, json!({})),
+        (json!({"kind": "k"}), json!({})),
+        (json!([good]), json!([])),
+        (json!([good]), json!({"skip_duplicate": true})),
+        (json!([good]), json!({"skip_duplicates": 1})),
+    ] {
+        let err = insert_jobs(pool, &jobs, opts.clone()).await.unwrap_err();
+        assert!(err.starts_with("22023"), "{jobs} {opts}: {err}");
+    }
+    assert_eq!(count(pool).await, 0);
+    let none = insert_jobs(pool, &json!([]), json!({})).await.unwrap();
+    assert!(none.is_empty());
+}
+
+/// Both functions send a key to the shard every other client sends it to.
+#[tokio::test]
+async fn an_ordering_key_picks_the_same_shard_from_either_function() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool();
+    for line in include_str!("../../awa-model/tests/fixtures/ordering_key_vectors.jsonl").lines() {
+        let vector: Value = serde_json::from_str(line).unwrap();
+        let hash: String =
+            sqlx::query_scalar("SELECT awa.ordering_key_hash(decode($1, 'hex'))::text")
+                .bind(vector["key"].as_str().unwrap())
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(hash, vector["hash"].as_str().unwrap(), "{line}");
+    }
+    sqlx::query("INSERT INTO awa.queue_meta (queue, enqueue_shards) VALUES ('sharded', 8)")
+        .execute(pool)
+        .await
+        .unwrap();
+    let schema: String = sqlx::query_scalar("SELECT awa.active_queue_storage_schema()")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let jobs: Vec<Value> = (0..20)
+        .map(|n| {
+            json!({
+                "kind": "k", "queue": "sharded", "opts": {"ordering_key": format!("customer {n}")},
+            })
+        })
+        .collect();
+    let rows = insert_jobs(pool, &json!(jobs), json!({})).await.unwrap();
+    let mut shards = std::collections::BTreeSet::new();
+    for (job, row) in jobs.iter().zip(rows) {
+        let single = insert_job(pool, job).await.unwrap().0;
+        let pair: Vec<i16> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT enqueue_shard FROM {schema}.ready_entries WHERE job_id IN ($1, $2)"
+        )))
+        .bind(single)
+        .bind(row.1)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(pair.len(), 2);
+        assert_eq!(pair[0], pair[1], "{job}");
+        shards.insert(pair[0]);
+    }
+    assert!(shards.len() > 3, "{shards:?}");
 }
 
 /// SplitMix64, so every run makes the same cases.

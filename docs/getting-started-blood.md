@@ -10,7 +10,7 @@ This guide adds a job to an AWA queue from [Blood](https://github.com/anomalyco/
 
 - PostgreSQL 15 or newer, and a database URL exported as `DATABASE_URL`
 - Blood 0.0.23, the one release the client is tested with, and Clang 16 or newer
-- The AWA schema, from [`awa migrate`](start/cli.md) or a Rust or Python application
+- The AWA schema, at version 81 or later, from [`awa migrate`](start/cli.md) or a Rust or Python application
 - A [Rust](getting-started-rust.md) or [Python](getting-started-python.md) worker to run the jobs
 
 ## 1. Create a project
@@ -20,7 +20,7 @@ blood new shop
 cd shop
 ```
 
-Replace `package.blood`. Use the tag of an AWA release from 0.7.0 on, the same one your workers run:
+Replace `package.blood`. Use the tag of an AWA release from 0.8.0 on, the same one your workers run:
 
 ```blood
 Package {
@@ -29,7 +29,7 @@ Package {
     deps: [
         Dep {
             name: "awa"
-            source: .Git { url: "https://github.com/hardbyte/awa.git", tag: "v0.7.0", path: "awa-blood" }
+            source: .Git { url: "https://github.com/hardbyte/awa.git", tag: "v0.8.0", path: "awa-blood" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
         Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
@@ -97,15 +97,17 @@ A worker that handles `send_email` on the `email` queue picks the job up. Withou
 
 `awa.insert_all` adds jobs made with `awa.prepare` in one statement, all or none.
 
+PostgreSQL checks each job. One outside [AWA's limits](add-jobs-from-sql.md#options) fails with `awa.Error.Invalid`, which says what is wrong with it.
+
 ## Unique jobs
 
-Rust and Blood compute the same key for the same arguments, so either one refuses the other's duplicate.
+PostgreSQL computes the key that Rust computes for the same arguments, so either one refuses the other's duplicate. The exceptions are `-0.0` and floats of 10¹⁶ and more, [which `jsonb` changes](add-jobs-from-sql.md#how-a-unique-key-is-made).
 
 !!! warning "Use `f64`, not `f32`, in the arguments of a unique job"
 
-    Rust widens an `f32` before it hashes the arguments, so `0.1` becomes `0.10000000149011612`. Blood hashes `0.1`. The keys then differ, and the same job sent from both languages is stored twice without an error. Use `f64` in the job's Rust type too.
+    Rust widens an `f32` before it hashes the arguments, so `0.1` becomes `0.10000000149011612`. Blood sends `0.1`. The keys then differ, and the same job sent from both languages is stored twice without an error. Use `f64` in the job's Rust type too.
 
-A refused duplicate fails with `awa.Error.Duplicate`. PostgreSQL then aborts the transaction it was in, so wrap the insert in `conn.savepoint` to carry on.
+A refused duplicate fails with `awa.Error.Duplicate`. PostgreSQL then aborts the transaction it was in, as it does for `Invalid`, so wrap the insert in `conn.savepoint` to carry on.
 
 ## Retry deadlocks
 
