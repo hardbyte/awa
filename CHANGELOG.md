@@ -53,6 +53,10 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   parked, completing 100 jobs could take 0.9 s; it now takes less than 0.1 s.
   Ordinary completions no longer look among the parked jobs, and completing
   parked ones reads them at most once.
+- **Rust and Python clients work as a database role named `awa`**, or with
+  the `awa` schema on the `search_path`. An insert returned a `ColumnDecode`
+  error after it had stored the job, so a caller that tried again stored it
+  twice, and a worker never ran scheduled or retried jobs.
 
 ## [0.7.0-rc.1] — 2026-12-26
 
