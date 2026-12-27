@@ -42,7 +42,10 @@ export interface JobOptions {
   /** At most 20. */
   tags?: readonly string[];
   unique?: Unique;
-  /** Jobs that share this keep their order when the queue is sharded. A string means its UTF-8 bytes. */
+  /**
+   * Jobs that share this keep their order when the queue is sharded, unless they are scheduled or
+   * retried. A string means its UTF-8 bytes.
+   */
   orderingKey?: string | Uint8Array;
 }
 

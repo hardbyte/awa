@@ -20,7 +20,7 @@ Each array has one element per job. Rows come back in the order given.
 
 Prefer this function whenever a transaction adds more than one job. It takes every unique key before it locks a queue, and gives way to a transaction that holds one of them. Separate `insert_job_compat` calls in one transaction hold a queue while they wait for the next key, which can deadlock with a single insert elsewhere. A few [deadlocks remain possible](../migration-notes-0.7.md#v057-batch-inserts-give-way-to-per-row-producers), so still retry the whole transaction on `40P01`.
 
-It needs schema version 55, which AWA 0.6.15 and later install.
+It is covered from schema version 57, or AWA 0.6.16 on the 0.6 line. The function is older, but gives way only from there. Before version 74, either function fails for a queue name longer than 59 bytes, and a batch then adds none of its jobs.
 
 The casts let a driver send every value as text. Both functions return a row of `awa.jobs`, so select the columns you need: drivers often can't read `awa.job_state` unless it is cast.
 
@@ -35,7 +35,7 @@ The casts let a driver send every value as text. Both functions return a row of 
 | tags | At most 20 |
 | args, metadata | No `\u0000`. **SQL doesn't check the next two, so the client must:** metadata is an object, and neither nests more than 100 levels deep. A worker can't read deeper JSON, and such a job stops its whole queue. |
 | unique_key, unique_states | [Below](#unique-keys). Set both or neither. |
-| ordering_key | Any bytes. Jobs that share it keep their order on a queue with several [enqueue shards](../configuration.md#sharding-the-enqueue-head-per-queue). The batch function takes [its hash](#ordering-keys) instead. |
+| ordering_key | Any bytes. Available jobs that share it keep their order on a queue with several [enqueue shards](../configuration.md#sharding-the-enqueue-head-per-queue). A scheduled or retried job doesn't keep its key, so it can join another shard when it falls due. The batch function takes [its hash](#ordering-keys) instead. |
 
 Metadata keys that start with `awa:` are [reserved](../stability.md).
 
@@ -45,7 +45,7 @@ Metadata keys that start with `awa:` are [reserved](../stability.md).
 | --- | --- |
 | `23505` | The unique key is taken. A batch then adds nothing, unless its last argument is true. |
 | `23514` | A value is outside the limits above |
-| `22023` | The state isn't allowed, or the arrays differ in length |
+| `22023` | The state isn't allowed, or the arrays differ in length. An empty kind array adds nothing, whatever the others hold. |
 | `22004` | A required array element is NULL |
 | `22P02`, `22P05` | The JSON is malformed, or has a `\u0000` |
 | `40P01` | Deadlock. Run the whole transaction again. |
