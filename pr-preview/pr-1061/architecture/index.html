@@ -2362,6 +2362,8 @@
       
         
       
+        
+      
     
     
     
@@ -2515,6 +2517,34 @@
     
   
     Add jobs from SQL
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/sql-producer-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    SQL producer contract
   
 
     
@@ -3124,7 +3154,7 @@
 <tr>
 <td><code>awa.jobs</code> / <code>awa.insert_job_compat()</code></td>
 <td>Canonical compatibility plumbing used during the storage transition and by current Rust/Python adapters. When queue storage is active, the runtime does not claim or complete from <code>awa.jobs</code>; compatibility inserts route into the active backend, and SQL deletes of ready rows append ready tombstones.</td>
-<td><code>insert_job_compat</code> stays a covered, lower-level SQL contract beside <code>awa.insert_job</code> (<a href="../stability/">stability policy</a>). Its storage internals and other <code>_compat</code> helpers remain internal.</td>
+<td><code>insert_job_compat</code> and <code>insert_jobs_compat_batch</code> stay a covered, <a href="../reference/sql-producer-contract/">lower-level SQL contract</a> beside <code>awa.insert_job</code>. Their storage internals and other <code>_compat</code> helpers remain internal.</td>
 </tr>
 <tr>
 <td><code>{schema}.terminal_jobs</code></td>

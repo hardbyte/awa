@@ -16,7 +16,7 @@
         <link rel="prev" href="../reference/python/">
       
       
-        <link rel="next" href="../stability/">
+        <link rel="next" href="../reference/sql-producer-contract/">
       
       
         
@@ -2119,6 +2119,8 @@
       
         
       
+        
+      
     
     
     
@@ -2388,6 +2390,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#several-jobs-in-one-transaction" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Several jobs in one transaction
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#check-your-producer" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2435,6 +2448,34 @@
   
 </nav>
       
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/sql-producer-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    SQL producer contract
+  
+
+    
+  </span>
+  
+  
+
+      </a>
     </li>
   
 
@@ -2753,6 +2794,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#several-jobs-in-one-transaction" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Several jobs in one transaction
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#check-your-producer" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2937,7 +2989,7 @@
 </tr>
 </tbody>
 </table>
-<p>The <code>kind</code> is always part of the key. The function computes the same key as the Rust and Python clients, so a job added from SQL and one added from Rust refuse each other. <a href="../adr/057-unique-claim-lifetime/">ADR-057</a> says how long a key is held.</p>
+<p>The <code>kind</code> is always part of the key. The function computes the same key as the Rust and Python clients, so a job added from SQL and one added from Rust refuse each other. Their <code>args</code> must be the same JSON, though: JavaScript writes a time as <code>2026-01-01T00:00:00.000Z</code> where Rust writes <code>2026-01-01T00:00:00Z</code>. <a href="../reference/sql-producer-contract/#canonical-json">This table</a> shows what Rust's types print. <a href="../adr/057-unique-claim-lifetime/">ADR-057</a> says how long a key is held.</p>
 <p>Computing a key takes the database about 0.2 ms for 200 bytes of arguments, and 0.6 ms for each KB. For large arguments, consider <code>by_args: false</code>.</p>
 <h2 id="result">Result<a class="headerlink" href="#result" title="Permanent link">&para;</a></h2>
 <p>One row:</p>
@@ -3003,7 +3055,9 @@
 </tbody>
 </table>
 <p>The text of the message may change between releases. Handle any other code as you do for your own statements.</p>
-<p>To add several jobs in one transaction without deadlocking against another producer, add them in the same order everywhere, for example by queue, priority and then arguments. A deadlock is still possible when jobs are unique, so be ready to run the whole transaction again on <code>40P01</code>.</p>
+<h2 id="several-jobs-in-one-transaction">Several jobs in one transaction<a class="headerlink" href="#several-jobs-in-one-transaction" title="Permanent link">&para;</a></h2>
+<p>Several calls in one transaction can deadlock with another producer. Add the jobs in the same order everywhere, for example by queue, priority and then arguments, and be ready to run the whole transaction again on <code>40P01</code>, above all when jobs are unique.</p>
+<p>For many jobs, <a href="../reference/sql-producer-contract/#add-many-jobs"><code>awa.insert_jobs_compat_batch</code></a> is faster and deadlocks far less. You then work out the state and the unique key yourself, as <a href="../reference/sql-producer-contract/">its page</a> describes. To have PostgreSQL compute the keys, add the jobs one at a time.</p>
 <h2 id="check-your-producer">Check your producer<a class="headerlink" href="#check-your-producer" title="Permanent link">&para;</a></h2>
 <p><code>scripts/sql-producer-conformance</code> in the <a href="https://github.com/hardbyte/awa/tree/main/scripts/sql-producer-conformance">repository</a> holds the cases AWA's own tests run, and a script that runs them through your code. It finds mistakes between your application and the function, such as a time that lost its offset. <a href="https://github.com/hardbyte/awa/blob/main/scripts/sql-producer-conformance/README.md">Its README</a> says how to connect your program.</p>
 <h2 id="an-example-node">An example: Node<a class="headerlink" href="#an-example-node" title="Permanent link">&para;</a></h2>
@@ -3042,12 +3096,12 @@
 <ol>
 <li>The <code>kind</code>, in UTF-8.</li>
 <li>The <code>queue</code>, in UTF-8, with <code>by_queue</code>.</li>
-<li>The <code>args</code>, with <code>by_args</code>, as JSON text without spaces and with each object's keys in byte order. Text is escaped only where JSON requires it. Numbers print as Rust's <code>serde_json</code> prints them.</li>
+<li>The <code>args</code>, with <code>by_args</code>, as <a href="../reference/sql-producer-contract/#canonical-json">canonical JSON</a>.</li>
 <li>The number of the period, counted from the Unix epoch, as eight bytes with the lowest first.</li>
 </ol>
 <p><code>jsonb</code> keeps a number's value but not how it was written, and the key follows what <code>jsonb</code> keeps. The Rust and Python clients see the number first. So their key differs from SQL's for a whole number written with an exponent, which Python and Rust do with floats from 10¹⁶ up and Java from 10⁷ up, and for <code>-0.0</code>. A 32-bit float in a Rust type is another such value, because Rust widens <code>0.1</code> to <code>0.10000000149011612</code>. If a value like these has to be unique across clients, send it as text or as an integer.</p>
 <h2 id="moving-from-insert_job_compat">Moving from <code>insert_job_compat</code><a class="headerlink" href="#moving-from-insert_job_compat" title="Permanent link">&para;</a></h2>
-<p><code>awa.insert_job_compat</code> still works and stays covered by the stability policy. Move a producer when it suits you, and use <code>awa.insert_job</code> in new code.</p>
+<p><a href="../reference/sql-producer-contract/"><code>awa.insert_job_compat</code></a> still works and stays covered by the stability policy. Move a producer when it suits you, and use <code>awa.insert_job</code> in new code.</p>
 <table>
 <thead>
 <tr>
@@ -3138,13 +3192,13 @@
         
         
           
-          <a href="../stability/" class="md-footer__link md-footer__link--next" aria-label="Next: Stability policy">
+          <a href="../reference/sql-producer-contract/" class="md-footer__link md-footer__link--next" aria-label="Next: SQL producer contract">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Stability policy
+                SQL producer contract
               </div>
             </div>
             <div class="md-footer__button md-icon">

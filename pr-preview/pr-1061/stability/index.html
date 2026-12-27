@@ -13,7 +13,7 @@
         <link rel="canonical" href="https://hardbyte.github.io/awa/stability/">
       
       
-        <link rel="prev" href="../add-jobs-from-sql/">
+        <link rel="prev" href="../reference/sql-producer-contract/">
       
       
         <link rel="next" href="../adr/">
@@ -2119,6 +2119,8 @@
       
         
       
+        
+      
     
     
     
@@ -2275,6 +2277,34 @@
     
   
     Add jobs from SQL
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/sql-producer-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    SQL producer contract
   
 
     
@@ -2884,8 +2914,8 @@ changelog will say so explicitly.</p>
 </tr>
 <tr>
 <td><strong>SQL producer contract, lower level</strong></td>
-<td><code>awa.insert_job_compat(...)</code>: signature, semantics, the BLAKE3 <code>unique_key</code> derivation and the <code>ordering_key</code> shard hash, versioned against <code>awa.schema_version</code>. It leaves the state, the unique key and the JSON limits to the caller, so prefer <code>awa.insert_job</code>. It stays covered until a release deprecates it under the policy above.</td>
-<td>The physical implementation behind it.</td>
+<td><code>awa.insert_job_compat(...)</code> and, from schema v057, <code>awa.insert_jobs_compat_batch(...)</code>, as the <a href="../reference/sql-producer-contract/">contract page</a> describes them: signatures, semantics, SQLSTATEs, BLAKE3 <code>unique_key</code> derivation, and <code>ordering_key</code> shard hash, versioned against <code>awa.schema_version</code>. They leave the state, the unique key and the JSON limits to the caller, so prefer <code>awa.insert_job</code> for a single job. Both stay covered until a release deprecates them under the policy above.</td>
+<td>Other internal functions and direct DML against storage tables. The physical implementation behind these functions may change without changing their covered contract.</td>
 </tr>
 <tr>
 <td><strong>Preview clients</strong> (<a href="../adr/059-clients-in-other-languages/">ADR-059</a>; today <code>awa-blood</code>)</td>
@@ -3046,7 +3076,7 @@ existing ring-authority fence and schema migration fail-safe remain independent.
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../add-jobs-from-sql/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Add jobs from SQL">
+          <a href="../reference/sql-producer-contract/" class="md-footer__link md-footer__link--prev" aria-label="Previous: SQL producer contract">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -3056,7 +3086,7 @@ existing ring-authority fence and schema migration fail-safe remain independent.
                 Previous
               </span>
               <div class="md-ellipsis">
-                Add jobs from SQL
+                SQL producer contract
               </div>
             </div>
           </a>

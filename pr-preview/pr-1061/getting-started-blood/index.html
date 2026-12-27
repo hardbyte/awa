@@ -2246,6 +2246,8 @@
       
         
       
+        
+      
     
     
     
@@ -2399,6 +2401,34 @@
     
   
     Add jobs from SQL
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/sql-producer-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    SQL producer contract
   
 
     
@@ -2863,11 +2893,11 @@
 </tr>
 <tr>
 <td><code>ordering_key</code></td>
-<td>Keeps order when the queue has several <a href="../configuration/">enqueue shards</a></td>
+<td>Keeps order when the queue has several <a href="../configuration/">enqueue shards</a>. A scheduled or retried job doesn't keep it.</td>
 </tr>
 </tbody>
 </table>
-<p><code>awa.insert_all</code> adds jobs made with <code>awa.prepare</code> in one round trip, all or none.</p>
+<p><code>awa.insert_all</code> adds jobs made with <code>awa.prepare</code> in one statement, all or none.</p>
 <h2 id="unique-jobs">Unique jobs<a class="headerlink" href="#unique-jobs" title="Permanent link">&para;</a></h2>
 <p>Rust and Blood compute the same key for the same arguments, so either one refuses the other's duplicate.</p>
 <div class="admonition warning">
@@ -2876,8 +2906,7 @@
 </div>
 <p>A refused duplicate fails with <code>awa.Error.Duplicate</code>. PostgreSQL then aborts the transaction it was in, so wrap the insert in <code>conn.savepoint</code> to carry on.</p>
 <h2 id="retry-deadlocks">Retry deadlocks<a class="headerlink" href="#retry-deadlocks" title="Permanent link">&para;</a></h2>
-<p>An insert takes the job's unique key and then a lock on its queue and priority, and holds both until the transaction ends. <code>insert_all</code>, or a transaction with several inserts, can hold a queue while it waits for a key. If another transaction holds that key and waits for the queue, they deadlock. That other transaction can be a single <code>insert</code>, from any client. PostgreSQL aborts one of the two, and it can be either.</p>
-<p><code>insert_all</code> sends its jobs in queue and priority order, so batches don't deadlock over those alone. It doesn't order unique keys or enqueue shards.</p>
+<p>Two transactions that each add several jobs can wait for each other's unique keys and queues, until PostgreSQL aborts one of them. To make that rare, add all of a transaction's jobs with one <code>insert_all</code>. It takes every unique key before it locks a queue, and gives way to another transaction that holds one. Several <code>insert</code> calls in one transaction don't, and can deadlock even with a single <code>insert</code> from another client.</p>
 <p>Retry when this happens. The abort undoes everything in the transaction, so run all of it again, your own statements included, and not only the insert. Here <code>place_order</code> is a function that holds the whole <code>conn.tx</code> block:</p>
 <div class="language-text highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>for attempt in 1..4u32 {
 </span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>    let again = try { place_order(mut conn)?; false } catch {
@@ -2893,9 +2922,9 @@
 <li>Work jobs, or read, cancel or retry them.</li>
 <li>Link a job to the caller's trace. It never writes <code>awa:traceparent</code>.</li>
 <li>Match unique keys with a Rust application whose build turns on <code>serde_json</code>'s <code>preserve_order</code> feature, which changes the keys that application computes.</li>
+<li>Connect over TLS to a server whose certificate your system doesn't trust, whatever the <code>sslmode</code>. Blood's <code>pg</code> checks the certificate even for <code>prefer</code>, its default, so install a private CA in the system's store or set <code>sslmode=disable</code>.</li>
 <li>Connect over IPv6, which Blood's <code>pg</code> doesn't support.</li>
 </ul>
-<p>TLS connections and queues with more than one enqueue shard should work but aren't tested.</p>
 
 
 

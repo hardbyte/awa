@@ -2122,6 +2122,8 @@
       
         
       
+        
+      
     
     
     
@@ -2275,6 +2277,34 @@
     
   
     Add jobs from SQL
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/sql-producer-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    SQL producer contract
   
 
     
@@ -2626,7 +2656,7 @@
 </tr>
 </tbody>
 </table>
-<p>A client marked early preview carries no compatibility promise. <a href="../adr/059-clients-in-other-languages/">ADR-059</a> says what that means, and what a client for another language needs. Without one, a producer can call <a href="../add-jobs-from-sql/"><code>awa.insert_job</code></a> directly.</p>
+<p>A client marked early preview carries no compatibility promise. <a href="../adr/059-clients-in-other-languages/">ADR-059</a> says what that means, and what a client for another language needs. Without one, a producer can call <a href="../add-jobs-from-sql/"><code>awa.insert_job</code></a> directly, or the <a href="../reference/sql-producer-contract/#add-many-jobs">batch function</a> for many jobs at once.</p>
 <h2 id="what-every-deployment-needs">What every deployment needs<a class="headerlink" href="#what-every-deployment-needs" title="Permanent link">&para;</a></h2>
 <ol>
 <li>A PostgreSQL 15 or newer database and credentials.</li>
