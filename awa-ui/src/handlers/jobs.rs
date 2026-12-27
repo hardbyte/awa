@@ -101,7 +101,7 @@ pub async fn list_jobs(
     };
     // Dead-lettered jobs carry their DLQ metadata, so the UI routes actions
     // on them through `/api/dlq/*`.
-    let jobs = admin::find_jobs_with_source(&state.pool, &query.filter, page).await?;
+    let jobs = admin::find_jobs_with_latest_errors(&state.pool, &query.filter, page).await?;
     Ok(Json(
         JobResponse::from_rows_with_dlq(&state.pool, jobs).await?,
     ))

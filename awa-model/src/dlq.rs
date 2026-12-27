@@ -10,7 +10,7 @@ use crate::filter::{DlqPage, JobFilter};
 use crate::isolation::BeginReadCommitted;
 use crate::job::JobRow;
 use crate::job_query::{dlq_predicate, set_statement_timeout, Bind, Predicate, ReadBudget};
-use crate::queue_storage::QueueStorage;
+use crate::queue_storage::{ErrorHistory, QueueStorage};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -268,7 +268,20 @@ pub async fn find_dlq(
     page: DlqPage,
 ) -> Result<Vec<DlqRow>, AwaError> {
     filter.validate()?;
-    list_dlq_where(pool, filter, page).await
+    list_dlq_where(pool, filter, page, ErrorHistory::Full).await
+}
+
+/// [`find_dlq`], where each job carries only its latest
+/// [`LISTED_ERRORS`](crate::filter::LISTED_ERRORS) errors. An error history
+/// has no limit, so a server that lists dead letters on request should use
+/// this and read the whole history with [`get_dlq_job`].
+pub async fn find_dlq_with_latest_errors(
+    pool: &PgPool,
+    filter: &JobFilter,
+    page: DlqPage,
+) -> Result<Vec<DlqRow>, AwaError> {
+    filter.validate()?;
+    list_dlq_where(pool, filter, page, ErrorHistory::Latest).await
 }
 
 #[deprecated(
@@ -277,13 +290,14 @@ pub async fn find_dlq(
 )]
 pub async fn list_dlq(pool: &PgPool, filter: &ListDlqFilter) -> Result<Vec<DlqRow>, AwaError> {
     let (filter, page) = filter.split();
-    list_dlq_where(pool, &filter, page).await
+    list_dlq_where(pool, &filter, page, ErrorHistory::Full).await
 }
 
 async fn list_dlq_where(
     pool: &PgPool,
     filter: &JobFilter,
     page: DlqPage,
+    errors: ErrorHistory,
 ) -> Result<Vec<DlqRow>, AwaError> {
     let store = active_queue_storage(pool).await?;
     let Some(mut predicate) = dlq_predicate(filter) else {
@@ -308,7 +322,7 @@ async fn list_dlq_where(
             finalized_at,
             created_at,
             unique_key,
-            payload,
+            {payload} AS payload,
             dlq_reason,
             dlq_at,
             original_run_lease
@@ -317,6 +331,7 @@ async fn list_dlq_where(
         ORDER BY dlq_at DESC, job_id DESC
         LIMIT {limit}
         "#,
+        payload = errors.payload_sql("payload"),
         schema = store.schema(),
         where_clause = predicate.where_clause(),
     );

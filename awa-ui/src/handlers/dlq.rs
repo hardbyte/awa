@@ -27,7 +27,7 @@ pub async fn list_dlq(
         before_id: query.before_id,
         limit: query.limit.unwrap_or(awa_model::filter::DEFAULT_PAGE_LIMIT),
     };
-    let rows = dlq::find_dlq(&state.pool, &query.filter, page).await?;
+    let rows = dlq::find_dlq_with_latest_errors(&state.pool, &query.filter, page).await?;
     Ok(Json(rows))
 }
 

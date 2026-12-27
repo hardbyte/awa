@@ -4184,6 +4184,15 @@ pub async fn find_jobs(
     filter: &crate::filter::JobFilter,
     page: crate::filter::JobPage,
 ) -> Result<Vec<JobRow>, AwaError> {
+    find_jobs_with_errors(pool, filter, page, crate::queue_storage::ErrorHistory::Full).await
+}
+
+async fn find_jobs_with_errors(
+    pool: &PgPool,
+    filter: &crate::filter::JobFilter,
+    page: crate::filter::JobPage,
+    errors: crate::queue_storage::ErrorHistory,
+) -> Result<Vec<JobRow>, AwaError> {
     filter.validate()?;
     crate::job_query::find(
         pool,
@@ -4193,6 +4202,7 @@ pub async fn find_jobs(
             before_id: page.before_id,
             limit: page.clamped_limit(),
         },
+        errors,
     )
     .await
 }
@@ -4206,6 +4216,27 @@ pub async fn find_jobs_with_source(
     page: crate::filter::JobPage,
 ) -> Result<Vec<(JobRow, Option<DlqMetadata>)>, AwaError> {
     let jobs = find_jobs(pool, filter, page).await?;
+    with_dlq_metadata(pool, jobs).await
+}
+
+/// [`find_jobs_with_source`], where each job carries only its latest
+/// [`LISTED_ERRORS`](crate::filter::LISTED_ERRORS) errors. An error history
+/// has no limit, so a server that lists jobs on request should use this and
+/// read the whole history with [`get_job`].
+pub async fn find_jobs_with_latest_errors(
+    pool: &PgPool,
+    filter: &crate::filter::JobFilter,
+    page: crate::filter::JobPage,
+) -> Result<Vec<(JobRow, Option<DlqMetadata>)>, AwaError> {
+    let latest = crate::queue_storage::ErrorHistory::Latest;
+    let jobs = find_jobs_with_errors(pool, filter, page, latest).await?;
+    with_dlq_metadata(pool, jobs).await
+}
+
+async fn with_dlq_metadata(
+    pool: &PgPool,
+    jobs: Vec<JobRow>,
+) -> Result<Vec<(JobRow, Option<DlqMetadata>)>, AwaError> {
     let ids: Vec<i64> = jobs.iter().map(|job| job.id).collect();
     let mut dlq = crate::dlq::dlq_metadata_for(pool, &ids).await?;
     Ok(jobs

@@ -35,6 +35,13 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   50 MB. They move 100 jobs at a time, still in one transaction that retries
   every job or none. The CLI, the Python client and the web UI use batch
   operations and were not affected.
+- **`awa serve`'s job lists send only each job's latest 5 errors.** `GET
+  /api/jobs` and `GET /api/dlq` sent whole error histories, which have no limit,
+  so a page of 100 jobs that had failed 300 times each could take `awa serve`
+  past 600 MB. PostgreSQL now drops the older entries. `GET /api/jobs/{id}` and
+  `GET /api/dlq/{id}` still return them all, and nothing changes in what is
+  stored. In Rust, `find_jobs_with_latest_errors` and
+  `find_dlq_with_latest_errors` read lists the same way.
 - **Draining a queue leaves out jobs enqueued after it started.** An available
   job enqueued while the drain worked through the scheduled ones was cancelled
   too. The drain also reaches a waiting job whose callback times out while it

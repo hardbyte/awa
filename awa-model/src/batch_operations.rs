@@ -521,6 +521,7 @@ pub async fn preview_batch_operation(
             max_id: i64::MAX,
             limit: PREVIEW_SAMPLE_LIMIT,
         },
+        crate::queue_storage::ErrorHistory::Full,
     )
     .await?;
     Ok(BatchOperationPreview {
@@ -1234,7 +1235,12 @@ async fn settle_unreached(
         return Ok(0);
     }
     let eligible: Vec<i64> = store
-        .load_jobs_without_output(pool, job_ids, None)
+        .load_jobs_without_output(
+            pool,
+            job_ids,
+            crate::queue_storage::ErrorHistory::Full,
+            None,
+        )
         .await?
         .into_iter()
         .filter(|(job, dead_lettered)| {
