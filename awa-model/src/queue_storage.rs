@@ -3082,6 +3082,41 @@ fn job_attempts_sql(schema: &str) -> [String; 3] {
     ]
 }
 
+/// How much of each job's error history a read loads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ErrorHistory {
+    Full,
+    /// The latest [`LISTED_ERRORS`](crate::filter::LISTED_ERRORS). A history
+    /// has no limit, so a page of whole ones can take hundreds of megabytes
+    /// to decode; PostgreSQL drops the rest instead of sending it.
+    Latest,
+}
+
+impl ErrorHistory {
+    /// SQL for `payload`, a jsonb expression, with this much history.
+    pub(crate) fn payload_sql(self, payload: &str) -> String {
+        match self {
+            Self::Full => payload.to_string(),
+            Self::Latest => format!(
+                "CASE WHEN jsonb_path_exists({payload}, 'strict $.errors[{kept}]', silent => true) \
+                 THEN jsonb_set({payload}, '{{errors}}', \
+                     jsonb_path_query_array({payload}, '$.errors[last - {before_last} to last]')) \
+                 ELSE {payload} END",
+                kept = crate::filter::LISTED_ERRORS,
+                before_last = crate::filter::LISTED_ERRORS - 1,
+            ),
+        }
+    }
+
+    fn trim(self, job: &mut JobRow) {
+        if let (Self::Latest, Some(errors)) = (self, job.errors.as_mut()) {
+            let dropped = errors.len().saturating_sub(crate::filter::LISTED_ERRORS);
+            errors.drain(..dropped);
+        }
+    }
+}
+
 /// The statements that load jobs from one ready slot's partitions.
 struct JobsInSlotSql {
     /// The ready rows of the jobs in `$1`.
@@ -3095,7 +3130,7 @@ struct JobsInSlotSql {
 }
 
 impl JobsInSlotSql {
-    fn new(schema: &str, slot: usize, include_output: bool) -> Self {
+    fn new(schema: &str, slot: usize, include_output: bool, errors: ErrorHistory) -> Self {
         let ready = ready_child_name(schema, slot);
         let tombstones = ready_tombstone_child_name(schema, slot);
         let done = done_child_name(schema, slot);
@@ -3106,6 +3141,9 @@ impl JobsInSlotSql {
         } else {
             ("", "")
         };
+        let ready_payload = errors.payload_sql("payload");
+        let attempt_payload = errors.payload_sql("ready.payload");
+        let done_payload = errors.payload_sql("COALESCE(done.payload, ready.payload)");
         let ready_sql = format!(
             r#"
             SELECT
@@ -3122,7 +3160,7 @@ impl JobsInSlotSql {
                 created_at,
                 unique_key,
                 unique_states,
-                COALESCE(payload, '{{}}'::jsonb) AS payload
+                COALESCE({ready_payload}, '{{}}'::jsonb) AS payload
             FROM {ready} AS r
             WHERE job_id = ANY($1)
               -- A priority or queue move tombstones the old row and copies
@@ -3170,7 +3208,7 @@ impl JobsInSlotSql {
                 attempt.callback_on_complete,
                 attempt.callback_on_fail,
                 attempt.callback_transform,
-                COALESCE(ready.payload, '{{}}'::jsonb) AS payload,
+                COALESCE({attempt_payload}, '{{}}'::jsonb) AS payload,
                 attempt.progress,
                 attempt.callback_result
             FROM jsonb_to_recordset($1::jsonb) AS active(
@@ -3239,7 +3277,7 @@ impl JobsInSlotSql {
                 COALESCE(done.created_at, ready.created_at, done.finalized_at) AS created_at,
                 COALESCE(done.unique_key, ready.unique_key) AS unique_key,
                 COALESCE(done.unique_states, ready.unique_states) AS unique_states,
-                COALESCE(done.payload, ready.payload, '{{}}'::jsonb) AS payload{done_output}
+                COALESCE({done_payload}, '{{}}'::jsonb) AS payload{done_output}
             FROM {done} AS done
             LEFT JOIN LATERAL (
                 SELECT *
@@ -20510,9 +20548,11 @@ impl QueueStorage {
         &self,
         pool: &PgPool,
         job_ids: &[i64],
+        errors: ErrorHistory,
         timeout: Option<std::time::Duration>,
     ) -> Result<Vec<(JobRow, bool)>, AwaError> {
-        self.load_jobs_inner(pool, job_ids, false, timeout).await
+        self.load_jobs_inner(pool, job_ids, false, errors, timeout)
+            .await
     }
 
     async fn load_job_inner(
@@ -20522,7 +20562,7 @@ impl QueueStorage {
         include_output: bool,
     ) -> Result<Option<JobRow>, AwaError> {
         Ok(self
-            .load_jobs_inner(pool, &[job_id], include_output, None)
+            .load_jobs_inner(pool, &[job_id], include_output, ErrorHistory::Full, None)
             .await?
             .into_iter()
             .next()
@@ -20538,6 +20578,7 @@ impl QueueStorage {
         pool: &PgPool,
         job_ids: &[i64],
         include_output: bool,
+        errors: ErrorHistory,
         timeout: Option<std::time::Duration>,
     ) -> Result<Vec<(JobRow, bool)>, AwaError> {
         if job_ids.is_empty() {
@@ -20545,7 +20586,7 @@ impl QueueStorage {
         }
         let include_output = include_output && self.supports_job_output_from_pool(pool).await?;
         crate::read_transaction::read_until_untruncated(|guard| {
-            self.load_jobs_once(pool, job_ids, include_output, timeout, guard)
+            self.load_jobs_once(pool, job_ids, include_output, errors, timeout, guard)
         })
         .await
     }
@@ -20562,6 +20603,7 @@ impl QueueStorage {
         pool: &PgPool,
         job_ids: &[i64],
         include_output: bool,
+        errors: ErrorHistory,
         timeout: Option<std::time::Duration>,
         guard: crate::read_transaction::TruncationGuard,
     ) -> Result<(Vec<(JobRow, bool)>, bool), AwaError> {
@@ -20643,7 +20685,7 @@ impl QueueStorage {
         let mut terminal = Vec::new();
         for ready_slot in slots {
             let slot = ring_slot_number(ready_slot, "queue")?;
-            let sql = JobsInSlotSql::new(schema, slot, include_output);
+            let sql = JobsInSlotSql::new(schema, slot, include_output, errors);
             let ready_rows: Vec<ReadyJobRow> = sqlx::query_as(audited_sql(sql.ready))
                 .bind(job_ids)
                 .persistent(false)
@@ -20694,6 +20736,7 @@ impl QueueStorage {
             }
         }
 
+        let payload = errors.payload_sql("payload");
         let deferred_rows: Vec<DeferredJobRow> = sqlx::query_as(audited_sql(format!(
             r#"
             SELECT
@@ -20712,7 +20755,7 @@ impl QueueStorage {
                 created_at,
                 unique_key,
                 unique_states,
-                COALESCE(payload, '{{}}'::jsonb) AS payload
+                COALESCE({payload}, '{{}}'::jsonb) AS payload
             FROM {schema}.deferred_jobs
             WHERE job_id = ANY($1)
             "#,
@@ -20746,7 +20789,7 @@ impl QueueStorage {
                 created_at,
                 unique_key,
                 unique_states,
-                COALESCE(payload, '{{}}'::jsonb) AS payload,
+                COALESCE({payload}, '{{}}'::jsonb) AS payload,
                 dlq_reason,
                 dlq_at,
                 original_run_lease
@@ -20791,6 +20834,11 @@ impl QueueStorage {
         let jobs = job_ids
             .iter()
             .filter_map(|job_id| current.remove(job_id))
+            .map(|(mut job, dead_lettered)| {
+                // An attempt whose ready row left its slot was read whole.
+                errors.trim(&mut job);
+                (job, dead_lettered)
+            })
             .collect();
         Ok((jobs, untruncated))
     }

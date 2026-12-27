@@ -86,6 +86,8 @@ any state:
     awa job list --tag tenant:acme --state failed --state cancelled
     ```
 
+Over HTTP, each job in a list carries only its latest 5 errors. If a job shows 5, `GET /api/jobs/{id}` has any earlier ones. The other clients return whole histories.
+
 On queue storage, tags are indexed by a partial GIN index on each partition
 where a job's row outlives its claim. Untagged jobs add nothing to it.
 

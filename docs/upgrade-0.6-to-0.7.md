@@ -158,6 +158,7 @@ Retry delays spread over a wider range: between half and one and a half times `2
 ### HTTP API
 
 - `GET /api/jobs`, `/api/jobs/count` and `/api/dlq` answer 400 to a query parameter they don't know. 0.6 ignored it.
+- `GET /api/jobs` and `GET /api/dlq` return only each job's latest 5 errors. Read `/api/jobs/{id}` or `/api/dlq/{id}` for the whole history.
 - To retry or purge dead letters by any filter, use `POST /api/dlq/retry-matching` and `/api/dlq/purge-matching`. The old `/bulk-retry` and `/bulk-purge` accept only the fields they had in 0.6.
 
 ### Deprecated
