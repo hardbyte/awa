@@ -402,7 +402,7 @@ BEGIN
             CONTINUE WHEN v_type = 'null';
             -- Without an offset the time would depend on the session's zone.
             IF v_type <> 'string' OR v_text !~
-                '^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$'
+                '^\d{4}-\d\d-\d\d[Tt ]\d\d:\d\d:\d\d(\.\d+)?([Zz]|[+-]\d\d:\d\d)$'
             THEN
                 RAISE EXCEPTION 'opts.run_at must be an RFC 3339 time with its offset, such as "2027-01-31T09:00:00Z"'
                     USING ERRCODE = '22023';

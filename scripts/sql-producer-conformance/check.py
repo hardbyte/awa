@@ -62,7 +62,11 @@ def problems(case, add, database):
         return
     for field, expected in case["result"].items():
         actual = answer.get(field)
-        same = moment(actual) == moment(expected) if field == "run_at" and actual else actual == expected
+        if field == "run_at" and actual:
+            # Many languages' times stop at milliseconds, so only the stored one must be exact.
+            same = abs(moment(actual) - moment(expected)) < datetime.timedelta(milliseconds=1)
+        else:
+            same = actual == expected
         if not same:
             yield f"{field}: expected {expected!r}, got {actual!r}"
     stored = database.job(answer.get("id"))
@@ -70,6 +74,8 @@ def problems(case, add, database):
         yield f"no job with the id {answer.get('id')!r}"
         return
     expected_job = {"kind": case["job"]["kind"], "queue": case["job"]["queue"], "args": case["job"]["args"]}
+    if "run_at" in case["result"] and moment(stored["run_at"]) != moment(case["result"]["run_at"]):
+        yield f"stored run_at: expected {case['result']['run_at']!r}, got {stored['run_at']!r}"
     for field, expected in {**expected_job, **case.get("stored", {})}.items():
         if stored[field] != expected:
             yield f"stored {field}: expected {expected!r}, got {stored[field]!r}"
@@ -105,9 +111,14 @@ def main():
             for problem in found:
                 print(f"FAIL {case['name']}: {problem}")
     finally:
-        producer.stdin.close()
-        producer.wait(timeout=30)
-        database.clear()
+        try:
+            producer.stdin.close()
+            producer.wait(timeout=30)
+        except (BrokenPipeError, subprocess.TimeoutExpired):
+            producer.kill()
+            producer.wait()
+        finally:
+            database.clear()
     print(f"{len(cases) - failed} of {len(cases)} cases passed")
     return 1 if failed else 0
 

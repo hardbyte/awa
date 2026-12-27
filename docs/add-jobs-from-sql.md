@@ -117,15 +117,20 @@ export async function insertJob(client, { kind, queue = "default", args = {}, op
 
 const client = new pg.Client(process.env.DATABASE_URL);
 await client.connect();
-await client.query("BEGIN");
-await client.query("INSERT INTO orders (id) VALUES ($1)", [42]);
-await insertJob(client, {
-  kind: "send_email",
-  queue: "email",
-  args: { to: "ada@example.com" },
-  opts: { unique: { period_seconds: 3600 } },
-});
-await client.query("COMMIT");
+try {
+  await client.query("BEGIN");
+  await client.query("INSERT INTO orders (id) VALUES ($1)", [42]);
+  await insertJob(client, {
+    kind: "send_email",
+    queue: "email",
+    args: { to: "ada@example.com" },
+    opts: { unique: { period_seconds: 3600 } },
+  });
+  await client.query("COMMIT");
+} finally {
+  // Closing the connection also rolls back a transaction that didn't commit.
+  await client.end();
+}
 ```
 
 ## How a unique key is made

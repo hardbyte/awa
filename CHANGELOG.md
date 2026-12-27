@@ -18,8 +18,10 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   options, and works out the rest in PostgreSQL: the starting state, the unique
   key, its period, and whether a worker can read the job. Its unique keys are
   the ones Rust and Python compute, so the clients refuse each other's
-  duplicates. [Add jobs from SQL](docs/add-jobs-from-sql.md) is the
-  contract, and `scripts/sql-producer-conformance` checks a producer against it.
+  duplicates, except for arguments with a few unusual numbers such as `-0.0`.
+  [Add jobs from SQL](docs/add-jobs-from-sql.md) is the contract and lists
+  those numbers, and `scripts/sql-producer-conformance` checks a producer
+  against it.
   `awa.insert_job_compat` stays covered as before.
 
 ### Fixed

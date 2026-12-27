@@ -16,7 +16,7 @@ A case is an object with these keys:
 | --- | --- |
 | `name` | What it checks |
 | `job` | The `kind`, `queue`, `args` and `opts` to add |
-| `result` | Columns the function must return |
+| `result` | Columns the function must return. Your answer's `run_at` may be cut to milliseconds, but the stored time must be exact |
 | `stored` | Columns of the job in `awa.jobs` |
 | `error` | The SQLSTATE, when the job must be refused |
 | `again` | The SQLSTATE when the same job is added a second time |
