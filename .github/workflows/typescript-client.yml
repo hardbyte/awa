@@ -1,0 +1,72 @@
+name: TypeScript client
+
+# A preview client (ADR-059), so it has a workflow of its own: a release needs a green `CI` run, and a
+# problem in a preview must not hold one up.
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - .github/workflows/typescript-client.yml
+      - awa-typescript/**
+      - awa-model/migrations/**
+      - awa-model/src/insert.rs
+      - awa-model/src/unique.rs
+      - awa-model/tests/fixtures/**
+      - awa/tests/other_language_client_test.rs
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  SQLX_OFFLINE: "true"
+  DATABASE_URL: postgres://postgres:postgres@localhost:5432/awa_test
+
+jobs:
+  test:
+    name: TypeScript client tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: awa_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22.18"
+          cache: npm
+          cache-dependency-path: awa-typescript/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Migrate the test database
+        run: cargo run -p awa-cli -- --database-url "$DATABASE_URL" migrate
+      - name: Check, test and pack the client
+        working-directory: awa-typescript
+        run: |
+          npm ci
+          npm run check
+          npm test
+          npm pack
+      - name: Run its jobs on a real worker
+        run: cargo test -p awa --test other_language_client_test -- --ignored
+        env:
+          AWA_CLIENT_EXAMPLE: ${{ github.workspace }}/awa-typescript/example/enqueue.ts

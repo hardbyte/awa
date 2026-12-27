@@ -13,6 +13,10 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   your own transactions and with the same unique keys as Rust. It doesn't work
   them, and Blood itself is pre-alpha. See
   [the guide](docs/getting-started-blood.md).
+- **A TypeScript client is in early preview.** `awa-typescript` adds jobs from
+  TypeScript or JavaScript, singly or in batches, in your own transactions and
+  with the same unique keys as Rust. It doesn't work them, and it isn't on npm.
+  See [the guide](docs/getting-started-typescript.md).
 
 ### Fixed
 
