@@ -1,5 +1,5 @@
-/// Adds jobs to an Awa queue through `awa.insert_job_compat`, the SQL producer contract that Awa's
-/// `docs/stability.md` covers.
+/// Adds jobs to an Awa queue through `awa.insert_job_compat` and `awa.insert_jobs_compat_batch`, the
+/// SQL producer contract in Awa's `docs/reference/sql-producer-contract.md`.
 ///
 /// Every call runs on the connection you pass, so a job inserted inside `Conn.tx` commits or rolls
 /// back with the rest of that transaction.
@@ -7,6 +7,8 @@ namespace awa
 
 priv const INSERT_SQL: str = "SELECT id, state::text, run_at FROM awa.insert_job_compat($1, $2, $3::jsonb, $4::text::awa.job_state, $5::smallint, $6::smallint, $7::timestamptz, $8::jsonb, $9::text[], $10::bytea, $11::text::bit(8), $12::bytea)"
 priv const INSERT_STMT: u64 = 0x6177_615f_696e_7331
+priv const INSERT_ALL_SQL: str = "SELECT id, state::text, run_at FROM awa.insert_jobs_compat_batch($1::text[], $2::text[], $3::jsonb[], $4::text[], $5::smallint[], $6::smallint[], $7::timestamptz[], $8::jsonb[], $9::jsonb[], $10::bytea[], $11::text[], $12::text[])"
+priv const INSERT_ALL_STMT: u64 = 0x6177_615f_696e_7332
 
 /// The row Awa stored.
 @derive(Eq, Show)
@@ -27,35 +29,15 @@ pub fn insert_prepared(mut conn: pg.Conn, job: Prepared) -> Inserted needs { std
     try { decode(result)? } catch { e => fail .Postgres(e) }
 }
 
-/// Inserts every job in one round trip, all or none, and returns them in the order given.
+/// Inserts every job in one statement, all or none, and returns them in the order given.
 ///
-/// Awa locks each `(queue, priority)` lane until the transaction ends, so jobs are sent in lane order
-/// to keep two batches from deadlocking on lanes. Unique keys and shards are not ordered: a batch that
-/// holds a lane and waits for a key can deadlock with any transaction that holds the key and waits for
-/// the lane, a single `insert` included. Postgres aborts one of them with `40P01`, and its caller
-/// should run its whole transaction again.
+/// Awa takes every unique key before it locks a queue, and gives way when another transaction holds
+/// one of them, so a batch can share keys with other inserts. Postgres can still abort it with `40P01`
+/// when its own transaction already added a job or took other locks.
 pub fn insert_all(mut conn: pg.Conn, jobs: [Prepared]) -> Vec<Inserted> needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let order: Vec<u64> = []
-    for i in 0..jobs.len() { order.push(i) }
-    order.sort_by { (a: u64, b: u64) -> Ordering =>
-        let by_queue = std.Ord.cmp(jobs[a].queue, jobs[b].queue)
-        let by_priority = std.Ord.cmp(jobs[a].priority, jobs[b].priority)
-        if !(by_queue is .Equal) { by_queue } else if !(by_priority is .Equal) { by_priority } else { std.Ord.cmp(a, b) }
-    }
-    let batch = pg.Pipeline.new()
-    for i in order { batch.add_query_stmt(INSERT_SQL, params(jobs[i]), INSERT_STMT, .Auto) }
-    let results = try { conn.run_pipeline(move batch)? } catch { e => fail from_pg(e) }
-    let out: Vec<Option<Inserted>> = []
-    for _ in 0..jobs.len() { out.push(.None) }
-    for n in 0..results.len() {
-        match results[n] {
-            .Query(q) => { out[order[n]] = .Some(try { decode(q)? } catch { e => fail .Postgres(e) }) }
-            .Error(e) => fail from_pg(.Server(e.clone()))
-            _ => fail .Postgres(.Protocol("a batched insert returned no row"))
-        }
-    }
+    let result = try { conn.query(INSERT_ALL_SQL, batch_params(jobs), INSERT_ALL_STMT, .Auto)? } catch { e => fail from_pg(e) }
     let rows: Vec<Inserted> = []
-    for row in move out { if row is .Some(r) { rows.push(r.clone()) } }
+    for row in result.rows { rows.push(try { decode_row(row)? } catch { e => fail .Postgres(e) }) }
     rows
 }
 
@@ -68,12 +50,14 @@ priv fn bytes_param(b: Option<Vec<u8>>) -> pg.Param {
     match b { .Some(v) => pg.Bytea.from_slice(v).to_param(), .None => pg.Param.null() }
 }
 
+priv fn state(job: Prepared) -> str { if job.run_at.is_some() { "scheduled" } else { "available" } }
+
 priv fn params(job: Prepared) -> Vec<pg.Param> {
     [
         pg.Param.text(job.kind),
         pg.Param.text(job.queue),
         pg.Param.text(job.args),
-        pg.Param.text(if job.run_at.is_some() { "scheduled" } else { "available" }),
+        pg.Param.text(state(job)),
         pg.Param.text("${job.priority}"),
         pg.Param.text("${job.max_attempts}"),
         match job.run_at { .Some(t) => pg.Timestamptz.from_timestamp(t).to_param(), .None => pg.Param.null() },
@@ -85,16 +69,63 @@ priv fn params(job: Prepared) -> Vec<pg.Param> {
     ]
 }
 
+/// One Postgres array per column, with an element for each job.
+priv fn batch_params(jobs: [Prepared]) -> Vec<pg.Param> {
+    let columns: Vec<Vec<Option<str>>> = []
+    for _ in 0..12 { columns.push([]) }
+    for i in 0..jobs.len() {
+        let job = jobs[i]
+        columns[0].push(.Some(job.kind.clone()))
+        columns[1].push(.Some(job.queue.clone()))
+        columns[2].push(.Some(job.args.clone()))
+        columns[3].push(.Some(state(job)))
+        columns[4].push(.Some("${job.priority}"))
+        columns[5].push(.Some("${job.max_attempts}"))
+        columns[6].push(match job.run_at { .Some(t) => .Some(pg.Timestamptz.from_timestamp(t).to_text()), .None => .None })
+        columns[7].push(.Some(job.metadata.clone()))
+        columns[8].push(.Some(std.json.encode(job.tags)))
+        columns[9].push(match job.unique_key { .Some(k) => .Some("\\x${std.enc.hex_str(k)}"), .None => .None })
+        columns[10].push(job.unique_states.clone())
+        columns[11].push(match job.ordering_key { .Some(k) => .Some("${ordering_hash(k)}"), .None => .None })
+    }
+    let params: Vec<pg.Param> = []
+    for i in 0..columns.len() { params.push(pg.Param.text(array_text(columns[i]))) }
+    params
+}
+
+/// A Postgres array literal. `pg.TextArray` has no way to write a NULL element.
+priv fn array_text(items: [Option<str>]) -> str {
+    let out = "{"
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        match items[i] {
+            .Some(s) => {
+                out.push("\"")
+                out.push(s.replace("\\", "\\\\").replace("\"", "\\\""))
+                out.push("\"")
+            }
+            .None => out.push("NULL"),
+        }
+    }
+    out.push("}")
+    out
+}
+
 priv fn decode(q: pg.QueryResult) -> Inserted fails { pg.Error } {
-    if q.rows.len() != 1 || q.rows[0].len() != 3 { fail .Protocol("insert_job_compat returned an unexpected row") }
+    if q.rows.len() != 1 { fail .Protocol("insert_job_compat returned an unexpected number of rows") }
+    decode_row(q.rows[0])?
+}
+
+priv fn decode_row(row: [Option<Vec<u8>>]) -> Inserted fails { pg.Error } {
+    if row.len() != 3 { fail .Protocol("Awa returned an unexpected row") }
     Inserted {
-        id: pg.decode_i64(cell(q.rows[0], 0)?)?,
-        state: cell(q.rows[0], 1)?,
-        run_at: pg.Timestamptz.parse(cell(q.rows[0], 2)?)?,
+        id: pg.decode_i64(cell(row, 0)?)?,
+        state: cell(row, 1)?,
+        run_at: pg.Timestamptz.parse(cell(row, 2)?)?,
     }
 }
 
 priv fn cell(row: [Option<Vec<u8>>], i: u64) -> str fails { pg.Error } {
-    let .Some(bytes) = row[i] else { fail .Codec("unexpected NULL from insert_job_compat") }
-    try { std.bytes.to_str(bytes)? } catch { std.Malformed { .. } => fail .Codec("invalid UTF-8 from insert_job_compat") }
+    let .Some(bytes) = row[i] else { fail .Codec("unexpected NULL from Awa") }
+    try { std.bytes.to_str(bytes)? } catch { std.Malformed { .. } => fail .Codec("invalid UTF-8 from Awa") }
 }
