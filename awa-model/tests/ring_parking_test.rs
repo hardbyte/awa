@@ -12,7 +12,7 @@ use awa_model::{
     LaneParkOutcome, PruneOutcome, QueueStorage, QueueStorageConfig, RotateOutcome, UniqueOpts,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -1526,16 +1526,44 @@ async fn finished_claims_do_not_hide_running_ones_from_the_search(pool: PgPool) 
     Ok(())
 }
 
-/// Moves fill the parked partition faster than statistics are gathered on it.
-/// A heartbeat must look its attempts up one by one even so: comparing every
-/// one of them with every parked lease takes seconds once there are thousands.
-/// Nor may it keep the plan of its first heartbeats: with few leases parked,
-/// reading them all is the cheapest lookup.
+/// The database of `pool` over one connection. It keeps the plans of its
+/// prepared statements, and [`parked_leases_read`] sees all that it read.
+async fn single_connection(pool: &PgPool) -> TestResult<PgPool> {
+    Ok(PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await?)
+}
+
+/// Rows that the one connection of `pool` has read from the parked lease
+/// partition.
+async fn parked_leases_read(pool: &PgPool, schema: &str) -> TestResult<i64> {
+    assert_eq!(pool.options().get_max_connections(), 1);
+    // The flush happens when the statement ends.
+    sqlx::query("SELECT pg_stat_force_next_flush()")
+        .execute(pool)
+        .await?;
+    Ok(sqlx::query_scalar(
+        "SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_all_tables \
+         WHERE schemaname = $1 AND relname = 'leases_1000'",
+    )
+    .bind(schema)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Moves fill the parked partition faster than statistics are gathered on it,
+/// and the last ones may date from when it was nearly empty. Whatever plan that
+/// gives a heartbeat, it must read the partition no more than once: comparing
+/// every attempt it names with every parked lease takes seconds once there are
+/// thousands. Nor may it keep the plan of its first heartbeats, made while few
+/// leases were parked.
 #[sqlx::test(migrations = false)]
-async fn a_heartbeat_reads_only_its_own_parked_leases(pool: PgPool) -> TestResult {
+async fn a_heartbeat_reads_the_parked_leases_at_most_once(pool: PgPool) -> TestResult {
     const PARKED: usize = 1_000;
     const NAMED: usize = 20;
     let store = install(&pool, "parking_heartbeat").await?;
+    let pool = single_connection(&pool).await?;
     enqueue(&pool, &store, LANE, 0..PARKED as i64).await?;
     let mut claimed = Vec::new();
     while claimed.len() < PARKED {
@@ -1555,15 +1583,29 @@ async fn a_heartbeat_reads_only_its_own_parked_leases(pool: PgPool) -> TestResul
                 .expect("a compact claim")
         })
         .collect();
-    let (first, rest): (Vec<_>, Vec<_>) = found
-        .into_iter()
-        .partition(|attempt| refs.iter().any(|named| named.job_id == attempt.0));
-    store.park_attempts_found(&pool, &first).await?;
-    // PostgreSQL settles on one plan for a prepared statement after five uses
-    // on a connection.
-    for _ in 0..10 * pool.size() {
+    let named: Vec<_> = refs.iter().map(|claim| claim.job_id).collect();
+    let first = found.iter().position(|found| named.contains(&found.0));
+    let mut rest = found;
+    let first = rest.remove(first.expect("a named attempt"));
+    store.park_attempts_found(&pool, &[first]).await?;
+    // PostgreSQL settles on one plan for a prepared statement after five uses.
+    for _ in 0..10 {
         assert_eq!(store.heartbeat_claims_batch(&pool, &refs).await?, NAMED);
     }
+    // Statistics from when nearly every parked attempt had ended.
+    sqlx::raw_sql(
+        "INSERT INTO parking_heartbeat.leases \
+             (lease_slot, lease_generation, ready_slot, ready_generation, job_id, queue, \
+              priority, lane_seq) \
+         SELECT 1000, 0, 1000, 0, -ended, 'ended', 2, ended \
+         FROM generate_series(1, 4000) AS ended; \
+         DELETE FROM parking_heartbeat.leases WHERE queue = 'ended';",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query("VACUUM (ANALYZE, TRUNCATE off) parking_heartbeat.leases_1000")
+        .execute(&pool)
+        .await?;
     for batch in rest.chunks(PARK_ATTEMPT_BATCH) {
         store.park_attempts_found(&pool, batch).await?;
     }
@@ -1572,30 +1614,32 @@ async fn a_heartbeat_reads_only_its_own_parked_leases(pool: PgPool) -> TestResul
         .fetch_one(&pool)
         .await?;
     assert_eq!(parked as usize, PARKED);
-    let rows_read = || async {
-        // A backend reports what it read at most once a second.
-        tokio::time::sleep(Duration::from_millis(1_500)).await;
-        for _ in 0..pool.size() {
-            sqlx::query("SELECT pg_stat_force_next_flush()")
-                .execute(&pool)
-                .await?;
-        }
-        TestResult::Ok(
-            sqlx::query_scalar::<_, i64>(
-                "SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_all_tables \
-                 WHERE schemaname = 'parking_heartbeat' AND relname = 'leases_1000'",
-            )
-            .fetch_one(&pool)
-            .await?,
-        )
-    };
-    let before = rows_read().await?;
+    let before = parked_leases_read(&pool, "parking_heartbeat").await?;
     assert_eq!(store.heartbeat_claims_batch(&pool, &refs).await?, NAMED);
-    let read = rows_read().await? - before;
+    let read = parked_leases_read(&pool, "parking_heartbeat").await? - before;
     assert!(
-        (1..=5 * NAMED as i64).contains(&read),
+        (1..=PARKED as i64).contains(&read),
         "{NAMED} heartbeats read {read} of {PARKED} parked leases"
     );
+
+    // A batch that names an attempt which has been replaced leaves the lease of
+    // the job's running attempt alone, even if another job is named with the
+    // same run lease. A lock taken on a row shows in its xmax.
+    let [running, other] = [&claimed[NAMED].job, &claimed[NAMED + 1].job];
+    assert_eq!(running.run_lease, other.run_lease);
+    let batch = [
+        (running.id, running.run_lease - 1),
+        (other.id, other.run_lease),
+    ];
+    assert_eq!(store.heartbeat_batch(&pool, &batch).await?, 1);
+    let locked: Vec<i64> = sqlx::query_scalar(
+        "SELECT job_id FROM parking_heartbeat.leases_1000 \
+         WHERE job_id = ANY($1) AND xmax <> 0",
+    )
+    .bind([running.id, other.id])
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(locked, [other.id]);
     Ok(())
 }
 
@@ -1829,5 +1873,113 @@ async fn a_unique_key_follows_its_job_through_the_parked_slots(pool: PgPool) -> 
         "{outcome:?}"
     );
     assert_eq!(claims().await?, 0);
+    Ok(())
+}
+
+/// Nearly every completion checks that its job has no lease, and nearly none
+/// has one. The check must not read the parked leases, even with a plan kept
+/// from when there were none and reading them cost nothing. Completing parked
+/// attempts must read them no more than once.
+#[sqlx::test(migrations = false)]
+async fn a_completion_does_not_read_every_parked_lease_for_each_job(pool: PgPool) -> TestResult {
+    const PARKED: usize = 1_000;
+    const BATCH: usize = 100;
+    let store = install(&pool, "parking_completion").await?;
+    let pool = single_connection(&pool).await?;
+    // Tagged jobs are completed by another statement than untagged ones.
+    let mut lanes = Vec::new();
+    for (queue, tags) in [("untagged", vec![]), ("tagged", vec!["tag".to_owned()])] {
+        let params = (0..3 * BATCH as i64)
+            .map(|n| {
+                params_with(
+                    &Parked { n },
+                    InsertOpts {
+                        queue: queue.into(),
+                        priority: PRIORITY,
+                        tags: tags.clone(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        store.enqueue_params_batch(&pool, &params).await?;
+        let mut claimed = Vec::new();
+        while claimed.len() < params.len() {
+            let batch = store
+                .claim_runtime_batch(&pool, queue, 200, Duration::ZERO)
+                .await?;
+            assert!(!batch.is_empty());
+            claimed.extend(batch);
+        }
+        lanes.push(claimed);
+    }
+    let other_leases = |slots: &str, count: usize| {
+        audited_sql(format!(
+            "INSERT INTO parking_completion.leases \
+                 (lease_slot, lease_generation, ready_slot, ready_generation, job_id, queue, \
+                  priority, lane_seq) \
+             SELECT slot, 0, 1000, 0, -n, 'other', 2, n \
+             FROM unnest('{slots}'::int[]) AS slot, generate_series(1, {count}) AS n"
+        ))
+    };
+    // Statistics that make an index worth using in the ring, and reading the
+    // empty parked partition free.
+    sqlx::query(other_leases("{0,1}", 2_000))
+        .execute(&pool)
+        .await?;
+    sqlx::query("VACUUM (ANALYZE) parking_completion.leases")
+        .execute(&pool)
+        .await?;
+    // PostgreSQL settles on one plan for a prepared statement after five uses.
+    // A batch that is done is looked for among the claims, and then among the
+    // leases.
+    for claimed in &lanes {
+        let done = store
+            .complete_runtime_batch(&pool, &claimed[2 * BATCH..])
+            .await?;
+        assert_eq!(done.len(), BATCH);
+        for _ in 0..10 {
+            let done = store
+                .complete_runtime_batch(&pool, &claimed[2 * BATCH..])
+                .await?;
+            assert!(done.is_empty());
+        }
+    }
+    sqlx::query(other_leases("{1000}", PARKED))
+        .execute(&pool)
+        .await?;
+
+    for claimed in &lanes {
+        let (running, parked) = claimed[..2 * BATCH].split_at(BATCH);
+        let before = parked_leases_read(&pool, "parking_completion").await?;
+        let done = store.complete_runtime_batch(&pool, running).await?;
+        assert_eq!(done.len(), BATCH);
+        let read = parked_leases_read(&pool, "parking_completion").await? - before;
+        assert_eq!(read, 0, "{BATCH} completions read {read} parked leases");
+
+        let attempts: Vec<_> = parked
+            .iter()
+            .map(|job| (job.job.id, job.job.run_lease))
+            .collect();
+        assert_eq!(
+            store.park_attempts_found(&pool, &attempts).await?,
+            AttemptParkOutcome::Parked {
+                attempts: BATCH,
+                more: false
+            }
+        );
+        let before = parked_leases_read(&pool, "parking_completion").await?;
+        let done = store.complete_runtime_batch(&pool, parked).await?;
+        assert_eq!(done.len(), BATCH);
+        let read = parked_leases_read(&pool, "parking_completion").await? - before;
+        assert!(
+            (1..=(PARKED + BATCH) as i64).contains(&read),
+            "completing {BATCH} parked attempts read {read} leases"
+        );
+        assert!(store
+            .complete_runtime_batch(&pool, parked)
+            .await?
+            .is_empty());
+    }
     Ok(())
 }

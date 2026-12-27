@@ -1,0 +1,131 @@
+/// Adds jobs to an Awa queue through `awa.insert_job_compat` and `awa.insert_jobs_compat_batch`, the
+/// SQL producer contract in Awa's `docs/reference/sql-producer-contract.md`.
+///
+/// Every call runs on the connection you pass, so a job inserted inside `Conn.tx` commits or rolls
+/// back with the rest of that transaction.
+namespace awa
+
+priv const INSERT_SQL: str = "SELECT id, state::text, run_at FROM awa.insert_job_compat($1, $2, $3::jsonb, $4::text::awa.job_state, $5::smallint, $6::smallint, $7::timestamptz, $8::jsonb, $9::text[], $10::bytea, $11::text::bit(8), $12::bytea)"
+priv const INSERT_STMT: u64 = 0x6177_615f_696e_7331
+priv const INSERT_ALL_SQL: str = "SELECT id, state::text, run_at FROM awa.insert_jobs_compat_batch($1::text[], $2::text[], $3::jsonb[], $4::text[], $5::smallint[], $6::smallint[], $7::timestamptz[], $8::jsonb[], $9::jsonb[], $10::bytea[], $11::text[], $12::text[])"
+priv const INSERT_ALL_STMT: u64 = 0x6177_615f_696e_7332
+
+/// The row Awa stored.
+@derive(Eq, Show)
+pub struct Inserted {
+    pub id: i64,
+    /// `available`, or `scheduled` when the job has a `run_at`.
+    pub state: str,
+    pub run_at: pg.Timestamptz,
+}
+
+/// Inserts one job. Fails `Duplicate` when its unique key is taken.
+pub fn insert<T: Job + std.Json>(mut conn: pg.Conn, args: T, move options: Options) -> Inserted needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    insert_prepared(mut conn, prepare(args, move options)?)?
+}
+
+pub fn insert_prepared(mut conn: pg.Conn, job: Prepared) -> Inserted needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let result = try { conn.query(INSERT_SQL, params(job), INSERT_STMT, .Auto)? } catch { e => fail from_pg(e) }
+    try { decode(result)? } catch { e => fail .Postgres(e) }
+}
+
+/// Inserts every job in one statement, all or none, and returns them in the order given.
+///
+/// Awa takes every unique key before it locks a queue, and gives way when another transaction holds
+/// one of them, so a batch can share keys with other inserts. Postgres can still abort it with `40P01`
+/// when its own transaction already added a job or took other locks.
+pub fn insert_all(mut conn: pg.Conn, jobs: [Prepared]) -> Vec<Inserted> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let result = try { conn.query(INSERT_ALL_SQL, batch_params(jobs), INSERT_ALL_STMT, .Auto)? } catch { e => fail from_pg(e) }
+    let rows: Vec<Inserted> = []
+    for row in result.rows { rows.push(try { decode_row(row)? } catch { e => fail .Postgres(e) }) }
+    rows
+}
+
+priv fn from_pg(e: pg.Error) -> Error {
+    if e is .Server(s) { if s.is_unique() { return .Duplicate } }
+    .Postgres(e.clone())
+}
+
+priv fn bytes_param(b: Option<Vec<u8>>) -> pg.Param {
+    match b { .Some(v) => pg.Bytea.from_slice(v).to_param(), .None => pg.Param.null() }
+}
+
+priv fn state(job: Prepared) -> str { if job.run_at.is_some() { "scheduled" } else { "available" } }
+
+priv fn params(job: Prepared) -> Vec<pg.Param> {
+    [
+        pg.Param.text(job.kind),
+        pg.Param.text(job.queue),
+        pg.Param.text(job.args),
+        pg.Param.text(state(job)),
+        pg.Param.text("${job.priority}"),
+        pg.Param.text("${job.max_attempts}"),
+        match job.run_at { .Some(t) => pg.Timestamptz.from_timestamp(t).to_param(), .None => pg.Param.null() },
+        pg.Param.text(job.metadata),
+        pg.TextArray.new(job.tags.clone()).to_param(),
+        bytes_param(job.unique_key),
+        match job.unique_states { .Some(s) => pg.Param.text(s), .None => pg.Param.null() },
+        bytes_param(job.ordering_key),
+    ]
+}
+
+/// One Postgres array per column, with an element for each job.
+priv fn batch_params(jobs: [Prepared]) -> Vec<pg.Param> {
+    let columns: Vec<Vec<Option<str>>> = []
+    for _ in 0..12 { columns.push([]) }
+    for i in 0..jobs.len() {
+        let job = jobs[i]
+        columns[0].push(.Some(job.kind.clone()))
+        columns[1].push(.Some(job.queue.clone()))
+        columns[2].push(.Some(job.args.clone()))
+        columns[3].push(.Some(state(job)))
+        columns[4].push(.Some("${job.priority}"))
+        columns[5].push(.Some("${job.max_attempts}"))
+        columns[6].push(match job.run_at { .Some(t) => .Some(pg.Timestamptz.from_timestamp(t).to_text()), .None => .None })
+        columns[7].push(.Some(job.metadata.clone()))
+        columns[8].push(.Some(std.json.encode(job.tags)))
+        columns[9].push(match job.unique_key { .Some(k) => .Some("\\x${std.enc.hex_str(k)}"), .None => .None })
+        columns[10].push(job.unique_states.clone())
+        columns[11].push(match job.ordering_key { .Some(k) => .Some("${ordering_hash(k)}"), .None => .None })
+    }
+    let params: Vec<pg.Param> = []
+    for i in 0..columns.len() { params.push(pg.Param.text(array_text(columns[i]))) }
+    params
+}
+
+/// A Postgres array literal. `pg.TextArray` has no way to write a NULL element.
+priv fn array_text(items: [Option<str>]) -> str {
+    let out = "{"
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        match items[i] {
+            .Some(s) => {
+                out.push("\"")
+                out.push(s.replace("\\", "\\\\").replace("\"", "\\\""))
+                out.push("\"")
+            }
+            .None => out.push("NULL"),
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn decode(q: pg.QueryResult) -> Inserted fails { pg.Error } {
+    if q.rows.len() != 1 { fail .Protocol("insert_job_compat returned an unexpected number of rows") }
+    decode_row(q.rows[0])?
+}
+
+priv fn decode_row(row: [Option<Vec<u8>>]) -> Inserted fails { pg.Error } {
+    if row.len() != 3 { fail .Protocol("Awa returned an unexpected row") }
+    Inserted {
+        id: pg.decode_i64(cell(row, 0)?)?,
+        state: cell(row, 1)?,
+        run_at: pg.Timestamptz.parse(cell(row, 2)?)?,
+    }
+}
+
+priv fn cell(row: [Option<Vec<u8>>], i: u64) -> str fails { pg.Error } {
+    let .Some(bytes) = row[i] else { fail .Codec("unexpected NULL from Awa") }
+    try { std.bytes.to_str(bytes)? } catch { std.Malformed { .. } => fail .Codec("invalid UTF-8 from Awa") }
+}

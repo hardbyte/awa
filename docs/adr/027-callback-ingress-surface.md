@@ -2,7 +2,13 @@
 
 ## Status
 
-Proposed
+Accepted. `awa callbacks serve` and the callback-only router ship, and the worker and every receiver share the signing and URL helpers in `callback_contract`. The surface split below is the normative one; [Deployable surfaces](../security/deployable-surfaces.md) turns it into deployment advice.
+
+Three details differ from the text below:
+
+- The router is `awa_ui::callback_router`, not a crate of its own.
+- The framework-neutral layer is the `callback_contract` helpers plus the existing `complete_external`, `fail_external` and `heartbeat_callback` functions. There are no separate receiver functions. [Callback receivers](../callback-receivers.md) shows how to combine them.
+- The callback-only process does not dispatch registered follow-up jobs yet (see [Lifecycle hooks](#lifecycle-hooks)).
 
 ## Context
 
@@ -58,11 +64,9 @@ The worker-side signer and receiver-side verifier must use the same implementati
 Expose a callback-only axum router, for example:
 
 ```rust
-let router = awa_callbacks::router(pool, CallbackReceiverConfig {
-    secret: Some(callback_secret),
-    path_prefix: "/api/callbacks".into(),
-    ..Default::default()
-});
+let config = CallbackReceiverConfig::new(CallbackAuth::Signed(callback_secret))
+    .with_path_prefix("/api/callbacks");
+let router = awa_ui::callback_router(pool, config).await?;
 ```
 
 The callback-only router should:

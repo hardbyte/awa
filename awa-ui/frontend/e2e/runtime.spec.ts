@@ -48,6 +48,48 @@ test.describe("Runtime page", () => {
     ).toBeVisible();
   });
 
+  test("says when not every stopped instance is listed", async ({ page }) => {
+    const instance = {
+      instance_id: "00000000-0000-0000-0000-000000000001",
+      hostname: "stopped-worker",
+      pid: 1,
+      version: "0.7.0",
+      storage_capability: "queue_storage",
+      started_at: new Date().toISOString(),
+      last_seen_at: new Date().toISOString(),
+      snapshot_interval_ms: 10_000,
+      stale: true,
+      healthy: true,
+      postgres_connected: true,
+      poll_loop_alive: true,
+      heartbeat_alive: true,
+      maintenance_alive: true,
+      shutting_down: false,
+      leader: false,
+      global_max_workers: 1,
+      queues: [],
+    };
+    await page.route("**/api/runtime", (route) =>
+      route.fulfill({
+        json: {
+          total_instances: 2_865,
+          live_instances: 0,
+          stale_instances: 2_865,
+          healthy_instances: 0,
+          leader_instances: 0,
+          instances: [instance],
+        },
+      })
+    );
+
+    await page.goto("/runtime");
+    await expect(page.getByText("2865 recently stopped instances hidden")).toBeVisible();
+    await page.getByRole("button", { name: "Show all" }).click();
+    await expect(
+      page.getByText("Of 2865 recently stopped instances, only the last 1 to stop are listed.")
+    ).toBeVisible();
+  });
+
   test("renders instance and queue runtime details from API data", async ({ page }) => {
     await page.route("**/api/runtime", async (route) => {
       await route.fulfill({

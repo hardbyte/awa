@@ -1,0 +1,113 @@
+name: Blood client
+
+# A preview client (ADR-059), so it has a workflow of its own: a release needs a green `CI` run, and a
+# problem in a preview must not hold one up.
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - .github/workflows/blood-client.yml
+      - awa-blood/**
+      - awa-model/migrations/**
+      - awa-model/src/insert.rs
+      - awa-model/src/unique.rs
+      - awa-model/tests/fixtures/*_vectors.jsonl
+      - awa-python/tests/test_other_language_client.py
+      - awa/tests/other_language_client_test.rs
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  SQLX_OFFLINE: "true"
+  DATABASE_URL: postgres://postgres:postgres@localhost:5432/awa_test
+  # The same release as `toolchain` in awa-blood/workspace.blood. The commit is the tag's, and the
+  # installer checks the download against the release's checksums.
+  BLOOD_VERSION: 0.0.23
+  BLOOD_COMMIT: f3fc22cb0beab5bef698feaf274a7d472deb61af
+  BLOOD_INSTALLER_SHA256: efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
+
+jobs:
+  test:
+    name: Blood client tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: awa_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            awa-python -> target
+      - name: Install Blood
+        run: |
+          installer="$RUNNER_TEMP/install-blood.sh"
+          curl -fsSL -o "$installer" \
+            "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
+          echo "$BLOOD_INSTALLER_SHA256  $installer" | sha256sum --check
+          sh "$installer" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Migrate the test database
+        run: cargo run -p awa-cli -- --database-url "$DATABASE_URL" migrate
+      - name: Turn on TLS in PostgreSQL
+        # Blood checks the certificate for every sslmode but `disable`, against the system's roots.
+        run: |
+          cd "$RUNNER_TEMP"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=awa-test-ca -keyout ca.key -out ca.crt
+          openssl req -newkey rsa:2048 -nodes -subj /CN=localhost -keyout server.key -out server.csr
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 \
+            -extfile <(echo subjectAltName=DNS:localhost) -out server.crt
+          sudo cp ca.crt /usr/local/share/ca-certificates/awa-test-ca.crt
+          sudo update-ca-certificates
+          data="$(docker exec "$POSTGRES" printenv PGDATA)"
+          docker cp server.crt "$POSTGRES:$data/"
+          docker cp server.key "$POSTGRES:$data/"
+          docker exec "$POSTGRES" sh -c "chown postgres $data/server.* && chmod 600 $data/server.key"
+          psql "$DATABASE_URL" -c "ALTER SYSTEM SET ssl = on" -c "SELECT pg_reload_conf()"
+          timeout 30 sh -c 'until psql "$DATABASE_URL?sslmode=require" -c "SELECT 1"; do sleep 1; done'
+        env:
+          POSTGRES: ${{ job.services.postgres.id }}
+      - name: Check, test and build the client
+        working-directory: awa-blood
+        run: |
+          blood pkg fetch
+          blood check
+          DATABASE_URL="$DATABASE_URL?sslmode=verify-full" blood test
+          blood build awa.example.main -o "$RUNNER_TEMP/enqueue"
+      - name: Run its jobs on a Rust worker
+        run: cargo test -p awa --test other_language_client_test -- --ignored
+        env:
+          AWA_CLIENT_EXAMPLE: ${{ runner.temp }}/enqueue
+      - uses: astral-sh/setup-uv@v8.2.0
+      - name: Run its jobs on a Python worker
+        working-directory: awa-python
+        run: |
+          uv venv .venv
+          uv pip install maturin pytest pytest-asyncio
+          .venv/bin/maturin develop
+          .venv/bin/pytest tests/test_other_language_client.py -v
+        env:
+          AWA_CLIENT_EXAMPLE: ${{ runner.temp }}/enqueue

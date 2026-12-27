@@ -519,7 +519,7 @@ Claims hold `AccessShareLock` on the ring partitions they read, which can includ
 
 A deployment with 14 runtimes serving about 13 queues on 0.6.16 kept its queue ring on one slot for about two days this way, with that slot's ready partition at about 55M rows (64 GB). Sampling `pg_locks` on the next slot's partitions every 25 ms never found them free: each sample showed four to six `AccessShareLock` holders, all short transactions running the claim function, including claims for a queue with no backlog.
 
-Queue prune checks for live work before locking, then freezes writes to the sealed slot while readers continue. It checks receipt closures and computes terminal counts during that freeze. By default, queue prune waits up to 310 ms per exclusive request and claim prune up to 320 ms. Readers can restart together after a timeout. Queue prune leaves gaps of 310 and 450 ms before the last two requests. Varying the gaps helps when readers keep renewing at the same point in the retry cycle. Writers on that sealed slot can wait through the entire sequence. A busy child after `ready_segments` fails immediately with `NOWAIT`. During the upgrade, prune releases the exclusive locks and retries from the segment within the same budget. A periodic reader such as heartbeat or rescue can overlap every rotation tick. Compare the timing of lock samples with the maintenance intervals. A single failed lock request in the PostgreSQL log can be followed by a successful prune in the same tick.
+Queue prune checks for live work before locking, then freezes writes to the sealed slot while readers continue. It checks receipt closures and computes terminal counts during that freeze. By default, queue prune waits up to 310 ms per exclusive request and claim prune up to 320 ms. Readers can restart together after a timeout. Queue prune leaves gaps of 310 and 450 ms before the last two requests. Varying the gaps helps when readers keep renewing at the same point in the retry cycle. Writers on that sealed slot can wait through the entire sequence. A busy child after `ready_segments` fails immediately with `NOWAIT`. During the upgrade, prune asks again for about 40 ms, then releases the exclusive locks and retries from the segment within the same budget. A periodic reader such as heartbeat or rescue can overlap every rotation tick. Compare the timing of lock samples with the maintenance intervals. A single failed lock request in the PostgreSQL log can be followed by a successful prune in the same tick.
 
 ### Confirm It
 
@@ -703,6 +703,15 @@ Pay particular attention to:
 - review autovacuum settings if lease churn is expected continuously
 
 If you want to reproduce the behavior locally before changing settings, run the MVCC benchmark documented in [Benchmarking](benchmarking.md). Preventative guidance — reader placement, session timeouts, alerting, and autovacuum capacity flags — lives in [Managed Postgres: MVCC discipline](deploying-on-managed-postgres.md#mvcc-discipline-long-running-readers-pin-the-whole-database).
+
+## Cancel By Unique Key Is Slow
+
+`cancel_by_unique_key` without a `queue` has to look through available jobs in every queue and through every open claim record, including those of finished jobs that cleanup has not removed yet. It gets slower as that history grows, and it can take seconds on a large backlog.
+
+For a cancel that must be fast:
+
+- **Cancel by job ID.** Store the ID that the insert returned, and pass it to `cancel`.
+- **Or put the queue in the key.** Insert with `by_queue` and pass the same `queue` to `cancel_by_unique_key`. The cost then follows that queue's own rows, not the backlog of the others. The queue is part of the key, so the same job in another queue counts as a different one, and jobs inserted without `by_queue` are not found this way. Neither is a job that was moved to another queue while it was available: cancel it by ID. On the deprecated canonical engine, naming the queue does not make the lookup faster.
 
 ## Something's In The DLQ
 

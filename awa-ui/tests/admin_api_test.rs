@@ -1869,6 +1869,34 @@ async fn test_cron_and_reason_filters_and_dlq_reasons() {
         serde_json::json!(2)
     );
 
+    // The lists carry the latest errors; the job's own routes carry them all.
+    let errors: Vec<_> = (1..=8)
+        .map(|n| serde_json::json!({ "error": "bad", "attempt": n }))
+        .collect();
+    sqlx::query(awa_model::audited_sql(format!(
+        "UPDATE {}.dlq_entries SET payload = payload || $1",
+        store.schema()
+    )))
+    .bind(serde_json::json!({ "errors": errors }))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let job = inserted[2].id;
+    for list in ["/api/jobs?cron=hourly", "/api/dlq?cron=hourly"] {
+        assert_eq!(
+            get_json(&app, list).await[0]["errors"],
+            serde_json::json!(errors[3..]),
+            "{list}"
+        );
+    }
+    for detail in [format!("/api/jobs/{job}"), format!("/api/dlq/{job}")] {
+        assert_eq!(
+            get_json(&app, &detail).await["errors"],
+            serde_json::json!(errors),
+            "{detail}"
+        );
+    }
+
     let groups = get_json(&app, "/api/dlq/reasons").await;
     let groups = groups.as_array().unwrap();
     assert_eq!(groups.len(), 2, "{groups:?}");

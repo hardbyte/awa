@@ -115,7 +115,8 @@ GET  /api/kinds                         Job kinds with descriptor metadata, `job
                                         `failed` (dead letters left out) and `dead_lettered` (0 without
                                         queue storage)
 
-GET  /api/runtime                       Worker instances and health
+GET  /api/runtime                       Worker instances and health: every live one and the 100 stale ones
+                                        seen last; `total_instances` and `stale_instances` count them all
 GET  /api/runtime/controls              Prune control: the request (halt id, reason, actor), its fleet
                                         `state` and the runtimes that can't confirm it; or `unavailable`
                                         (`not_installed`, `not_permitted` or `row_missing`)

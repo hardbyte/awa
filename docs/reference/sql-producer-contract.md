@@ -1,0 +1,107 @@
+# SQL producer contract
+
+Two SQL functions add jobs from any language that can reach PostgreSQL. The [stability policy](../stability.md#surfaces) covers them, and AWA's [clients for other languages](../start/index.md) are built on them. This page is for people who write such a client, or who call the functions from an application.
+
+Both functions run in the caller's transaction, so a job commits or rolls back with the rest of it. Workers are woken when it commits.
+
+## Add one job
+
+```sql
+--8<-- "awa-model/tests/fixtures/insert_job.sql"
+```
+
+## Add many jobs
+
+```sql
+--8<-- "awa-model/tests/fixtures/insert_jobs.sql"
+```
+
+Each array has one element per job. Rows come back in the order given.
+
+Prefer this function whenever a transaction adds more than one job. It takes every unique key before it locks a queue, and gives way to a transaction that holds one of them. Separate `insert_job_compat` calls in one transaction hold a queue while they wait for the next key, which can deadlock with a single insert elsewhere. A few [deadlocks remain possible](../migration-notes-0.7.md#v057-batch-inserts-give-way-to-per-row-producers), so still retry the whole transaction on `40P01`.
+
+It is covered from schema version 57, or AWA 0.6.16 on the 0.6 line. The function is older, but gives way only from there. Before version 74, either function fails for a queue name longer than 59 bytes, and a batch then adds none of its jobs.
+
+The casts let a driver send every value as text. Both functions return a row of `awa.jobs`, so select the columns you need: drivers often can't read `awa.job_state` unless it is cast.
+
+## Values
+
+| Value | Rule |
+| --- | --- |
+| kind, queue | At most 200 characters. The kind must match the worker's name for the job. |
+| priority | 1 (first) to 4. AWA's clients default to 2. |
+| max_attempts | 1 to 1000. AWA's clients default to 25. |
+| state, run_at | `scheduled` with a `run_at` for a later job. Otherwise `available` and NULL. |
+| tags | At most 20 |
+| args, metadata | No `\u0000`. **SQL doesn't check the next two, so the client must:** metadata is an object, and neither nests more than 100 levels deep. A worker can't read deeper JSON, and such a job stops its whole queue. |
+| unique_key, unique_states | [Below](#unique-keys). Set both or neither. |
+| ordering_key | Any bytes. Available jobs that share it keep their order on a queue with several [enqueue shards](../configuration.md#sharding-the-enqueue-head-per-queue). A scheduled or retried job doesn't keep its key, so it can join another shard when it falls due. The batch function takes [its hash](#ordering-keys) instead. |
+
+Metadata keys that start with `awa:` are [reserved](../stability.md).
+
+## Errors
+
+| SQLSTATE | Meaning |
+| --- | --- |
+| `23505` | The unique key is taken. A batch then adds nothing, unless its last argument is true. |
+| `23514` | A value is outside the limits above |
+| `22023` | The state isn't allowed, or the arrays differ in length. An empty kind array adds nothing, whatever the others hold. |
+| `22004` | A required array element is NULL |
+| `22P02`, `22P05` | The JSON is malformed, or has a `\u0000` |
+| `40P01` | Deadlock. Run the whole transaction again. |
+
+Any error aborts the caller's transaction. To carry on after a duplicate, insert inside a savepoint.
+
+## Unique keys
+
+`unique_key` is the first 16 bytes of a BLAKE3 hash over these parts, in this order:
+
+1. The kind
+2. A zero byte and the queue, if the key covers the queue
+3. A zero byte and the arguments as [canonical JSON](#canonical-json), if the key covers the arguments
+4. A zero byte and the period's number as a signed 64-bit little-endian integer, if the key is for a period
+
+A period's number is the Unix time in seconds divided by the period's length, rounded down. To keep the key taken until the period ends, even after the job is finished and pruned, also set the metadata key `awa:unique_until` to the Unix second at which it ends ([ADR-057](../adr/057-unique-claim-lifetime.md)).
+
+`unique_states` lists the states in which the job holds its key, as eight `0` or `1` characters: scheduled, available, running, completed, retryable, failed, cancelled, waiting_external. AWA's clients default to `11111000`.
+
+**A wrong key fails silently.** The job is stored, and so is its duplicate from another language. Test every client against the [vectors](#test-vectors).
+
+### Canonical JSON
+
+The hashed text is what Rust's `serde_json` prints for the job's arguments, without spaces:
+
+- **Object keys** are sorted by their UTF-8 bytes. JavaScript and Java compare UTF-16 units, which orders some characters differently, and JavaScript puts keys such as `"2"` and `"10"` in numeric order.
+- **Integers** from the smallest `i64` to the largest `u64` are printed in full. JavaScript's `number` loses digits above 2^53.
+- **Floats** always look like floats: a whole number in an `f64` field is `1.0`, and `-0.0` keeps its sign. The digits are the shortest that read back as the same `f64`. Exponents are used from `1e+16` up and from `1e-6` down.
+- **Strings** escape only `"`, `\` and characters below U+0020. Those are `\b`, `\t`, `\n`, `\f`, `\r`, or four lowercase hex digits after `\u`. Nothing is normalized.
+
+A client must also print its own types as the worker's Rust types print:
+
+| Rust type | Prints |
+| --- | --- |
+| `f32` | Widened to `f64`, so `0.1` is `0.10000000149011612`. Use `f64` in unique jobs. |
+| `f64` that is NaN or infinite | `null` |
+| `Option` that is `None` | `null`, unless the field has `skip_serializing_if` |
+| `DateTime<Utc>` | `2026-01-01T00:00:00Z`, with 3, 6 or 9 decimals only when they aren't all zero. JavaScript's `Date` always writes 3. |
+| `Vec<u8>` | An array of numbers |
+
+!!! warning "Two Rust applications can disagree too"
+
+    From version 1.0.147, `serde_json` prints `1e+16` where it printed `1e16` before. Floats of that size in a unique job's arguments get different keys from applications on either side of that version. So do applications that turn on its `preserve_order` feature. The vectors use the newer form.
+
+## Ordering keys
+
+The batch function takes a 64-bit hash of the ordering key, as decimal text. Start from 14695981039346656037. For each byte, multiply by 1099511628211 and add the byte, keeping the low 64 bits. `insert_job_compat` takes the key itself and computes the same hash, so a key gets the same shard from either.
+
+## Test vectors
+
+These files are in [`awa-model/tests/fixtures`](https://github.com/hardbyte/awa/tree/main/awa-model/tests/fixtures), one JSON object per line. AWA's own tests hold its Rust code to them.
+
+| File | Checks |
+| --- | --- |
+| `unique_key_vectors.jsonl` | Canonical JSON and the hash, starting from JSON text |
+| `typed_args_vectors.jsonl` | How values of each Rust type print. Build each one from your language's own types, not from its JSON. |
+| `ordering_key_vectors.jsonl` | The ordering key hash, and its shard out of 64 |
+
+A client in this repository also needs an example program that adds a fixed set of jobs. [`other_language_client_test.rs`](https://github.com/hardbyte/awa/blob/main/awa/tests/other_language_client_test.rs) and [`test_other_language_client.py`](https://github.com/hardbyte/awa/blob/main/awa-python/tests/test_other_language_client.py) run a real worker on them. [ADR-059](../adr/059-clients-in-other-languages.md) lists what else it needs.

@@ -15,7 +15,7 @@ use crate::audited_sql;
 use crate::error::{map_sqlx_error, AwaError};
 use crate::filter::{JobCount, JobFilter};
 use crate::job::{JobRow, JobState};
-use crate::queue_storage::QueueStorage;
+use crate::queue_storage::{ErrorHistory, QueueStorage};
 use crate::read_transaction::{
     read_until_untruncated, GuardedSnapshot, PruneGate, TruncationGuard,
 };
@@ -1415,13 +1415,14 @@ async fn load(
     pool: &PgPool,
     store: &QueueStorage,
     ids: &[i64],
+    errors: ErrorHistory,
     timeout: std::time::Duration,
 ) -> Result<Vec<(JobRow, bool)>, AwaError> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
     store
-        .load_jobs_without_output(pool, ids, Some(timeout))
+        .load_jobs_without_output(pool, ids, errors, Some(timeout))
         .await
 }
 
@@ -1433,10 +1434,11 @@ pub(crate) async fn find(
     filter: &JobFilter,
     eligible: &[JobState],
     window: Window,
+    errors: ErrorHistory,
 ) -> Result<Vec<JobRow>, AwaError> {
     let budget = ReadBudget::start();
     budget
-        .run(find_within(pool, filter, eligible, window, &budget))
+        .run(find_within(pool, filter, eligible, window, errors, &budget))
         .await
 }
 
@@ -1445,6 +1447,7 @@ async fn find_within(
     filter: &JobFilter,
     eligible: &[JobState],
     window: Window,
+    errors: ErrorHistory,
     budget: &ReadBudget,
 ) -> Result<Vec<JobRow>, AwaError> {
     let limit = match window {
@@ -1492,7 +1495,7 @@ async fn find_within(
             return Ok(Vec::new());
         };
         let exhausted = (ids.len() as i64) < fetch;
-        let loaded = load(pool, &store, &ids, budget.remaining()?).await?;
+        let loaded = load(pool, &store, &ids, errors, budget.remaining()?).await?;
         let reasons = dlq_reasons(pool, filter, &loaded, budget).await?;
         for (job, dead_lettered) in loaded {
             if effective.contains(&job.state)

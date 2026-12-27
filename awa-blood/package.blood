@@ -1,0 +1,10 @@
+/// Early preview of a producer-only Awa client. It may change or be removed in any release.
+///
+/// There is no `version`: Blood takes it from the Git tag. `.Fs` is for `pg`, whose TLS reads the
+/// system's root certificates.
+Package {
+    name: "awa"
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Env, .Stdio]
+    deps: [Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }]
+}

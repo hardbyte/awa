@@ -391,6 +391,7 @@ All coordination through Postgres. The Rust runtime owns dispatch, leases, heart
 | `awa-cli`     | CLI binary (migrations, admin, serve)              |
 | `awa-python`  | PyO3 extension module (`uv add awa-pg`)           |
 | `awa-testing` | Test helpers (`TestClient`)                        |
+| `awa-blood`   | Blood client that only adds jobs (early preview)   |
 
 ## Documentation
 
@@ -400,6 +401,7 @@ All coordination through Postgres. The Rust runtime owns dispatch, leases, heart
 | --- | --- |
 | [Rust getting started](docs/getting-started-rust.md) | From `cargo add` to a job reaching `completed` |
 | [Python getting started](docs/getting-started-python.md) | From `uv init` to a job reaching `completed` |
+| [Blood getting started](docs/getting-started-blood.md) | Early preview: add a job from Blood in your own transaction |
 | [Deployment guide](docs/deployment.md) | Docker, Kubernetes, pool sizing, graceful shutdown |
 | [Migration guide](docs/migrations.md) | Fresh installs, upgrades, extracted SQL, rollback strategy |
 | [0.6 → 0.7 upgrade](docs/upgrade-0.6-to-0.7.md) | Check, migrate, roll the workers, roll back |

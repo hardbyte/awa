@@ -23715,6 +23715,57 @@ async fn prune_with_overlapping_claims(hold: Duration) {
     ));
 }
 
+/// Prune holds the segment while it asks for the other partitions, and a
+/// statement on a partitioned parent can hold one of those for a moment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_queue_prune_outlasts_a_brief_reader_of_another_partition() {
+    let (_guard, pool) = setup_pool(8).await;
+    // A base at the ceiling leaves prune a single request for the segment.
+    let store = sealed_prune_store(&pool, "awa_qs_prune_brief_reader")
+        .await
+        .with_prune_lock_timeout(Duration::from_millis(400))
+        .unwrap();
+    // The reader is released by polling, which a busy machine can delay past
+    // prune's patience, so one success in several rounds is enough.
+    for _ in 0..10 {
+        let mut reader = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE awa_qs_prune_brief_reader.done_entries_0 IN ACCESS SHARE MODE")
+            .execute(reader.as_mut())
+            .await
+            .unwrap();
+        let watch = pool.clone();
+        let release = tokio::spawn(async move {
+            loop {
+                let segment_held: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM pg_locks
+                         WHERE relation = 'awa_qs_prune_brief_reader.ready_segments_0'::regclass
+                           AND mode = 'AccessExclusiveLock' AND granted)",
+                )
+                .fetch_one(&watch)
+                .await
+                .unwrap();
+                if segment_held {
+                    break;
+                }
+            }
+            // Stay past the first request for this partition.
+            tokio::time::sleep(Duration::from_millis(8)).await;
+            reader.rollback().await.unwrap();
+        });
+        let outcome = store.prune_oldest(&pool, Duration::ZERO).await.unwrap();
+        // The watcher can miss a request that prune has already given up.
+        release.abort();
+        let _ = release.await;
+        match outcome {
+            PruneOutcome::Pruned { slot: 0, .. } => return,
+            PruneOutcome::Blocked { slot: 0 } => {}
+            other => panic!("unexpected prune outcome: {other:?}"),
+        }
+    }
+    panic!("a brief reader of done_entries_0 blocked every prune");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_claim_prune_locks_partitions_before_rescue_cursor() {
     let (_guard, pool) = setup_pool(6).await;

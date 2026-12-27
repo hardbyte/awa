@@ -4,12 +4,55 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ## [Unreleased]
 
+### Added
+
+- **Clients in other languages can now ship as early previews**, and the first
+  is for Blood. A preview may change or be removed in any release.
+  [ADR-059](docs/adr/059-clients-in-other-languages.md) sets what a client needs
+  and when it becomes supported. `awa-blood` adds jobs, singly or in batches, in
+  your own transactions and with the same unique keys as Rust. It doesn't work
+  them, and Blood itself is pre-alpha. See
+  [the guide](docs/getting-started-blood.md).
+- **The SQL batch insert, `awa.insert_jobs_compat_batch`, is now covered** by
+  the [stability policy](docs/stability.md). Clients in other languages can add
+  many jobs with far fewer deadlocks than separate inserts, and should still
+  retry on `40P01`. The new
+  [SQL producer contract](docs/reference/sql-producer-contract.md) page
+  documents it, `awa.insert_job_compat`, the unique key hash and the shared test
+  vectors. Neither function changed.
+
 ### Fixed
 
-- **Heartbeats of parked long-running jobs stay fast when many are parked at
-  once.** A connection could keep a query plan from when few jobs were parked,
-  and then read every parked job for each heartbeat: with 4,000 parked, a
-  heartbeat pass took about 3 seconds instead of 0.2.
+- **`awa serve` no longer grows with worker restarts.** The queue summary behind
+  the Queues page read the full snapshot of every worker stopped in the last 24
+  hours, up to 16 KB each, so `awa serve` could reach gigabytes after thousands
+  of restarts. PostgreSQL now counts the stopped ones; the numbers shown are the
+  same. Workers sharing a fleet rate limit also read only live workers now.
+- **Retrying many dead letters at once no longer takes gigabytes.**
+  `dlq::bulk_retry_from_dlq_matching` and `POST /api/dlq/bulk-retry` loaded
+  every matching job whole, and a job retried many times carries a long error
+  history: 3,500 jobs with 300 errors each took `awa serve` to 1.1 GB, now under
+  50 MB. They move 100 jobs at a time, still in one transaction that retries
+  every job or none. The CLI, the Python client and the web UI use batch
+  operations and were not affected.
+- **`awa serve`'s job lists send only each job's latest 5 errors.** `GET
+  /api/jobs` and `GET /api/dlq` sent whole error histories, which have no limit,
+  so a page of 100 jobs that had failed 300 times each could take `awa serve`
+  past 600 MB. PostgreSQL now drops the older entries. `GET /api/jobs/{id}` and
+  `GET /api/dlq/{id}` still return them all, and nothing changes in what is
+  stored. In Rust, `find_jobs_with_latest_errors` and
+  `find_dlq_with_latest_errors` read lists the same way.
+- **Draining a queue leaves out jobs enqueued after it started.** An available
+  job enqueued while the drain worked through the scheduled ones was cancelled
+  too. The drain also reaches a waiting job whose callback times out while it
+  runs. 0.6.20 and later 0.6 releases already did both; 0.7.0-alpha.2 and
+  0.7.0-rc.1 do not.
+- **Completing jobs stays fast while many long-running jobs are parked.** The
+  check that a finished job has no lease could read every parked one for each
+  job, under a plan PostgreSQL had kept from when none were parked. With 4,000
+  parked, completing 100 jobs could take 0.9 s; it now takes less than 0.1 s.
+  Ordinary completions no longer look among the parked jobs, and completing
+  parked ones reads them at most once.
 
 ## [0.7.0-rc.1] — 2026-12-26
 
@@ -104,6 +147,21 @@ the 0.7.0-alpha.2 and 0.7.0-alpha.1 sections below too.
 
 ### Fixed
 
+- **Queue prune no longer gives up when another table of the slot is busy for a
+  few milliseconds.** After winning the lock it waits longest for, it dropped
+  it at once if, for example, a heartbeat was reading the slot's completed
+  jobs. It now asks again for up to about 40 ms (#721).
+- **`awa serve` no longer grows to gigabytes when many workers have stopped.**
+  `/api/runtime` returned every worker seen in the last 24 hours, copied and
+  serialized again for each request. After thousands of worker restarts in a
+  day the server took several gigabytes and gave none back. It now lists the
+  100 workers that stopped last beside every live one, and requests for a
+  cached answer share one copy. The counts still cover them all.
+- **Heartbeats of parked long-running jobs stay fast when many are parked at
+  once.** PostgreSQL could plan them for the few jobs that were parked before,
+  and then read every parked job for each heartbeat: with 4,000 parked, a
+  heartbeat pass took about 3 seconds instead of 0.2. Now a batch of
+  heartbeats reads the parked jobs at most once.
 - **A fleet rate limit holds when no runtime can publish its snapshot** (#992). Something that stopped every runtime from publishing for 30 seconds, such as an open transaction holding the lock they all take, made each count itself alone and take the whole limit. A runtime whose own snapshot is old no longer raises its share.
 - **Cancelling jobs by ID costs far less** (#802, queue storage). Bulk cancels ran about 15 statements for each job, and in large cancels held ring slots and lane locks for seconds at a time. Waiting, scheduled and retryable jobs are now cancelled a call at a time with a few statements: in a local test, 0.07 ms a job instead of 2.2 ms. Running jobs still cost the same each. No migration.
 - **A completion that meets a heartbeat is no longer lost on the canonical engine.** If a heartbeat was updating a job when its completion arrived, the completion found no row to update and was taken for a stale one. The finished job stayed `running` until rescue, about 90 seconds later by default, and ran again. Queue storage was not affected. No migration.
