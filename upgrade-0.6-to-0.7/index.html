@@ -3163,6 +3163,7 @@
 <h3 id="http-api">HTTP API<a class="headerlink" href="#http-api" title="Permanent link">&para;</a></h3>
 <ul>
 <li><code>GET /api/jobs</code>, <code>/api/jobs/count</code> and <code>/api/dlq</code> answer 400 to a query parameter they don't know. 0.6 ignored it.</li>
+<li><code>GET /api/jobs</code> and <code>GET /api/dlq</code> return only each job's latest 5 errors. Read <code>/api/jobs/{id}</code> or <code>/api/dlq/{id}</code> for the whole history.</li>
 <li>To retry or purge dead letters by any filter, use <code>POST /api/dlq/retry-matching</code> and <code>/api/dlq/purge-matching</code>. The old <code>/bulk-retry</code> and <code>/bulk-purge</code> accept only the fields they had in 0.6.</li>
 </ul>
 <h3 id="deprecated">Deprecated<a class="headerlink" href="#deprecated" title="Permanent link">&para;</a></h3>
