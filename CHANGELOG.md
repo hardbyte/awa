@@ -23,6 +23,11 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ### Fixed
 
+- **`awa serve` no longer grows with worker restarts.** The queue summary behind
+  the Queues page read the full snapshot of every worker stopped in the last 24
+  hours, up to 16 KB each, so `awa serve` could reach gigabytes after thousands
+  of restarts. PostgreSQL now counts the stopped ones; the numbers shown are the
+  same. Workers sharing a fleet rate limit also read only live workers now.
 - **Draining a queue leaves out jobs enqueued after it started.** An available
   job enqueued while the drain worked through the scheduled ones was cancelled
   too. The drain also reaches a waiting job whose callback times out while it
