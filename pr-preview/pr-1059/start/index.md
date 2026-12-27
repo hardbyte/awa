@@ -14,7 +14,7 @@ All AWA clients use the same PostgreSQL schema and job model. Choose by where th
 | A producer in TypeScript or JavaScript | [`awa-typescript`](../getting-started-typescript/index.md) | Early preview: adds jobs only, and may change or be removed in any release |
 | A producer in Blood | [`awa-blood`](../getting-started-blood/index.md) | Early preview: adds jobs only, and may change or be removed in any release |
 
-A client marked early preview carries no compatibility promise. [ADR-059](../adr/059-clients-in-other-languages/index.md) says what that means, and what a client for another language needs. Without one, a producer can call the [SQL producer contract](../stability/index.md#surfaces) directly.
+A client marked early preview carries no compatibility promise. [ADR-059](../adr/059-clients-in-other-languages/index.md) says what that means, and what a client for another language needs. Without one, a producer can call the [SQL producer contract](../reference/sql-producer-contract/index.md) directly.
 
 ## What every deployment needs
 

@@ -73,6 +73,7 @@ These links are curated for agents. Each target is the Markdown representation o
 - [CLI commands](reference/cli/index.md): The CLI is the migration and operations surface for AWA. The command itself is the exact reference for the installed version.
 - [Rust crates](reference/rust/index.md): The workspace separates storage and runtime concerns so producers do not need to carry a worker runtime.
 - [Python API](reference/python/index.md): Install awa-pg for the Python clients and worker runtime.
+- [SQL producer contract](reference/sql-producer-contract/index.md): Two SQL functions add jobs from any language that can reach PostgreSQL. The stability policy covers them, and AWA's clients for other languages are built on them. This page is for people who write such a client, or who call the functions.
 - [Stability policy](stability/index.md): Awa is consumed through several distinct surfaces. This document states, per surface, what is covered by a compatibility promise, what is explicitly internal, and what each release type may change. Anything not listed here is internal and.
 - [Architecture decisions](adr/index.md): Each file in this directory captures a single architectural decision — its context, the decision itself, the alternatives considered, and the consequences. ADRs are written when a decision has a non-obvious rationale, trades off across.
 - [Incident reports](incidents/index.md): Public incident reports record what happened, its impact, causes, and follow-up work. Architecture decisions record design choices and their alternatives.

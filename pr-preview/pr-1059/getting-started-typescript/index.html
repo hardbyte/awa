@@ -2285,6 +2285,8 @@
       
         
       
+        
+      
     
     
     
@@ -2410,6 +2412,34 @@
     
   
     Python API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/sql-producer-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    SQL producer contract
   
 
     
@@ -2902,6 +2932,10 @@
 <td>A number, or a <code>bigint</code> from 2<sup>53</sup> up</td>
 </tr>
 <tr>
+<td><code>Vec&lt;u8&gt;</code></td>
+<td>An array of numbers</td>
+</tr>
+<tr>
 <td><code>Option</code></td>
 <td><code>null</code> for <code>None</code>. Leave the field out only if the type has <code>skip_serializing_if</code>.</td>
 </tr>
@@ -2926,7 +2960,7 @@
 <li>Work jobs, or read, cancel or retry them.</li>
 <li>Skip duplicates in a batch. One duplicate refuses the whole <code>insertAll</code>.</li>
 <li>Link a job to the caller's trace by itself. Set <code>awa:traceparent</code> in <code>metadata</code> to a W3C <code>traceparent</code> to do that.</li>
-<li>Match unique keys with a Rust application whose build turns on <code>serde_json</code>'s <code>preserve_order</code> feature, which changes the keys that application computes.</li>
+<li>Match unique keys with every build of a Rust application. <code>serde_json</code>'s <code>preserve_order</code> feature changes the keys, and so does a version before 1.0.147 for floats of 10<sup>16</sup> and up. The <a href="../reference/sql-producer-contract/#canonical-json">contract page</a> has the details.</li>
 </ul>
 <p>It is tested on Node.js 22 with <code>pg</code> and postgres.js. Bun, Deno and other drivers aren't tested.</p>
 

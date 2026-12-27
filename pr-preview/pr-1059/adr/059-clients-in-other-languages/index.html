@@ -2139,6 +2139,8 @@
       
         
       
+        
+      
     
     
     
@@ -2264,6 +2266,34 @@
     
   
     Python API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/sql-producer-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    SQL producer contract
   
 
     
@@ -2664,8 +2694,8 @@
 <li>A guide says what it leaves out.</li>
 <li>Someone has agreed to keep it working.</li>
 </ol>
-<p><strong>The less a client has to repeat, the better.</strong> Work moves into the SQL contract where it can, and clients follow. <code>awa.insert_job</code> is the intended form of that contract. A client may start on <code>awa.insert_job_compat</code> for as long as the stability policy covers it, and moves over once <code>awa.insert_job</code> is available.</p>
-<p><strong>The vectors belong to Awa, not to a client.</strong> They live in <code>awa-model/tests/fixtures/unique_key_vectors.jsonl</code>, and a Rust test in the main CI holds Awa to them. A key that changes breaks deduplication between any two clients, and between two versions of one client during a rolling upgrade. Any other value that clients must compute alike gets vectors too.</p>
+<p><strong>The less a client has to repeat, the better.</strong> Work moves into the SQL contract where it can, and clients follow. <code>awa.insert_job</code> is the intended form of that contract. A client may start on <code>awa.insert_job_compat</code> and <code>awa.insert_jobs_compat_batch</code> for as long as the stability policy covers them, and moves over once <code>awa.insert_job</code> is available.</p>
+<p><strong>The vectors belong to Awa, not to a client.</strong> They live in <code>awa-model/tests/fixtures</code>, and Rust tests in the main CI hold Awa to them. The <a href="../../reference/sql-producer-contract/">contract page</a> describes each file. A key that changes breaks deduplication between any two clients, and between two versions of one client during a rolling upgrade. Any other value that clients must compute alike gets vectors too.</p>
 <p><strong>A preview becomes supported</strong> when it uses <code>awa.insert_job</code>, the language and the libraries the client depends on have stable releases, people use the client, and its maintainer accepts the stability policy for it. That takes a change to the policy.</p>
 <p><strong>A preview is removed</strong> when it is broken and nobody has fixed it by the next release, when nobody maintains it, or when a minor release is prepared and nobody has said they use it.</p>
 <p><strong>A client doesn't have to live here.</strong> Anyone can build one in their own repository on the producer contract and the vectors, without asking.</p>
