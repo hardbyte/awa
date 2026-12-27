@@ -18,7 +18,10 @@ awa_conformance, before and after. The contract is docs/add-jobs-from-sql.md.
 import argparse
 import datetime
 import json
+import os
 import pathlib
+import queue
+import signal
 import subprocess
 import sys
 import threading
@@ -94,18 +97,28 @@ def main():
     options = parser.parse_args()
     database = Database(options.database_url)
     database.clear()
-    producer = subprocess.Popen(options.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
+    # Its own process group, so that stopping it also stops what it started.
+    producer = subprocess.Popen(
+        options.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8", start_new_session=True
+    )
+    answers = queue.Queue()
+
+    def read_answers():
+        for line in producer.stdout:
+            answers.put(line)
+        answers.put(None)
+
+    threading.Thread(target=read_answers, daemon=True).start()
 
     def add(job):
         producer.stdin.write(json.dumps(job) + "\n")
         producer.stdin.flush()
-        # Killing the producer ends the read below.
-        deadline = threading.Timer(ANSWER_SECONDS, producer.kill)
-        deadline.start()
-        line = producer.stdout.readline()
-        deadline.cancel()
-        if not line:
-            sys.exit(f"the producer stopped, or didn't answer in {ANSWER_SECONDS} s, at {job!r:.200}")
+        try:
+            line = answers.get(timeout=ANSWER_SECONDS)
+        except queue.Empty:
+            sys.exit(f"the producer didn't answer in {ANSWER_SECONDS} s, at {job!r:.200}")
+        if line is None:
+            sys.exit(f"the producer stopped at {job!r:.200}")
         return json.loads(line)
 
     cases = read_json(CASES.read_text(encoding="utf-8"))
@@ -121,9 +134,13 @@ def main():
             producer.stdin.close()
             producer.wait(timeout=30)
         except (BrokenPipeError, subprocess.TimeoutExpired):
-            producer.kill()
-            producer.wait()
+            pass
         finally:
+            try:
+                os.killpg(producer.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            producer.wait()
             database.clear()
     print(f"{len(cases) - failed} of {len(cases)} cases passed")
     return 1 if failed else 0

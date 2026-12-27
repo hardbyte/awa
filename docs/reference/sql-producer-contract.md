@@ -37,7 +37,7 @@ The casts let a driver send every value as text. Both functions return a row of 
 | tags | At most 20 |
 | args, metadata | No `\u0000`. **SQL doesn't check the next two, so the client must:** metadata is an object, and neither nests more than 100 levels deep. A worker can't read deeper JSON, and such a job stops its whole queue. |
 | unique_key, unique_states | [Below](#unique-keys). Set both or neither. |
-| ordering_key | Any bytes. Available jobs that share it and a priority keep their order on a queue with several [enqueue shards](../configuration.md#sharding-the-enqueue-head-per-queue). A scheduled or retried job doesn't keep its key, so it can join another shard when it falls due. The batch function takes [its hash](#ordering-keys) instead. |
+| ordering_key | Any bytes. Available jobs that share it and a priority are claimed in the order they were added, though workers can run them at the same time and finish them in another. This also holds on a queue with several [enqueue shards](../configuration.md#sharding-the-enqueue-head-per-queue). A scheduled or retried job doesn't keep its key, so it can join another shard when it falls due. The batch function takes [its hash](#ordering-keys) instead. |
 
 Metadata keys that start with `awa:` are [reserved](../stability.md).
 
