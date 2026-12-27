@@ -63,7 +63,7 @@ A unique job is refused while another job holds its key.
 | `period_seconds` | Allow one job in each period of this length, counted from the Unix epoch by the database's clock. The key is held until the period ends, even if the job finishes sooner | The key is held as long as the job is kept |
 | `states` | The states in which a job holds its key, from `scheduled`, `available`, `running`, `completed`, `retryable`, `failed`, `cancelled` and `waiting_external` | The first five |
 
-The `kind` is always part of the key. The function computes the same key as the Rust and Python clients, so a job added from SQL and one added from Rust refuse each other. Their `args` must be the same JSON, though: JavaScript writes a time as `2026-01-01T00:00:00.000Z` where Rust writes `2026-01-01T00:00:00Z`. [This table](../reference/sql-producer-contract/index.md#canonical-json) shows what Rust's types print. [ADR-057](../adr/057-unique-claim-lifetime/index.md) says how long a key is held.
+The `kind` is always part of the key. The function computes the same key as the Rust and Python clients, so a job added from SQL and one added from Rust refuse each other. Their `args` must be the same JSON, though: JavaScript writes a time as `2026-01-01T00:00:00.000Z` where Rust writes `2026-01-01T00:00:00Z`. [This table](../reference/sql-producer-contract/index.md#canonical-json) shows what Rust's types print. With `period_seconds`, Rust and Python take the period from the application's clock. Near the end of a period, or when the clocks disagree, they and SQL can pick different periods, and both jobs are stored. [ADR-057](../adr/057-unique-claim-lifetime/index.md) says how long a key is held.
 
 Computing a key takes the database about 0.2 ms for 200 bytes of arguments, and 0.6 ms for each KB. For large arguments, consider `by_args: false`.
 
@@ -91,9 +91,13 @@ An error adds no job, and like any PostgreSQL error it aborts your transaction. 
 | `23505` | Another job holds the unique key | Treat the job as already added |
 | `22023`, or another code in class `22` | The request is wrong: an unknown option, a value out of range, a date that doesn't exist, or JSON a worker couldn't read | Fix the request. A retry fails the same way |
 | `42883` | The function isn't there | Run `awa migrate` |
-| `42501` | The role lacks a privilege | Grant the [runtime role's privileges](../security/database-roles/index.md#runtime-grants) |
+| `42501` | The role lacks a privilege | See [Privileges](#privileges) |
 
 The text of the message may change between releases. Handle any other code as you do for your own statements.
+
+## Privileges
+
+The function runs as its caller, who needs the [runtime grants](../security/database-roles/index.md#runtime-grants). Those also let a role read, change and delete every job, so give them only to an application you would trust to run workers. AWA has no narrower role for producers yet. For one you can't trust that far, such as a public callback service, let a trusted service of yours add the jobs.
 
 ## Several jobs in one transaction
 
