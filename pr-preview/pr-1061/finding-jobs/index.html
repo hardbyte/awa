@@ -2861,6 +2861,7 @@ any state:</p>
 </div>
 </div>
 </div>
+<p>Over HTTP, each job in a list carries only its latest 5 errors. If a job shows 5, <code>GET /api/jobs/{id}</code> has any earlier ones. The other clients return whole histories.</p>
 <p>On queue storage, tags are indexed by a partial GIN index on each partition
 where a job's row outlives its claim. Untagged jobs add nothing to it.</p>
 <p>A few things a tag cannot do:</p>
