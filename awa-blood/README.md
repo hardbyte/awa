@@ -8,7 +8,7 @@ Adds jobs to an [Awa](https://github.com/hardbyte/awa) queue from [Blood](https:
 
 | File | Holds |
 | --- | --- |
-| `client.blood` | `insert`, `insert_prepared` and `insert_all`, over `awa.insert_job_compat` |
+| `client.blood` | `insert`, `insert_prepared` and `insert_all`, over the [SQL producer contract](../docs/reference/sql-producer-contract.md) |
 | `job.blood` | Options, limits, and what the client derives before it sends a job |
 | `unique.blood` | The canonical JSON and hash behind `unique_key` |
 | `example/` | A program that uses each of them |
@@ -24,10 +24,12 @@ blood pkg fetch
 blood check
 blood test
 
-# A real Rust worker on the example's jobs, in a database of its own
+# A Rust worker and a Python worker on the example's jobs
 blood build awa.example.main -o /tmp/enqueue
 cd ..
-AWA_BLOOD_EXAMPLE=/tmp/enqueue cargo test -p awa --test blood_client_test -- --ignored
+export AWA_CLIENT_EXAMPLE=/tmp/enqueue
+cargo test -p awa --test other_language_client_test -- --ignored
+(cd awa-python && uv run pytest tests/test_other_language_client.py)
 ```
 
-`vector_tests.blood` checks unique keys against [`unique_key_vectors.jsonl`](../awa-model/tests/fixtures/unique_key_vectors.jsonl), which a Rust test holds Awa itself to. [The workflow](../.github/workflows/blood-client.yml) runs all of this apart from the main CI, so a problem in Blood can't hold up an Awa release.
+`vector_tests.blood` checks keys and hashes against [the shared vectors](../awa-model/tests/fixtures), which Rust tests hold Awa itself to. [The workflow](../.github/workflows/blood-client.yml) runs all of this apart from the main CI, so a problem in Blood can't hold up an Awa release.

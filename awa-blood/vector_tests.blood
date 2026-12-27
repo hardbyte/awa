@@ -1,7 +1,7 @@
-/// The key vectors that `awa-model/tests/unique_key_vectors_test.rs` holds Awa's Rust code to, so
+/// The vectors that Awa's Rust tests (`awa-model/tests/*_vectors_test.rs`) hold its own code to, so
 /// neither side can change how it prints JSON or hashes without a test failing.
 ///
-/// Run from this folder: the path is relative to it.
+/// Run from this folder: the paths are relative to it.
 namespace awa
 
 @derive(std.Json)
@@ -22,5 +22,61 @@ test "keys and canonical JSON match Awa's" {
             checked += 1
         }
         assert checked == 300
+    }
+}
+
+@derive(std.Json)
+priv struct TypedVector { rust_type: str, value: str, canonical: str, key: str }
+@derive(std.Json)
+priv struct Args<T> { v: T }
+@derive(std.Json)
+priv struct Skips { @std.Json(omit_empty) v: Option<i64> }
+
+priv fn canonical_args<T: std.Json>(args: T) -> str fails { std.json.Bad } {
+    canonical_json(std.json.Value.parse(std.json.encode(args))?)
+}
+
+test "typed arguments print as Rust's do" {
+    provide { std.sys.Host } {
+        let checked: u64 = 0
+        for line in std.sys.Fs.read_text("../awa-model/tests/fixtures/typed_args_vectors.jsonl")?.lines() {
+            let v: TypedVector = std.json.decode(line)?
+            let text = v.value
+            let canonical = match v.rust_type {
+                "f64" => canonical_args(Args { v: std.num.parse_f64(text)? })?,
+                "i64" => canonical_args(Args { v: std.num.parse_i64(text)? })?,
+                "u64" => canonical_args(Args { v: std.num.parse_u64(text)? })?,
+                "bool" => canonical_args(Args { v: text == "true" })?,
+                "String" | "DateTime<Utc>" | "Uuid" => canonical_args(Args { v: text.clone() })?,
+                "Option<i64>" => {
+                    let v: Option<i64> = if text == "None" { .None } else { .Some(1) }
+                    canonical_args(Args { v })?
+                }
+                "Option<i64>, skip_serializing_if" => canonical_args(Skips { v: .None })?,
+                "Vec<u8>" => canonical_args(Args<Vec<u8>> { v: [0, 255] })?,
+                // Blood has no tuples or integer map keys in its JSON, and prints an `f32` its own way,
+                // which the guide warns about.
+                _ => continue,
+            }
+            assert canonical == v.canonical
+            assert std.enc.hex_str(unique_key("typed_args", .None, .Some(canonical), .None)) == v.key
+            checked += 1
+        }
+        assert checked == 39
+    }
+}
+
+@derive(std.Json)
+priv struct OrderingVector { key: str, hash: str }
+
+test "ordering keys hash as Awa's do" {
+    provide { std.sys.Host } {
+        let checked: u64 = 0
+        for line in std.sys.Fs.read_text("../awa-model/tests/fixtures/ordering_key_vectors.jsonl")?.lines() {
+            let v: OrderingVector = std.json.decode(line)?
+            assert "${ordering_hash(std.enc.hex_decode_vec(v.key)?)}" == v.hash
+            checked += 1
+        }
+        assert checked == 10
     }
 }

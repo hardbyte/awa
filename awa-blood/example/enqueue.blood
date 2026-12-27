@@ -1,6 +1,6 @@
 /// `DATABASE_URL=... blood run awa.example.main -- QUEUE` puts 13 jobs on QUEUE and rolls one more back.
 ///
-/// `awa/tests/blood_client_test.rs` runs this against a real Awa worker and expects exactly these jobs.
+/// `awa/tests/other_language_client_test.rs` runs this against a real Awa worker and expects exactly these jobs.
 namespace awa.example
 
 @derive(std.Json)
