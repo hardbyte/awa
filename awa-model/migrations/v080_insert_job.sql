@@ -227,7 +227,9 @@ BEGIN
         THEN
             RETURN CASE WHEN v_number < 0 THEN '-0.0' ELSE '0.0' END;
         END IF;
-        v_text := pg_catalog.abs(v_number::float8)::text;
+        -- abs() comes first because musl, as in the Alpine images, rounds some
+        -- long negative decimals to the wrong double.
+        v_text := pg_catalog.abs(v_number)::float8::text;
         -- PostgreSQL leaves out a shorter number that lies exactly halfway to
         -- the next double, although it reads back as this one. serde_json
         -- prints it. A halfway point has at most 16 digits only if it is a

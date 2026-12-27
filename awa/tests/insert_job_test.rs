@@ -223,7 +223,7 @@ async fn sql_computes_the_keys_the_rust_client_does() {
 async fn numbers_too_small_for_a_double_round_as_rust_rounds_them() {
     let db = TestDatabase::queue_storage().await;
     let half: String =
-        sqlx::query_scalar("SELECT '0.' || lpad((5::numeric ^ 1075)::text, 1075, '0')")
+        sqlx::query_scalar("SELECT '0.' || lpad(trunc(5::numeric ^ 1075)::text, 1075, '0')")
             .fetch_one(db.pool())
             .await
             .unwrap();
