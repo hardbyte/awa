@@ -95,9 +95,9 @@ A worker that handles `send_email` on the `email` queue picks the job up. Withou
 | `run_at` | Schedules the job |
 | `metadata`, `tags` | A JSON object, and up to 20 tags |
 | `unique` | Refuses a job while an equal one holds its key, and can hold the key until a period ends. See [Unique jobs](#unique-jobs). |
-| `ordering_key` | Keeps order when the queue has several [enqueue shards](../configuration/index.md) |
+| `ordering_key` | Keeps order when the queue has several [enqueue shards](../configuration/index.md). A scheduled or retried job doesn't keep it. |
 
-`awa.insert_all` adds jobs made with `awa.prepare` in one round trip, all or none.
+`awa.insert_all` adds jobs made with `awa.prepare` in one statement, all or none.
 
 ## Unique jobs
 
@@ -111,9 +111,7 @@ A refused duplicate fails with `awa.Error.Duplicate`. PostgreSQL then aborts the
 
 ## Retry deadlocks
 
-An insert takes the job's unique key and then a lock on its queue and priority, and holds both until the transaction ends. `insert_all`, or a transaction with several inserts, can hold a queue while it waits for a key. If another transaction holds that key and waits for the queue, they deadlock. That other transaction can be a single `insert`, from any client. PostgreSQL aborts one of the two, and it can be either.
-
-`insert_all` sends its jobs in queue and priority order, so batches don't deadlock over those alone. It doesn't order unique keys or enqueue shards.
+Two transactions that each add several jobs can wait for each other's unique keys and queues, until PostgreSQL aborts one of them. To make that rare, add all of a transaction's jobs with one `insert_all`. It takes every unique key before it locks a queue, and gives way to another transaction that holds one. Several `insert` calls in one transaction don't, and can deadlock even with a single `insert` from another client.
 
 Retry when this happens. The abort undoes everything in the transaction, so run all of it again, your own statements included, and not only the insert. Here `place_order` is a function that holds the whole `conn.tx` block:
 
@@ -133,6 +131,5 @@ The retry can fail with `Duplicate`, if the other transaction added the same uni
 
 - Work jobs, or read, cancel or retry them.
 - Link a job to the caller's trace. It never writes `awa:traceparent`.
+- Connect over TLS to a server whose certificate your system doesn't trust, whatever the `sslmode`. Blood's `pg` checks the certificate even for `prefer`, its default, so install a private CA in the system's store or set `sslmode=disable`.
 - Connect over IPv6, which Blood's `pg` doesn't support.
-
-TLS connections and queues with more than one enqueue shard should work but aren't tested.
