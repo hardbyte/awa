@@ -50,6 +50,7 @@ jobs:
               - '**/*.sql'
               - '**/.sqlx/**'
               - 'scripts/ci-test-shard.sh'
+              - 'scripts/sql-producer-conformance/**'
               - 'scripts/check-otel-range.sh'
               - 'scripts/check-advisory-locks.py'
               - 'scripts/tests/test_check_advisory_locks.py'
@@ -787,6 +788,14 @@ jobs:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/awa_test
       - name: Run Rust quickstart example
         run: cargo run -p awa --example quickstart
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/awa_test
+      - name: Check the Node producer against the SQL contract
+        run: |
+          npm ci --prefix examples/node-producer
+          python3 scripts/sql-producer-conformance/check.py --database-url "$DATABASE_URL" -- \
+            node examples/node-producer/conformance.mjs
+          node examples/node-producer/main.mjs
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/awa_test
 

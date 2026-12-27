@@ -154,6 +154,7 @@ nav:
       - CLI commands: reference/cli.md
       - Rust crates: reference/rust.md
       - Python API: reference/python.md
+      - Add jobs from SQL: add-jobs-from-sql.md
       - Stability policy: stability.md
       - Architecture decisions: adr/README.md
       - Incident reports: incidents/README.md

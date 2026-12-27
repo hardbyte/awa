@@ -129,6 +129,14 @@ awa::insert_with(&mut *tx, &SendEmail { to, subject },
     InsertOpts { queue: "email".into(), priority: 1, ..Default::default() }).await?;
 ```
 
+**Any other language** — from 0.7, call `awa.insert_job(kind, queue, args, opts)`
+through the application's own driver and transaction. It has the options of
+`InsertOpts` as JSON (`{"priority": 1, "run_at": "2027-01-31T09:00:00Z",
+"unique": {"period_seconds": 3600}}`), computes the same unique keys as Rust and
+Python, and refuses unknown options. SQLSTATE `23505` is a duplicate; class `22`
+is a wrong request. Don't call `awa.insert_job_compat` from new code. The
+contract is `docs/add-jobs-from-sql.md`.
+
 Enqueues and retries that commit their own transaction (`QueueStorage::enqueue_batch`,
 `enqueue_params_copy`, `retry_job`, DLQ retries) send their queue wake-ups in the
 background after commit. A short-lived Rust producer calls

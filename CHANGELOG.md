@@ -13,6 +13,14 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   your own transactions and with the same unique keys as Rust. It doesn't work
   them, and Blood itself is pre-alpha. See
   [the guide](docs/getting-started-blood.md).
+- **`awa.insert_job` adds a job from SQL, so any language can be a producer**
+  (migration v080). It takes a kind, a queue, arguments and a JSON object of
+  options, and works out the rest in PostgreSQL: the starting state, the unique
+  key, its period, and whether a worker can read the job. Its unique keys are
+  the ones Rust and Python compute, so the clients refuse each other's
+  duplicates. [Add jobs from SQL](docs/add-jobs-from-sql.md) is the
+  contract, and `scripts/sql-producer-conformance` checks a producer against it.
+  `awa.insert_job_compat` stays covered as before.
 
 ### Fixed
 
