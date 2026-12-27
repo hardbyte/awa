@@ -80,7 +80,7 @@ The defaults are those of Rust's `InsertOpts`:
 | `runAt` | A `Date` that schedules the job |
 | `metadata`, `tags` | An object, and up to 20 tags |
 | `unique` | Refuses a job while an equal one holds its key, and can hold the key until a period ends. See [Unique jobs](#unique-jobs). |
-| `orderingKey` | Keeps order when the queue has several [enqueue shards](../configuration/index.md) |
+| `orderingKey` | Keeps order when the queue has several [enqueue shards](../configuration/index.md). A job that is scheduled or retried loses it. |
 
 `insertAll(db, jobs)` adds many jobs in one statement, all or none. Each job is an object with `kind`, `args` and any of these options.
 
@@ -118,7 +118,7 @@ await sql.begin(async (tx) => {
 
 ## Retry deadlocks
 
-An insert locks its queue and priority until the transaction ends. Two transactions that each insert into several queues, in opposite orders, can deadlock, and PostgreSQL aborts one of them with the code `40P01`. Run that whole transaction again, your own statements included. One `insertAll` for all the jobs avoids it, because it takes its locks in a fixed order.
+An insert locks its queue and priority until the transaction ends. Two transactions that each insert into several queues, in opposite orders, can deadlock, and PostgreSQL aborts one of them with the code `40P01`. Run that whole transaction again, your own statements included. One `insertAll` for all the jobs makes this rare, because it takes its locks in a fixed order.
 
 ## What it doesn't do
 

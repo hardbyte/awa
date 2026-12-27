@@ -2909,7 +2909,7 @@ changelog will say so explicitly.</p>
 </tr>
 <tr>
 <td><strong>SQL producer contract</strong></td>
-<td><code>awa.insert_job_compat(...)</code> and, from schema v055, <code>awa.insert_jobs_compat_batch(...)</code>, as the <a href="../reference/sql-producer-contract/">contract page</a> describes them: signatures, semantics, SQLSTATEs, BLAKE3 <code>unique_key</code> derivation, and <code>ordering_key</code> shard hash, versioned against <code>awa.schema_version</code>. Both remain covered until <a href="https://github.com/hardbyte/awa/issues/342">#342</a> ships <code>awa.insert_job(...)</code> with its contract artifacts and completes the documented migration/deprecation step.</td>
+<td><code>awa.insert_job_compat(...)</code> and, from schema v057, <code>awa.insert_jobs_compat_batch(...)</code>, as the <a href="../reference/sql-producer-contract/">contract page</a> describes them: signatures, semantics, SQLSTATEs, BLAKE3 <code>unique_key</code> derivation, and <code>ordering_key</code> shard hash, versioned against <code>awa.schema_version</code>. Both remain covered until <a href="https://github.com/hardbyte/awa/issues/342">#342</a> ships <code>awa.insert_job(...)</code> with its contract artifacts and completes the documented migration/deprecation step.</td>
 <td>Other internal functions and direct DML against storage tables. The physical implementation behind the compatibility entry points may change without changing its covered contract.</td>
 </tr>
 <tr>

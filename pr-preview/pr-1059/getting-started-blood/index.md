@@ -95,7 +95,7 @@ A worker that handles `send_email` on the `email` queue picks the job up. Withou
 | `run_at` | Schedules the job |
 | `metadata`, `tags` | A JSON object, and up to 20 tags |
 | `unique` | Refuses a job while an equal one holds its key, and can hold the key until a period ends. See [Unique jobs](#unique-jobs). |
-| `ordering_key` | Keeps order when the queue has several [enqueue shards](../configuration/index.md) |
+| `ordering_key` | Keeps order when the queue has several [enqueue shards](../configuration/index.md). A scheduled or retried job doesn't keep it. |
 
 `awa.insert_all` adds jobs made with `awa.prepare` in one statement, all or none.
 

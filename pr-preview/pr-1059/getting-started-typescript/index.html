@@ -2901,7 +2901,7 @@
 </tr>
 <tr>
 <td><code>orderingKey</code></td>
-<td>Keeps order when the queue has several <a href="../configuration/">enqueue shards</a></td>
+<td>Keeps order when the queue has several <a href="../configuration/">enqueue shards</a>. A job that is scheduled or retried loses it.</td>
 </tr>
 </tbody>
 </table>
@@ -2954,7 +2954,7 @@
 </span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="p">});</span>
 </span></code></pre></div>
 <h2 id="retry-deadlocks">Retry deadlocks<a class="headerlink" href="#retry-deadlocks" title="Permanent link">&para;</a></h2>
-<p>An insert locks its queue and priority until the transaction ends. Two transactions that each insert into several queues, in opposite orders, can deadlock, and PostgreSQL aborts one of them with the code <code>40P01</code>. Run that whole transaction again, your own statements included. One <code>insertAll</code> for all the jobs avoids it, because it takes its locks in a fixed order.</p>
+<p>An insert locks its queue and priority until the transaction ends. Two transactions that each insert into several queues, in opposite orders, can deadlock, and PostgreSQL aborts one of them with the code <code>40P01</code>. Run that whole transaction again, your own statements included. One <code>insertAll</code> for all the jobs makes this rare, because it takes its locks in a fixed order.</p>
 <h2 id="what-it-doesnt-do">What it doesn't do<a class="headerlink" href="#what-it-doesnt-do" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Work jobs, or read, cancel or retry them.</li>

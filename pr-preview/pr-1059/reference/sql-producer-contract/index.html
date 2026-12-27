@@ -2872,7 +2872,7 @@
 </span></code></pre></div>
 <p>Each array has one element per job. Rows come back in the order given.</p>
 <p>Prefer this function whenever a transaction adds more than one job. It takes every unique key before it locks a queue, and gives way to a transaction that holds one of them. Separate <code>insert_job_compat</code> calls in one transaction hold a queue while they wait for the next key, which can deadlock with a single insert elsewhere. A few <a href="../../migration-notes-0.7/#v057-batch-inserts-give-way-to-per-row-producers">deadlocks remain possible</a>, so still retry the whole transaction on <code>40P01</code>.</p>
-<p>It needs schema version 55, which AWA 0.6.15 and later install.</p>
+<p>It is covered from schema version 57, or AWA 0.6.16 on the 0.6 line. The function is older, but gives way only from there. Before version 74, either function fails for a queue name longer than 59 bytes, and a batch then adds none of its jobs.</p>
 <p>The casts let a driver send every value as text. Both functions return a row of <code>awa.jobs</code>, so select the columns you need: drivers often can't read <code>awa.job_state</code> unless it is cast.</p>
 <h2 id="values">Values<a class="headerlink" href="#values" title="Permanent link">&para;</a></h2>
 <table>
@@ -2913,7 +2913,7 @@
 </tr>
 <tr>
 <td>ordering_key</td>
-<td>Any bytes. Jobs that share it keep their order on a queue with several <a href="../../configuration/#sharding-the-enqueue-head-per-queue">enqueue shards</a>. The batch function takes <a href="#ordering-keys">its hash</a> instead.</td>
+<td>Any bytes. Available jobs that share it keep their order on a queue with several <a href="../../configuration/#sharding-the-enqueue-head-per-queue">enqueue shards</a>. A scheduled or retried job doesn't keep its key, so it can join another shard when it falls due. The batch function takes <a href="#ordering-keys">its hash</a> instead.</td>
 </tr>
 </tbody>
 </table>
@@ -2937,7 +2937,7 @@
 </tr>
 <tr>
 <td><code>22023</code></td>
-<td>The state isn't allowed, or the arrays differ in length</td>
+<td>The state isn't allowed, or the arrays differ in length. An empty kind array adds nothing, whatever the others hold.</td>
 </tr>
 <tr>
 <td><code>22004</code></td>
