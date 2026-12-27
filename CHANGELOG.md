@@ -23,6 +23,11 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ### Fixed
 
+- **Draining a queue leaves out jobs enqueued after it started.** An available
+  job enqueued while the drain worked through the scheduled ones was cancelled
+  too. The drain also reaches a waiting job whose callback times out while it
+  runs. 0.6.20 and later 0.6 releases already did both; 0.7.0-alpha.2 and
+  0.7.0-rc.1 do not.
 - **Completing jobs stays fast while many long-running jobs are parked.** The
   check that a finished job has no lease could read every parked one for each
   job, under a plan PostgreSQL had kept from when none were parked. With 4,000
