@@ -138,8 +138,10 @@ including `queue`, which is its own argument, and `deadline_duration`, which SQL
 can't set. Unique keys match Rust's and Python's, except for arguments with
 floats from 1e16 up or `-0.0`: send those as text or integers. SQLSTATE `23505`
 is a duplicate; class `22` is a wrong request. Don't call
-`awa.insert_job_compat` from new code. The contract is
-`docs/add-jobs-from-sql.md`.
+`awa.insert_job_compat` for a single job in new code. The contract is
+`docs/add-jobs-from-sql.md`. For many jobs in one transaction,
+`awa.insert_jobs_compat_batch` deadlocks far less but leaves the key and state to
+you: `docs/reference/sql-producer-contract.md`.
 
 Enqueues and retries that commit their own transaction (`QueueStorage::enqueue_batch`,
 `enqueue_params_copy`, `retry_job`, DLQ retries) send their queue wake-ups in the

@@ -121,3 +121,56 @@ test "a batch is all or none, and answers in the order asked" {
         assert one(mut conn, COUNT, clash)? == "0"
     }
 }
+
+@tag("postgres")
+test "a batch stores what single inserts store" {
+    provide { std.sys.Host } {
+        let conn = open()?
+        defer pg.Conn.close(move conn)
+        let queue = fresh_queue()?
+        let at = std.time.parse_rfc3339("2100-01-02T03:04:05.123456Z")?
+        let meta = std.json.object()
+        meta.push("a\\b", std.json.Value.Str("{\"c\",NULL}"))
+        let jobs: Vec<Prepared> = [
+            prepare(email("back\\slash, \"quote\" {brace} é"), Options {
+                queue: queue.clone(), max_attempts: 3, tags: ["a,b", "\"q\"", "\\", ""], metadata: .Some(meta.finish()),
+                ordering_key: .Some([0, 255]), unique: .Some(Unique { by_queue: true }),
+            })?,
+            prepare(email("NULL"), Options { queue: queue.clone(), run_at: .Some(at) })?,
+        ]
+        let batch = insert_all(mut conn, jobs)?
+        assert batch.len() == 2
+        // Every column but the ids and the times that differ from one insert to the next.
+        let row_sql = "SELECT concat_ws('|', kind, args, state, priority, max_attempts, metadata, array_to_json(tags), encode(unique_key, 'hex'), unique_states, CASE WHEN state = 'scheduled' THEN run_at END) FROM awa.jobs WHERE id = $1::bigint"
+        for i in 0..jobs.len() {
+            let from_batch = one(mut conn, row_sql, "${batch[i].id}")?
+            let _ = one(mut conn, "WITH gone AS (DELETE FROM awa.job_unique_claims WHERE job_id = $1::bigint RETURNING 1) SELECT count(*) FROM gone", "${batch[i].id}")?
+            let single = insert_prepared(mut conn, jobs[i])?
+            assert single.state == batch[i].state
+            assert one(mut conn, row_sql, "${single.id}")? == from_batch
+        }
+        assert insert_all(mut conn, [])?.len() == 0
+    }
+}
+
+@tag("postgres")
+test "an ordering key keeps its shard, alone or in a batch" {
+    provide { std.sys.Host } {
+        let conn = open()?
+        defer pg.Conn.close(move conn)
+        let queue = fresh_queue()?
+        assert one(mut conn, "INSERT INTO awa.queue_meta (queue, enqueue_shards) VALUES ($1, 16) RETURNING enqueue_shards", queue)? == "16"
+        let batch: Vec<Prepared> = []
+        for i in 0..200u32 {
+            let key = std.bytes.of_str("customer-${i % 40}")
+            let job = prepare(email("${i % 40}"), Options { queue: queue.clone(), ordering_key: .Some(key) })?
+            if (i / 40) % 2 == 0 { let _ = insert_prepared(mut conn, job)? } else { batch.push(job) }
+        }
+        let rows = insert_all(mut conn, batch)?
+        assert rows.len() == 80
+        let schema = one(mut conn, "SELECT quote_ident(awa.active_queue_storage_schema()) WHERE $1 = ''", "")?
+        // 40 keys, each on one shard, over most of the 16.
+        let spread = one(mut conn, "SELECT concat_ws(' ', count(DISTINCT args->>'to'), count(DISTINCT (args->>'to', enqueue_shard)), count(DISTINCT enqueue_shard) > 8) FROM $schema.ready_entries WHERE queue = $1", queue)?
+        assert spread == "40 40 t"
+    }
+}

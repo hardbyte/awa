@@ -61,7 +61,7 @@ A unique job is refused while another job holds its key.
 | `period_seconds` | Allow one job in each period of this length, counted from the Unix epoch by the database's clock. The key is held until the period ends, even if the job finishes sooner | The key is held as long as the job is kept |
 | `states` | The states in which a job holds its key, from `scheduled`, `available`, `running`, `completed`, `retryable`, `failed`, `cancelled` and `waiting_external` | The first five |
 
-The `kind` is always part of the key. The function computes the same key as the Rust and Python clients, so a job added from SQL and one added from Rust refuse each other. [ADR-057](adr/057-unique-claim-lifetime.md) says how long a key is held.
+The `kind` is always part of the key. The function computes the same key as the Rust and Python clients, so a job added from SQL and one added from Rust refuse each other. Their `args` must be the same JSON, though: JavaScript writes a time as `2026-01-01T00:00:00.000Z` where Rust writes `2026-01-01T00:00:00Z`. [This table](reference/sql-producer-contract.md#canonical-json) shows what Rust's types print. [ADR-057](adr/057-unique-claim-lifetime.md) says how long a key is held.
 
 Computing a key takes the database about 0.2 ms for 200 bytes of arguments, and 0.6 ms for each KB. For large arguments, consider `by_args: false`.
 
@@ -93,7 +93,11 @@ An error adds no job, and like any PostgreSQL error it aborts your transaction. 
 
 The text of the message may change between releases. Handle any other code as you do for your own statements.
 
-To add several jobs in one transaction without deadlocking against another producer, add them in the same order everywhere, for example by queue, priority and then arguments. A deadlock is still possible when jobs are unique, so be ready to run the whole transaction again on `40P01`.
+## Several jobs in one transaction
+
+Several calls in one transaction can deadlock with another producer. Add the jobs in the same order everywhere, for example by queue, priority and then arguments, and be ready to run the whole transaction again on `40P01`, above all when jobs are unique.
+
+For many jobs, [`awa.insert_jobs_compat_batch`](reference/sql-producer-contract.md#add-many-jobs) is faster and deadlocks far less. You then work out the state and the unique key yourself, as [its page](reference/sql-producer-contract.md) describes. To have PostgreSQL compute the keys, add the jobs one at a time.
 
 ## Check your producer
 
@@ -141,14 +145,14 @@ The key is the first 16 bytes of the BLAKE3 hash of these parts, joined by a zer
 
 1. The `kind`, in UTF-8.
 2. The `queue`, in UTF-8, with `by_queue`.
-3. The `args`, with `by_args`, as JSON text without spaces and with each object's keys in byte order. Text is escaped only where JSON requires it. Numbers print as Rust's `serde_json` prints them.
+3. The `args`, with `by_args`, as [canonical JSON](reference/sql-producer-contract.md#canonical-json).
 4. The number of the period, counted from the Unix epoch, as eight bytes with the lowest first.
 
 `jsonb` keeps a number's value but not how it was written, and the key follows what `jsonb` keeps. The Rust and Python clients see the number first. So their key differs from SQL's for a whole number written with an exponent, which Python and Rust do with floats from 10¹⁶ up and Java from 10⁷ up, and for `-0.0`. A 32-bit float in a Rust type is another such value, because Rust widens `0.1` to `0.10000000149011612`. If a value like these has to be unique across clients, send it as text or as an integer.
 
 ## Moving from `insert_job_compat`
 
-`awa.insert_job_compat` still works and stays covered by the stability policy. Move a producer when it suits you, and use `awa.insert_job` in new code.
+[`awa.insert_job_compat`](reference/sql-producer-contract.md) still works and stays covered by the stability policy. Move a producer when it suits you, and use `awa.insert_job` in new code.
 
 | `insert_job_compat` | `insert_job` |
 | --- | --- |

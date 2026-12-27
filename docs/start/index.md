@@ -12,7 +12,7 @@ All AWA clients use the same PostgreSQL schema and job model. Choose by where th
 | An operator or migration job | [`awa-cli`](cli.md) | Migrations, health checks, queue/job inspection, DLQ administration, and the web UI |
 | A producer in Blood | [`awa-blood`](../getting-started-blood.md) | Early preview: adds jobs only, and may change or be removed in any release |
 
-A client marked early preview carries no compatibility promise. [ADR-059](../adr/059-clients-in-other-languages.md) says what that means, and what a client for another language needs. Without one, a producer can call [`awa.insert_job`](../add-jobs-from-sql.md) directly.
+A client marked early preview carries no compatibility promise. [ADR-059](../adr/059-clients-in-other-languages.md) says what that means, and what a client for another language needs. Without one, a producer can call [`awa.insert_job`](../add-jobs-from-sql.md) directly, or the [batch function](../reference/sql-producer-contract.md#add-many-jobs) for many jobs at once.
 
 ## What every deployment needs
 

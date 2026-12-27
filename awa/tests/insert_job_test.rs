@@ -222,10 +222,20 @@ async fn sql_computes_the_keys_the_rust_client_does() {
 #[tokio::test]
 async fn sql_matches_the_shared_vectors() {
     let db = TestDatabase::queue_storage().await;
-    let vectors = include_str!("../../awa-model/tests/fixtures/unique_key_vectors.jsonl");
+    let from_text = include_str!("../../awa-model/tests/fixtures/unique_key_vectors.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap());
+    let typed = include_str!("../../awa-model/tests/fixtures/typed_args_vectors.jsonl")
+        .lines()
+        .map(|line| {
+            let vector: Value = serde_json::from_str(line).unwrap();
+            json!({
+                "kind": "typed_args", "queue": null, "bucket": null, "by_args": true,
+                "args": vector["canonical"], "key": vector["key"],
+            })
+        });
     let (mut same, mut changed) = (0, 0);
-    for line in vectors.lines() {
-        let vector: Value = serde_json::from_str(line).unwrap();
+    for vector in from_text.chain(typed) {
         let args = vector["by_args"]
             .as_bool()
             .unwrap()
@@ -243,17 +253,19 @@ async fn sql_matches_the_shared_vectors() {
         .await
         .unwrap();
         let rust = compute_unique_key(kind, queue, read_back.as_ref(), bucket);
-        assert_eq!(key, rust, "{line}");
-        if args.map(|args| serde_json::from_str(args).unwrap()) == read_back {
+        assert_eq!(key, rust, "{vector}");
+        // Compared as text, because -0.0 and 0.0 are equal as numbers.
+        let sent = args.map(|args| serde_json::from_str::<Value>(args).unwrap().to_string());
+        if sent == read_back.map(|args| args.to_string()) {
             let hex: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
-            assert_eq!(hex, vector["key"].as_str().unwrap(), "{line}");
+            assert_eq!(hex, vector["key"].as_str().unwrap(), "{vector}");
             same += 1;
         } else {
             changed += 1;
         }
     }
     assert!(
-        same > 250 && changed > 5,
+        same > 300 && changed > 5,
         "{same} the same, {changed} changed"
     );
 }
