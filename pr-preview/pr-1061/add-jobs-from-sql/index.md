@@ -47,7 +47,7 @@ A key that isn't in this table is an error, so a misspelled option never passes 
 | `metadata` | An object, at most 100 levels deep. Keys that start with `awa:` are [reserved](../stability/index.md#surfaces) | `{}` |
 | `tags` | Up to 20 strings | None |
 | `unique` | An object, below. `{}` takes its defaults | The job isn't unique |
-| `ordering_key` | Text. Jobs with the same key keep their order when the queue has several [enqueue shards](../configuration/index.md) | No order across shards |
+| `ordering_key` | Text. Jobs with the same key and priority keep their order when the queue has several [enqueue shards](../configuration/index.md#sharding-the-enqueue-head-per-queue) | No order across shards |
 | `ordering_key_hex` | The same for a key that isn't text, as hex digits | |
 
 An ordering key has no effect on a job with `run_at`.
