@@ -17,6 +17,12 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   TypeScript or JavaScript, singly or in batches, in your own transactions and
   with the same unique keys as Rust. It doesn't work them, and it isn't on npm.
   See [the guide](docs/getting-started-typescript.md).
+- **The SQL batch insert, `awa.insert_jobs_compat_batch`, is now covered** by
+  the [stability policy](docs/stability.md). Clients in other languages can add
+  many jobs without the deadlocks that separate inserts risk. The new
+  [SQL producer contract](docs/reference/sql-producer-contract.md) page
+  documents it, `awa.insert_job_compat`, the unique key hash and the shared test
+  vectors. Neither function changed.
 
 ### Fixed
 

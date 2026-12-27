@@ -14,6 +14,7 @@ on:
       - awa-model/src/unique.rs
       - awa-model/tests/fixtures/**
       - awa/tests/other_language_client_test.rs
+      - awa-python/tests/test_other_language_client.py
   pull_request:
     paths: *paths
   workflow_dispatch:
@@ -57,6 +58,10 @@ jobs:
           cache-dependency-path: awa-typescript/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            awa-python -> target
       - name: Migrate the test database
         run: cargo run -p awa-cli -- --database-url "$DATABASE_URL" migrate
       - name: Check, test and pack the client
@@ -66,7 +71,17 @@ jobs:
           npm run check
           npm test
           npm pack
-      - name: Run its jobs on a real worker
+      - name: Run its jobs on a Rust worker
         run: cargo test -p awa --test other_language_client_test -- --ignored
+        env:
+          AWA_CLIENT_EXAMPLE: ${{ github.workspace }}/awa-typescript/example/enqueue.ts
+      - uses: astral-sh/setup-uv@v8.2.0
+      - name: Run its jobs on a Python worker
+        working-directory: awa-python
+        run: |
+          uv venv .venv
+          uv pip install maturin pytest pytest-asyncio
+          .venv/bin/maturin develop
+          .venv/bin/pytest tests/test_other_language_client.py -v
         env:
           AWA_CLIENT_EXAMPLE: ${{ github.workspace }}/awa-typescript/example/enqueue.ts

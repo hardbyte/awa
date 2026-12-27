@@ -147,6 +147,14 @@ priv fn with_field(object: std.json.Value, key: str, value: std.json.Value) -> s
     out.finish()
 }
 
+/// What `awa.insert_jobs_compat_batch` takes in place of an ordering key. `awa.insert_job_compat`
+/// computes the same number, so a key gets the same shard from either.
+pub fn ordering_hash(key: [u8]) -> u64 {
+    let hash: u64 = 14_695_981_039_346_656_037
+    for i in 0..key.len() { hash = hash.wrapping_mul(1_099_511_628_211).wrapping_add(key[i].to_u64()) }
+    hash
+}
+
 priv fn has_nul(s: str) -> bool { s.contains("\0") }
 
 priv fn check_name(what: str, name: str) fails { Error } {

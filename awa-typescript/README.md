@@ -23,4 +23,4 @@ npm run check
 npm test
 ```
 
-`test/vectors.test.ts` checks unique keys against [`unique_key_vectors.jsonl`](../awa-model/tests/fixtures/unique_key_vectors.jsonl), which a Rust test holds Awa itself to. [The workflow](../.github/workflows/typescript-client.yml) also runs the example's jobs on a real Rust worker. It is apart from the main CI, so a problem here can't hold up an Awa release.
+`test/vectors.test.ts` checks unique keys and ordering keys against [Awa's shared vectors](../docs/reference/sql-producer-contract.md#test-vectors), which Rust tests hold Awa itself to. [The workflow](../.github/workflows/typescript-client.yml) also runs the example's jobs on a real Rust and a real Python worker. It is apart from the main CI, so a problem here can't hold up an Awa release.

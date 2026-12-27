@@ -1,9 +1,14 @@
-//! A real worker on jobs that the Blood client (`awa-blood`) added. The Blood workflow runs it:
+//! A real worker on the jobs that a client in another language added.
+//!
+//! `AWA_CLIENT_EXAMPLE` names the client's example program. It takes a queue, reads `DATABASE_URL`,
+//! and adds the jobs `awa-blood/example/enqueue.blood` does. Each client's own workflow runs this:
 //!
 //! ```sh
 //! (cd awa-blood && blood build awa.example.main -o /tmp/enqueue)
-//! AWA_BLOOD_EXAMPLE=/tmp/enqueue cargo test -p awa --test blood_client_test -- --ignored
+//! AWA_CLIENT_EXAMPLE=/tmp/enqueue cargo test -p awa --test other_language_client_test -- --ignored
 //! ```
+//!
+//! `awa-python/tests/test_other_language_client.py` is the same for a Python worker.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use awa::{AwaError, Client, InsertOpts, JobArgs, JobResult, QueueConfig, UniqueOpts};
@@ -20,20 +25,25 @@ struct SendEmail {
 }
 
 #[tokio::test]
-#[ignore = "needs AWA_BLOOD_EXAMPLE, the built awa-blood example"]
-async fn a_worker_finishes_the_jobs_blood_adds() {
-    let example = std::env::var("AWA_BLOOD_EXAMPLE").expect("AWA_BLOOD_EXAMPLE");
+#[ignore = "needs AWA_CLIENT_EXAMPLE, a client's example program"]
+async fn a_worker_finishes_the_jobs_a_client_adds() {
+    let example = std::env::var("AWA_CLIENT_EXAMPLE").expect("AWA_CLIENT_EXAMPLE");
     let db = TestDatabase::queue_storage().await;
-    let queue = "blood";
+    let queue = "client";
+    sqlx::query("INSERT INTO awa.queue_meta (queue, enqueue_shards) VALUES ($1, 4)")
+        .bind(queue)
+        .execute(db.pool())
+        .await
+        .expect("shard the queue");
     let status = tokio::process::Command::new(example)
         .arg(queue)
         .env("DATABASE_URL", db.url())
         .status()
         .await
-        .expect("run the Blood example");
+        .expect("run the example");
     assert!(status.success(), "{status}");
 
-    // The key Blood computed must stop the same job from Rust.
+    // The key the client computed must stop the same job from Rust.
     let twin = SendEmail {
         to: "unique@example.com".into(),
         template: "welcome".into(),
@@ -72,13 +82,11 @@ async fn a_worker_finishes_the_jobs_blood_adds() {
             .unwrap_or_else(|_| panic!("only {handled:?} ran"))
             .expect("the worker is running");
         assert_eq!(template, "welcome");
-        assert_eq!(
-            tags.contains(&"blood".to_string()),
-            to.starts_with("committed")
-        );
+        // The committed job has one tag, the client's language.
+        assert_eq!(tags.len(), usize::from(to.starts_with("committed")));
         assert!(handled.insert(to.clone()), "{to} ran twice");
     }
-    // Includes that the job Blood rolled back never ran.
+    // Includes that the job the client rolled back never ran.
     assert_eq!(handled, expected);
     client.shutdown(Duration::from_secs(5)).await;
     assert!(runs.try_recv().is_err(), "an extra job ran");

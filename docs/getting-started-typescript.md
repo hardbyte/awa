@@ -97,6 +97,7 @@ Rust and TypeScript compute the same key when the arguments have the same JSON, 
 | `f64` | `float(x)`, from `awa-client`. Rust writes 5 as `5.0`, and JavaScript can't tell the two apart. |
 | `f32` | `float(Math.fround(x))` |
 | `i64`, `u64` | A number, or a `bigint` from 2<sup>53</sup> up |
+| `Vec<u8>` | An array of numbers |
 | `Option` | `null` for `None`. Leave the field out only if the type has `skip_serializing_if`. |
 | `chrono::DateTime<Utc>` | The string it writes, without a zero fraction: `2026-01-01T00:00:00Z`, not `.000Z` |
 
@@ -122,6 +123,6 @@ An insert locks its queue and priority until the transaction ends. Two transacti
 - Work jobs, or read, cancel or retry them.
 - Skip duplicates in a batch. One duplicate refuses the whole `insertAll`.
 - Link a job to the caller's trace by itself. Set `awa:traceparent` in `metadata` to a W3C `traceparent` to do that.
-- Match unique keys with a Rust application whose build turns on `serde_json`'s `preserve_order` feature, which changes the keys that application computes.
+- Match unique keys with every build of a Rust application. `serde_json`'s `preserve_order` feature changes the keys, and so does a version before 1.0.147 for floats of 10<sup>16</sup> and up. The [contract page](reference/sql-producer-contract.md#canonical-json) has the details.
 
 It is tested on Node.js 22 with `pg` and postgres.js. Bun, Deno and other drivers aren't tested.
