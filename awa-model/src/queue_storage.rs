@@ -14934,11 +14934,11 @@ impl QueueStorage {
     /// `queue` and its stripes (`queue#N`), returning how many were cancelled.
     ///
     /// Jobs enqueued after the drain starts are left alone, and so are running
-    /// jobs. Scheduled, retryable and available jobs are cancelled a chunk at
-    /// a time, each chunk in its own transaction, so a large backlog costs a
+    /// jobs. Waiting jobs go through [`Self::cancel_jobs_by_ids`], then
+    /// scheduled, retryable and available jobs are cancelled a chunk at a
+    /// time, each chunk in its own transaction, so a large backlog costs a
     /// few statements per chunk rather than per job and holds row locks for
     /// one chunk at a time. Rows another transaction has locked are skipped.
-    /// Waiting jobs go through [`Self::cancel_jobs_by_ids`].
     pub(crate) async fn drain_queue(&self, pool: &PgPool, queue: &str) -> Result<u64, AwaError> {
         let schema = self.schema();
         let job_id_bound: i64 = sqlx::query_scalar(audited_sql(format!(
@@ -14949,6 +14949,28 @@ impl QueueStorage {
         .map_err(map_sqlx_error)?;
 
         let mut drained = 0u64;
+        // Waiting jobs first, then deferred, then ready: the order jobs move
+        // between them. A waiting job whose callback times out becomes
+        // retryable, and a deferred job is promoted to ready, so a job that
+        // moves while the drain runs is still drained.
+        let waiting: Vec<i64> = sqlx::query_scalar(audited_sql(format!(
+            r#"
+            SELECT job_id
+            FROM {schema}.leases
+            WHERE {queues}
+              AND state = 'waiting_external'
+              AND job_id < $2
+            ORDER BY job_id
+            "#,
+            queues = queue_and_stripes_sql("queue", "$1"),
+        )))
+        .bind(queue)
+        .bind(job_id_bound)
+        .fetch_all(pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        drained += self.cancel_jobs_by_ids(pool, &waiting).await?.len() as u64;
+
         let mut after_job_id = i64::MIN;
         loop {
             let mut tx = pool
@@ -14998,7 +15020,9 @@ impl QueueStorage {
                 .await
                 .map_err(map_sqlx_error)?;
             self.lock_claim_heads_tx(&mut tx, &lanes).await?;
-            let cancelled = self.cancel_available_chunk_tx(&mut tx, &mut lanes).await?;
+            let cancelled = self
+                .cancel_available_chunk_tx(&mut tx, &mut lanes, job_id_bound)
+                .await?;
             tx.commit().await.map_err(map_sqlx_error)?;
             self.skip_spent_claim_prefixes(pool, &lanes).await?;
             drained += cancelled as u64;
@@ -15008,24 +15032,6 @@ impl QueueStorage {
             lanes.retain(|lane| lane.from_seq < lane.to_seq);
         }
         self.skip_spent_claim_prefixes(pool, &drained_lanes).await?;
-
-        let waiting: Vec<i64> = sqlx::query_scalar(audited_sql(format!(
-            r#"
-            SELECT job_id
-            FROM {schema}.leases
-            WHERE {queues}
-              AND state = 'waiting_external'
-              AND job_id < $2
-            ORDER BY job_id
-            "#,
-            queues = queue_and_stripes_sql("queue", "$1"),
-        )))
-        .bind(queue)
-        .bind(job_id_bound)
-        .fetch_all(pool)
-        .await
-        .map_err(map_sqlx_error)?;
-        drained += self.cancel_jobs_by_ids(pool, &waiting).await?.len() as u64;
 
         Ok(drained)
     }
@@ -15117,13 +15123,13 @@ impl QueueStorage {
         Ok((cancelled, last_job_id))
     }
 
-    /// Cancel up to [`DRAIN_BATCH_SIZE`] available jobs from `lanes`,
-    /// returning how many were cancelled and the claim-cursor advances that
-    /// skip them.
+    /// Cancel up to [`DRAIN_BATCH_SIZE`] available jobs from `lanes` with ids
+    /// below `job_id_bound`, returning how many were cancelled.
     async fn cancel_available_chunk_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         lanes: &mut [DrainLane],
+        job_id_bound: i64,
     ) -> Result<usize, AwaError> {
         let schema = self.schema();
         let claimed = self.ready_row_claimed_sql("ready");
@@ -15182,6 +15188,7 @@ impl QueueStorage {
                       AND ready.enqueue_shard = heads.enqueue_shard
                       AND ready.lane_seq >= segment.from_seq
                       AND ready.lane_seq < segment.to_seq
+                      AND ready.job_id < $7
                       AND NOT (
                           EXISTS (
                               SELECT 1 FROM {schema}.ready_tombstones AS tomb
@@ -15243,6 +15250,7 @@ impl QueueStorage {
         .bind(lanes.iter().map(|lane| lane.from_seq).collect::<Vec<_>>())
         .bind(lanes.iter().map(|lane| lane.to_seq).collect::<Vec<_>>())
         .bind(DRAIN_BATCH_SIZE)
+        .bind(job_id_bound)
         .fetch_all(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
