@@ -217,6 +217,41 @@ async fn sql_computes_the_keys_the_rust_client_does() {
     }
 }
 
+/// Half the smallest double, 2^-1075, is where a number starts to round to it
+/// rather than to zero.
+#[tokio::test]
+async fn numbers_too_small_for_a_double_round_as_rust_rounds_them() {
+    let db = TestDatabase::queue_storage().await;
+    let half: String =
+        sqlx::query_scalar("SELECT '0.' || lpad((5::numeric ^ 1075)::text, 1075, '0')")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    for (number, expected) in [
+        ("1e-400".to_owned(), "0.0"),
+        ("2.4703282292062327e-324".into(), "0.0"),
+        (half.clone(), "0.0"),
+        (format!("{half}1"), "5e-324"),
+        ("2.47032822920623275e-324".into(), "5e-324"),
+        ("7.4e-324".into(), "5e-324"),
+        ("7.5e-324".into(), "1e-323"),
+    ] {
+        for (number, expected) in [
+            (format!("-{number}"), format!("-{expected}")),
+            (number, expected.to_owned()),
+        ] {
+            let rust: Value = serde_json::from_str(&number).unwrap();
+            assert_eq!(rust.to_string(), expected, "{number}");
+            let sql: String = sqlx::query_scalar("SELECT awa.unique_key_json($1::text::jsonb)")
+                .bind(&number)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+            assert_eq!(sql, expected, "{number}");
+        }
+    }
+}
+
 /// SQL's key is the one Rust computes from the arguments as PostgreSQL returns
 /// them, and so the shared vector's, unless `jsonb` changed how a number reads.
 #[tokio::test]

@@ -21,7 +21,9 @@ import json
 import pathlib
 import subprocess
 import sys
+import threading
 
+ANSWER_SECONDS = 60
 CASES = pathlib.Path(__file__).with_name("cases.json")
 
 
@@ -97,9 +99,13 @@ def main():
     def add(job):
         producer.stdin.write(json.dumps(job) + "\n")
         producer.stdin.flush()
+        # Killing the producer ends the read below.
+        deadline = threading.Timer(ANSWER_SECONDS, producer.kill)
+        deadline.start()
         line = producer.stdout.readline()
+        deadline.cancel()
         if not line:
-            sys.exit(f"the producer stopped at {job!r:.200}")
+            sys.exit(f"the producer stopped, or didn't answer in {ANSWER_SECONDS} s, at {job!r:.200}")
         return json.loads(line)
 
     cases = read_json(CASES.read_text(encoding="utf-8"))

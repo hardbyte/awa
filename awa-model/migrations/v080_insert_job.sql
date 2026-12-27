@@ -219,8 +219,12 @@ BEGIN
         THEN
             RETURN v_text;
         END IF;
-        -- PostgreSQL refuses to round a smaller number to a float.
-        IF pg_catalog.abs(v_number) < 2.4703282292062328e-324 THEN
+        -- PostgreSQL refuses to round a number to a float that is zero, which
+        -- is what half the smallest double, 2^-1075, and anything below it
+        -- rounds to.
+        IF pg_catalog.abs(v_number) < 1e-323
+            AND pg_catalog.abs(v_number) * 2::numeric ^ 1075 <= 1
+        THEN
             RETURN CASE WHEN v_number < 0 THEN '-0.0' ELSE '0.0' END;
         END IF;
         v_text := pg_catalog.abs(v_number::float8)::text;
