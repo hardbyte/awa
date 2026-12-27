@@ -67,4 +67,7 @@ async def test_a_python_worker_finishes_the_jobs_a_client_adds():
         await client.shutdown()
         assert runs.empty()
     finally:
-        await client.close()
+        try:
+            await client.shutdown()
+        finally:
+            await client.close()
