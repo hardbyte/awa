@@ -47,14 +47,14 @@ A key that isn't in this table is an error, so a misspelled option never passes 
 | `metadata` | An object, at most 100 levels deep. Keys that start with `awa:` are [reserved](../stability/index.md#surfaces) | `{}` |
 | `tags` | Up to 20 strings | None |
 | `unique` | An object, below. `{}` takes its defaults | The job isn't unique |
-| `ordering_key` | Text. Jobs with the same key and priority keep their order when the queue has several [enqueue shards](../configuration/index.md#sharding-the-enqueue-head-per-queue) | No order across shards |
+| `ordering_key` | Text. Jobs with the same key and priority are claimed in the order they were added, also when the queue has several [enqueue shards](../configuration/index.md#sharding-the-enqueue-head-per-queue) | No order across shards |
 | `ordering_key_hex` | The same for a key that isn't text, as hex digits | |
 
-An ordering key has no effect on a job with `run_at`.
+An ordering key has no effect on a job with `run_at`, and a retried job doesn't keep it. It orders when jobs start, not when they finish: two workers can run jobs with the same key at once.
 
 ### Unique jobs
 
-A unique job is refused while another job holds its key.
+A unique job is refused while another job holds its key. A job only takes or checks its key in the states it names, so with `states` that leave out its starting state, it is added even if the key is taken.
 
 | Key in `unique` | Value | When it isn't given |
 | --- | --- | --- |

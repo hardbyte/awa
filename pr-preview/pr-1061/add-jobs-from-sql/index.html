@@ -2967,7 +2967,7 @@
 </tr>
 <tr>
 <td><code>ordering_key</code></td>
-<td>Text. Jobs with the same key and priority keep their order when the queue has several <a href="../configuration/#sharding-the-enqueue-head-per-queue">enqueue shards</a></td>
+<td>Text. Jobs with the same key and priority are claimed in the order they were added, also when the queue has several <a href="../configuration/#sharding-the-enqueue-head-per-queue">enqueue shards</a></td>
 <td>No order across shards</td>
 </tr>
 <tr>
@@ -2977,9 +2977,9 @@
 </tr>
 </tbody>
 </table>
-<p>An ordering key has no effect on a job with <code>run_at</code>.</p>
+<p>An ordering key has no effect on a job with <code>run_at</code>, and a retried job doesn't keep it. It orders when jobs start, not when they finish: two workers can run jobs with the same key at once.</p>
 <h3 id="unique-jobs">Unique jobs<a class="headerlink" href="#unique-jobs" title="Permanent link">&para;</a></h3>
-<p>A unique job is refused while another job holds its key.</p>
+<p>A unique job is refused while another job holds its key. A job only takes or checks its key in the states it names, so with <code>states</code> that leave out its starting state, it is added even if the key is taken.</p>
 <table>
 <thead>
 <tr>

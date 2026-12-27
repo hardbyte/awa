@@ -2914,7 +2914,7 @@
 </tr>
 <tr>
 <td>ordering_key</td>
-<td>Any bytes. Available jobs that share it and a priority keep their order on a queue with several <a href="../../configuration/#sharding-the-enqueue-head-per-queue">enqueue shards</a>. A scheduled or retried job doesn't keep its key, so it can join another shard when it falls due. The batch function takes <a href="#ordering-keys">its hash</a> instead.</td>
+<td>Any bytes. Available jobs that share it and a priority are claimed in the order they were added, though workers can run them at the same time and finish them in another. This also holds on a queue with several <a href="../../configuration/#sharding-the-enqueue-head-per-queue">enqueue shards</a>. A scheduled or retried job doesn't keep its key, so it can join another shard when it falls due. The batch function takes <a href="#ordering-keys">its hash</a> instead.</td>
 </tr>
 </tbody>
 </table>
