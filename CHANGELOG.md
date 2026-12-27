@@ -28,6 +28,13 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   hours, up to 16 KB each, so `awa serve` could reach gigabytes after thousands
   of restarts. PostgreSQL now counts the stopped ones; the numbers shown are the
   same. Workers sharing a fleet rate limit also read only live workers now.
+- **Retrying many dead letters at once no longer takes gigabytes.**
+  `dlq::bulk_retry_from_dlq_matching` and `POST /api/dlq/bulk-retry` loaded
+  every matching job whole, and a job retried many times carries a long error
+  history: 3,500 jobs with 300 errors each took `awa serve` to 1.1 GB, now under
+  50 MB. They move 100 jobs at a time, still in one transaction that retries
+  every job or none. The CLI, the Python client and the web UI use batch
+  operations and were not affected.
 - **Draining a queue leaves out jobs enqueued after it started.** An available
   job enqueued while the drain worked through the scheduled ones was cancelled
   too. The drain also reaches a waiting job whose callback times out while it
