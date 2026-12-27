@@ -210,18 +210,16 @@ impl Capture {
         }
     }
 
-    /// Every row of the completed file. Call once the memory gate has been judged: the
-    /// rows of a long run are large.
-    pub fn rows(&self) -> Result<Vec<Value>, String> {
-        let read = |error: &dyn std::fmt::Display| format!("could not read {FILE_NAME}: {error}");
-        let file = std::fs::File::open(self.dir.join(FILE_NAME)).map_err(|error| read(&error))?;
-        BufReader::new(file)
+    /// The rows of the completed file, read one at a time: after a 12-hour run the file
+    /// holds gigabytes, and its rows as JSON values take several times that.
+    pub fn rows(&self) -> Result<impl Iterator<Item = Result<Value, String>>, String> {
+        fn read(error: impl std::fmt::Display) -> String {
+            format!("could not read {FILE_NAME}: {error}")
+        }
+        let file = std::fs::File::open(self.dir.join(FILE_NAME)).map_err(read)?;
+        Ok(BufReader::new(file)
             .lines()
-            .map(|line| {
-                serde_json::from_str(&line.map_err(|error| read(&error))?)
-                    .map_err(|error| read(&error))
-            })
-            .collect()
+            .map(|line| serde_json::from_str(&line.map_err(read)?).map_err(read)))
     }
 }
 
@@ -434,7 +432,11 @@ mod tests {
             .provider
             .force_flush()
             .expect("export after the finish");
-        let rows = capture.rows().expect("read the file");
+        let rows: Vec<Value> = capture
+            .rows()
+            .expect("open the file")
+            .collect::<Result<_, _>>()
+            .expect("read the file");
         assert!(rows.len() >= 3, "one row per export: {rows:?}");
         assert!(rows.iter().all(|row| row["name"] == PRUNE_ATTEMPTS));
         assert_eq!(rows.last().expect("a row")["value"], 6);
