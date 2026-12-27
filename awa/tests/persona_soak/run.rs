@@ -355,14 +355,17 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
         }
     }
     super::gate_metrics::reconcile(&shared);
-    let (maintenance, maintenance_rows) = match maintenance_metrics {
+    let (maintenance, maintenance_series) = match maintenance_metrics {
         Some(Ok(capture)) => {
             let summary = capture.finish();
-            let rows = summary
+            let series = summary
                 .as_ref()
                 .map_err(Clone::clone)
-                .and_then(|_| capture.rows());
-            (summary, rows)
+                .and_then(|_| capture.rows())
+                .and_then(|rows| {
+                    super::maintenance_checks::Series::from_rows(rows, shared.started_epoch_ms)
+                });
+            (summary, series)
         }
         Some(Err(error)) => (Err(error.clone()), Err(error)),
         None => {
@@ -388,8 +391,8 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
     };
     let progress = super::maintenance_checks::evaluate(
         &shared,
-        maintenance_rows
-            .as_deref()
+        maintenance_series
+            .as_ref()
             .map_err(|reason| reason.as_str()),
     );
     let admin_latency = super::admin_latency::evaluate(&shared);
