@@ -36,6 +36,10 @@ async fn insert_job(pool: &PgPool, job: &Value) -> Result<Inserted, String> {
         })
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// What a worker or an operator sees of a job, apart from its id and times
 /// the database chose.
 async fn stored(pool: &PgPool, id: i64) -> Value {
@@ -306,8 +310,7 @@ async fn sql_matches_the_shared_vectors() {
         // Compared as text, because -0.0 and 0.0 are equal as numbers.
         let sent = args.map(|args| serde_json::from_str::<Value>(args).unwrap().to_string());
         if sent == read_back.map(|args| args.to_string()) {
-            let hex: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
-            assert_eq!(hex, vector["key"].as_str().unwrap(), "{vector}");
+            assert_eq!(hex(&key), vector["key"].as_str().unwrap(), "{vector}");
             same += 1;
         } else {
             changed += 1;
@@ -421,6 +424,88 @@ async fn sql_and_rust_store_the_same_job() {
             ));
         }
     }
+}
+
+/// The number of the current period is part of the key, and the key is held
+/// until that period ends. The other tests use periods so long that the number
+/// is always zero.
+#[tokio::test]
+async fn a_period_is_the_one_the_database_clock_is_in() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool();
+    let clock = || async {
+        sqlx::query_scalar::<_, i64>("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+    for period in [1, 60, 3600, 604_800] {
+        let job = json!({
+            "kind": "k", "queue": "q", "args": {"period": period},
+            "opts": {"unique": {"period_seconds": period}},
+        });
+        let before = clock().await;
+        let (id, _, _, key) = insert_job(pool, &job).await.unwrap();
+        let after = clock().await;
+
+        let metadata = &stored(pool, id).await["metadata"];
+        let until = metadata["awa:unique_until"].as_i64().unwrap();
+        assert_eq!(until % period, 0, "{period}: {until}");
+        let number = until / period - 1;
+        assert!(
+            (before / period..=after / period).contains(&number),
+            "{period}: {until} doesn't end the period of {before} to {after}"
+        );
+        let expected = compute_unique_key("k", None, Some(&job["args"]), Some(number));
+        assert_eq!(key.unwrap(), hex(&expected), "{period}");
+    }
+}
+
+/// An ordering key, as text or as hex, picks the enqueue shard that the shared
+/// vectors give it, and so the one the Rust client picks.
+#[tokio::test]
+async fn an_ordering_key_picks_the_shard_in_the_shared_vectors() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool();
+    sqlx::query("INSERT INTO awa.queue_meta (queue, enqueue_shards) VALUES ('q', 64)")
+        .execute(pool)
+        .await
+        .unwrap();
+    let schema: String = sqlx::query_scalar("SELECT awa.active_queue_storage_schema()")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let mut as_text = 0;
+    for line in include_str!("../../awa-model/tests/fixtures/ordering_key_vectors.jsonl").lines() {
+        let vector: Value = serde_json::from_str(line).unwrap();
+        let key_hex = vector["key"].as_str().unwrap();
+        let mut options = vec![json!({"ordering_key_hex": key_hex})];
+        let bytes = (0..key_hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&key_hex[at..at + 2], 16).unwrap())
+            .collect();
+        // PostgreSQL has no text with a zero byte.
+        if let Some(text) = String::from_utf8(bytes)
+            .ok()
+            .filter(|text| !text.contains('\0'))
+        {
+            options.push(json!({"ordering_key": text}));
+            as_text += 1;
+        }
+        for opts in options {
+            let job = json!({"kind": "k", "queue": "q", "args": {}, "opts": opts});
+            let (id, ..) = insert_job(pool, &job).await.unwrap();
+            let shard: i16 = sqlx::query_scalar(audited_sql(format!(
+                "SELECT enqueue_shard FROM {schema}.ready_entries WHERE job_id = $1"
+            )))
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(Some(shard.into()), vector["shard"].as_i64(), "{job}");
+        }
+    }
+    assert!(as_text > 3);
 }
 
 /// A producer's session settings change neither the key nor the time stored,
