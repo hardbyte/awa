@@ -76,6 +76,14 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   the `awa` schema on the `search_path`. An insert returned a `ColumnDecode`
   error after it had stored the job, so a caller that tried again stored it
   twice, and a worker never ran scheduled or retried jobs.
+- **One missed heartbeat no longer puts running jobs at risk of being run
+  twice** ([#1073](https://github.com/hardbyte/awa/issues/1073)). With the
+  default timings, a heartbeat that waited 30 seconds for a pool connection and
+  failed was followed by the next one only 90 seconds after the last success,
+  which is when rescue may take the job. A failed heartbeat is now tried again
+  after about a second, then at growing intervals while it keeps failing. If
+  this happens to you, the pool is
+  [too small](docs/deployment.md#connection-pool-sizing).
 
 ## [0.7.0-rc.1] — 2026-12-26
 
