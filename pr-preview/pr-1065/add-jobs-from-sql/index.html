@@ -3068,6 +3068,7 @@
 </tbody>
 </table>
 <p>The <code>kind</code> is always part of the key. The function computes the same key as the Rust and Python clients, so a job added from SQL and one added from Rust refuse each other. Their <code>args</code> must be the same JSON, though: JavaScript writes a time as <code>2026-01-01T00:00:00.000Z</code> where Rust writes <code>2026-01-01T00:00:00Z</code>. <a href="../reference/sql-producer-contract/#canonical-json">This table</a> shows what Rust's types print. With <code>period_seconds</code>, Rust and Python take the period from the application's clock. Near the end of a period, or when the clocks disagree, they and SQL can pick different periods, and both jobs are stored. <a href="../adr/057-unique-claim-lifetime/">ADR-057</a> says how long a key is held.</p>
+<p>A key holds an integer from -2⁶³ to 2⁶⁴ - 1 exactly, and any other number as the nearest 64-bit float, as Rust reads it. So two larger ids, or two decimals that differ only after the 15th digit, can have the same key, and the second job is refused. <code>args</code> still stores every digit. If numbers like these tell jobs apart, send them as text.</p>
 <p>Computing a key takes the database about 0.2 ms for 200 bytes of arguments, and 0.6 ms for each KB. For large arguments, consider <code>by_args: false</code>.</p>
 <h2 id="result">Result<a class="headerlink" href="#result" title="Permanent link">&para;</a></h2>
 <p>One row:</p>
@@ -3099,6 +3100,7 @@
 </table>
 <p>Call it in <code>FROM</code>, as above. PostgreSQL expands <code>SELECT (awa.insert_job(...)).*</code> into one call per column, and each call adds a job.</p>
 <p>The job exists once your transaction commits, and that commit also wakes the workers. If the transaction rolls back, there was no job.</p>
+<p>In a long transaction, add the job near the end. From the call until the transaction ends, other producers that add a job to the same queue and priority wait for it, whichever client they use. Jobs with <code>run_at</code> neither wait nor make others wait. With several <a href="../configuration/#sharding-the-enqueue-head-per-queue">enqueue shards</a>, only jobs on the same shard wait, with one exception: while the first job ever in a queue and priority is being added, jobs on every shard wait.</p>
 <h2 id="add-many-jobs">Add many jobs<a class="headerlink" href="#add-many-jobs" title="Permanent link">&para;</a></h2>
 <p><code>awa.insert_jobs</code> takes a JSON array of jobs and adds them all, or none:</p>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="k">SELECT</span><span class="w"> </span><span class="k">position</span><span class="p">,</span><span class="w"> </span><span class="n">id</span><span class="p">,</span><span class="w"> </span><span class="k">state</span>
@@ -3161,8 +3163,8 @@
 </tr>
 <tr>
 <td><code>42883</code></td>
-<td>The function isn't there</td>
-<td>Upgrade to 0.7.0 or later, or 0.8.0 or later for <code>awa.insert_jobs</code>, and run <code>awa migrate</code></td>
+<td>No function takes these arguments. It isn't there, or an argument is <code>json</code>, not <code>jsonb</code></td>
+<td>Upgrade to 0.7.0 or later, or 0.8.0 or later for <code>awa.insert_jobs</code>, and run <code>awa migrate</code>. For <code>json</code>, cast it, or build it with <code>jsonb_build_object</code> or <code>to_jsonb</code></td>
 </tr>
 <tr>
 <td><code>42501</code></td>
@@ -3228,7 +3230,7 @@
 <li>The <code>args</code>, with <code>by_args</code>, as <a href="../reference/sql-producer-contract/#canonical-json">canonical JSON</a>.</li>
 <li>The number of the period, counted from the Unix epoch, as eight bytes with the lowest first.</li>
 </ol>
-<p><code>jsonb</code> keeps a number's value but not how it was written, and the key follows what <code>jsonb</code> keeps. The Rust and Python clients see the number first. So their key differs from SQL's for a whole number written with an exponent, which Python and Rust do with floats from 10¹⁶ up and Java from 10⁷ up, and for <code>-0.0</code>. A 32-bit float in a Rust type is another such value, because Rust widens <code>0.1</code> to <code>0.10000000149011612</code>. If a value like these has to be unique across clients, send it as text or as an integer.</p>
+<p><code>jsonb</code> keeps a number's value but not how it was written, and SQL makes the key from that value, <a href="#unique-jobs">rounded as Rust rounds it</a>. The Rust and Python clients see the number first. So their key differs from SQL's for a whole number written with an exponent, which Python and Rust do with floats from 10¹⁶ up and Java from 10⁷ up, and for <code>-0.0</code>. A 32-bit float in a Rust type is another such value, because Rust widens <code>0.1</code> to <code>0.10000000149011612</code>. If a value like these has to be unique across clients, send it as text or as an integer.</p>
 <h2 id="moving-from-insert_job_compat">Moving from <code>insert_job_compat</code><a class="headerlink" href="#moving-from-insert_job_compat" title="Permanent link">&para;</a></h2>
 <p><a href="../reference/sql-producer-contract/"><code>awa.insert_job_compat</code></a> still works and stays covered by the stability policy. Move a producer when it suits you, and use <code>awa.insert_job</code> in new code.</p>
 <table>

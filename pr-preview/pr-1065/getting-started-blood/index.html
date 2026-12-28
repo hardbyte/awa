@@ -2948,6 +2948,7 @@
 <li>Wait until the jobs they added no longer hold their keys. By default a job holds its key until it fails for good, is cancelled, or is <a href="../configuration/#retention-and-cleanup">deleted after it completes</a>. With <code>period_seconds</code>, wait for the period to end.</li>
 <li>Start the producers with the other version.</li>
 </ol>
+<p>This doesn't make Blood agree with Rust or Python about these numbers. If they add the same jobs, send the number as text or as an integer from all of them.</p>
 <h2 id="retry-deadlocks">Retry deadlocks<a class="headerlink" href="#retry-deadlocks" title="Permanent link">&para;</a></h2>
 <p>Two transactions that each add several jobs can wait for each other's unique keys and queues, until PostgreSQL aborts one of them. To make that rare, add all of a transaction's jobs with one <code>insert_all</code>. It takes every unique key before it locks a queue, and gives way to another transaction that holds one. Several <code>insert</code> calls in one transaction don't, and can deadlock even with a single <code>insert</code> from another client.</p>
 <p>Retry when this happens. The abort undoes everything in the transaction, so run all of it again, your own statements included, and not only the insert. Here <code>place_order</code> is a function that holds the whole <code>conn.tx</code> block:</p>
