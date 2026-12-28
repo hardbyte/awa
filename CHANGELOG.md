@@ -26,6 +26,9 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   `POST /api/dlq/bulk-retry`, `dlq::bulk_retry_from_dlq_matching` and
   `retry_from_dlq` batch operations, which the web UI, the CLI and Python use.
   No migration.
+- **An idle worker sends fewer transactions.** Each check whether a storage ring
+  is idle ran one transaction for every table of the ring. The tables after the
+  first now share one. No migration.
 - **A bulk retry keeps arguments that a worker can't read.** A dead letter from
   SQL whose arguments or metadata hold a number such as `1e400` had them
   replaced by a note that they couldn't be read. They are now kept as they are.
