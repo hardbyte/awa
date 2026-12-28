@@ -49,7 +49,7 @@ Canonical JSON is the args value written like this:
 
 The rules describe a value, not the text it came in. A client that takes JSON text from its caller first reads it, so `1e2` and `100.0` are the same. A 32-bit float is widened to 64 bits first: Rust's `0.1f32` is `0.10000000149011612`, and doesn't match a Python job with `0.1`. (The one exception is a Rust build with `arbitrary_precision`, where `serde_json` turns `0.1f32` into `0.1` before awa sees it, in the stored args too. Use `f64` in args that decide uniqueness.)
 
-This is what `serde_json` 1.0.147 and later prints by default, and what every Python wheel since 0.5.0 has hashed. awa writes it itself (`awa-model/src/canonical_json.rs`), because an application's build can change what `serde_json` prints: its `preserve_order` feature keeps members in insertion order, `arbitrary_precision` keeps numbers as they were spelled, and releases before 1.0.147 print `1e16` where later ones print `1e+16`. Up to 0.7.0-rc.1 each of those changed the key.
+This is what `serde_json` 1.0.147 and later prints by default. Every Python wheel since 0.5.0 has hashed it too, except that those before 0.7.0-alpha.2 turned an integer from 2^63 to 2^64 - 1 into a float first. awa writes it itself (`awa-model/src/canonical_json.rs`), because an application's build can change what `serde_json` prints: its `preserve_order` feature keeps members in insertion order, `arbitrary_precision` keeps numbers as they were spelled, and releases before 1.0.147 print `1e16` where later ones print `1e+16`. Up to 0.7.0-rc.1 each of those changed the key.
 
 Two files of vectors hold every client to this, and are part of the contract:
 

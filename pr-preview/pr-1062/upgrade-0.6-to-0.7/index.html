@@ -3147,16 +3147,17 @@
 <p>If you rely on a finished job to block duplicates for a while, including with <code>by_period</code>, use <code>unique_for_period</code> (Rust) or <code>unique_opts={"period": ...}</code> (Python). The key is then held until the window ends. The hold is reliable from the first window that starts after every worker has been upgraded; a window that is open during the rollout can still accept a duplicate.</p>
 <p>The maintenance leader deletes claims that earlier releases left behind. <code>awa storage release-unique-claims</code> does it at once, and <code>--dry-run</code> counts them.</p>
 <h4 id="unique-keys-that-change">Unique keys that change<a class="headerlink" href="#unique-keys-that-change" title="Permanent link">&para;</a></h4>
-<p>A job that is unique by its args gets a different key in 0.7 if its producer is a Rust application and one of these is true:</p>
+<p>A job that is unique by its args gets a different key in 0.7 in these cases:</p>
 <ul>
-<li><strong>The build turns on <code>serde_json</code>'s <code>preserve_order</code> feature</strong>, and the fields of the args aren't in alphabetical order.</li>
-<li><strong>The build turns on <code>arbitrary_precision</code></strong>, and the args come from JSON text with a number in another spelling, such as <code>1e2</code> for <code>100.0</code>.</li>
-<li><strong>The build uses <code>serde_json</code> 1.0.146 or earlier</strong>, and the args hold a float of 1e16 or more. Applications on 1.0.147 or later already have the 0.7 key.</li>
+<li><strong>A Rust build turns on <code>serde_json</code>'s <code>preserve_order</code> feature</strong>, and the fields of the args aren't in alphabetical order.</li>
+<li><strong>A Rust build turns on <code>arbitrary_precision</code></strong>, and the args come from JSON text with a number in another spelling, such as <code>1e2</code> for <code>100.0</code>.</li>
+<li><strong>A Rust build uses <code>serde_json</code> 1.0.146 or earlier</strong>, and the args hold a float of 1e16 or more. Applications on 1.0.147 or later already have the 0.7 key.</li>
+<li><strong>A Python producer's args hold an integer from 2^63 to 2^64 - 1.</strong> 0.6 turned such an integer into a float, both for the key and in the stored args. 0.7.0-alpha.2 was the first release to keep it exact.</li>
 </ul>
-<p>Any dependency can turn a feature on. If this prints nothing, yours has neither:</p>
+<p>In a Rust application, any dependency can turn a feature on. If this prints nothing, yours has neither:</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>cargo<span class="w"> </span>tree<span class="w"> </span>-e<span class="w"> </span>features<span class="w"> </span>-i<span class="w"> </span>serde_json<span class="w"> </span><span class="p">|</span><span class="w"> </span>grep<span class="w"> </span>-E<span class="w"> </span><span class="s1">'preserve_order|arbitrary_precision'</span>
 </span></code></pre></div>
-<p>Python producers keep their keys, and so does every other Rust application.</p>
+<p>All other keys stay the same.</p>
 <p>A changed key doesn't match the key that a job from before the upgrade holds. Until those jobs are gone, and while old and new producers run side by side, the same job can be enqueued once under each key, and <code>cancel_by_unique_key</code> finds only jobs with the new one. If your handler can't take a duplicate, stop the old producers and let the queue drain before the new ones start.</p>
 <h3 id="retries">Retries<a class="headerlink" href="#retries" title="Permanent link">&para;</a></h3>
 <p>Retry delays spread over a wider range: between half and one and a half times <code>2^attempt</code> seconds, where it was between 1 and 1.25 times. This applies to every worker as soon as the migration commits. <code>RetryAfter</code> and <code>Snooze</code> are unchanged.</p>
