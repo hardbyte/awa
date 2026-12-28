@@ -12,7 +12,7 @@ FROM awa.insert_job(
 );
 ```
 
-It is available from schema version 80. To add several jobs at once, use [`awa.insert_jobs`](#add-many-jobs), from schema version 81. This page is the contract of both, and the [stability policy](stability.md#surfaces) covers what it says. The Rust and Python clients don't need them: they have the same options and store the same jobs.
+It is available from schema version 80, which AWA 0.7.0 installs. AWA 0.6 and the 0.7.0 pre-releases up to rc.1 don't have it, and calling it there fails with `42883`. To add several jobs at once, use [`awa.insert_jobs`](#add-many-jobs), from schema version 81, which AWA 0.8.0 installs. This page is the contract of both, and the [stability policy](stability.md#surfaces) covers what it says. The Rust and Python clients don't need them: they have the same options and store the same jobs.
 
 ## Signature
 
@@ -45,14 +45,14 @@ A key that isn't in this table is an error, so a misspelled option never passes 
 | `metadata` | An object, at most 100 levels deep. Keys that start with `awa:` are [reserved](stability.md#surfaces) | `{}` |
 | `tags` | Up to 20 strings | None |
 | `unique` | An object, below. `{}` takes its defaults | The job isn't unique |
-| `ordering_key` | Text. Jobs with the same key and priority keep their order when the queue has several [enqueue shards](configuration.md#sharding-the-enqueue-head-per-queue) | No order across shards |
+| `ordering_key` | Text. Jobs with the same key and priority are claimed in the order they were added, also when the queue has several [enqueue shards](configuration.md#sharding-the-enqueue-head-per-queue) | No order across shards |
 | `ordering_key_hex` | The same for a key that isn't text, as hex digits | |
 
-An ordering key has no effect on a job with `run_at`.
+An ordering key has no effect on a job with `run_at`, and a retried job doesn't keep it. It orders when jobs start, not when they finish: two workers can run jobs with the same key at once.
 
 ### Unique jobs
 
-A unique job is refused while another job holds its key.
+A unique job is refused while another job holds its key. A job only takes or checks its key in the states it names, so with `states` that leave out its starting state, it is added even if the key is taken.
 
 | Key in `unique` | Value | When it isn't given |
 | --- | --- | --- |
@@ -121,7 +121,7 @@ An error adds no job, and like any PostgreSQL error it aborts your transaction. 
 | `23505` | Another job holds the unique key | Treat the job as already added |
 | `22023`, or another code in class `22` | The request is wrong: an unknown option, a value out of range, a date that doesn't exist, or JSON a worker couldn't read | Fix the request. A retry fails the same way |
 | `40P01` | PostgreSQL ended a [deadlock](#deadlocks) | Run the whole transaction again |
-| `42883` | The function isn't there | Run `awa migrate` |
+| `42883` | The function isn't there | Upgrade to 0.7.0 or later, or 0.8.0 or later for `awa.insert_jobs`, and run `awa migrate` |
 | `42501` | The role lacks a privilege | See [Privileges](#privileges) |
 
 `awa.insert_jobs` starts the message of a wrong request with the job it is about, such as `job 3:`. The text of a message may change between releases. Handle any other code as you do for your own statements.

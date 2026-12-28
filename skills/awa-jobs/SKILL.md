@@ -129,8 +129,8 @@ awa::insert_with(&mut *tx, &SendEmail { to, subject },
     InsertOpts { queue: "email".into(), priority: 1, ..Default::default() }).await?;
 ```
 
-**Any other language** — from 0.7, call `awa.insert_job(kind, queue, args, opts)`
-through the application's own driver and transaction. `opts` is JSON
+**Any other language** — from 0.7.0 (0.6 and 0.7.0-rc.1 don't have it), call
+`awa.insert_job(kind, queue, args, opts)` through the application's own driver and transaction. `opts` is JSON
 (`{"priority": 1, "run_at": "2027-01-31T09:00:00Z", "unique": {"period_seconds":
 3600}}`) and takes `priority`, `max_attempts`, `run_at`, `metadata`, `tags`,
 `unique`, `ordering_key` and `ordering_key_hex`. Any other key is an error,
@@ -140,7 +140,7 @@ floats from 1e16 up or `-0.0`: send those as text or integers. SQLSTATE `23505`
 is a duplicate; class `22` is a wrong request. Don't call
 `awa.insert_job_compat` in new code. The contract is
 `docs/add-jobs-from-sql.md`. For many jobs in one transaction, call
-`awa.insert_jobs(jobs, opts)` (schema v081) instead, which deadlocks far less.
+`awa.insert_jobs(jobs, opts)` (from 0.8.0) instead, which deadlocks far less.
 `jobs` is a JSON array of `{"kind", "queue", "args", "opts"}` objects, and
 `{"skip_duplicates": true}` leaves out duplicates, whose rows have a null `id`.
 

@@ -22,6 +22,12 @@ pub const MAX_FILTER_TAG_BYTES: usize = 256;
 pub const MAX_FILTER_TAGS: usize = 20;
 /// Earliest year a filter may name: PostgreSQL stores no time before 4714 BC.
 const EARLIEST_FILTER_YEAR: i32 = -4712;
+/// Error entries each job carries in a list read with
+/// [`find_jobs_with_latest_errors`](crate::admin::find_jobs_with_latest_errors)
+/// or [`find_dlq_with_latest_errors`](crate::dlq::find_dlq_with_latest_errors):
+/// the latest ones. A job listed with this many may have more.
+pub const LISTED_ERRORS: usize = 5;
+
 /// Largest page `find_jobs` returns.
 pub const MAX_PAGE_LIMIT: i64 = 1000;
 /// Page size when none is given.

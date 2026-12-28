@@ -1,6 +1,6 @@
 # SQL producer contract
 
-To add jobs from an application or a new client, call [`awa.insert_job` or `awa.insert_jobs`](../add-jobs-from-sql.md). They work out the state, the unique key, the shard and the limits for you, from schema versions 80 and 81.
+To add jobs from an application or a new client, call [`awa.insert_job` or `awa.insert_jobs`](../add-jobs-from-sql.md). They work out the state, the unique key, the shard and the limits for you. AWA 0.7.0 adds the first, with schema version 80, and 0.8.0 the second, with schema version 81; 0.6 and 0.7.0-rc.1 have neither.
 
 This page describes the two functions beneath it, which leave those to the caller. Use them to support an older schema, or to compute keys in your own client. The [stability policy](../stability.md#surfaces) covers them.
 
@@ -37,7 +37,7 @@ The casts let a driver send every value as text. Both functions return a row of 
 | tags | At most 20 |
 | args, metadata | No `\u0000`. **SQL doesn't check the next two, so the client must:** metadata is an object, and neither nests more than 100 levels deep. A worker can't read deeper JSON, and such a job stops its whole queue. |
 | unique_key, unique_states | [Below](#unique-keys). Set both or neither. |
-| ordering_key | Any bytes. Available jobs that share it and a priority keep their order on a queue with several [enqueue shards](../configuration.md#sharding-the-enqueue-head-per-queue). A scheduled or retried job doesn't keep its key, so it can join another shard when it falls due. The batch function takes [its hash](#ordering-keys) instead. |
+| ordering_key | Any bytes. Available jobs that share it and a priority are claimed in the order they were added, though workers can run them at the same time and finish them in another. This also holds on a queue with several [enqueue shards](../configuration.md#sharding-the-enqueue-head-per-queue). A scheduled or retried job doesn't keep its key, so it can join another shard when it falls due. The batch function takes [its hash](#ordering-keys) instead. |
 
 Metadata keys that start with `awa:` are [reserved](../stability.md).
 
@@ -71,7 +71,7 @@ A period's number is the Unix time in seconds divided by the period's length, ro
 
 ### Canonical JSON
 
-The hashed text is what Rust's `serde_json` prints for the job's arguments, without spaces:
+The hashed text is the job's arguments as JSON, without spaces. [ADR-002](../adr/002-blake3-uniqueness.md#exact-key-bytes) has the exact rules. In short:
 
 - **Object keys** are sorted by their UTF-8 bytes. JavaScript and Java compare UTF-16 units, which orders some characters differently, and JavaScript puts keys such as `"2"` and `"10"` in numeric order.
 - **Integers** from the smallest `i64` to the largest `u64` are printed in full. JavaScript's `number` loses digits above 2^53.
@@ -88,9 +88,9 @@ A client must also print its own types as the worker's Rust types print:
 | `DateTime<Utc>` | `2026-01-01T00:00:00Z`, with 3, 6 or 9 decimals only when they aren't all zero. JavaScript's `Date` always writes 3. |
 | `Vec<u8>` | An array of numbers |
 
-!!! warning "Two Rust applications can disagree too"
+!!! warning "Applications before 0.7 can disagree"
 
-    From version 1.0.147, `serde_json` prints `1e+16` where it printed `1e16` before. Floats of that size in a unique job's arguments get different keys from applications on either side of that version. So do applications that turn on its `preserve_order` feature. The vectors use the newer form.
+    AWA writes this JSON itself from 0.7. Before that, it hashed what the application's `serde_json` printed, which differs when a build turns on the `preserve_order` or `arbitrary_precision` feature, or has a version before 1.0.147. The 0.6 Python client also hashed integers from 2^63 up as floats. [Which keys change in 0.7](../upgrade-0.6-to-0.7.md#unique-keys-that-change) lists the cases.
 
 ## Ordering keys
 
@@ -103,6 +103,7 @@ These files are in [`awa-model/tests/fixtures`](https://github.com/hardbyte/awa/
 | File | Checks |
 | --- | --- |
 | `unique_key_vectors.jsonl` | Canonical JSON and the hash, starting from JSON text |
+| `unique_key_edge_cases.jsonl` | The same, with a case for each rule that says why it is there |
 | `typed_args_vectors.jsonl` | How values of each Rust type print. Build each one from your language's own types, not from its JSON. |
 | `ordering_key_vectors.jsonl` | The ordering key hash, and its shard out of 64 |
 

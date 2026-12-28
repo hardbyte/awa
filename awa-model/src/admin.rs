@@ -2683,7 +2683,8 @@ where
     A: Acquire<'a, Database = Postgres>,
 {
     let mut weights: HashMap<String, Vec<u32>> = HashMap::new();
-    for instance in list_runtime_instances(conn).await? {
+    let (live, _) = runtime_instances(conn, Some(0)).await?;
+    for instance in live {
         if instance.instance_id == exclude || instance.stale || instance.shutting_down {
             continue;
         }
@@ -2733,8 +2734,8 @@ pub async fn queue_override_application<'a, A>(
 where
     A: Acquire<'a, Database = Postgres>,
 {
-    let runtimes: Vec<RuntimeRateControl> = list_runtime_instances(conn)
-        .await?
+    let (live, _) = runtime_instances(conn, Some(0)).await?;
+    let runtimes: Vec<RuntimeRateControl> = live
         .into_iter()
         .filter(|instance| !instance.stale && !instance.shutting_down)
         .filter_map(|instance| {
@@ -3512,6 +3513,10 @@ where
     Ok(instances)
 }
 
+/// `RuntimeInstance::stale_cutoff`, by the database's clock.
+const STALE_SQL: &str = "(last_seen_at \
+     + make_interval(secs => GREATEST(30.0, snapshot_interval_ms * 0.003)) < now())";
+
 /// Runtime instances, live ones first with the leader ahead, and how many the
 /// table holds. With `stale_limit`, only that many stale ones are read, those
 /// seen last: a stale row is kept for a day, so a fleet that restarts often
@@ -3523,12 +3528,17 @@ pub(crate) async fn runtime_instances<'a, A>(
 where
     A: Acquire<'a, Database = Postgres>,
 {
-    // `RuntimeInstance::stale_cutoff`, by the database's clock.
-    const STALE_SQL: &str = "(last_seen_at \
-         + make_interval(secs => GREATEST(30.0, snapshot_interval_ms * 0.003)) < now())";
-
     let mut conn = conn.acquire().await?;
-    let maintenance_leader = maintenance_leader_sql(&mut conn).await?;
+    read_runtime_instances(&mut conn, stale_limit).await
+}
+
+/// [`runtime_instances`] on one connection. Reborrowing a connection through
+/// a generic `Acquire` makes the caller's future not `Send`.
+async fn read_runtime_instances(
+    conn: &mut sqlx::PgConnection,
+    stale_limit: Option<i64>,
+) -> Result<(Vec<RuntimeInstance>, usize), AwaError> {
+    let maintenance_leader = maintenance_leader_sql(&mut *conn).await?;
     let total: i64 = match stale_limit {
         Some(_) => {
             sqlx::query_scalar("SELECT count(*) FROM awa.runtime_instances")
@@ -3617,12 +3627,74 @@ where
     })
 }
 
+/// What the stale runtimes say of one queue.
+#[derive(Debug, sqlx::FromRow)]
+struct StaleQueueRow {
+    queue: String,
+    instances: i64,
+    /// Their distinct configs, the one seen last first. Empty for a queue
+    /// that a live runtime serves, whose config comes from that runtime.
+    configs: sqlx::types::Json<Vec<QueueRuntimeConfigSnapshot>>,
+}
+
+/// Stale runtimes counted per queue by the database. Their snapshots can be
+/// 16 KB each and there can be thousands, so they aren't sent to the caller.
+async fn stale_queue_runtimes(
+    conn: &mut sqlx::PgConnection,
+    live: &[RuntimeInstance],
+) -> Result<Vec<StaleQueueRow>, AwaError> {
+    let listed: Vec<Uuid> = live.iter().map(|instance| instance.instance_id).collect();
+    let live_queues: Vec<&str> = live
+        .iter()
+        .filter(|instance| !instance.stale)
+        .flat_map(|instance| &instance.queues)
+        .map(|queue| queue.queue.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    Ok(sqlx::query_as(audited_sql(format!(
+        r#"
+        SELECT
+            queue,
+            sum(instances)::bigint AS instances,
+            COALESCE(
+                jsonb_agg(config ORDER BY seen DESC) FILTER (WHERE config IS NOT NULL),
+                '[]'::jsonb
+            ) AS configs
+        FROM (
+            SELECT
+                entry ->> 'queue' AS queue,
+                CASE WHEN entry ->> 'queue' <> ALL($2::text[]) THEN entry -> 'config' END
+                    AS config,
+                count(*) AS instances,
+                max(last_seen_at) AS seen
+            FROM awa.runtime_instances
+            CROSS JOIN LATERAL jsonb_array_elements(queues) AS entry
+            WHERE {STALE_SQL} AND instance_id <> ALL($1::uuid[])
+            GROUP BY 1, 2
+        ) AS by_config
+        GROUP BY queue
+        "#
+    )))
+    .bind(listed)
+    .bind(live_queues)
+    .fetch_all(conn)
+    .await?)
+}
+
 /// Queue runtime/config summary aggregated across worker snapshots.
 pub async fn queue_runtime_summary<'a, A>(conn: A) -> Result<Vec<QueueRuntimeSummary>, AwaError>
 where
     A: Acquire<'a, Database = Postgres>,
 {
-    let instances = list_runtime_instances(conn).await?;
+    let mut conn = conn.acquire().await?;
+    let (instances, _) = read_runtime_instances(&mut conn, Some(0)).await?;
+    let mut stale_queues: HashMap<String, StaleQueueRow> =
+        stale_queue_runtimes(&mut conn, &instances)
+            .await?
+            .into_iter()
+            .map(|row| (row.queue.clone(), row))
+            .collect();
     let mut by_queue: HashMap<String, Vec<(bool, bool, QueueRuntimeSnapshot)>> = HashMap::new();
 
     for instance in instances {
@@ -3635,11 +3707,18 @@ where
                 .push((is_live, is_healthy, queue));
         }
     }
+    for queue in stale_queues.keys() {
+        by_queue.entry(queue.clone()).or_default();
+    }
 
     let mut summaries: Vec<_> = by_queue
         .into_iter()
         .map(|(queue, entries)| {
-            let instance_count = entries.len();
+            let stale = stale_queues.remove(&queue);
+            let stale_count = stale
+                .as_ref()
+                .map_or(0, |row| usize::try_from(row.instances).unwrap_or(0));
+            let instance_count = entries.len() + stale_count;
             let live_instances = entries.iter().filter(|(live, _, _)| *live).count();
             let stale_instances = instance_count.saturating_sub(live_instances);
             let healthy_instances = entries.iter().filter(|(_, healthy, _)| *healthy).count();
@@ -3664,6 +3743,7 @@ where
                 entries
                     .iter()
                     .map(|(_, _, queue)| queue.config.clone())
+                    .chain(stale.into_iter().flat_map(|row| row.configs.0))
                     .collect::<Vec<_>>()
             } else {
                 live_configs
@@ -4104,6 +4184,15 @@ pub async fn find_jobs(
     filter: &crate::filter::JobFilter,
     page: crate::filter::JobPage,
 ) -> Result<Vec<JobRow>, AwaError> {
+    find_jobs_with_errors(pool, filter, page, crate::queue_storage::ErrorHistory::Full).await
+}
+
+async fn find_jobs_with_errors(
+    pool: &PgPool,
+    filter: &crate::filter::JobFilter,
+    page: crate::filter::JobPage,
+    errors: crate::queue_storage::ErrorHistory,
+) -> Result<Vec<JobRow>, AwaError> {
     filter.validate()?;
     crate::job_query::find(
         pool,
@@ -4113,6 +4202,7 @@ pub async fn find_jobs(
             before_id: page.before_id,
             limit: page.clamped_limit(),
         },
+        errors,
     )
     .await
 }
@@ -4126,6 +4216,27 @@ pub async fn find_jobs_with_source(
     page: crate::filter::JobPage,
 ) -> Result<Vec<(JobRow, Option<DlqMetadata>)>, AwaError> {
     let jobs = find_jobs(pool, filter, page).await?;
+    with_dlq_metadata(pool, jobs).await
+}
+
+/// [`find_jobs_with_source`], where each job carries only its latest
+/// [`LISTED_ERRORS`](crate::filter::LISTED_ERRORS) errors. An error history
+/// has no limit, so a server that lists jobs on request should use this and
+/// read the whole history with [`get_job`].
+pub async fn find_jobs_with_latest_errors(
+    pool: &PgPool,
+    filter: &crate::filter::JobFilter,
+    page: crate::filter::JobPage,
+) -> Result<Vec<(JobRow, Option<DlqMetadata>)>, AwaError> {
+    let latest = crate::queue_storage::ErrorHistory::Latest;
+    let jobs = find_jobs_with_errors(pool, filter, page, latest).await?;
+    with_dlq_metadata(pool, jobs).await
+}
+
+async fn with_dlq_metadata(
+    pool: &PgPool,
+    jobs: Vec<JobRow>,
+) -> Result<Vec<(JobRow, Option<DlqMetadata>)>, AwaError> {
     let ids: Vec<i64> = jobs.iter().map(|job| job.id).collect();
     let mut dlq = crate::dlq::dlq_metadata_for(pool, &ids).await?;
     Ok(jobs

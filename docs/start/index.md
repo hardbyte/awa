@@ -8,7 +8,7 @@ All AWA clients use the same PostgreSQL schema and job model. Choose by where th
 | A Rust producer only | [`awa-model`](../reference/rust.md#producers-without-workers) | Enqueue and inspect jobs without the worker runtime |
 | A Python producer and worker | [`awa-pg`](../getting-started-python.md) | Async and sync clients plus the compiled worker runtime |
 | A Python web request with an open transaction | [`awa.bridge`](../bridge-adapters.md) | Enqueue on the application's asyncpg, psycopg, SQLAlchemy, or Django transaction |
-| A producer in any other language | [`awa.insert_job`](../add-jobs-from-sql.md) | One SQL function, called through your own PostgreSQL driver and transaction |
+| A producer in any other language | [`awa.insert_job`](../add-jobs-from-sql.md) | One SQL function, from 0.7.0, called through your own PostgreSQL driver and transaction |
 | An operator or migration job | [`awa-cli`](cli.md) | Migrations, health checks, queue/job inspection, DLQ administration, and the web UI |
 | A producer in Blood | [`awa-blood`](../getting-started-blood.md) | Early preview: adds jobs only, and may change or be removed in any release |
 

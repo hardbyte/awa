@@ -59,6 +59,7 @@ jobs:
               - 'scripts/check-package-layers.py'
               - 'scripts/tests/test_check_package_layers.py'
               - '**/pyproject.toml'
+              - 'awa-model/tests/fixtures/**'
               - 'docs/security/database-roles.md'
               - '.github/workflows/ci.yml'
             python:
@@ -468,6 +469,26 @@ jobs:
         run: cargo check --package awa --features tokio-postgres
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/awa_test
+
+  # ─── Unique keys under other serde_json features ────────
+  # Any crate in an application's build can turn these on, and they change
+  # what serde_json prints. Unique keys must not change with them (ADR-002).
+  unique-key-features:
+    name: Unique keys (serde_json features)
+    needs: [changes, rust-lint]
+    if: ${{ !cancelled() && !failure() && (needs.changes.outputs.full == 'true' || needs.changes.outputs.rust == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check the shared key vectors
+        run: >-
+          cargo test -p awa-model --test unique_key_vectors_test
+          --features serde_json/preserve_order,serde_json/arbitrary_precision
 
   otel-range:
     name: OpenTelemetry range (${{ matrix.end }})

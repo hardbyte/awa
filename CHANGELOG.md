@@ -40,12 +40,49 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ### Fixed
 
+- **`awa serve` no longer grows with worker restarts.** The queue summary behind
+  the Queues page read the full snapshot of every worker stopped in the last 24
+  hours, up to 16 KB each, so `awa serve` could reach gigabytes after thousands
+  of restarts. PostgreSQL now counts the stopped ones; the numbers shown are the
+  same. Workers sharing a fleet rate limit also read only live workers now.
+- **Retrying many dead letters at once no longer takes gigabytes.**
+  `dlq::bulk_retry_from_dlq_matching` and `POST /api/dlq/bulk-retry` loaded
+  every matching job whole, and a job retried many times carries a long error
+  history: 3,500 jobs with 300 errors each took `awa serve` to 1.1 GB, now under
+  50 MB. They move 100 jobs at a time, still in one transaction that retries
+  every job or none. The CLI, the Python client and the web UI use batch
+  operations and were not affected.
+- **`awa serve`'s job lists send only each job's latest 5 errors.** `GET
+  /api/jobs` and `GET /api/dlq` sent whole error histories, which have no limit,
+  so a page of 100 jobs that had failed 300 times each could take `awa serve`
+  past 600 MB. PostgreSQL now drops the older entries. `GET /api/jobs/{id}` and
+  `GET /api/dlq/{id}` still return them all, and nothing changes in what is
+  stored. In Rust, `find_jobs_with_latest_errors` and
+  `find_dlq_with_latest_errors` read lists the same way.
+- **Draining a queue leaves out jobs enqueued after it started.** An available
+  job enqueued while the drain worked through the scheduled ones was cancelled
+  too. The drain also reaches a waiting job whose callback times out while it
+  runs. 0.6.20 and later 0.6 releases already did both; 0.7.0-alpha.2 and
+  0.7.0-rc.1 do not.
+- **The same unique job now has the same key in every build.** The key hashed
+  whatever `serde_json` printed, and any crate in an application's build can
+  change that with the `preserve_order` or `arbitrary_precision` feature. One
+  application then stored a job that another had already enqueued. awa now
+  writes the JSON it hashes, [ADR-002](docs/adr/002-blake3-uniqueness.md#exact-key-bytes)
+  defines it, and shared test keys hold the Rust and Python clients to it.
+  **Keys change for Rust applications that build with `preserve_order`**, and
+  for a few others, so their jobs can be enqueued twice around the upgrade:
+  [check whether yours is one](docs/upgrade-0.6-to-0.7.md#unique-keys-that-change).
 - **Completing jobs stays fast while many long-running jobs are parked.** The
   check that a finished job has no lease could read every parked one for each
   job, under a plan PostgreSQL had kept from when none were parked. With 4,000
   parked, completing 100 jobs could take 0.9 s; it now takes less than 0.1 s.
   Ordinary completions no longer look among the parked jobs, and completing
   parked ones reads them at most once.
+- **Rust and Python clients work as a database role named `awa`**, or with
+  the `awa` schema on the `search_path`. An insert returned a `ColumnDecode`
+  error after it had stored the job, so a caller that tried again stored it
+  twice, and a worker never ran scheduled or retried jobs.
 
 ## [0.7.0-rc.1] — 2026-12-26
 
