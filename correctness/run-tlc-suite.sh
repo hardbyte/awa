@@ -28,7 +28,7 @@ AwaClaimTargetBound.tla        ;; -                                      ;; pass
 AwaParkedSlots.tla             ;; -                                      ;; pass ;; a stalled lane moved to parked slots with lagging cursors, cancels, swaps and prune
 AwaParkedAttempts.tla          ;; -                                      ;; pass ;; a long attempt moved out of the rings against completion, cancel, heartbeat and prune
 AwaCancelLanes.tla             ;; -                                      ;; pass ;; a cancel against promotion, a move, a claim and a retry of its job
-AwaCancelLanes.tla             ;; AwaCancelLanesAnyLane.cfg              ;; CancelledOrRun is violated ;; a cancel takes a job from a lane it hasn't locked
+AwaCancelLanes.tla             ;; AwaCancelLanesAnyLane.cfg              ;; CancelledOrRun is violated ;; a cancel takes a job from a lane it has not locked
 AwaCancelLanes.tla             ;; AwaCancelLanesOneLook.cfg              ;; NothingOverlooked is violated ;; a cancel misses a job that is promoted between its lookups
 AwaClaimRoutePublication.tla   ;; -                                      ;; pass ;; atomic segment and route publication
 AwaClaimRoutePublication.tla   ;; AwaClaimRoutePublicationLagging.cfg     ;; NoSkippedRow is violated ;; an ordered route prefix can miss an intervening slot
