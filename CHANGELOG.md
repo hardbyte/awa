@@ -7,6 +7,7 @@ Notable changes between releases. Detailed migration notes for storage transitio
 ### Fixed
 
 - **`awa.queue.lag` falls back to 0 when a queue drains** (#1074). The maintenance leader recorded no value for a queue without available jobs, so the gauge kept exporting the last age it saw: the dashboards showed a waiting job that was gone, and the queue lag alert could keep firing. No migration.
+- **Retrying dead letters in bulk no longer makes `awa serve` grow with their error histories.** Each batch of up to 1,000 jobs was read whole, and an error history has no limit. With 1,000 errors a job, 16 bulk retries of 300 jobs took `awa serve` to 1.8 GB, most of it freed memory that the process kept; 3,500 jobs with 25 errors each took it to 180 MB. PostgreSQL now moves the jobs itself, and in the same tests the server stays under 60 MB and 20 MB. This covers `POST /api/dlq/bulk-retry`, `awa dlq retry-bulk`, Python's `bulk_retry_from_dlq` and the Rust functions behind them. A dead letter whose arguments or metadata a worker can't read, such as a number `1e400` from SQL, also keeps them, where a retry used to replace them by a note. No migration.
 
 ## [0.6.22] — 2026-12-25
 
