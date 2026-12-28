@@ -6,6 +6,17 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ### Fixed
 
+- **A job cancelled at the moment it comes due no longer runs as well.** A
+  cancel that met the promotion of a scheduled or retried job, a move of the
+  job to another queue or priority, or priority aging could report success
+  while a worker ran the job, which was then recorded as both cancelled and
+  completed. This affected single and bulk cancels, cancels by unique key and
+  batch operations. If a worker takes the job first, the cancel now stops that
+  attempt, as it does for any running job.
+- **Changing a job's queue or priority at that moment no longer runs it
+  twice.** The change is refused when a worker has the job.
+- **Cancelling a job while it is being promoted no longer reports it as not
+  found.**
 - **Retrying dead letters in bulk no longer makes `awa serve` or a worker grow
   with their error histories.** The jobs moved 100 at a time, but each 100 were
   read whole, and an error history has no limit. With 1,000 errors a job, 20

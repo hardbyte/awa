@@ -14,17 +14,20 @@ use std::time::{Duration, Instant};
 const MAINTENANCE_LEADER_LOCK_KEY: i64 = 0x4157_415f_4d41_494e;
 const RUNTIME_FLEETS: [&str; 6] = ["mia", "tom", "priya", "sam", "sam-stripe", "fanout"];
 
-/// Up to `$1` random runtime sessions. Producers, operators, the oracle, chaos
-/// itself, the claim-and-abandon persona and the shard-ops control sessions are
-/// left alone: they are the harness, not the system under test.
+/// Up to `$1` random runtime sessions. Producers, operators, the oracle, the samplers,
+/// the Python migrate probe, chaos itself, the claim-and-abandon persona and the shard-ops
+/// control sessions are left alone: they are the harness, not the system under test, and
+/// cutting off a sampler or the probe in the middle leaves the oracle incomplete.
 macro_rules! runtime_victims_sql {
     () => {
         "SELECT pid FROM pg_stat_activity
          WHERE application_name LIKE 'soak\\_%' AND application_name NOT LIKE '%producer%'
            AND application_name NOT LIKE '%operator%' AND application_name NOT LIKE '%oracle%'
            AND application_name NOT LIKE '%chaos%' AND application_name NOT LIKE 'soak\\_abandon\\_%'
+           AND application_name NOT LIKE 'soak\\_python\\_probe\\_%'
            AND application_name NOT IN
-               ('soak_shardops_owner', 'soak_shardops_migrator', 'soak_shardops_admin')
+               ('soak_shardops_owner', 'soak_shardops_migrator', 'soak_shardops_admin',
+                'soak_resources', 'soak_rings')
            AND backend_type = 'client backend'
            AND pid <> pg_backend_pid()
          ORDER BY random() LIMIT $1"
@@ -258,7 +261,7 @@ mod tests {
     use std::collections::HashSet;
 
     #[tokio::test]
-    async fn runtime_termination_spares_the_shard_ops_control_sessions() {
+    async fn runtime_termination_spares_the_harness_sessions() {
         let url = std::env::var("DATABASE_URL")
             .unwrap_or_else(|_| "postgres://postgres:test@localhost:15432/awa_test".to_string());
         let mut sessions = Vec::new();
@@ -266,6 +269,9 @@ mod tests {
             "soak_shardops_owner",
             "soak_shardops_migrator",
             "soak_shardops_admin",
+            "soak_resources",
+            "soak_rings",
+            "soak_python_probe_0",
             "soak_shardops-a_0",
         ] {
             let pool = connect_pool(&url, application, 1).await.expect("session");

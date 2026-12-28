@@ -34,9 +34,8 @@ LAYERS = [
     ("demos", ["awa-rust-demo-shop", "awa-demo-shop"]),
 ]
 
-# Top-level directories that hold no package of awa's. They match `not_code` in
-# .github/workflows/ci.yml, whose paths never re-run the job that runs this
-# check. correctness/ has a crate that uses a published awa release on purpose.
+# Top-level directories that hold no package of awa's. They match NOT_CODE in
+# scripts/ci_plan.py, whose paths never re-run the job that runs this check. correctness/ has a crate that uses a published awa release on purpose.
 NOT_PACKAGES = {"benchmarks", "correctness", "docs", "skills"}
 
 SKIPPED_DIRECTORIES = {"target", "node_modules"}
