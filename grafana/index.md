@@ -130,7 +130,7 @@ A [partitioned queue](../configuration/index.md#partitioned-queues) is several p
 
 Every tile and the **Queues** table share one query a minute. No panel reads the `awa.jobs` view, which visits every retained job and takes many seconds on a busy fleet; they read the live storage tables instead, as awa's own queue metrics do. The **Recent work** row runs its two queries only while it is open.
 
-- **Waiting** is enqueued minus claimed, so it can briefly count a job that was just claimed or cancelled. **Running** comes from each runtime's last snapshot.
+- **Waiting** counts each lane from its first waiting job to its last committed one, so it can include jobs cancelled after the first, and briefly one that was just claimed. It is 0 when no job waits. **Running** comes from each runtime's last snapshot.
 - Failure counts include jobs in the dead-letter queue, by the time they failed, not the time they were moved.
 - **Failures in the last hour** (in the **Recent work** row) shows the first 200 characters of each latest error as your handlers wrote it. If errors can hold sensitive text, remove that panel or limit who can open the dashboard.
 
@@ -345,7 +345,7 @@ Published by the maintenance leader every `queue_stats_interval`.
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
-| `awa.queue.depth` | Gauge | queue, state | Jobs per queue and state |
+| `awa.queue.depth` | Gauge | queue, state | Jobs per queue and state. On queue storage `available` is an upper bound, and `0` when no job waits. Up to 0.7.0-rc.2 it could stay above 0 on an empty queue after a rolled-back insert or a server crash |
 | `awa.queue.lag` | Gauge (s) | queue | Age of the oldest available job, `0` when there is none. Before 0.7 the gauge kept its last value after a queue drained, until the leader restarted |
 | `awa.queue.due.depth` | Gauge | queue, state (`scheduled`, `retryable`) | Deferred jobs whose `run_at` has passed but that are not yet promoted |
 | `awa.queue.due.lag` | Gauge (s) | queue, state (`scheduled`, `retryable`) | Age of the oldest of those, `0` when none is due: the deferred counterpart of `awa.queue.lag`. It grows when promotion stops, which `awa.queue.depth{state="scheduled"}` can't tell from work scheduled for later |

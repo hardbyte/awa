@@ -3404,7 +3404,7 @@
 <h2 id="postgres-dashboard">Postgres dashboard<a class="headerlink" href="#postgres-dashboard" title="Permanent link">&para;</a></h2>
 <p>Every tile and the <strong>Queues</strong> table share one query a minute. No panel reads the <code>awa.jobs</code> view, which visits every retained job and takes many seconds on a busy fleet; they read the live storage tables instead, as awa's own queue metrics do. The <strong>Recent work</strong> row runs its two queries only while it is open.</p>
 <ul>
-<li><strong>Waiting</strong> is enqueued minus claimed, so it can briefly count a job that was just claimed or cancelled. <strong>Running</strong> comes from each runtime's last snapshot.</li>
+<li><strong>Waiting</strong> counts each lane from its first waiting job to its last committed one, so it can include jobs cancelled after the first, and briefly one that was just claimed. It is 0 when no job waits. <strong>Running</strong> comes from each runtime's last snapshot.</li>
 <li>Failure counts include jobs in the dead-letter queue, by the time they failed, not the time they were moved.</li>
 <li>
 <p><strong>Failures in the last hour</strong> (in the <strong>Recent work</strong> row) shows the first 200 characters of each latest error as your handlers wrote it. If errors can hold sensitive text, remove that panel or limit who can open the dashboard.</p>
@@ -3906,7 +3906,7 @@ datasource. Run the whole thing locally with <code>scripts/telemetry-e2e-local.s
 <td><code>awa.queue.depth</code></td>
 <td>Gauge</td>
 <td>queue, state</td>
-<td>Jobs per queue and state</td>
+<td>Jobs per queue and state. On queue storage <code>available</code> is an upper bound, and <code>0</code> when no job waits. Up to 0.7.0-rc.2 it could stay above 0 on an empty queue after a rolled-back insert or a server crash</td>
 </tr>
 <tr>
 <td><code>awa.queue.lag</code></td>
