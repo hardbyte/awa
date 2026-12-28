@@ -19,14 +19,37 @@ async def main() -> int:
         version = os.environ["COMPAT_VERSION"]
         queue = os.environ["COMPAT_QUEUE"]
         done = asyncio.Event()
+        from_sql = asyncio.Event()
 
         @client.task(CompatJob, queue=queue)
         async def handle(job: CompatJob):
             if job.args.marker == "lifecycle":
                 done.set()
+            if job.args.marker == "sql":
+                from_sql.set()
 
         inserted = await client.insert(CompatJob(marker="lifecycle"), queue=queue)
         print(f"inserted job {inserted.id}")
+
+        # A job from the newest schema's SQL function is an ordinary one here:
+        # the old client computes the same unique key, and the old worker runs it.
+        tx = await client.transaction()
+        await tx.execute(
+            "SELECT id FROM awa.insert_job('compat_job', $1, $2, $3)",
+            queue,
+            {"marker": "sql"},
+            {"unique": {"by_queue": True}},
+        )
+        await tx.commit()
+        try:
+            await client.insert(
+                CompatJob(marker="sql"), queue=queue, unique_opts={"by_queue": True}
+            )
+        except awa.UniqueConflict:
+            print("awa.insert_job and the old client agree on the unique key")
+        else:
+            print(f"FAIL: {version} accepted a duplicate of a job from SQL", file=sys.stderr)
+            return 1
 
         # A parked job to exercise admin cancel against the new schema.
         import datetime
@@ -41,10 +64,11 @@ async def main() -> int:
         await client.start([(queue, 2)])
         try:
             await asyncio.wait_for(done.wait(), timeout=60)
+            await asyncio.wait_for(from_sql.wait(), timeout=60)
         except asyncio.TimeoutError:
-            print(f"FAIL: {version} worker never completed the job", file=sys.stderr)
+            print(f"FAIL: {version} worker never completed both jobs", file=sys.stderr)
             return 1
-        print(f"lifecycle job completed by {version} worker")
+        print(f"lifecycle and SQL jobs completed by {version} worker")
 
         cancelled = await client.cancel(parked.id)
         if cancelled is None or str(cancelled.state) not in ("JobState.CANCELLED", "cancelled"):

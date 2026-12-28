@@ -14,6 +14,7 @@ awa-python/python/awa/lib_awa.dylib.dSYM/
 
 # Frontend
 /awa-ui/frontend/node_modules
+/examples/node-producer/node_modules
 /awa-ui/static/assets
 /awa-ui/static/index.html
 

@@ -13,13 +13,23 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   your own transactions and with the same unique keys as Rust. It doesn't work
   them, and Blood itself is pre-alpha. See
   [the guide](docs/getting-started-blood.md).
+- **`awa.insert_job` adds a job from SQL, so any language can be a producer**
+  (migration v080). It takes a kind, a queue, arguments and a JSON object of
+  options, and works out the rest in PostgreSQL: the starting state, the unique
+  key, its period, and whether a worker can read the job. Its unique keys are
+  the ones Rust and Python compute, so the clients refuse each other's
+  duplicates, except for arguments with a few unusual numbers such as `-0.0`.
+  [Add jobs from SQL](docs/add-jobs-from-sql.md) is the contract and lists
+  those numbers, and `scripts/sql-producer-conformance` checks a producer
+  against it.
 - **The SQL batch insert, `awa.insert_jobs_compat_batch`, is now covered** by
   the [stability policy](docs/stability.md). Clients in other languages can add
   many jobs with far fewer deadlocks than separate inserts, and should still
   retry on `40P01`. The new
   [SQL producer contract](docs/reference/sql-producer-contract.md) page
   documents it, `awa.insert_job_compat`, the unique key hash and the shared test
-  vectors. Neither function changed.
+  vectors. Neither function changed, and both stay covered beside
+  `awa.insert_job`.
 
 ### Fixed
 
