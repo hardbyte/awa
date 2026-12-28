@@ -1,0 +1,125 @@
+name: Try the macOS release builds
+on:
+  push:
+    branches: [brian/release-macos-try]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  SQLX_OFFLINE: "true"
+jobs:
+  macos-builds:
+    name: macOS — ${{ matrix.target }}
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64, minimum_macos: "10.12" }
+          - { target: aarch64, minimum_macos: "11.0" }
+    env:
+      TARGET: ${{ matrix.target }}-apple-darwin
+      # What maturin would pick. Setting it for the binary too lets the CLI
+      # wheel reuse that build, which takes 15 minutes here.
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.minimum_macos }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      # Frontend must be built before cargo so rust-embed in awa-ui picks it up.
+      # Without this the binary ships the "Frontend not built" placeholder (#162).
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: awa-ui/frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: awa-ui/frontend
+        run: npm ci
+
+      - name: Build frontend
+        working-directory: awa-ui/frontend
+        run: npm run build
+
+      - name: Verify frontend was embedded
+        run: |
+          set -euo pipefail
+          test -f awa-ui/static/index.html
+          # Vite emits hashed asset references; their absence means the build
+          # produced a degenerate index (or didn't run).
+          if ! grep -q '/assets/' awa-ui/static/index.html; then
+            echo "::error::awa-ui/static/index.html does not reference /assets/* — Vite build produced no frontend bundle"
+            cat awa-ui/static/index.html
+            exit 1
+          fi
+          test -d awa-ui/static/assets
+          compgen -G 'awa-ui/static/assets/*.js' >/dev/null
+          compgen -G 'awa-ui/static/assets/*.css' >/dev/null
+
+      - name: Build binary
+        run: cargo build --release --package awa-cli --target "$TARGET"
+
+      - name: Package binary
+        run: |
+          set -euo pipefail
+          archive="awa-v0.6.22-${TARGET}"
+          mkdir -p "${archive}"
+          cp "target/${TARGET}/release/awa" "${archive}/"
+          cp README.md LICENSE* "${archive}/"
+          tar czf "${archive}.tar.gz" "${archive}"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          retention-days: 1
+          name: binary-${{ env.TARGET }}
+          path: awa-v0.6.22-${{ env.TARGET }}.tar.gz
+
+      - name: Build CLI wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out cli-dist --manifest-path awa-cli/Cargo.toml
+
+      - name: Upload CLI wheel
+        uses: actions/upload-artifact@v7
+        with:
+          retention-days: 1
+          name: cli-wheels-macos-${{ matrix.target }}
+          path: cli-dist/*.whl
+          if-no-files-found: error
+
+      - name: Build SDK wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out sdk-dist --manifest-path awa-python/Cargo.toml
+
+      - name: Upload SDK wheel
+        uses: actions/upload-artifact@v7
+        with:
+          retention-days: 1
+          name: wheels-macos-${{ matrix.target }}
+          path: sdk-dist/*.whl
+          if-no-files-found: error
+
+      - name: Check what was built
+        run: |
+          set -x
+          file "target/${TARGET}/release/awa"; vtool -show-build "target/${TARGET}/release/awa" || true
+          ls -l cli-dist sdk-dist ./*.tar.gz
+          tar tzf ./*.tar.gz | head
+          if [ "$(uname -m)" = "${{ matrix.target }}" ]; then
+            "target/${TARGET}/release/awa" --version
+            python -m pip install cli-dist/*.whl sdk-dist/*.whl
+            awa --version; python -c "import awa; print(awa)"
+          fi
