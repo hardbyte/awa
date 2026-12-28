@@ -17,6 +17,18 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   twice.** The change is refused when a worker has the job.
 - **Cancelling a job while it is being promoted no longer reports it as not
   found.**
+- **Retrying dead letters in bulk no longer makes `awa serve` or a worker grow
+  with their error histories.** The jobs moved 100 at a time, but each 100 were
+  read whole, and an error history has no limit. With 1,000 errors a job, 20
+  bulk retries of 300 jobs took `awa serve` to 687 MB, most of it freed memory
+  that the process kept. PostgreSQL now moves the jobs itself, so the same
+  retries stay under 20 MB and take about a third of the time. This covers
+  `POST /api/dlq/bulk-retry`, `dlq::bulk_retry_from_dlq_matching` and
+  `retry_from_dlq` batch operations, which the web UI, the CLI and Python use.
+  No migration.
+- **A bulk retry keeps arguments that a worker can't read.** A dead letter from
+  SQL whose arguments or metadata hold a number such as `1e400` had them
+  replaced by a note that they couldn't be read. They are now kept as they are.
 - **An empty queue no longer reports waiting jobs** (#1074, queue storage). A
   rolled-back insert, or a PostgreSQL server that restarts after a crash, skips
   positions in a queue, and `awa.queue.depth{state="available"}` counted them as
