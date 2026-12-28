@@ -59,7 +59,7 @@ The TLA+ lifecycle model does not represent the completed-history rollup cache, 
 | `RescueToDlq(j)` | the same rescue paths via `rescue_stale_heartbeats_with_dlq` / `rescue_expired_deadlines_with_dlq`, when the rescued attempt was the job's last (`attempt >= max_attempts`) and the queue's DLQ is enabled | same lease delete, hydrate and receipt closure, then `settle_rescued_attempt_tx` inserts the `dlq_entries` row (reason `heartbeat_stale` / `deadline_exceeded`) in that same transaction, as `FailToDlq` does |
 | `RescueToTerminal(j)` | the same exhausted rescue on a queue without a DLQ | same lease delete, hydrate and receipt closure, then `settle_rescued_attempt_tx` inserts a `failed` `done_entries` row and its terminal-count delta |
 | `CancelWaitingToTerminal(j)` | waiting branch in `QueueStorage::cancel_job_tx` | `DELETE FROM leases WHERE state IN ('running', 'waiting_external')`, hydrate from `ready_entries`, insert `done_entries`, close the matching receipt |
-| `CancelReadyToTerminal(j)` | available branch in `cancel_job_tx` | `SELECT ready_entries ... FOR UPDATE SKIP LOCKED`, append `ready_tombstones`, insert `done_entries(cancelled)`, and post-commit advance the claim cursor only if the cancelled lane was the current head. The ready row remains until queue prune. |
+| `CancelReadyToTerminal(j)` | `cancel_ready_job_tx`, from `cancel_job_tx` | `SELECT ready_entries ... FOR UPDATE SKIP LOCKED`, append `ready_tombstones`, insert `done_entries(cancelled)`, and post-commit advance the claim cursor only if the cancelled lane was the current head. The ready row remains until queue prune. |
 | `ReprioritizeReady(j)` | `QueueStorage::age_waiting_priorities` and batch `set_priority` via `QueueStorage::set_priority_tx` / `move_ready_batch_fields_tx` | Lock the affected `queue_claim_heads` rows in sorted order, recheck that no claim has emitted the row, `SELECT ready_entries ... FOR UPDATE SKIP LOCKED`, append `ready_tombstones` for the old lane, append a new `ready_entries` row at the target priority, and notify the queue. Batch operations snapshot job ids in `awa.batch_operation_items`; item status and row mutation commit in one transaction so resume does not replay a completed item. |
 | `MoveQueueReady(j)` | batch `move_queue` via `QueueStorage::move_queue_tx` / `move_ready_batch_fields_tx` | Same abstract storage transition as `ReprioritizeReady`: tombstone source ready lane, append destination ready row with rewritten queue/optional priority, and notify the destination queue. Queue labels and cross-queue routing are outside `AwaSegmentedStorage`'s one-lane abstraction; lock-order implications are covered by `AwaStorageLockOrder`. |
 | `StaleCompleteRejected(w, j)` | `complete_runtime_batch` returning `CompletionOutcome::IgnoredStale` | `UPDATE leases ... WHERE run_lease = $2` matching 0 rows |
@@ -463,6 +463,21 @@ Not modelled:
 - **A prefix move that splits a multi-row segment.** Each position is its own segment in the model, so a split never cuts a segment, and evidence and tombstones keyed by `ready_slot` are not represented.
 
 ADR-054 states the obligations these leave on a mover, and `AwaParkedSlots` checks the mover against the first two.
+
+## Cancel and the job's lane
+
+`AwaCancelLanes` models one cancel and one job with two ready lanes. A claim is two steps, because what it writes stays invisible until it commits, and it holds its lane's claim head in between.
+
+| Model | Code |
+| --- | --- |
+| `Promote` | `promote_lane_tx`, and any other re-enqueue, none of which takes a claim head |
+| `Move` | `set_priority`, `move_queue` and priority aging, which hold the head of the lane the job leaves |
+| `OpenClaim`, `CommitClaim` | `claim_ready_runtime` and its commit |
+| `PickLanes`, `LockHeads` | the snapshot and the row locks of `lock_claim_heads_of_jobs_tx` |
+| `FindRunning`, `FindReady`, `FindDeferred` | the lookups of `cancel_job_tx`; `HeldOnly` is the `HeldLanes` filter on ready rows |
+| `Missed` | `job_moved_tx`, and the rollback and new try of `cancel_job_on` and `cancel_jobs_by_ids_on` |
+
+`CancelledOrRun` and `NothingOverlooked` hold with both guards. A cancel gives back every head before it waits for a new set, so the model takes a set in one step and leaves the order within it to `AwaStorageLockOrder`. Not modelled: the time limit on the tries, after which a job that keeps moving is reported as not cancelled, several jobs in one cancel, and moves of a job, which use the same lock step, filter and new try. `cancel_unlocked_lane_test` covers the last on PostgreSQL.
 
 ## Parked slots (#779)
 
