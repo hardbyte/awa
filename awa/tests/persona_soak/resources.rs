@@ -17,7 +17,7 @@ use super::shared::Shared;
 use super::stop::Stop;
 use serde::Serialize;
 use sqlx::PgPool;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -649,51 +649,87 @@ pub struct ConnectionJudgement {
     pub overruns: Vec<ConnectionOverrun>,
 }
 
+/// Samples a lasting overrun needs, however far apart they are.
+const LASTING_OVERRUN_SAMPLES: usize = 3;
+
 /// A fleet holding more backends than its budget in two consecutive samples, neither
-/// inside a disruption.
+/// inside a disruption, or in every sample for `lasting_ms`, disrupted or not.
+///
+/// A killed runtime's backends stay until their statement ends, and a leader that lost its
+/// lock finishes the prune it was in. Both take seconds, up to about half a minute on an
+/// overloaded server, so an overrun that lasts is not the disruption's. Statements that wait
+/// for a lock held on purpose can take longer, and end a lasting overrun.
 pub fn judge_connections(
     samples: &[ConnectionSample],
     spans: &[IntentSpan],
     grace_ms: i64,
+    lasting_ms: i64,
 ) -> ConnectionJudgement {
-    let disrupted = |at_ms: i64| {
-        super::intent::covering(spans, None, at_ms, grace_ms)
-            .any(|span| span.intent == Intent::Disruption)
+    let during = |index: usize, intent: Intent| {
+        super::intent::covering(spans, None, samples[index].at_ms, grace_ms)
+            .any(|span| span.intent == intent)
     };
-    let mut judgement = ConnectionJudgement::default();
-    let mut overruns: BTreeMap<String, ConnectionOverrun> = BTreeMap::new();
-    for pair in samples.windows(2) {
-        judgement.pairs += 1;
-        if disrupted(pair[0].at_ms) || disrupted(pair[1].at_ms) {
-            continue;
-        }
-        judgement.judged += 1;
-        for fleet in &pair[1].fleets {
-            let Some(before) = pair[0].fleets.iter().find(|row| row.fleet == fleet.fleet) else {
+    let disrupted: Vec<bool> = (0..samples.len())
+        .map(|index| during(index, Intent::Disruption))
+        .collect();
+    let undisturbed = |pair: &[usize]| pair.iter().all(|index| !disrupted[*index]);
+    let lasts = |stretch: &[usize]| {
+        stretch.len() >= LASTING_OVERRUN_SAMPLES
+            && samples[stretch[stretch.len() - 1]].at_ms - samples[stretch[0]].at_ms >= lasting_ms
+    };
+
+    // Per fleet, the stretches of consecutive samples over its budget.
+    let mut stretches: BTreeMap<&str, Vec<Vec<usize>>> = BTreeMap::new();
+    for (index, sample) in samples.iter().enumerate() {
+        for fleet in &sample.fleets {
+            if fleet.backends <= fleet.allowed {
                 continue;
-            };
-            if fleet.backends > fleet.allowed && before.backends > before.allowed {
-                overruns
-                    .entry(fleet.fleet.clone())
-                    .or_insert_with(|| ConnectionOverrun {
-                        fleet: fleet.fleet.clone(),
-                        first_at_ms: pair[0].at_ms,
-                        samples: Vec::new(),
-                    })
-                    .samples
-                    .extend([
-                        (
-                            pair[0].at_ms as f64 / 1000.0,
-                            before.backends,
-                            before.allowed,
-                        ),
-                        (pair[1].at_ms as f64 / 1000.0, fleet.backends, fleet.allowed),
-                    ]);
+            }
+            let fleet = stretches.entry(&fleet.fleet).or_default();
+            match fleet.last_mut() {
+                Some(stretch) if stretch.last().is_some_and(|last| last + 1 == index) => {
+                    stretch.push(index)
+                }
+                _ => fleet.push(vec![index]),
             }
         }
     }
-    judgement.overruns = overruns.into_values().collect();
-    judgement
+
+    let mut overruns = Vec::new();
+    for (fleet, stretches) in stretches {
+        let mut found: BTreeSet<usize> = BTreeSet::new();
+        for stretch in stretches {
+            for pair in stretch.windows(2).filter(|pair| undisturbed(pair)) {
+                found.extend(pair);
+            }
+            for part in stretch.split(|index| during(*index, Intent::HoldsLocks)) {
+                if lasts(part) {
+                    found.extend(part);
+                }
+            }
+        }
+        let Some(first) = found.first() else {
+            continue;
+        };
+        overruns.push(ConnectionOverrun {
+            fleet: fleet.to_string(),
+            first_at_ms: samples[*first].at_ms,
+            samples: found
+                .iter()
+                .filter_map(|index| {
+                    let sample = &samples[*index];
+                    let row = sample.fleets.iter().find(|row| row.fleet == fleet)?;
+                    Some((sample.at_ms as f64 / 1000.0, row.backends, row.allowed))
+                })
+                .collect(),
+        });
+    }
+    let indices: Vec<usize> = (0..samples.len()).collect();
+    ConnectionJudgement {
+        pairs: samples.len().saturating_sub(1),
+        judged: indices.windows(2).filter(|pair| undisturbed(pair)).count(),
+        overruns,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -859,7 +895,8 @@ pub fn evaluate(shared: &Shared) {
         }
     }
     verdict.fleet_peaks = peaks.into_values().collect();
-    verdict.connections = judge_connections(&connections, &spans, grace_ms);
+    let lasting_ms = checks.connections_overrun_max.as_millis() as i64;
+    verdict.connections = judge_connections(&connections, &spans, grace_ms, lasting_ms);
     for overrun in &verdict.connections.overruns {
         shared.violation_at(
             "connection_budget_exceeded",
@@ -1069,10 +1106,11 @@ pub fn render(out: &mut String, verdict: Option<&ResourceVerdict>, shared: &Shar
     );
     let _ = writeln!(
         out,
-        "- backends per fleet: judged in {} of {} pairs of consecutive samples; the others fell within {} s of a disruption, where no fleet's count is held against it",
+        "- backends per fleet: judged in {} of {} pairs of consecutive samples; the others fell within {} s of a disruption, where only a fleet over its budget for {} s fails",
         verdict.connections.judged,
         verdict.connections.pairs,
-        checks.pin_release.as_secs()
+        checks.pin_release.as_secs(),
+        checks.connections_overrun_max.as_secs()
     );
     for fleet in &verdict.fleet_peaks {
         let _ = writeln!(
@@ -1324,9 +1362,11 @@ mod tests {
         log.window(None, Intent::Disruption, "kill", 40_000, 45_000);
         let spans = log.spans();
         let blip = [connections(0, 20), connections(15, 30), connections(30, 20)];
-        assert!(judge_connections(&blip, &spans, 0).overruns.is_empty());
+        assert!(judge_connections(&blip, &spans, 0, 120_000)
+            .overruns
+            .is_empty());
         let restart = [connections(30, 30), connections(45, 30)];
-        let excused = judge_connections(&restart, &spans, 0);
+        let excused = judge_connections(&restart, &spans, 0, 120_000);
         assert!(excused.overruns.is_empty());
         assert_eq!((excused.judged, excused.pairs), (0, 1));
         let held = [
@@ -1334,11 +1374,53 @@ mod tests {
             connections(75, 30),
             connections(90, 31),
         ];
-        let judgement = judge_connections(&held, &spans, 0);
+        let judgement = judge_connections(&held, &spans, 0, 120_000);
         assert_eq!((judgement.judged, judgement.pairs), (2, 2));
         let overruns = judgement.overruns;
         assert_eq!(overruns.len(), 1);
         assert_eq!(overruns[0].first_at_ms, 75_000);
+    }
+
+    #[test]
+    fn a_lasting_connection_overrun_fails_inside_a_disruption() {
+        let series = |from_s: i64, to_s: i64, over: &dyn Fn(i64) -> bool| -> Vec<_> {
+            (from_s..=to_s)
+                .step_by(20)
+                .map(|at_s| connections(at_s, if over(at_s) { 30 } else { 20 }))
+                .collect()
+        };
+        let judge = |samples: &[ConnectionSample], spans: &[IntentSpan]| {
+            judge_connections(samples, spans, 60_000, 120_000)
+        };
+        let log = super::super::intent::IntentLog::default();
+        log.window(None, Intent::Disruption, "kill", 0, 1_000_000);
+        let spans = log.spans();
+
+        let lingering = series(0, 400, &|at_s| (100..=200).contains(&at_s));
+        assert!(judge(&lingering, &spans).overruns.is_empty());
+        let interrupted = series(0, 400, &|at_s| at_s != 200);
+        let broken = judge(&interrupted[5..16], &spans);
+        assert!(broken.overruns.is_empty(), "{broken:?}");
+        let leaked = judge(&series(0, 400, &|at_s| at_s >= 100), &spans);
+        assert_eq!(leaked.judged, 0);
+        assert_eq!(leaked.overruns.len(), 1);
+        assert_eq!(leaked.overruns[0].first_at_ms, 100_000);
+        assert_eq!(leaked.overruns[0].samples.len(), 16);
+        let sparse = [connections(100, 30), connections(400, 30)];
+        assert!(judge(&sparse, &spans).overruns.is_empty());
+
+        log.window(
+            None,
+            Intent::HoldsLocks,
+            "completion stall",
+            140_000,
+            240_000,
+        );
+        let spans = log.spans();
+        let waiting = series(0, 400, &|at_s| (100..=300).contains(&at_s));
+        assert!(judge(&waiting, &spans).overruns.is_empty());
+        let after = judge(&series(0, 500, &|at_s| at_s >= 100), &spans);
+        assert_eq!(after.overruns[0].first_at_ms, 320_000);
     }
 
     fn idle(at_s: i64, xacts: i64, wal: i64, autovacuum: i64) -> IdleSample {
