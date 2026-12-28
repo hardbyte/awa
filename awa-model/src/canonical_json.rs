@@ -160,11 +160,11 @@ mod tests {
         assert_eq!(canonical("1e-400"), "0.0");
     }
 
-    /// `serde_json::to_value` widens an `f32`, so a client that prints one
-    /// itself must do the same.
+    /// An `f32` prints as the `f64` it widens to. `serde_json::to_value` widens
+    /// it too, but not with `arbitrary_precision`, which keeps `0.1`.
     #[test]
     fn a_32_bit_float_is_widened_first() {
-        let value = serde_json::to_value(0.1f32).unwrap();
+        let value = Value::from(f64::from(0.1f32));
         assert_eq!(canonical_json(&value), b"0.10000000149011612");
     }
 

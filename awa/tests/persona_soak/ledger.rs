@@ -52,6 +52,9 @@ pub mod flag {
     pub const SRC_BURST: u32 = 1 << 16;
     pub const SRC_COPY: u32 = 1 << 17;
     pub const SRC_STEADY: u32 = 1 << 18;
+    /// The handler was about to return a cancel. The cancelled event follows the commit, so
+    /// a runtime killed in between never reports it.
+    pub const RETURNED_CANCELLED: u32 = 1 << 19;
 }
 
 #[derive(Debug, Clone)]

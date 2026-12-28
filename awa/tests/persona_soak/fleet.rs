@@ -6,7 +6,7 @@ use super::db::{ClientFactory, ClientHost, RuntimePool};
 use super::registry::QueueInfo;
 use super::shared::Shared;
 use sqlx::PgPool;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -21,6 +21,8 @@ pub struct Fleet {
     worker_threads: usize,
     url: String,
     hosts: Mutex<Vec<Option<ClientHost>>>,
+    /// Runtimes a restart is still shutting down.
+    stopping: AtomicUsize,
     budget_label: String,
 }
 
@@ -82,6 +84,7 @@ impl Fleet {
             worker_threads,
             url,
             hosts: Mutex::new(Vec::new()),
+            stopping: AtomicUsize::new(0),
             budget_label,
         });
         for index in 0..replicas {
@@ -132,6 +135,13 @@ impl Fleet {
             .collect()
     }
 
+    /// Runtimes that may hold connections: the live ones, and those a restart is still
+    /// shutting down, whose pools close last.
+    pub async fn connected_runtimes(&self) -> usize {
+        let hosts = self.hosts.lock().await;
+        hosts.iter().flatten().count() + self.stopping.load(Ordering::Relaxed)
+    }
+
     /// Connections in each runtime's pool.
     pub fn pool_size(&self) -> u32 {
         self.pool.size
@@ -159,15 +169,17 @@ impl Fleet {
 
     /// Stops runtime `index` gracefully and starts a fresh one in its place.
     pub async fn restart(&self, index: usize, timeout: Duration) -> Result<bool, String> {
-        let old = self
-            .hosts
-            .lock()
-            .await
-            .get_mut(index)
-            .and_then(Option::take);
+        let old = {
+            let mut hosts = self.hosts.lock().await;
+            let old = hosts.get_mut(index).and_then(Option::take);
+            self.stopping
+                .fetch_add(usize::from(old.is_some()), Ordering::Relaxed);
+            old
+        };
         let Some(old) = old else { return Ok(false) };
         self.release_capacity();
         old.shutdown(timeout).await;
+        self.stopping.fetch_sub(1, Ordering::Relaxed);
         let fresh = self.spawn_host(index).await?;
         self.hosts.lock().await[index] = Some(fresh);
         Ok(true)

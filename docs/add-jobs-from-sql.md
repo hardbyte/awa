@@ -63,6 +63,8 @@ A unique job is refused while another job holds its key. A job only takes or che
 
 The `kind` is always part of the key. The function computes the same key as the Rust and Python clients, so a job added from SQL and one added from Rust refuse each other. Their `args` must be the same JSON, though: JavaScript writes a time as `2026-01-01T00:00:00.000Z` where Rust writes `2026-01-01T00:00:00Z`. [This table](reference/sql-producer-contract.md#canonical-json) shows what Rust's types print. With `period_seconds`, Rust and Python take the period from the application's clock. Near the end of a period, or when the clocks disagree, they and SQL can pick different periods, and both jobs are stored. [ADR-057](adr/057-unique-claim-lifetime.md) says how long a key is held.
 
+A key holds an integer from -2⁶³ to 2⁶⁴ - 1 exactly, and any other number as the nearest 64-bit float, as Rust reads it. So two larger ids, or two decimals that differ only after the 15th digit, can have the same key, and the second job is refused. `args` still stores every digit. If numbers like these tell jobs apart, send them as text.
+
 Computing a key takes the database about 0.2 ms for 200 bytes of arguments, and 0.6 ms for each KB. For large arguments, consider `by_args: false`.
 
 ## Result
@@ -79,6 +81,8 @@ One row:
 Call it in `FROM`, as above. PostgreSQL expands `SELECT (awa.insert_job(...)).*` into one call per column, and each call adds a job.
 
 The job exists once your transaction commits, and that commit also wakes the workers. If the transaction rolls back, there was no job.
+
+In a long transaction, add the job near the end. From the call until the transaction ends, other producers that add a job to the same queue and priority wait for it, whichever client they use. Jobs with `run_at` neither wait nor make others wait. With several [enqueue shards](configuration.md#sharding-the-enqueue-head-per-queue), only jobs on the same shard wait, with one exception: while the first job ever in a queue and priority is being added, jobs on every shard wait.
 
 ## Add many jobs
 
@@ -121,7 +125,7 @@ An error adds no job, and like any PostgreSQL error it aborts your transaction. 
 | `23505` | Another job holds the unique key | After `awa.insert_job`, treat the job as already added. After `awa.insert_jobs`, no job was added: see [below](#a-duplicate-in-a-batch) |
 | `22023`, or another code in class `22` | The request is wrong: an unknown option, a value out of range, a date that doesn't exist, or JSON a worker couldn't read | Fix the request. A retry fails the same way |
 | `40P01` | PostgreSQL ended a [deadlock](#deadlocks) | Run the whole transaction again |
-| `42883` | The function isn't there | Upgrade to 0.7.0 or later, or 0.8.0 or later for `awa.insert_jobs`, and run `awa migrate` |
+| `42883` | No function takes these arguments. It isn't there, or an argument is `json`, not `jsonb` | Upgrade to 0.7.0 or later, or 0.8.0 or later for `awa.insert_jobs`, and run `awa migrate`. For `json`, cast it, or build it with `jsonb_build_object` or `to_jsonb` |
 | `42501` | The role lacks a privilege | See [Privileges](#privileges) |
 
 `awa.insert_jobs` starts the message of a wrong request with the job it is about, such as `job 3:`. The text of a message may change between releases. Handle any other code as you do for your own statements.
@@ -195,7 +199,7 @@ The key is the first 16 bytes of the BLAKE3 hash of these parts, joined by a zer
 3. The `args`, with `by_args`, as [canonical JSON](reference/sql-producer-contract.md#canonical-json).
 4. The number of the period, counted from the Unix epoch, as eight bytes with the lowest first.
 
-`jsonb` keeps a number's value but not how it was written, and the key follows what `jsonb` keeps. The Rust and Python clients see the number first. So their key differs from SQL's for a whole number written with an exponent, which Python and Rust do with floats from 10¹⁶ up and Java from 10⁷ up, and for `-0.0`. A 32-bit float in a Rust type is another such value, because Rust widens `0.1` to `0.10000000149011612`. If a value like these has to be unique across clients, send it as text or as an integer.
+`jsonb` keeps a number's value but not how it was written, and SQL makes the key from that value, [rounded as Rust rounds it](#unique-jobs). The Rust and Python clients see the number first. So their key differs from SQL's for a whole number written with an exponent, which Python and Rust do with floats from 10¹⁶ up and Java from 10⁷ up, and for `-0.0`. A 32-bit float in a Rust type is another such value, because Rust widens `0.1` to `0.10000000149011612`. If a value like these has to be unique across clients, send it as text or as an integer.
 
 ## Moving from `insert_job_compat`
 
