@@ -2651,8 +2651,10 @@ pub enum QueueSignalReads {
 /// `due_scheduled`, `due_retryable` and the age of the oldest of each,
 /// `due_scheduled_lag` and `due_retryable_lag` (NULL when none is due).
 ///
-/// With [`QueueSignalReads::Gauge`], `available` is the sequence-head signal,
-/// an upper bound as in [`QueueStorage::queue_counts_fast`]; with
+/// With [`QueueSignalReads::Gauge`], `available` is an upper bound that is 0
+/// exactly when `lag_seconds` is NULL: it counts each lane from its first
+/// unclaimed row to its last committed one, with the tombstoned rows and
+/// sequence gaps in between. With
 /// [`QueueSignalReads::Admin`] it is exact up to a per-lane cap, past which
 /// `available_is_estimate` is set (see [`available_by_queue_sql`]). Nothing here reads `terminal_jobs`,
 /// whose completion batches expand and join back to `ready_entries`, so the
@@ -2660,58 +2662,49 @@ pub enum QueueSignalReads {
 pub fn queue_signals_sql(schema: &str, reads: QueueSignalReads) -> String {
     let (head_signal, ready, lag, receipt_running, completed_recent) = match reads {
         QueueSignalReads::Gauge => (
+            // Each lane from its first unclaimed row to the end of its last
+            // committed segment. The enqueue cursor can't end it: a rolled
+            // back insert, or a server that restarts after a crash, moves the
+            // cursor past positions no job will ever hold, and a claim only
+            // passes those once a later job commits.
+            //
+            // A drained lane is skipped before any segment is read. In the
+            // others, finding a segment probes one index per queue ring slot,
+            // once from each end, which is cheap enough for a gauge polled by
+            // every maintenance leader. The first row is not always the
+            // oldest: a job appended behind newer ones by a queue move or
+            // priority aging doesn't show in `run_at` until it is reached.
             format!(
                 r#"
             SELECT
-                enqueues.queue,
-                enqueues.priority,
-                enqueues.enqueue_shard,
-                {schema}.sequence_next_value(enqueues.seq_name) AS next_seq,
-                {schema}.sequence_next_value(claims.seq_name) AS claim_seq
-            FROM {schema}.queue_enqueue_heads AS enqueues
-            JOIN {schema}.queue_claim_heads AS claims
-              ON claims.queue = enqueues.queue
-             AND claims.priority = enqueues.priority
-             AND claims.enqueue_shard = enqueues.enqueue_shard
-            "#
-            ),
-            // Enqueued minus claimed: an upper bound, since a tombstoned
-            // row or a sequence gap still counts until the claimer passes.
-            r#"
-            SELECT
-                head_signal.queue,
-                COALESCE(
-                    sum(GREATEST(head_signal.next_seq - head_signal.claim_seq, 0)),
-                    0
-                )::bigint AS available,
-                TRUE AS available_is_estimate
-            FROM head_signal
-            GROUP BY head_signal.queue
-            "#
-            .to_string(),
-            // The first unclaimed row per lane, read through its segment: two
-            // index probes a lane, cheap enough for a gauge polled by every
-            // maintenance leader. An older job appended behind newer ones by a
-            // queue move or priority aging doesn't show until it is reached.
-            format!(
-                r#"
-            SELECT
-                head_signal.queue,
-                EXTRACT(EPOCH FROM clock_timestamp() - min(next_ready.run_at))::double precision
-                    AS lag_seconds
-            FROM head_signal
-            JOIN LATERAL (
-                SELECT next_in_segment.run_at
+                lanes.queue,
+                next_ready.run_at AS next_run_at,
+                last_segment.next_lane_seq - next_ready.lane_seq AS available
+            FROM (
+                SELECT
+                    enqueues.queue,
+                    enqueues.priority,
+                    enqueues.enqueue_shard,
+                    {schema}.sequence_next_value(enqueues.seq_name) AS next_seq,
+                    {schema}.sequence_next_value(claims.seq_name) AS claim_seq
+                FROM {schema}.queue_enqueue_heads AS enqueues
+                JOIN {schema}.queue_claim_heads AS claims
+                  ON claims.queue = enqueues.queue
+                 AND claims.priority = enqueues.priority
+                 AND claims.enqueue_shard = enqueues.enqueue_shard
+            ) AS lanes
+            LEFT JOIN LATERAL (
+                SELECT next_in_segment.lane_seq, next_in_segment.run_at
                 FROM {schema}.ready_segments AS segment
                 CROSS JOIN LATERAL (
-                    SELECT ready.run_at
+                    SELECT ready.lane_seq, ready.run_at
                     FROM {schema}.ready_entries AS ready
                     WHERE ready.ready_slot = segment.ready_slot
                       AND ready.ready_generation = segment.ready_generation
                       AND ready.queue = segment.queue
                       AND ready.priority = segment.priority
                       AND ready.enqueue_shard = segment.enqueue_shard
-                      AND ready.lane_seq >= GREATEST(segment.first_lane_seq, head_signal.claim_seq)
+                      AND ready.lane_seq >= GREATEST(segment.first_lane_seq, lanes.claim_seq)
                       AND ready.lane_seq < segment.next_lane_seq
                       AND NOT EXISTS (
                           SELECT 1
@@ -2726,16 +2719,39 @@ pub fn queue_signals_sql(schema: &str, reads: QueueSignalReads) -> String {
                     ORDER BY ready.lane_seq
                     LIMIT 1
                 ) AS next_in_segment
-                WHERE segment.queue = head_signal.queue
-                  AND segment.priority = head_signal.priority
-                  AND segment.enqueue_shard = head_signal.enqueue_shard
-                  AND segment.next_lane_seq > head_signal.claim_seq
+                WHERE lanes.next_seq > lanes.claim_seq
+                  AND segment.queue = lanes.queue
+                  AND segment.priority = lanes.priority
+                  AND segment.enqueue_shard = lanes.enqueue_shard
+                  AND segment.next_lane_seq > lanes.claim_seq
                 ORDER BY segment.next_lane_seq
                 LIMIT 1
             ) AS next_ready ON TRUE
-            GROUP BY head_signal.queue
+            LEFT JOIN LATERAL (
+                SELECT segment.next_lane_seq
+                FROM {schema}.ready_segments AS segment
+                WHERE segment.queue = lanes.queue
+                  AND segment.priority = lanes.priority
+                  AND segment.enqueue_shard = lanes.enqueue_shard
+                  AND segment.next_lane_seq > next_ready.lane_seq
+                ORDER BY segment.next_lane_seq DESC
+                LIMIT 1
+            ) AS last_segment ON TRUE
             "#
             ),
+            "SELECT queue, COALESCE(sum(available), 0)::bigint AS available, \
+                    TRUE AS available_is_estimate \
+             FROM head_signal GROUP BY queue"
+                .to_string(),
+            r#"
+            SELECT
+                queue,
+                EXTRACT(EPOCH FROM clock_timestamp() - min(next_run_at))::double precision
+                    AS lag_seconds
+            FROM head_signal
+            GROUP BY queue
+            "#
+            .to_string(),
             "SELECT NULL::text AS queue, 0::bigint AS running WHERE false".to_string(),
             "SELECT NULL::text AS queue, 0::bigint AS completed_last_hour WHERE false".to_string(),
         ),

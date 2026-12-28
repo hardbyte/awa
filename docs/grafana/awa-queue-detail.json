@@ -164,7 +164,7 @@
       "id": 1033,
       "type": "stat",
       "title": "Waiting",
-      "description": "Available jobs that no worker has claimed yet. An upper bound: enqueued minus claimed.",
+      "description": "Available jobs that no worker has claimed yet. An upper bound: counted from the first waiting job of a lane to its last, so cancelled jobs in between still count.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"

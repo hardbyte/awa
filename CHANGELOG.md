@@ -4,6 +4,16 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ## [Unreleased]
 
+### Fixed
+
+- **An empty queue no longer reports waiting jobs** (#1074, queue storage). A
+  rolled-back insert, or a PostgreSQL server that restarts after a crash, skips
+  positions in a queue, and `awa.queue.depth{state="available"}` counted them as
+  jobs until the queue's next job arrived, even with workers running. It now
+  counts from the first waiting job to the last committed one, so inserts not
+  yet committed don't count either. The Postgres dashboard's *Waiting* had the
+  same fault: import it again. No migration.
+
 ## [0.7.0-rc.2] — 2026-12-29
 
 The second candidate for 0.7.0. It fixes what longer testing of rc.1 found, and
