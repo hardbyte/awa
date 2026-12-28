@@ -12,7 +12,7 @@ FROM awa.insert_job(
 );
 ```
 
-It is available from schema version 80, which AWA 0.7.0 installs. This page is its contract, and the [stability policy](stability.md#surfaces) covers what it says. The Rust and Python clients don't need it: they have the same options and store the same jobs.
+It is available from schema version 80, which AWA 0.7.0 installs. AWA 0.6 and the 0.7.0 pre-releases up to rc.1 don't have it, and calling it there fails with `42883`. This page is its contract, and the [stability policy](stability.md#surfaces) covers what it says. The Rust and Python clients don't need it: they have the same options and store the same jobs.
 
 ## Signature
 
@@ -88,7 +88,7 @@ An error adds no job, and like any PostgreSQL error it aborts your transaction. 
 | --- | --- | --- |
 | `23505` | Another job holds the unique key | Treat the job as already added |
 | `22023`, or another code in class `22` | The request is wrong: an unknown option, a value out of range, a date that doesn't exist, or JSON a worker couldn't read | Fix the request. A retry fails the same way |
-| `42883` | The function isn't there | Run `awa migrate` |
+| `42883` | The function isn't there | Upgrade to 0.7.0 or later and run `awa migrate` |
 | `42501` | The role lacks a privilege | See [Privileges](#privileges) |
 
 The text of the message may change between releases. Handle any other code as you do for your own statements.
