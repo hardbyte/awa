@@ -148,7 +148,7 @@
       "id": 1035,
       "type": "stat",
       "title": "Waiting",
-      "description": "Available jobs that no worker has claimed yet. An upper bound: enqueued minus claimed.",
+      "description": "Available jobs that no worker has claimed yet. An upper bound: counted from the first waiting job of a lane to its last committed one, so cancelled jobs in that range still count.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1389,7 +1389,7 @@
       "id": 111,
       "type": "timeseries",
       "title": "Jobs by state",
-      "description": "Unfinished jobs in the selected queues, by state. 'available' is an upper bound (enqueued minus claimed). Running comes from the runtimes, because the database gauge counts only part of the running jobs on queue storage.",
+      "description": "Unfinished jobs in the selected queues, by state. 'available' is an upper bound (counted from the first waiting job of a lane to its last committed one, cancelled or not). Running comes from the runtimes, because the database gauge counts only part of the running jobs on queue storage.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
