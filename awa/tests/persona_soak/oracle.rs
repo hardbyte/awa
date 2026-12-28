@@ -430,7 +430,7 @@ impl Oracle {
             let Some(record) = self.shared.ledger.get(job_id) else {
                 continue;
             };
-            if planned_cancel(&record, run_lease) {
+            if record.has(flag::RETURNED_CANCELLED) && record.latest_run_lease == run_lease {
                 self.shared.ledger.with(
                     job_id,
                     || record.clone(),
@@ -1186,14 +1186,6 @@ fn drain_covers(queue: &super::registry::QueueInfo, record: &JobRecord) -> bool 
     drained_at > 0 && i64::from(record.enqueued_ms) <= drained_at + 1000
 }
 
-/// Whether a stored cancel is the one the job was enqueued to make. The handler's own note
-/// comes after the commit, so a kill between the two leaves only the row.
-fn planned_cancel(record: &JobRecord, run_lease: i64) -> bool {
-    record.expect == expect::CANCELLED
-        && record.executions > 0
-        && record.latest_run_lease == run_lease
-}
-
 /// The final verdict's outcome predicates, shared by deterministic lease-order controls.
 fn unexpected_terminal_outcomes(record: &JobRecord) -> Vec<&'static str> {
     if !record.has_durable_terminal() {
@@ -1207,7 +1199,8 @@ fn unexpected_terminal_outcomes(record: &JobRecord) -> Vec<&'static str> {
             "cancelled",
             record.has(flag::DB_SEEN_CANCELLED)
                 && record.expect & expect::CANCELLED == 0
-                && !record.has(flag::HANDLER_CANCELLED),
+                && !record.has(flag::HANDLER_CANCELLED)
+                && !record.has(flag::RETURNED_CANCELLED),
         ),
         (
             "completed",
@@ -1240,18 +1233,6 @@ mod tests {
         let mut record = JobRecord::new(Persona::Tom, 0, 0, expect::COMPLETED, 0);
         record.latest_run_lease = 1;
         record
-    }
-
-    #[test]
-    fn planned_cancel_is_the_stored_cancel_of_the_attempt_that_ran() {
-        let mut record = current_terminal_record();
-        record.executions = 1;
-        assert!(!planned_cancel(&record, 1), "the job had to complete");
-        record.expect = expect::CANCELLED;
-        assert!(planned_cancel(&record, 1));
-        assert!(!planned_cancel(&record, 2), "that attempt never ran");
-        record.executions = 0;
-        assert!(!planned_cancel(&record, 1), "the job never ran");
     }
 
     #[test]
@@ -1526,6 +1507,51 @@ mod tests {
                         .any(|row| row.contains(&format!("\"job_id\":{late},")))),
             "a cancellation after the first 2,000 in the window is still checked"
         );
+        run.drop().await;
+    }
+
+    /// The handler's cancel committed and its runtime was killed before the event.
+    #[tokio::test]
+    async fn a_returned_cancel_without_its_event_is_explained_and_terminal() {
+        let mut run = TestRun::create().await;
+        let schema = schema(&run.shared);
+        let queue = "oracle_returned_cancel";
+        run.store
+            .enqueue_batch(&run.pool, queue, 2, 2)
+            .await
+            .expect("enqueue jobs to cancel");
+        awa::model::admin::drain_queue(&run.pool, queue)
+            .await
+            .expect("cancel the queue");
+        let ids: Vec<i64> = sqlx::query_scalar(awa::audited_sql(format!(
+            "SELECT job_id FROM {schema}.done_entries WHERE queue = $1 ORDER BY job_id"
+        )))
+        .bind(queue)
+        .fetch_all(&run.pool)
+        .await
+        .expect("the cancelled jobs");
+        let (returned, silent) = (ids[0], ids[1]);
+        for (id, flags) in [(returned, flag::RETURNED_CANCELLED), (silent, 0)] {
+            run.shared.ledger.register(
+                id,
+                JobRecord::new(Persona::Mia, u32::MAX, 0, expect::ANY_TERMINAL, flags),
+            );
+        }
+        run.oracle.check_unexplained_cancels().await;
+        let record = |id| run.shared.ledger.get(id).expect("record");
+        assert!(record(returned).has_durable_terminal());
+        assert!(!record(silent).has_durable_terminal());
+        let rows: Vec<String> = run
+            .shared
+            .violations
+            .lock()
+            .expect("violations")
+            .iter()
+            .filter(|violation| violation.kind == "unexplained_cancel")
+            .flat_map(|violation| violation.rows.clone())
+            .collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].contains(&format!("\"job_id\":{silent},")));
         run.drop().await;
     }
 
