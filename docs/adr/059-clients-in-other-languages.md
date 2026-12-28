@@ -39,7 +39,7 @@ Rust and Python are supported. The [client table](../start/index.md) lists the p
 6. A guide says what it leaves out.
 7. Someone has agreed to keep it working.
 
-**The less a client has to repeat, the better.** Work moves into the SQL contract where it can, and clients follow. `awa.insert_job` is the intended form of that contract. A client may start on `awa.insert_job_compat` and `awa.insert_jobs_compat_batch` for as long as the stability policy covers them, and moves over once `awa.insert_job` is available.
+**The less a client has to repeat, the better.** Work moves into the SQL contract where it can, and clients follow. `awa.insert_job` and `awa.insert_jobs` are the intended form of that contract. A client may use `awa.insert_job_compat` and `awa.insert_jobs_compat_batch` for as long as the stability policy covers them.
 
 **The vectors belong to Awa, not to a client.** [ADR-002](002-blake3-uniqueness.md#exact-key-bytes) defines the bytes of a unique key. The vectors live in `awa-model/tests/fixtures`, and the main CI holds Awa to them. The [contract page](../reference/sql-producer-contract.md) describes each file. A key that changes breaks deduplication between any two clients, and between two versions of one client during a rolling upgrade. Any other value that clients must compute alike gets vectors too.
 

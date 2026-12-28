@@ -1,71 +1,22 @@
-/// Checks that need no database. The expected keys come from Awa's own Rust code.
+/// Checks that need no database.
 namespace awa
 
-priv fn value(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
-
-test "canonical JSON sorts keys and keeps the last repeat" {
-    assert canonical_json(value(r#"{"b":1,"a":[true,null,{"z":0,"y":"é\u0001\n"}],"b":2}"#)?)
-        == r#"{"a":[true,null,{"y":"é\u0001\n","z":0}],"b":2}"#
-}
-
-test "canonical JSON prints numbers as serde_json does" {
-    let cases: Vec<(str, str)> = [
-        ("0", "0"), ("-0", "-0.0"), ("-7", "-7"), ("1.0", "1.0"), ("1.50", "1.5"), ("1e2", "100.0"),
-        ("18446744073709551615", "18446744073709551615"), ("18446744073709551616", "1.8446744073709552e+19"),
-        ("0.00001", "0.00001"), ("0.000001", "1e-6"), ("1e16", "1e+16"),
-    ]
-    for c in cases { assert canonical_json(value(c.0)?) == c.1 }
-}
-
-test "states read left to right from scheduled" {
-    assert bit_string(States { bits: 31 }) == "11111000"
-    assert bit_string(States { bits: SCHEDULED | AVAILABLE }) == "11000000"
-    assert bit_string(States { bits: WAITING_EXTERNAL }) == "00000001"
-}
-
-priv fn hourly() -> Options { Options { unique: .Some(Unique { period_seconds: .Some(3600) }) } }
-
-test "a period fixes the window and records when it ends" {
-    provide { std.sys.Clock.Test } {
-        std.sys.Clock.TestControl.advance(std.time.seconds(7199))
-        let before = prepare_raw("tick", value("{}")?, hourly())?
-        assert before.metadata == r#"{"awa:unique_until":7200}"#
-        assert before.unique_key == .Some(unique_key("tick", .None, .Some("{}"), .Some(1)))
-        std.sys.Clock.TestControl.advance(std.time.seconds(1))
-        let after = prepare_raw("tick", value("{}")?, hourly())?
-        assert after.metadata == r#"{"awa:unique_until":10800}"#
-        assert after.unique_key != before.unique_key
-    }
-}
-
-priv fn refusal(kind: str, args: str, move options: Options) -> str needs { std.sys.Clock } fails { std.json.Bad } {
-    let parsed = value(args)?
-    try { let _ = prepare_raw(kind, parsed, move options)?; "accepted" } catch { Error.Invalid(why) => why, _ => "other" }
-}
-
-test "jobs outside Awa's limits are refused before they are sent" {
-    provide { std.sys.Clock.Fixed } {
-        assert refusal("k", "{}", Options {})? == "accepted"
-        assert refusal("é".repeat(200), "{}", Options {})? == "accepted"
-        assert refusal("é".repeat(201), "{}", Options {})? == "job kind must be at most 200 characters, got 201"
-        assert refusal("k", "{}", Options { priority: 5 })? == "priority must be between 1 and 4, got 5"
-        assert refusal("k", "{}", Options { max_attempts: 0 })? == "max_attempts must be between 1 and 1000, got 0"
-        assert refusal("k", "{}", Options { tags: Vec.filled<str>(21, "t") })? == "a job must have at most 20 tags, got 21"
-        assert refusal("k", "{}", Options { metadata: .Some(value("[]")?) })? == "job metadata must be a JSON object"
-        assert refusal("k", r#"{"a":["x\u0000"]}"#, Options {})? == "job args must not contain null bytes"
-        assert refusal("k", "${"[".repeat(100)}${"]".repeat(100)}", Options {})? == "accepted"
-        assert refusal("k", "${"[".repeat(101)}${"]".repeat(101)}", Options {})? == "job args must not nest more than 100 levels deep"
-    }
-}
-
 @derive(std.Json)
-priv struct ChargeCard { order_id: i64, amount: i64 }
+priv struct ChargeCard { order_id: i64, share: f64 }
 impl Job for ChargeCard { fn kind() -> str { "charge_card" } }
 
-test "a key does not depend on field order" {
-    provide { std.sys.Clock.Fixed } {
-        let job = prepare(ChargeCard { order_id: 42, amount: 1999 }, Options { unique: .Some(Unique {}) })?
-        // What Awa's Rust client gives the same job.
-        assert std.enc.hex_str(job.unique_key ?? []) == "580451decc8b6bd2860e2b8dba02a3ca"
-    }
+test "a job's options become what awa.insert_job takes" {
+    let plain = prepare(ChargeCard { order_id: 42, share: 1.0 }, Options {})
+    assert plain.kind == "charge_card"
+    assert plain.queue == "default"
+    assert plain.args == r#"{"order_id":42,"share":1.0}"#
+    assert plain.opts == r#"{"priority":2,"max_attempts":25,"run_at":null,"metadata":null,"tags":[],"ordering_key_hex":null,"unique":null}"#
+
+    let full = prepare_raw("k", std.json.object().finish(), Options {
+        queue: "q", priority: 1, max_attempts: 3, tags: ["a", "\"b\""], ordering_key: .Some([0, 255]),
+        run_at: .Some(std.time.parse_rfc3339("2100-01-02T03:04:05.123456789Z")?),
+        metadata: .Some(std.json.object().finish()),
+        unique: .Some(Unique { by_queue: true, period_seconds: .Some(60), states: States { bits: AVAILABLE | WAITING_EXTERNAL } }),
+    })
+    assert full.opts == r#"{"priority":1,"max_attempts":3,"run_at":"2100-01-02T03:04:05.123456Z","metadata":{},"tags":["a","\"b\""],"ordering_key_hex":"00ff","unique":{"by_args":true,"by_queue":true,"period_seconds":60,"states":["available","waiting_external"]}}"#
 }

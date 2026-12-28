@@ -38,7 +38,7 @@ pub fn main() fails { awa.Error, pg.Error, std.NotFound } {
         // One round trip, all or none.
         let batch: Vec<awa.Prepared> = []
         for i in 0..10u32 {
-            batch.push(awa.prepare(email("batch$i@example.com"), awa.Options { queue: queue.clone(), priority: 1 + (i % 4).to_i16() })?)
+            batch.push(awa.prepare(email("batch$i@example.com"), awa.Options { queue: queue.clone(), priority: 1 + (i % 4).to_i16() }))
         }
         let _ = awa.insert_all(mut conn, batch)?
     }

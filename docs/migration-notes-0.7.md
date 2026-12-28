@@ -1,6 +1,6 @@
 # 0.7 migration notes
 
-What each schema version from v041 to v080 changes, which locks it takes, and how it behaves beside older binaries. You don't need this page for a normal upgrade: [Upgrading from 0.6 to 0.7](upgrade-0.6-to-0.7.md) has the steps. Use it to plan a migration window, to run the SQL with your own tool, or to look up an error.
+What each schema version from v041 to v081 changes, which locks it takes, and how it behaves beside older binaries. You don't need this page for a normal upgrade: [Upgrading from 0.6 to 0.7](upgrade-0.6-to-0.7.md) has the steps. Use it to plan a migration window, to run the SQL with your own tool, or to look up an error.
 
 `awa migrate` applies every pending version in one transaction. A lock that one version takes is held until the last one commits, so treat the whole range as a single short pause of enqueues, claims and completions.
 
@@ -40,6 +40,7 @@ What each schema version from v041 to v080 changes, which locks it takes, and ho
 | [v074](#v074-long-queue-names) | Long queue names | |
 | [v075](#v075-new-databases-start-on-queue-storage), [v079](#v079-new-databases-start-with-parked-slots-and-claim-routing) | New databases | |
 | [v080](#v080-add-jobs-from-sql) | `awa.insert_job` | |
+| [v081](#v081-add-many-jobs-from-sql) | `awa.insert_jobs` | Grants, if you have no default privileges |
 
 There is no v072.
 
@@ -324,3 +325,17 @@ Turning on claim routing now also grants the runtime roles what they need.
 ## v080: add jobs from SQL
 
 v080 adds [`awa.insert_job`](add-jobs-from-sql.md) and five functions it uses: `awa.compute_unique_key`, `awa.unique_key_json`, `awa.blake3`, `awa.blake3_node` and `awa.check_storable_json`. It changes no table and takes no lock on one, and older binaries never call them. `awa.insert_job` runs with its caller's privileges, so a producer role needs what it needs for `awa.insert_job_compat`. If you revoke `EXECUTE` on Awa's functions from `PUBLIC` and set no default privileges, grant it on these six.
+
+## v081: add many jobs from SQL
+
+v081 adds [`awa.insert_jobs`](add-jobs-from-sql.md#add-many-jobs) and two functions it uses: `awa.resolve_job` and `awa.ordering_key_hash`. It replaces the body of `awa.insert_job`, which now calls `awa.resolve_job` and otherwise behaves the same. Like v080, it changes no table and takes no lock on one, and both functions run with their caller's privileges.
+
+**If new functions in your database aren't executable by `PUBLIC` and you set no default privileges, `awa.insert_job` fails with `42501` after this migration** until each producer role has `EXECUTE` on `awa.resolve_job`. To leave no gap, set the [default privileges](security/database-roles.md#runtime-grants) before you migrate. Otherwise grant the new functions straight after it:
+
+```sql
+GRANT EXECUTE ON FUNCTION
+  awa.resolve_job(TEXT, TEXT, JSONB, JSONB),
+  awa.insert_jobs(JSONB, JSONB),
+  awa.ordering_key_hash(BYTEA)
+  TO awa_runtime;  -- repeat for each role that adds jobs
+```

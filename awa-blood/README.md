@@ -8,9 +8,8 @@ Adds jobs to an [Awa](https://github.com/hardbyte/awa) queue from [Blood](https:
 
 | File | Holds |
 | --- | --- |
-| `client.blood` | `insert`, `insert_prepared` and `insert_all`, over the [SQL producer contract](../docs/reference/sql-producer-contract.md) |
-| `job.blood` | Options, limits, and what the client derives before it sends a job |
-| `unique.blood` | The canonical JSON and hash behind `unique_key` |
+| `client.blood` | `insert`, `insert_prepared` and `insert_all`, over [`awa.insert_job` and `awa.insert_jobs`](../docs/add-jobs-from-sql.md) |
+| `job.blood` | A job's options, and how they are sent |
 | `example/` | A program that uses each of them |
 
 ## Develop
@@ -32,4 +31,4 @@ cargo test -p awa --test other_language_client_test -- --ignored
 (cd awa-python && uv run pytest tests/test_other_language_client.py)
 ```
 
-`vector_tests.blood` checks keys and hashes against [the shared vectors](../awa-model/tests/fixtures), which Rust tests hold Awa itself to. [The workflow](../.github/workflows/blood-client.yml) runs all of this apart from the main CI, so a problem in Blood can't hold up an Awa release.
+PostgreSQL checks each job and computes its unique key, so the client has neither to get right. [The workflow](../.github/workflows/blood-client.yml) runs all of this apart from the main CI, so a problem in Blood can't hold up an Awa release.

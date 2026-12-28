@@ -107,7 +107,7 @@ test "a batch is all or none, and answers in the order asked" {
         let queue = fresh_queue()?
         let jobs: Vec<Prepared> = []
         for i in 0..50u32 {
-            jobs.push(prepare(email("n$i"), Options { queue: queue.clone(), priority: 4 - (i % 4).to_i16() })?)
+            jobs.push(prepare(email("n$i"), Options { queue: queue.clone(), priority: 4 - (i % 4).to_i16() }))
         }
         let rows = insert_all(mut conn, jobs)?
         assert rows.len() == 50
@@ -115,7 +115,7 @@ test "a batch is all or none, and answers in the order asked" {
 
         let clash = fresh_queue()?
         let pair: Vec<Prepared> = []
-        for _ in 0..2 { pair.push(prepare(email("same"), Options { queue: clash.clone(), unique: .Some(Unique { by_queue: true }) })?) }
+        for _ in 0..2 { pair.push(prepare(email("same"), Options { queue: clash.clone(), unique: .Some(Unique { by_queue: true }) })) }
         let refused = try { let _ = insert_all(mut conn, pair)?; false } catch { Error.Duplicate => true, _ => ? }
         assert refused
         assert one(mut conn, COUNT, clash)? == "0"
@@ -135,8 +135,8 @@ test "a batch stores what single inserts store" {
             prepare(email("back\\slash, \"quote\" {brace} é"), Options {
                 queue: queue.clone(), max_attempts: 3, tags: ["a,b", "\"q\"", "\\", ""], metadata: .Some(meta.finish()),
                 ordering_key: .Some([0, 255]), unique: .Some(Unique { by_queue: true }),
-            })?,
-            prepare(email("NULL"), Options { queue: queue.clone(), run_at: .Some(at) })?,
+            }),
+            prepare(email("NULL"), Options { queue: queue.clone(), run_at: .Some(at) }),
         ]
         let batch = insert_all(mut conn, jobs)?
         assert batch.len() == 2
@@ -163,7 +163,7 @@ test "an ordering key keeps its shard, alone or in a batch" {
         let batch: Vec<Prepared> = []
         for i in 0..200u32 {
             let key = std.bytes.of_str("customer-${i % 40}")
-            let job = prepare(email("${i % 40}"), Options { queue: queue.clone(), ordering_key: .Some(key) })?
+            let job = prepare(email("${i % 40}"), Options { queue: queue.clone(), ordering_key: .Some(key) })
             if (i / 40) % 2 == 0 { let _ = insert_prepared(mut conn, job)? } else { batch.push(job) }
         }
         let rows = insert_all(mut conn, batch)?
@@ -172,5 +172,65 @@ test "an ordering key keeps its shard, alone or in a batch" {
         // 40 keys, each on one shard, over most of the 16.
         let spread = one(mut conn, "SELECT concat_ws(' ', count(DISTINCT args->>'to'), count(DISTINCT (args->>'to', enqueue_shard)), count(DISTINCT enqueue_shard) > 8) FROM $schema.ready_entries WHERE queue = $1", queue)?
         assert spread == "40 40 t"
+    }
+}
+
+@tag("postgres")
+test "a job outside Awa's limits is refused as invalid" {
+    provide { std.sys.Host } {
+        let conn = open()?
+        defer pg.Conn.close(move conn)
+        let queue = fresh_queue()?
+        let bad = prepare(email("x"), Options { queue: queue.clone(), priority: 5 })
+        let alone = try { let _ = insert_prepared(mut conn, bad)?; "" } catch { Error.Invalid(why) => why, _ => ? }
+        assert alone == "opts.priority must be a whole number from 1 to 4"
+        let pair: Vec<Prepared> = [prepare(email("fine"), Options { queue: queue.clone() }), move bad]
+        let batch = try { let _ = insert_all(mut conn, pair)?; "" } catch { Error.Invalid(why) => why, _ => ? }
+        assert batch == "job 2: opts.priority must be a whole number from 1 to 4"
+        assert one(mut conn, COUNT, queue)? == "0"
+    }
+}
+
+@derive(std.Json)
+priv struct TypedVector { rust_type: str, value: str, key: str }
+@derive(std.Json)
+priv struct Args<T> { v: T }
+@derive(std.Json)
+priv struct Skips { @std.Json(omit_empty) v: Option<i64> }
+
+/// The vectors that Awa's Rust tests hold its own code to. Run from this folder: the path is relative.
+@tag("postgres")
+test "typed arguments get the unique keys Rust gives them" {
+    provide { std.sys.Host } {
+        let conn = open()?
+        defer pg.Conn.close(move conn)
+        let queue = fresh_queue()?
+        let matched: u64 = 0
+        let differ: Vec<str> = []
+        for line in std.sys.Fs.read_text("../awa-model/tests/fixtures/typed_args_vectors.jsonl")?.lines() {
+            let v: TypedVector = std.json.decode(line)?
+            let text = v.value
+            let args = match v.rust_type {
+                "f64" => std.json.encode(Args { v: std.num.parse_f64(text)? }),
+                "i64" => std.json.encode(Args { v: std.num.parse_i64(text)? }),
+                "u64" => std.json.encode(Args { v: std.num.parse_u64(text)? }),
+                "bool" => std.json.encode(Args { v: text == "true" }),
+                "String" | "DateTime<Utc>" | "Uuid" => std.json.encode(Args { v: text.clone() }),
+                "Option<i64>" => {
+                    let v: Option<i64> = if text == "None" { .None } else { .Some(1) }
+                    std.json.encode(Args { v })
+                }
+                "Option<i64>, skip_serializing_if" => std.json.encode(Skips { v: .None }),
+                "Vec<u8>" => std.json.encode(Args<Vec<u8>> { v: [0, 255] }),
+                // Blood has no tuples or integer map keys in its JSON, and prints an `f32` its own way,
+                // which the guide warns about.
+                _ => continue,
+            }
+            let key = one(mut conn, "SELECT encode(awa.compute_unique_key('typed_args', NULL, $1::text::jsonb, NULL), 'hex')", args)?
+            if key == v.key { matched += 1 } else { differ.push(text.clone()) }
+        }
+        assert matched == 36
+        // `jsonb` drops what makes these a float, as Awa's docs/add-jobs-from-sql.md says.
+        assert differ == ["-0", "123456789012345680", "1e16"]
     }
 }

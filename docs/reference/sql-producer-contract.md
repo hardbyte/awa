@@ -1,8 +1,8 @@
 # SQL producer contract
 
-To add one job from an application, call [`awa.insert_job`](../add-jobs-from-sql.md). It works out the state, the unique key and the limits for you. AWA 0.7.0 adds it, with schema version 80; 0.6 and rc.1 don't have it.
+To add jobs from an application or a new client, call [`awa.insert_job` or `awa.insert_jobs`](../add-jobs-from-sql.md). They work out the state, the unique key, the shard and the limits for you. AWA 0.7.0 adds the first, with schema version 80, and 0.8.0 the second, with schema version 81; 0.6 and 0.7.0-rc.1 have neither.
 
-This page describes the two functions beneath it, which leave those to the caller. Use them to add many jobs at once, to support an older schema, or to compute keys in your own client. The [stability policy](../stability.md#surfaces) covers them, and AWA's [clients for other languages](../start/index.md) are built on them.
+This page describes the two functions beneath it, which leave those to the caller. Use them to support an older schema, or to compute keys in your own client. The [stability policy](../stability.md#surfaces) covers them.
 
 Both functions run in the caller's transaction, so a job commits or rolls back with the rest of it. Workers are woken when it commits.
 
