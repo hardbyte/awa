@@ -72,7 +72,8 @@ read the rc.1, alpha.2 and alpha.1 sections below too.
   past 600 MB. PostgreSQL now drops the older entries. `GET /api/jobs/{id}` and
   `GET /api/dlq/{id}` still return them all, and nothing changes in what is
   stored. In Rust, `find_jobs_with_latest_errors` and
-  `find_dlq_with_latest_errors` read lists the same way.
+  `find_dlq_with_latest_errors` read lists the same way. The sample jobs in the
+  preview of a batch operation are cut the same way, in every client.
 - **Draining a queue leaves out jobs enqueued after it started.** An available
   job enqueued while the drain worked through the scheduled ones was cancelled
   too. The drain also reaches a waiting job whose callback times out while it
