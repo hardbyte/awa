@@ -127,3 +127,50 @@ async fn one_taken_unique_key_leaves_every_chunk_in_the_dlq() {
         .unwrap();
     assert_eq!(ready, 0);
 }
+
+/// A retry copies the payload inside the database, so what the clients can't
+/// read survives it, and an empty payload is stored as none.
+#[tokio::test]
+async fn a_retry_keeps_payloads_of_any_shape() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool();
+    let cases = [
+        (r#"{"progress": {"percent": 50}}"#, None),
+        (r#"{}"#, None),
+        (
+            r#"{"tags": ["a", 1], "progress": 1}"#,
+            Some(r#"{"tags": ["a", 1]}"#),
+        ),
+        (r#"[1, "progress"]"#, Some(r#"[1, "progress"]"#)),
+        (
+            r#"{"metadata": {"n": 1e400}}"#,
+            Some(r#"{"metadata": {"n": 1e400}}"#),
+        ),
+    ];
+    let ids = seed(pool, "a", 2, cases.len() as i32).await;
+    for (id, (stored, _)) in ids.iter().zip(&cases) {
+        sqlx::query("UPDATE awa.dlq_entries SET payload = $2::text::jsonb WHERE job_id = $1")
+            .bind(id)
+            .bind(stored)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    let retried = dlq::bulk_retry_from_dlq_matching(pool, &JobFilter::new().queue("a"), false)
+        .await
+        .unwrap();
+    assert_eq!(retried, ids.len() as u64);
+    for (id, (stored, expected)) in ids.iter().zip(&cases) {
+        let same: bool = sqlx::query_scalar(
+            "SELECT payload IS NOT DISTINCT FROM $2::text::jsonb
+             FROM awa.ready_entries WHERE job_id = $1",
+        )
+        .bind(id)
+        .bind(expected)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(same, "{stored}");
+    }
+}

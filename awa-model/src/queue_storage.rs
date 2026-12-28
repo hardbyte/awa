@@ -6119,18 +6119,6 @@ impl DlqJobRow {
         })
     }
 
-    /// The ready row a retry puts back in the job's own queue and priority:
-    /// its error history kept, its progress dropped.
-    fn into_revived_ready_row(
-        mut self,
-        run_at: DateTime<Utc>,
-    ) -> Result<ExistingReadyRow, AwaError> {
-        let mut payload = RuntimePayload::from_json(self.payload.take())?;
-        payload.set_progress(None);
-        let (queue, priority) = (std::mem::take(&mut self.queue), self.priority);
-        Ok(self.into_retry_ready_row(queue, priority, run_at, payload.into_json()))
-    }
-
     fn into_retry_ready_row(
         self,
         queue: String,
@@ -6235,8 +6223,10 @@ struct DlqRetryPick {
     unique_states: Option<String>,
 }
 
-/// Jobs whose args and payload a bulk DLQ retry holds in memory at once.
-const DLQ_RETRY_BODY_CHUNK: usize = 100;
+/// Jobs that one statement of a DLQ retry moves to the ready ring.
+const DLQ_RETRY_MOVE_CHUNK: usize = 1000;
+
+const DLQ_RETRY_PICK_COLUMNS: &str = "job_id, queue, priority, unique_key, unique_states";
 
 /// What one lane's promotion transaction did.
 #[derive(Debug, Default)]
@@ -9282,7 +9272,16 @@ impl QueueStorage {
         ring: (i32, i64),
         rows: &[RuntimeReadyInsert],
     ) -> Result<usize, AwaError> {
-        let segments = Self::ready_segments_from_rows(rows);
+        self.write_ready_segments_tx(tx, ring, &Self::ready_segments_from_rows(rows))
+            .await
+    }
+
+    async fn write_ready_segments_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        ring: (i32, i64),
+        segments: &[ReadySegmentInsert],
+    ) -> Result<usize, AwaError> {
         if segments.is_empty() {
             return Ok(0);
         }
@@ -24119,12 +24118,6 @@ impl QueueStorage {
     /// Move the DLQ rows `predicate` selects back to ready, in one
     /// transaction. A unique-claim conflict aborts it and leaves every row
     /// in the DLQ.
-    ///
-    /// The rows are locked first without their bodies, so every unique key is
-    /// claimed, and then every lane reserved, before any row moves. The bodies
-    /// then move [`DLQ_RETRY_BODY_CHUNK`] at a time: a job that keeps failing
-    /// brings a longer error history back each time, and thousands of them can
-    /// take gigabytes here.
     pub(crate) async fn bulk_retry_from_dlq_where(
         &self,
         pool: &PgPool,
@@ -24134,129 +24127,23 @@ impl QueueStorage {
         let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
         let sql = format!(
             r#"
-            SELECT job_id, queue, priority, unique_key, unique_states
+            SELECT {DLQ_RETRY_PICK_COLUMNS}
             FROM {schema}.dlq_entries
             {where_clause}
             FOR UPDATE
             "#,
             where_clause = predicate.where_clause(),
         );
-        let mut picks: Vec<DlqRetryPick> = predicate
+        let picks: Vec<DlqRetryPick> = predicate
             .bind_query_as(sqlx::query_as(audited_sql(sql)))
             .fetch_all(tx.as_mut())
             .await
             .map_err(map_sqlx_error)?;
-        if picks.is_empty() {
-            tx.commit().await.map_err(map_sqlx_error)?;
-            return Ok(0);
-        }
-
-        let changes = picks
-            .iter()
-            .filter_map(|pick| {
-                unique_claim_change(
-                    pick.job_id,
-                    pick.unique_key.as_deref(),
-                    pick.unique_states.as_deref(),
-                    Some(JobState::Failed),
-                    Some(JobState::Available),
-                )
-            })
-            .collect();
-        self.apply_unique_claim_changes_tx(&mut tx, changes, false)
-            .await?;
-
-        // Lanes are reserved in queue, priority order, as every enqueue does.
-        picks.sort_unstable_by(|a, b| {
-            (&a.queue, a.priority, a.job_id).cmp(&(&b.queue, b.priority, b.job_id))
-        });
-        let mut positions: Vec<(i64, i16, i64)> = Vec::with_capacity(picks.len());
-        for lane in picks.chunk_by(|a, b| (&a.queue, a.priority) == (&b.queue, b.priority)) {
-            let (enqueue_shard, start_seq) = self
-                .reserve_reenqueue_lane_tx(
-                    &mut tx,
-                    &lane[0].queue,
-                    lane[0].priority,
-                    lane.len() as i64,
-                )
-                .await?;
-            positions.extend(
-                lane.iter()
-                    .zip(start_seq..)
-                    .map(|(pick, lane_seq)| (pick.job_id, enqueue_shard, lane_seq)),
-            );
-        }
-
-        let ring = self.current_queue_ring(&mut tx).await?;
-        let run_at = Utc::now();
-        for chunk in positions.chunks(DLQ_RETRY_BODY_CHUNK) {
-            let ids: Vec<i64> = chunk.iter().map(|(job_id, _, _)| *job_id).collect();
-            let mut moved: HashMap<i64, DlqJobRow> = self
-                .delete_dlq_rows_by_ids_tx(&mut tx, &ids)
-                .await?
-                .into_iter()
-                .map(|row| (row.job_id, row))
-                .collect();
-            let mut ready_rows = Vec::with_capacity(chunk.len());
-            for (job_id, enqueue_shard, lane_seq) in chunk {
-                let row = moved.remove(job_id).ok_or_else(|| {
-                    AwaError::Validation(format!("job {job_id} left the DLQ during its retry"))
-                })?;
-                ready_rows.push(
-                    row.into_revived_ready_row(run_at)?
-                        .into_ready_insert(*enqueue_shard, *lane_seq),
-                );
-            }
-            self.execute_ready_inserts_tx(&mut tx, ring, &ready_rows)
-                .await?;
-            self.insert_ready_segments_tx(&mut tx, ring, &ready_rows)
-                .await?;
-        }
-        tx.commit().await.map_err(map_sqlx_error)?;
-
         let revived = picks.len() as u64;
-        let queues: BTreeSet<String> = picks.into_iter().map(|pick| pick.queue).collect();
+        let queues = self.revive_dlq_picks_tx(&mut tx, picks).await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
         self.wake_queues_after_commit(pool, queues);
         Ok(revived)
-    }
-
-    /// Delete the DLQ rows of `ids` and return them whole.
-    async fn delete_dlq_rows_by_ids_tx<'a>(
-        &self,
-        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
-        ids: &[i64],
-    ) -> Result<Vec<DlqJobRow>, AwaError> {
-        let schema = self.schema();
-        sqlx::query_as(audited_sql(format!(
-            r#"
-            DELETE FROM {schema}.dlq_entries
-            WHERE job_id = ANY($1::bigint[])
-            RETURNING
-                job_id,
-                kind,
-                queue,
-                args,
-                state,
-                priority,
-                attempt,
-                run_lease,
-                max_attempts,
-                run_at,
-                attempted_at,
-                finalized_at,
-                created_at,
-                unique_key,
-                unique_states,
-                COALESCE(payload, '{{}}'::jsonb) AS payload,
-                dlq_reason,
-                dlq_at,
-                original_run_lease
-            "#
-        )))
-        .bind(ids)
-        .fetch_all(tx.as_mut())
-        .await
-        .map_err(map_sqlx_error)
     }
 
     /// Move the DLQ rows of `ids` back to ready on the caller's transaction.
@@ -24272,32 +24159,141 @@ impl QueueStorage {
         if ids.is_empty() {
             return Ok(outcome);
         }
-        let moved = self.delete_dlq_rows_by_ids_tx(tx, ids).await?;
-        if moved.is_empty() {
-            return Ok(outcome);
-        }
-        outcome.job_ids = moved.iter().map(|row| row.job_id).collect();
-        outcome.wake_queues = self.revive_deleted_dlq_rows_tx(tx, moved).await?;
+        let schema = self.schema();
+        let picks: Vec<DlqRetryPick> = sqlx::query_as(audited_sql(format!(
+            r#"
+            SELECT {DLQ_RETRY_PICK_COLUMNS}
+            FROM {schema}.dlq_entries
+            WHERE job_id = ANY($1::bigint[])
+            FOR UPDATE
+            "#
+        )))
+        .bind(ids)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        outcome.job_ids = picks.iter().map(|pick| pick.job_id).collect();
+        outcome.wake_queues = self.revive_dlq_picks_tx(tx, picks).await?;
         Ok(outcome)
     }
 
-    /// Enqueue DLQ rows just deleted from dlq_entries as fresh ready rows
+    /// Enqueue DLQ rows that this transaction has locked as fresh ready rows
     /// in their own queue and priority, and return the queues to wake.
-    async fn revive_deleted_dlq_rows_tx<'a>(
+    ///
+    /// Every unique key is claimed, and then every lane reserved, before any
+    /// row moves. The rows move inside the database: a job that keeps failing
+    /// brings a longer error history back each time, so the bodies of even a
+    /// hundred jobs can take hundreds of megabytes here.
+    async fn revive_dlq_picks_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
-        moved: Vec<DlqJobRow>,
+        mut picks: Vec<DlqRetryPick>,
     ) -> Result<BTreeSet<String>, AwaError> {
-        let run_at = Utc::now();
-        let mut queues = BTreeSet::new();
-        let mut ready_rows = Vec::with_capacity(moved.len());
-        for moved_row in moved {
-            queues.insert(moved_row.queue.clone());
-            ready_rows.push(moved_row.into_revived_ready_row(run_at)?);
+        if picks.is_empty() {
+            return Ok(BTreeSet::new());
         }
-        self.insert_existing_ready_rows_tx(tx, ready_rows, Some(JobState::Failed))
+        let changes = picks
+            .iter()
+            .filter_map(|pick| {
+                unique_claim_change(
+                    pick.job_id,
+                    pick.unique_key.as_deref(),
+                    pick.unique_states.as_deref(),
+                    Some(JobState::Failed),
+                    Some(JobState::Available),
+                )
+            })
+            .collect();
+        self.apply_unique_claim_changes_tx(tx, changes, false)
             .await?;
-        Ok(queues)
+
+        // Lanes are reserved in queue, priority order, as every enqueue does.
+        picks.sort_unstable_by(|a, b| {
+            (&a.queue, a.priority, a.job_id).cmp(&(&b.queue, b.priority, b.job_id))
+        });
+        let run_at = Utc::now();
+        let mut positions: Vec<(i64, i16, i64)> = Vec::with_capacity(picks.len());
+        let mut segments = Vec::new();
+        for lane in picks.chunk_by(|a, b| (&a.queue, a.priority) == (&b.queue, b.priority)) {
+            let (queue, priority) = (&lane[0].queue, lane[0].priority);
+            let (enqueue_shard, start_seq) = self
+                .reserve_reenqueue_lane_tx(tx, queue, priority, lane.len() as i64)
+                .await?;
+            positions.extend(
+                lane.iter()
+                    .zip(start_seq..)
+                    .map(|(pick, lane_seq)| (pick.job_id, enqueue_shard, lane_seq)),
+            );
+            segments.push(ReadySegmentInsert {
+                queue: queue.clone(),
+                priority,
+                enqueue_shard,
+                first_lane_seq: start_seq,
+                next_lane_seq: start_seq + lane.len() as i64,
+                first_run_at: run_at,
+            });
+        }
+
+        let ring = self.current_queue_ring(tx).await?;
+        for chunk in positions.chunks(DLQ_RETRY_MOVE_CHUNK) {
+            self.move_dlq_rows_to_ready_tx(tx, ring, run_at, chunk)
+                .await?;
+        }
+        self.write_ready_segments_tx(tx, ring, &segments).await?;
+        Ok(picks.into_iter().map(|pick| pick.queue).collect())
+    }
+
+    /// Move DLQ rows, given as `(job_id, enqueue_shard, lane_seq)`, to the
+    /// ready ring with their error history kept and their progress dropped.
+    async fn move_dlq_rows_to_ready_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        ring: (i32, i64),
+        run_at: DateTime<Utc>,
+        positions: &[(i64, i16, i64)],
+    ) -> Result<(), AwaError> {
+        let schema = self.schema();
+        // SQL producers can store payloads that aren't objects, which
+        // `jsonb - text` refuses. An empty payload is stored as NULL.
+        let moved = sqlx::query(audited_sql(format!(
+            r#"
+            WITH positions(job_id, enqueue_shard, lane_seq) AS (
+                SELECT * FROM unnest($4::bigint[], $5::smallint[], $6::bigint[])
+            ),
+            moved AS (
+                DELETE FROM {schema}.dlq_entries AS dlq
+                USING positions
+                WHERE dlq.job_id = positions.job_id
+                RETURNING dlq.*, positions.enqueue_shard, positions.lane_seq
+            )
+            INSERT INTO {schema}.ready_entries (ready_slot, ready_generation, job_id, kind, queue, args, priority, attempt, run_lease, max_attempts, lane_seq, enqueue_shard, run_at, attempted_at, created_at, unique_key, unique_states, payload)
+            SELECT $1, $2, job_id, kind, queue, args, priority, 0, run_lease, max_attempts,
+                   lane_seq, enqueue_shard, $3, NULL, created_at, unique_key, unique_states,
+                   CASE WHEN jsonb_typeof(payload) = 'object'
+                        THEN NULLIF(payload - 'progress', '{{}}'::jsonb)
+                        ELSE payload
+                   END
+            FROM moved
+            "#
+        )))
+        .bind(ring.0)
+        .bind(ring.1)
+        .bind(run_at)
+        .bind(positions.iter().map(|row| row.0).collect::<Vec<_>>())
+        .bind(positions.iter().map(|row| row.1).collect::<Vec<_>>())
+        .bind(positions.iter().map(|row| row.2).collect::<Vec<_>>())
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?
+        .rows_affected();
+        if moved != positions.len() as u64 {
+            return Err(AwaError::Validation(format!(
+                "{} of {} jobs left the DLQ during their retry",
+                positions.len() as u64 - moved.min(positions.len() as u64),
+                positions.len()
+            )));
+        }
+        Ok(())
     }
 
     pub async fn discard_failed_by_kind(&self, pool: &PgPool, kind: &str) -> Result<u64, AwaError> {

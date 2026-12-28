@@ -24,6 +24,11 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   counts from the first waiting job to the last committed one, so inserts not
   yet committed don't count either. The Postgres dashboard's *Waiting* had the
   same fault: import it again. No migration.
+- **Retrying many dead letters no longer fills memory.** A bulk retry loaded a
+  hundred jobs at a time with their whole error histories, so `awa serve` grew
+  by hundreds of megabytes when jobs had failed many times. The jobs now move
+  inside the database, which is also about three times faster. This covers bulk
+  retries of the dead-letter queue and `retry_from_dlq` batch operations.
 
 ## [0.7.0-rc.2] — 2026-12-29
 
