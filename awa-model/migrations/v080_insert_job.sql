@@ -234,11 +234,15 @@ BEGIN
         -- the next double, although it reads back as this one. serde_json
         -- prints it. A halfway point has at most 16 digits only if it is a
         -- whole number below 10^39, since 5^24 is more than a double's
-        -- precision.
+        -- precision. It is next to PostgreSQL's text, above or below, and not
+        -- always on the side that round() picks.
         IF v_text::numeric BETWEEN 1e16 AND 1e39 THEN
             v_length := pg_catalog.length(pg_catalog.trunc(v_text::numeric)::text);
             FOR v_point IN 1..16 LOOP
-                v_shorter := pg_catalog.round(v_text::numeric, v_point - v_length);
+                v_shorter := pg_catalog.trunc(v_text::numeric, v_point - v_length);
+                IF v_shorter::float8 <> v_text::float8 THEN
+                    v_shorter := pg_catalog.trunc(v_shorter + 10::numeric ^ (v_length - v_point));
+                END IF;
                 IF v_shorter::float8 = v_text::float8 THEN
                     v_text := v_shorter::text;
                     EXIT;

@@ -126,13 +126,21 @@ impl Rng {
 
     /// Any finite double, or a decimal of the kind people write.
     fn float(&mut self) -> f64 {
-        let float = match self.below(4) {
+        let float = match self.below(5) {
             0 => f64::from_bits(self.next()),
             1 => (self.next() as i32) as f64 / 10f64.powi(self.below(12) as i32),
             2 => (self.below(1000) as f64) * 10f64.powi(self.below(40) as i32 - 20),
             // Many of these lie halfway between a short decimal's neighbours,
             // where PostgreSQL prints 17 digits and serde_json a few.
-            _ => (self.below(100_000) as f64) * 10f64.powi(self.below(6) as i32 + 18),
+            3 => (self.below(100_000) as f64) * 10f64.powi(self.below(6) as i32 + 18),
+            // All of these are halfway: an odd number of 54 bits, and so one
+            // too many for a double, with enough fives to end in zeros.
+            _ => {
+                let fives = 12 + self.below(11) as i32;
+                let least = (1 << 53) / 5u64.pow(fives as u32);
+                let odd = (least + 1 + self.below(least - 1)) | 1;
+                (odd * 5u64.pow(fives as u32)) as f64 * 2f64.powi(fives + self.below(8) as i32)
+            }
         };
         if float.is_finite() && !lost_by_jsonb(float) {
             float
@@ -183,6 +191,11 @@ async fn sql_computes_the_keys_the_rust_client_does() {
         1.924e22,
         2.5e22,
         1e23,
+        // PostgreSQL's 17 digits end in 5, and the shorter number is below.
+        5.283909285707776e31,
+        4.059877966086144e31,
+        // The same, above.
+        1.850037989751424e19,
         5e-324,
         f64::MAX,
         f64::MIN_POSITIVE,
