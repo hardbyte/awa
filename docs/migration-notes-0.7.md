@@ -40,7 +40,7 @@ What each schema version from v041 to v081 changes, which locks it takes, and ho
 | [v074](#v074-long-queue-names) | Long queue names | |
 | [v075](#v075-new-databases-start-on-queue-storage), [v079](#v079-new-databases-start-with-parked-slots-and-claim-routing) | New databases | |
 | [v080](#v080-add-jobs-from-sql) | `awa.insert_job` | |
-| [v081](#v081-add-many-jobs-from-sql) | `awa.insert_jobs` | |
+| [v081](#v081-add-many-jobs-from-sql) | `awa.insert_jobs` | Grants, if you have no default privileges |
 
 There is no v072.
 
@@ -328,4 +328,14 @@ v080 adds [`awa.insert_job`](add-jobs-from-sql.md) and five functions it uses: `
 
 ## v081: add many jobs from SQL
 
-v081 adds [`awa.insert_jobs`](add-jobs-from-sql.md#add-many-jobs) and two functions it uses: `awa.resolve_job` and `awa.ordering_key_hash`. It replaces the body of `awa.insert_job`, which now calls `awa.resolve_job` and otherwise behaves the same. Like v080, it changes no table, takes no lock on one, and gives a caller no new privilege.
+v081 adds [`awa.insert_jobs`](add-jobs-from-sql.md#add-many-jobs) and two functions it uses: `awa.resolve_job` and `awa.ordering_key_hash`. It replaces the body of `awa.insert_job`, which now calls `awa.resolve_job` and otherwise behaves the same. Like v080, it changes no table and takes no lock on one, and both functions run with their caller's privileges.
+
+**If new functions in your database aren't executable by `PUBLIC` and you set no default privileges, `awa.insert_job` fails with `42501` after this migration** until each producer role has `EXECUTE` on `awa.resolve_job`. To leave no gap, set the [default privileges](security/database-roles.md#runtime-grants) before you migrate. Otherwise grant the new functions straight after it:
+
+```sql
+GRANT EXECUTE ON FUNCTION
+  awa.resolve_job(TEXT, TEXT, JSONB, JSONB),
+  awa.insert_jobs(JSONB, JSONB),
+  awa.ordering_key_hash(BYTEA)
+  TO awa_runtime;  -- repeat for each role that adds jobs
+```

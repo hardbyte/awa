@@ -4,6 +4,18 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ## [Unreleased]
 
+### Added
+
+- **`awa.insert_jobs` adds many jobs from SQL in one call** (migration v081). It
+  takes a JSON array of the jobs that `awa.insert_job` would take one at a
+  time, and adds them all or none. `skip_duplicates` leaves out the jobs whose
+  unique key is taken and says which they were. It takes every unique key before
+  it locks a queue, so prefer it when a transaction adds more than one job. See
+  [Add many jobs](docs/add-jobs-from-sql.md#add-many-jobs). The Blood client now
+  uses both functions, and needs schema v081. If you grant `EXECUTE` on Awa's
+  functions one by one, `awa.insert_job` stops working until you
+  [grant the new ones](docs/migration-notes-0.7.md#v081-add-many-jobs-from-sql).
+
 ## [0.7.0-rc.2] — 2026-12-29
 
 The second candidate for 0.7.0. It fixes what longer testing of rc.1 found, and
@@ -34,13 +46,6 @@ read the rc.1, alpha.2 and alpha.1 sections below too.
   your own transactions and with the same unique keys as Rust. It doesn't work
   them, and Blood itself is pre-alpha. See
   [the guide](docs/getting-started-blood.md).
-- **`awa.insert_jobs` adds many jobs from SQL in one call** (migration v081). It
-  takes a JSON array of the jobs that `awa.insert_job` would take one at a
-  time, and adds them all or none. `skip_duplicates` leaves out the jobs whose
-  unique key is taken and says which they were. It takes every unique key before
-  it locks a queue, so prefer it when a transaction adds more than one job. See
-  [Add many jobs](docs/add-jobs-from-sql.md#add-many-jobs). The Blood client now
-  uses both functions, and needs schema v081.
 - **`awa.insert_job` adds a job from SQL, so any language can be a producer**
   (migration v080). It takes a kind, a queue, arguments and a JSON object of
   options, and works out the rest in PostgreSQL: the starting state, the unique
