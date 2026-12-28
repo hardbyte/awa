@@ -10462,13 +10462,12 @@ impl QueueStorage {
         Ok(None)
     }
 
-    /// Cancel `job_id`, leaving its unique-claim change in the result for the
-    /// caller to apply.
     /// Cancel `job_id` on a transaction that holds the claim heads of
     /// `lanes`, locked by [`Self::lock_claim_heads_of_jobs_tx`] for this job
     /// among others. It looks for a running attempt, then a ready row, then a
     /// scheduled or retryable row, in statements of their own, so a job that
-    /// is promoted or moved meanwhile can be missed by all of them.
+    /// is promoted or moved meanwhile can be missed by all of them. The
+    /// result carries the job's unique-claim change for the caller to apply.
     async fn cancel_job_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
