@@ -430,7 +430,7 @@ impl Oracle {
             let Some(record) = self.shared.ledger.get(job_id) else {
                 continue;
             };
-            if record.has(flag::RETURNED_CANCELLED) {
+            if record.has(flag::RETURNED_CANCELLED) && record.latest_run_lease == run_lease {
                 self.shared.ledger.with(
                     job_id,
                     || record.clone(),
