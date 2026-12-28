@@ -129,7 +129,6 @@ The retry can fail with `Duplicate`, if the other transaction added the same uni
 
 - Work jobs, or read, cancel or retry them.
 - Link a job to the caller's trace. It never writes `awa:traceparent`.
-- Match unique keys with a Rust application whose build turns on `serde_json`'s `preserve_order` feature, which changes the keys that application computes.
 - Connect over TLS to a server whose certificate your system doesn't trust, whatever the `sslmode`. Blood's `pg` checks the certificate even for `prefer`, its default, so install a private CA in the system's store or set `sslmode=disable`.
 - Connect over IPv6, which Blood's `pg` doesn't support.
 
