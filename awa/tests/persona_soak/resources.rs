@@ -11,6 +11,7 @@
 //! run once the run is over.
 
 use super::intent::{Intent, IntentSpan};
+use super::maintenance_checks::LEADER_LOCK_KEY;
 use super::sample_file::SampleFile;
 use super::shared::Shared;
 use super::stop::Stop;
@@ -25,6 +26,10 @@ use std::time::Duration;
 /// `application_name` of the maintenance leader's dedicated idle-check connection, where
 /// a runtime has one.
 pub const IDLE_CHECK_APPLICATION: &str = "awa-maintenance-idle-check";
+
+/// Connections the maintenance leader opens outside its pool, under its pool's
+/// `application_name`, while it holds long reads back so that prune can run.
+const GATED_PRUNE_CONNECTIONS: i64 = 3;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BackendSample {
@@ -249,7 +254,8 @@ pub async fn sample(shared: Arc<Shared>, pool: PgPool, stop: Stop) {
     }
 }
 
-type ActivityRow = (i32, String, String, String);
+/// Pid, application, start, state, and whether the session holds the maintenance leader lock.
+type ActivityRow = (i32, String, String, String, bool);
 
 /// One sample of backends, their memory, connections per fleet and prepared statements.
 /// Returns the transactions it ran on the soak database.
@@ -262,10 +268,16 @@ async fn sample_once(
     let at_ms = shared.now_ms();
     let mut own = 0;
     let activity: Result<Vec<ActivityRow>, _> = sqlx::query_as(
-        "SELECT pid, COALESCE(application_name, ''), COALESCE(backend_start::text, ''), COALESCE(state, '')
+        "SELECT pid, COALESCE(application_name, ''), COALESCE(backend_start::text, ''), COALESCE(state, ''),
+                pid IN (SELECT pid FROM pg_locks
+                        WHERE locktype = 'advisory' AND granted AND objsubid = 1
+                          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                          AND classid::bigint = $1 AND objid::bigint = $2)
          FROM pg_stat_activity
          WHERE datname = current_database() AND backend_type = 'client backend'",
     )
+    .bind(LEADER_LOCK_KEY >> 32)
+    .bind(LEADER_LOCK_KEY & 0xffff_ffff)
     .fetch_all(pool)
     .await;
     own += 1;
@@ -315,14 +327,16 @@ async fn sample_once(
     {
         let samples: Vec<BackendSample> = activity
             .iter()
-            .map(|(pid, application, backend_start, state)| BackendSample {
-                at_ms,
-                pid: *pid,
-                application: application.clone(),
-                backend_start: backend_start.clone(),
-                state: state.clone(),
-                rss_anon_kib: memory.get(pid).copied(),
-            })
+            .map(
+                |(pid, application, backend_start, state, _)| BackendSample {
+                    at_ms,
+                    pid: *pid,
+                    application: application.clone(),
+                    backend_start: backend_start.clone(),
+                    state: state.clone(),
+                    rss_anon_kib: memory.get(pid).copied(),
+                },
+            )
             .collect();
         file.append(shared, &backends_csv(&samples));
         shared
@@ -343,21 +357,30 @@ async fn sample_once(
     let names: Vec<String> = fleets.iter().map(|fleet| fleet.name.clone()).collect();
     let mut per_fleet: BTreeMap<String, i64> = BTreeMap::new();
     let mut idle_check = 0;
-    for (_, application, _, _) in &activity {
+    let mut leading = None;
+    for (_, application, _, _, leads) in &activity {
         if application == IDLE_CHECK_APPLICATION {
             idle_check += 1;
         } else if let Some(fleet) = runtime_host_of(application, &names) {
             *per_fleet.entry(fleet.to_string()).or_default() += 1;
+            if *leads {
+                leading = Some(fleet);
+            }
         }
     }
     let extra = i64::from(shared.config.checks.connections_extra_per_runtime);
     let mut fleet_rows = Vec::new();
     for fleet in &fleets {
-        let runtimes = fleet.live_replicas().await.len() as i64;
+        let runtimes = fleet.connected_runtimes().await as i64;
+        let leader_extra = if leading == Some(fleet.name.as_str()) {
+            GATED_PRUNE_CONNECTIONS
+        } else {
+            0
+        };
         fleet_rows.push(FleetConnections {
             fleet: fleet.name.clone(),
             backends: per_fleet.get(&fleet.name).copied().unwrap_or(0),
-            allowed: runtimes * (i64::from(fleet.pool_size()) + extra),
+            allowed: runtimes * (i64::from(fleet.pool_size()) + extra) + leader_extra,
             runtimes,
         });
     }

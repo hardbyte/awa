@@ -219,7 +219,8 @@ pub struct ChecksConfig {
     pub pg_memory_total_growth_mib: f64,
     /// Backends a runtime may hold beyond its pool size. Its `LISTEN` connections and the
     /// leader's lock come out of the pool, and the leader's detached idle-check connection
-    /// is counted apart under its own `application_name`.
+    /// is counted apart under its own `application_name`. The fleet that leads maintenance
+    /// may also hold the connections of a gated prune, whatever this is set to.
     pub connections_extra_per_runtime: u32,
     /// Largest accepted number of named prepared statements on one runtime connection.
     pub prepared_statements_max: i64,

@@ -81,7 +81,7 @@ pub struct RingLog {
 
 const SAMPLE_EVERY: Duration = Duration::from_secs(10);
 /// `MaintenanceService`'s leader election lock.
-const LEADER_LOCK_KEY: i64 = 0x4157_415f_4d41_494e;
+pub const LEADER_LOCK_KEY: i64 = 0x4157_415f_4d41_494e;
 
 /// Reads the queue ring's pin and the maintenance leader every ten seconds until `stop`.
 pub async fn sample(shared: Arc<Shared>, pool: PgPool, stop: Stop) {
