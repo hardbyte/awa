@@ -506,7 +506,7 @@ One runtime at a time is the maintenance leader. It promotes scheduled and retry
 | `ClientBuilder::leader_check_interval` (Rust) | `30s` | How long the leader goes without a successful read on its lock session before it probes it. The leader reads the [prune control](runtime-controls.md) there about every second and gives up leadership at once if the connection is gone; after three failed probes it gives up too. |
 | `ClientBuilder::maintenance_leader` (Rust) / `maintenance_leader` (Python) | `true` | Whether the runtime contends for leadership at all. |
 
-The intervals change how quickly leadership moves, not where it lands: any runtime can win the lock. To keep leadership off some deployments, such as GPU or bulk workers whose pools are sized for their jobs, start them with `maintenance_leader(false)`:
+Any runtime can win the lock. A leader with no free pool connection for 10 seconds [hands over](deployment.md#connection-pool-sizing). To keep leadership off some deployments, such as GPU or bulk workers whose pools are sized for their jobs, start them with `maintenance_leader(false)`:
 
 ```rust
 let client = Client::builder(pool)

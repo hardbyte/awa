@@ -181,7 +181,9 @@ Halt and resume need the operator grants in
 `maintenance_leader(false)` (Python `maintenance_leader=False`) keeps a runtime
 out of leader election. Keep at least one live runtime without it, or
 promotion, rescue and prune stop: `leader_eligible_runtimes` in `awa control
-status` must be above 0.
+status` must be above 0. Use it for runtimes whose handlers can hold the whole
+pool: maintenance shares the leader's pool, and a leader without a connection
+for 10 seconds hands over only if another live runtime may lead.
 
 Late completions from a rescued attempt lose against the newer attempt via the
 `run_lease` guard, so rescue never double-commits. Set `heartbeat_staleness`

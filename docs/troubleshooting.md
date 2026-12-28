@@ -316,6 +316,8 @@ If no leader appears:
 - confirm the worker process actually called `start()`
 - make sure the pool is not exhausted
 
+If the log shows `Maintenance can't get a connection from this runtime's pool; handing leadership to another runtime`, that runtime's jobs held its whole pool for 10 seconds. Enlarge its pool, or start it with `maintenance_leader(false)`.
+
 ### No Runtime May Lead
 
 A runtime started with `maintenance_leader(false)` (Python `maintenance_leader=False`) never takes leadership. If every live runtime is started that way, leadership stays vacant: jobs that are already available still run, but scheduled and retryable jobs stop being promoted, abandoned attempts are not rescued, and queue storage stops rotating. An alert on a missing maintenance leader fires and does not clear on its own.
