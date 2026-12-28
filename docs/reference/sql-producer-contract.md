@@ -86,9 +86,9 @@ A client must also print its own types as the worker's Rust types print:
 | `DateTime<Utc>` | `2026-01-01T00:00:00Z`, with 3, 6 or 9 decimals only when they aren't all zero. JavaScript's `Date` always writes 3. |
 | `Vec<u8>` | An array of numbers |
 
-!!! warning "Rust applications before 0.7 can disagree"
+!!! warning "Applications before 0.7 can disagree"
 
-    AWA writes this JSON itself from 0.7. Before that, it hashed what the application's `serde_json` printed, which differs when a build turns on the `preserve_order` or `arbitrary_precision` feature, or has a version before 1.0.147. [Which keys change in 0.7](../upgrade-0.6-to-0.7.md#unique-keys-that-change) lists the cases.
+    AWA writes this JSON itself from 0.7. Before that, it hashed what the application's `serde_json` printed, which differs when a build turns on the `preserve_order` or `arbitrary_precision` feature, or has a version before 1.0.147. The 0.6 Python client also hashed integers from 2^63 up as floats. [Which keys change in 0.7](../upgrade-0.6-to-0.7.md#unique-keys-that-change) lists the cases.
 
 ## Ordering keys
 
