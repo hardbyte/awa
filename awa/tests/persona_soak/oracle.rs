@@ -430,6 +430,14 @@ impl Oracle {
             let Some(record) = self.shared.ledger.get(job_id) else {
                 continue;
             };
+            if planned_cancel(&record, run_lease) {
+                self.shared.ledger.with(
+                    job_id,
+                    || record.clone(),
+                    |record| record.note_observed_terminal(run_lease, "cancelled"),
+                );
+                continue;
+            }
             let drained = self
                 .shared
                 .queues
@@ -1178,6 +1186,14 @@ fn drain_covers(queue: &super::registry::QueueInfo, record: &JobRecord) -> bool 
     drained_at > 0 && i64::from(record.enqueued_ms) <= drained_at + 1000
 }
 
+/// Whether a stored cancel is the one the job was enqueued to make. The handler's own note
+/// comes after the commit, so a kill between the two leaves only the row.
+fn planned_cancel(record: &JobRecord, run_lease: i64) -> bool {
+    record.expect == expect::CANCELLED
+        && record.executions > 0
+        && record.latest_run_lease == run_lease
+}
+
 /// The final verdict's outcome predicates, shared by deterministic lease-order controls.
 fn unexpected_terminal_outcomes(record: &JobRecord) -> Vec<&'static str> {
     if !record.has_durable_terminal() {
@@ -1224,6 +1240,18 @@ mod tests {
         let mut record = JobRecord::new(Persona::Tom, 0, 0, expect::COMPLETED, 0);
         record.latest_run_lease = 1;
         record
+    }
+
+    #[test]
+    fn planned_cancel_is_the_stored_cancel_of_the_attempt_that_ran() {
+        let mut record = current_terminal_record();
+        record.executions = 1;
+        assert!(!planned_cancel(&record, 1), "the job had to complete");
+        record.expect = expect::CANCELLED;
+        assert!(planned_cancel(&record, 1));
+        assert!(!planned_cancel(&record, 2), "that attempt never ran");
+        record.executions = 0;
+        assert!(!planned_cancel(&record, 1), "the job never ran");
     }
 
     #[test]
