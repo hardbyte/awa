@@ -88,12 +88,12 @@ wheels = [
 
 [[package]]
 name = "awa-cli"
-version = "0.7.0rc1"
+version = "0.7.0rc2"
 source = { directory = "../awa-cli" }
 
 [[package]]
 name = "awa-pg"
-version = "0.7.0rc1"
+version = "0.7.0rc2"
 source = { editable = "." }
 
 [package.optional-dependencies]

@@ -4,6 +4,27 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ## [Unreleased]
 
+## [0.7.0-rc.2] — 2026-12-29
+
+The second candidate for 0.7.0. It fixes what longer testing of rc.1 found, and
+adds `awa.insert_job`, so any language can add jobs. When you upgrade from 0.6,
+read the rc.1, alpha.2 and alpha.1 sections below too.
+
+### Known issues
+
+- The two [known issues of rc.1](#070-rc1--2026-12-26) remain: an upgraded
+  database can't turn on parked slots or claim routing while workers run a
+  prerelease, and on an overloaded server a storage ring can stop turning for a
+  few minutes.
+
+### Upgrading
+
+- **From rc.1, run `awa migrate`** for schema v080. It adds functions and
+  changes no table, and rc.1 workers keep running beside it.
+- **Unique keys change for a few applications**, mostly Rust ones that build
+  with `serde_json`'s `preserve_order`:
+  [check whether yours is one](docs/upgrade-0.6-to-0.7.md#unique-keys-that-change).
+
 ### Added
 
 - **Clients in other languages can now ship as early previews**, and the first
