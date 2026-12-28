@@ -27,16 +27,36 @@ Alternatives considered:
 
 Use BLAKE3 truncated to 16 bytes (128 bits) for unique key computation.
 
-The implementation in `awa-model/src/unique.rs`:
+### Exact key bytes
 
-```rust
-pub fn compute_unique_key(kind, queue, args, period_bucket) -> Vec<u8> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(kind.as_bytes());
-    // ... domain separator bytes + optional fields ...
-    hasher.finalize().as_bytes()[..16].to_vec()
-}
-```
+Every client must compute the same key for the same job, in every version of awa and whatever else is in the application's build. So the bytes are defined here, and not by what a JSON library prints.
+
+The key is the first 16 bytes of the BLAKE3 hash of these, joined with one zero byte between each:
+
+1. the job kind, in UTF-8
+2. the queue, in UTF-8, if the key is by queue
+3. the job's args as canonical JSON, if the key is by args
+4. the period bucket as a signed 64-bit little-endian integer, if the key has one
+
+Canonical JSON is the args value written like this:
+
+- **No whitespace**, and `null`, `true` and `false` as they are.
+- **Objects** have their members sorted by key, comparing the keys' UTF-8 bytes. (Comparing UTF-16 code units, as JavaScript and Java do, gives a different order for characters past U+FFFF.) A repeated key keeps its last value. Members that are `null` stay.
+- **Arrays** keep their order.
+- **Strings** are UTF-8, with these escapes and no others: `\"`, `\\`, `\b`, `\t`, `\n`, `\f`, `\r`, and `\u00xx` in lower-case hex for the rest of U+0000 to U+001F. Text is not normalized.
+- **Integers** from -2^63 to 2^64 - 1 are printed in decimal.
+- **Every other number** is the nearest 64-bit float, printed with the fewest digits that read back as the same float: of those the closest, and of two equally close the one whose last digit is even. With *e* as the power of ten of the first digit, *e* from -5 to 15 is plain decimal with at least one digit on each side of the point (`0.00001`, `100.0`, `9999999999999998.0`). Any other *e* has one digit before the point, no `.0`, and an exponent with its sign and no padding (`1e+16`, `1.5e-7`). An integer and a float are different values: `1` and `1.0` give different keys.
+
+The rules describe a value, not the text it came in. A client that takes JSON text from its caller first reads it, so `1e2` and `100.0` are the same. A 32-bit float is widened to 64 bits first: Rust's `0.1f32` is `0.10000000149011612`, and doesn't match a Python job with `0.1`. (The one exception is a Rust build with `arbitrary_precision`, where `serde_json` turns `0.1f32` into `0.1` before awa sees it, in the stored args too. Use `f64` in args that decide uniqueness.)
+
+This is what `serde_json` 1.0.147 and later prints by default. Every Python wheel since 0.5.0 has hashed it too, except that those before 0.7.0-alpha.2 turned an integer from 2^63 to 2^64 - 1 into a float first. awa writes it itself (`awa-model/src/canonical_json.rs`), because an application's build can change what `serde_json` prints: its `preserve_order` feature keeps members in insertion order, `arbitrary_precision` keeps numbers as they were spelled, and releases before 1.0.147 print `1e16` where later ones print `1e+16`. Up to 0.7.0-rc.1 each of those changed the key.
+
+Two files of vectors hold every client to this, and are part of the contract:
+
+- `awa-model/tests/fixtures/unique_key_vectors.jsonl`: 300 generated cases
+- `awa-model/tests/fixtures/unique_key_edge_cases.jsonl`: a case for each rule, which says why it is there
+
+Rust and Python check both in CI, and Rust again with `preserve_order` and `arbitrary_precision` on. The keys in them don't change: a key that did would no longer match the ones that stored jobs hold.
 
 ### Birthday Bound Analysis
 
@@ -54,14 +74,9 @@ This is far beyond the operational lifetime of any job queue.
 
 ### Cross-Language Consistency
 
-BLAKE3 has official implementations for Rust (`blake3` crate) and Python (`blake3` PyPI package), both producing identical output for identical input. The canonical JSON serialization uses sorted keys in both languages:
+BLAKE3 has implementations for most languages, and Python's client computes its keys in awa's Rust code. [Exact key bytes](#exact-key-bytes) covers a client that computes them itself.
 
-- **Rust:** `serde_json::Value` uses `BTreeMap` for object keys, which iterates in sorted order.
-- **Python:** `json.dumps(sort_keys=True)` is used explicitly.
-
-Golden tests (PRD section 9.2) verify that Rust and Python produce identical unique keys for the same inputs.
-
-Domain separator bytes (`\x00`) between fields prevent ambiguous concatenation (e.g., kind="ab" + queue="cd" vs kind="abc" + queue="d").
+The zero bytes between fields prevent ambiguous concatenation (e.g., kind="ab" + queue="cd" vs kind="abc" + queue="d").
 
 ## Consequences
 
@@ -70,7 +85,7 @@ Domain separator bytes (`\x00`) between fields prevent ambiguous concatenation (
 - **16 bytes per row** is compact enough for excellent index performance. The `idx_awa_jobs_unique` claims index stays small.
 - **BLAKE3 is fast:** ~3-6x faster than SHA-256, with SIMD acceleration on modern CPUs. Key computation adds negligible latency to inserts.
 - **Birthday bound is astronomical:** 128 bits provides a collision probability that is effectively zero for any realistic workload.
-- **Cross-language consistency:** Both Rust and Python use BLAKE3 with the same canonical serialization, verified by golden tests.
+- **Cross-language consistency:** Every client hashes the same defined bytes, verified by shared vectors.
 
 ### Negative
 

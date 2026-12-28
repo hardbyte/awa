@@ -1878,6 +1878,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Unique jobs">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#unique-keys-that-change" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Unique keys that change
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
         
           <li class="md-nav__item">
@@ -2866,6 +2883,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Unique jobs">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#unique-keys-that-change" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Unique keys that change
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
         
           <li class="md-nav__item">
@@ -3112,6 +3146,19 @@
 <p>A unique key is now released when its job is pruned, which on a busy queue can be seconds after the job finishes. In 0.6.20 the key of a pruned job stayed claimed for ever. 0.6.21 and later already behave this way.</p>
 <p>If you rely on a finished job to block duplicates for a while, including with <code>by_period</code>, use <code>unique_for_period</code> (Rust) or <code>unique_opts={"period": ...}</code> (Python). The key is then held until the window ends. The hold is reliable from the first window that starts after every worker has been upgraded; a window that is open during the rollout can still accept a duplicate.</p>
 <p>The maintenance leader deletes claims that earlier releases left behind. <code>awa storage release-unique-claims</code> does it at once, and <code>--dry-run</code> counts them.</p>
+<h4 id="unique-keys-that-change">Unique keys that change<a class="headerlink" href="#unique-keys-that-change" title="Permanent link">&para;</a></h4>
+<p>A job that is unique by its args gets a different key in 0.7 in these cases:</p>
+<ul>
+<li><strong>A Rust build turns on <code>serde_json</code>'s <code>preserve_order</code> feature</strong>, and the fields of the args aren't in alphabetical order.</li>
+<li><strong>A Rust build turns on <code>arbitrary_precision</code></strong>, and the args come from JSON text with a number in another spelling, such as <code>1e2</code> for <code>100.0</code>.</li>
+<li><strong>A Rust build uses <code>serde_json</code> 1.0.146 or earlier</strong>, and the args hold a float of 1e16 or more. Applications on 1.0.147 or later already have the 0.7 key.</li>
+<li><strong>A Python producer's args hold an integer from 2^63 to 2^64 - 1.</strong> 0.6 turned such an integer into a float, both for the key and in the stored args. 0.7.0-alpha.2 was the first release to keep it exact.</li>
+</ul>
+<p>In a Rust application, any dependency can turn a feature on. If this prints nothing, yours has neither:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>cargo<span class="w"> </span>tree<span class="w"> </span>-e<span class="w"> </span>features<span class="w"> </span>-i<span class="w"> </span>serde_json<span class="w"> </span><span class="p">|</span><span class="w"> </span>grep<span class="w"> </span>-E<span class="w"> </span><span class="s1">'preserve_order|arbitrary_precision'</span>
+</span></code></pre></div>
+<p>All other keys stay the same.</p>
+<p>A changed key doesn't match the key that a job from before the upgrade holds. Until those jobs are gone, and while old and new producers run side by side, the same job can be enqueued once under each key, and <code>cancel_by_unique_key</code> finds only jobs with the new one. If your handler can't take a duplicate, stop the old producers and let the queue drain before the new ones start.</p>
 <h3 id="retries">Retries<a class="headerlink" href="#retries" title="Permanent link">&para;</a></h3>
 <p>Retry delays spread over a wider range: between half and one and a half times <code>2^attempt</code> seconds, where it was between 1 and 1.25 times. This applies to every worker as soon as the migration commits. <code>RetryAfter</code> and <code>Snooze</code> are unchanged.</p>
 <h3 id="cli-and-scripts">CLI and scripts<a class="headerlink" href="#cli-and-scripts" title="Permanent link">&para;</a></h3>
@@ -3217,9 +3264,9 @@
 <p><strong>0.6.2 to 0.6.19.</strong> Upgrade to 0.6.20 first, workers and <code>awa migrate</code> both, then follow this guide. 0.6.2 is the oldest release that 0.7 accepts beside it.</p>
 <p><strong>0.6.0 or 0.6.1.</strong> Upgrade every process to 0.6.20 before anything else. These two can damage a newer schema if they run <code>awa migrate</code> on it (<a href="https://github.com/hardbyte/awa/issues/392">#392</a>).</p>
 <p><strong>0.6 with the storage transition unfinished.</strong> Finish it on 0.6, following <a href="../upgrade-0.5-to-0.6/#phase-2-06-rollout">Upgrade 0.5 to 0.6</a>:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>awa<span class="w"> </span>storage<span class="w"> </span>prepare<span class="w"> </span>--engine<span class="w"> </span>queue_storage
-</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>awa<span class="w"> </span>storage<span class="w"> </span>enter-mixed-transition
-</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>awa<span class="w"> </span>storage<span class="w"> </span>finalize<span class="w"> </span>--wait
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a>awa<span class="w"> </span>storage<span class="w"> </span>prepare<span class="w"> </span>--engine<span class="w"> </span>queue_storage
+</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a>awa<span class="w"> </span>storage<span class="w"> </span>enter-mixed-transition
+</span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a>awa<span class="w"> </span>storage<span class="w"> </span>finalize<span class="w"> </span>--wait
 </span></code></pre></div>
 <p><strong>0.5.</strong> Go through 0.6: upgrade to 0.6.20, finish the storage transition, then follow this guide. 0.7 does not migrate a 0.5 database that holds jobs.</p>
 <p><strong>A new database.</strong> Run <code>awa migrate</code>. None of this applies.</p>

@@ -125,6 +125,25 @@ If you rely on a finished job to block duplicates for a while, including with `b
 
 The maintenance leader deletes claims that earlier releases left behind. `awa storage release-unique-claims` does it at once, and `--dry-run` counts them.
 
+#### Unique keys that change
+
+A job that is unique by its args gets a different key in 0.7 in these cases:
+
+- **A Rust build turns on `serde_json`'s `preserve_order` feature**, and the fields of the args aren't in alphabetical order.
+- **A Rust build turns on `arbitrary_precision`**, and the args come from JSON text with a number in another spelling, such as `1e2` for `100.0`.
+- **A Rust build uses `serde_json` 1.0.146 or earlier**, and the args hold a float of 1e16 or more. Applications on 1.0.147 or later already have the 0.7 key.
+- **A Python producer's args hold an integer from 2^63 to 2^64 - 1.** 0.6 turned such an integer into a float, both for the key and in the stored args. 0.7.0-alpha.2 was the first release to keep it exact.
+
+In a Rust application, any dependency can turn a feature on. If this prints nothing, yours has neither:
+
+```bash
+cargo tree -e features -i serde_json | grep -E 'preserve_order|arbitrary_precision'
+```
+
+All other keys stay the same.
+
+A changed key doesn't match the key that a job from before the upgrade holds. Until those jobs are gone, and while old and new producers run side by side, the same job can be enqueued once under each key, and `cancel_by_unique_key` finds only jobs with the new one. If your handler can't take a duplicate, stop the old producers and let the queue drain before the new ones start.
+
 ### Retries
 
 Retry delays spread over a wider range: between half and one and a half times `2^attempt` seconds, where it was between 1 and 1.25 times. This applies to every worker as soon as the migration commits. `RetryAfter` and `Snooze` are unchanged.
