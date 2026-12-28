@@ -2111,6 +2111,8 @@
       
         
       
+        
+      
     
     
     
@@ -2236,6 +2238,34 @@
     
   
     Python API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../add-jobs-from-sql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Add jobs from SQL
   
 
     
@@ -2640,6 +2670,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#amendment-postgresql-computes-the-key-too" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Amendment: PostgreSQL computes the key too
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#relationship-to-adr-057" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2767,6 +2808,11 @@
 <li><strong>Not a standard cryptographic commitment:</strong> BLAKE3 truncated to 128 bits is not suitable for adversarial collision resistance (an attacker with ~2^64 work could find a collision). This is irrelevant for Awa -- uniqueness keys are not security-critical, and the input space (job kind + args) is not adversarially controlled.</li>
 <li><strong>Truncation discards bits:</strong> Using the full 256-bit output would be "safer," but the 16 extra bytes per row and per index entry are wasted storage for no practical benefit.</li>
 </ul>
+<h2 id="amendment-postgresql-computes-the-key-too">Amendment: PostgreSQL computes the key too<a class="headerlink" href="#amendment-postgresql-computes-the-key-too" title="Permanent link">&para;</a></h2>
+<p>This record placed the computation in the clients, because PostgreSQL has no BLAKE3. A producer in any other language then had to hash the key itself, and a mistake there is silent: its job is stored, and so is the duplicate from another client.</p>
+<p><code>awa.insert_job</code> therefore computes the key in PL/pgSQL, with BLAKE3 written out in migration v080. It costs the database about 0.04 ms for each 64 bytes hashed, against 0.3 ms for the insert itself. The Rust and Python clients still hash on their side, which keeps that work off the database for high-volume producers.</p>
+<p>The three must agree byte for byte. SQL hashes the arguments as <code>jsonb</code> stores them, and <code>jsonb</code> drops how a number was written, so the keys differ for a whole number written with an exponent and for <code>-0.0</code>. <a href="../../add-jobs-from-sql/#how-a-unique-key-is-made">The contract</a> says so.</p>
+<p>A second hash that PostgreSQL has built in, such as SHA-256, would have been simpler. But jobs added through it would not collide with those from Rust, Python and older releases, which is the point of the key.</p>
 <h2 id="relationship-to-adr-057">Relationship to ADR-057<a class="headerlink" href="#relationship-to-adr-057" title="Permanent link">&para;</a></h2>
 <p><a href="../057-unique-claim-lifetime/">ADR-057</a> decides how long a key stays claimed.</p>
 

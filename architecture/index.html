@@ -2362,6 +2362,8 @@
       
         
       
+        
+      
     
     
     
@@ -2487,6 +2489,34 @@
     
   
     Python API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../add-jobs-from-sql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Add jobs from SQL
   
 
     
@@ -3118,13 +3148,13 @@
 <tbody>
 <tr>
 <td><code>awa.insert_job()</code></td>
-<td>Planned public v1 SQL producer capability under #342. It presents one stable request/result/error contract, uses a final <code>opts jsonb DEFAULT '{}'::jsonb</code> extension point, computes ADR-033 concurrency routing authoritatively from logical keys, and delegates to the active storage implementation.</td>
-<td>Public SQL contract once shipped. Prefer configured direct COPY for trusted high-volume producers that accept ADR-043's broader privilege profile.</td>
+<td>Adds one job from SQL (migration v080). It checks the request, works out the starting state, the unique key, its period and its state mask, and stores the job through <code>awa.insert_job_compat()</code>.</td>
+<td>Public. <a href="../add-jobs-from-sql/">Add jobs from SQL</a> is the contract. Prefer configured direct COPY for trusted high-volume producers that accept ADR-043's broader privilege profile.</td>
 </tr>
 <tr>
 <td><code>awa.jobs</code> / <code>awa.insert_job_compat()</code></td>
 <td>Canonical compatibility plumbing used during the storage transition and by current Rust/Python adapters. When queue storage is active, the runtime does not claim or complete from <code>awa.jobs</code>; compatibility inserts route into the active backend, and SQL deletes of ready rows append ready tombstones.</td>
-<td><code>insert_job_compat</code> remains the transitional SQL producer contract listed in <code>docs/stability.md</code> until #342 ships <code>awa.insert_job()</code> and completes its migration/deprecation step. Its storage internals and other <code>_compat</code> helpers remain internal.</td>
+<td><code>insert_job_compat</code> and <code>insert_jobs_compat_batch</code> stay a covered, <a href="../reference/sql-producer-contract/">lower-level SQL contract</a> beside <code>awa.insert_job</code>. Their storage internals and other <code>_compat</code> helpers remain internal.</td>
 </tr>
 <tr>
 <td><code>{schema}.terminal_jobs</code></td>
@@ -3326,7 +3356,7 @@
 <p>There are two COPY-shaped producer paths:</p>
 <ul>
 <li>Direct queue-storage COPY is the high-throughput path: Rust producers use a configured <code>QueueStorage::enqueue_params_copy()</code>, and Python producers use <code>enqueue_many_copy()</code>. Their wake-ups are sent in the background after commit, so a Rust producer that exits after enqueueing calls <code>awa::flush_wakeups(&amp;pool, timeout)</code> before it exits or closes its pool; Python's <code>close()</code> does this. Each ready or deferred write group uses array-backed INSERT below 2,048 rows and CSV COPY for larger groups. Direct-copy producers must use the same queue-storage configuration as the worker fleet; see <a href="../configuration/#producer-path-choice">Producer path choice</a>.</li>
-<li><code>insert_many_copy()</code> is the compatibility path. It stages rows with an array-backed INSERT below 2,048 rows and CSV COPY at or above that cutoff, then inserts them through <code>awa.insert_jobs_compat_batch()</code> (migration v055), which reserves each lane once, in canonical lane order, after the batch's lane-independent work, and skips unique conflicts in the same statement. It probes its own connection on every call. On a schema before v055, or for a role without <code>EXECUTE</code> on the function, it takes one of two per-row branches: if any staged row has a <code>unique_key</code>, every row is replayed through <code>POSTGRES_INSERT_JOB_SQL</code> inside a per-row savepoint so SQLSTATE <code>23505</code> can skip that duplicate without aborting the batch; that statement itself calls <code>awa.insert_job_compat()</code>. An all-non-unique batch uses one lateral <code>awa.insert_job_compat()</code> call per staged row without savepoints. Every branch therefore preserves cross-storage behavior. The planned <code>awa.insert_job()</code> public capability becomes the clean stable SQL contract after #342 ships its migration and conformance artifacts.</li>
+<li><code>insert_many_copy()</code> is the compatibility path. It stages rows with an array-backed INSERT below 2,048 rows and CSV COPY at or above that cutoff, then inserts them through <code>awa.insert_jobs_compat_batch()</code> (migration v055), which reserves each lane once, in canonical lane order, after the batch's lane-independent work, and skips unique conflicts in the same statement. It probes its own connection on every call. On a schema before v055, or for a role without <code>EXECUTE</code> on the function, it takes one of two per-row branches: if any staged row has a <code>unique_key</code>, every row is replayed through <code>POSTGRES_INSERT_JOB_SQL</code> inside a per-row savepoint so SQLSTATE <code>23505</code> can skip that duplicate without aborting the batch; that statement itself calls <code>awa.insert_job_compat()</code>. An all-non-unique batch uses one lateral <code>awa.insert_job_compat()</code> call per staged row without savepoints. Every branch therefore preserves cross-storage behavior.</li>
 </ul>
 <p><code>insert_many</code> and <code>insert_many_skip_unique_conflicts</code> call the batch function in one statement and require it: their <code>PgExecutor</code> is consumed by that statement, so they cannot probe the schema first. On a schema without it they return an error that asks for <code>awa migrate</code>.</p>
 <p>Claim is cursor-based rather than heap-scan based:</p>

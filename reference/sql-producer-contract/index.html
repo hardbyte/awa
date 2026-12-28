@@ -13,7 +13,7 @@
         <link rel="canonical" href="https://hardbyte.github.io/awa/reference/sql-producer-contract/">
       
       
-        <link rel="prev" href="../python/">
+        <link rel="prev" href="../../add-jobs-from-sql/">
       
       
         <link rel="next" href="../../stability/">
@@ -2119,6 +2119,8 @@
       
         
       
+        
+      
     
     
     
@@ -2247,6 +2249,34 @@
     
   
     Python API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../add-jobs-from-sql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Add jobs from SQL
   
 
     
@@ -2803,7 +2833,8 @@
 
 
 <h1 id="sql-producer-contract">SQL producer contract<a class="headerlink" href="#sql-producer-contract" title="Permanent link">&para;</a></h1>
-<p>Two SQL functions add jobs from any language that can reach PostgreSQL. The <a href="../../stability/#surfaces">stability policy</a> covers them, and AWA's <a href="../../start/">clients for other languages</a> are built on them. This page is for people who write such a client, or who call the functions from an application.</p>
+<p>To add one job from an application, call <a href="../../add-jobs-from-sql/"><code>awa.insert_job</code></a>. It works out the state, the unique key and the limits for you. AWA 0.7.0 adds it, with schema version 80; 0.6 and rc.1 don't have it.</p>
+<p>This page describes the two functions beneath it, which leave those to the caller. Use them to add many jobs at once, to support an older schema, or to compute keys in your own client. The <a href="../../stability/#surfaces">stability policy</a> covers them, and AWA's <a href="../../start/">clients for other languages</a> are built on them.</p>
 <p>Both functions run in the caller's transaction, so a job commits or rolls back with the rest of it. Workers are woken when it commits.</p>
 <h2 id="add-one-job">Add one job<a class="headerlink" href="#add-one-job" title="Permanent link">&para;</a></h2>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="k">SELECT</span><span class="w"> </span><span class="n">id</span><span class="p">,</span><span class="w"> </span><span class="k">state</span><span class="p">::</span><span class="nb">text</span><span class="p">,</span><span class="w"> </span><span class="n">run_at</span>
@@ -2841,7 +2872,7 @@
 </span><span id="__span-1-16"><a id="__codelineno-1-16" name="__codelineno-1-16" href="#__codelineno-1-16"></a><span class="p">)</span>
 </span></code></pre></div>
 <p>Each array has one element per job. Rows come back in the order given.</p>
-<p>Prefer this function whenever a transaction adds more than one job. It takes every unique key before it locks a queue, and gives way to a transaction that holds one of them. Separate <code>insert_job_compat</code> calls in one transaction hold a queue while they wait for the next key, which can deadlock with a single insert elsewhere. A few <a href="../../migration-notes-0.7/#v057-batch-inserts-give-way-to-per-row-producers">deadlocks remain possible</a>, so still retry the whole transaction on <code>40P01</code>.</p>
+<p>Prefer this function to several single inserts, <code>awa.insert_job</code> included, whenever a transaction adds more than one job. It takes every unique key before it locks a queue, and gives way to a transaction that holds one of them. Separate calls in one transaction hold a queue while they wait for the next key, which can deadlock with a single insert elsewhere. A few <a href="../../migration-notes-0.7/#v057-batch-inserts-give-way-to-per-row-producers">deadlocks remain possible</a>, so still retry the whole transaction on <code>40P01</code>.</p>
 <p>It is covered from schema version 57, or AWA 0.6.16 on the 0.6 line. The function is older, but gives way only from there. Before version 74, either function fails for a queue name longer than 59 bytes, and a batch then adds none of its jobs.</p>
 <p>The casts let a driver send every value as text. Both functions return a row of <code>awa.jobs</code>, so select the columns you need: drivers often can't read <code>awa.job_state</code> unless it is cast.</p>
 <h2 id="values">Values<a class="headerlink" href="#values" title="Permanent link">&para;</a></h2>
@@ -2883,7 +2914,7 @@
 </tr>
 <tr>
 <td>ordering_key</td>
-<td>Any bytes. Available jobs that share it keep their order on a queue with several <a href="../../configuration/#sharding-the-enqueue-head-per-queue">enqueue shards</a>. A scheduled or retried job doesn't keep its key, so it can join another shard when it falls due. The batch function takes <a href="#ordering-keys">its hash</a> instead.</td>
+<td>Any bytes. Available jobs that share it and a priority are claimed in the order they were added, though workers can run them at the same time and finish them in another. This also holds on a queue with several <a href="../../configuration/#sharding-the-enqueue-head-per-queue">enqueue shards</a>. A scheduled or retried job doesn't keep its key, so it can join another shard when it falls due. The batch function takes <a href="#ordering-keys">its hash</a> instead.</td>
 </tr>
 </tbody>
 </table>
@@ -2934,7 +2965,7 @@
 </ol>
 <p>A period's number is the Unix time in seconds divided by the period's length, rounded down. To keep the key taken until the period ends, even after the job is finished and pruned, also set the metadata key <code>awa:unique_until</code> to the Unix second at which it ends (<a href="../../adr/057-unique-claim-lifetime/">ADR-057</a>).</p>
 <p><code>unique_states</code> lists the states in which the job holds its key, as eight <code>0</code> or <code>1</code> characters: scheduled, available, running, completed, retryable, failed, cancelled, waiting_external. AWA's clients default to <code>11111000</code>.</p>
-<p><strong>A wrong key fails silently.</strong> The job is stored, and so is its duplicate from another language. Test every client against the <a href="#test-vectors">vectors</a>.</p>
+<p><strong>A wrong key fails silently.</strong> The job is stored, and so is its duplicate from another language. <code>awa.insert_job</code> computes the key itself, from the arguments as <code>jsonb</code> stores them, which <a href="../../add-jobs-from-sql/#how-a-unique-key-is-made">changes a few numbers</a>. If you compute it, test every client against the <a href="#test-vectors">vectors</a>.</p>
 <h3 id="canonical-json">Canonical JSON<a class="headerlink" href="#canonical-json" title="Permanent link">&para;</a></h3>
 <p>The hashed text is the job's arguments as JSON, without spaces. <a href="../../adr/002-blake3-uniqueness/#exact-key-bytes">ADR-002</a> has the exact rules. In short:</p>
 <ul>
@@ -3047,7 +3078,7 @@
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../python/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Python API">
+          <a href="../../add-jobs-from-sql/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Add jobs from SQL">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -3057,7 +3088,7 @@
                 Previous
               </span>
               <div class="md-ellipsis">
-                Python API
+                Add jobs from SQL
               </div>
             </div>
           </a>

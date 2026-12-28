@@ -2390,6 +2390,8 @@
       
         
       
+        
+      
     
     
     
@@ -2515,6 +2517,34 @@
     
   
     Python API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../add-jobs-from-sql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Add jobs from SQL
   
 
     
@@ -3080,7 +3110,7 @@
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="k">REVOKE</span><span class="w"> </span><span class="k">TRIGGER</span><span class="p">,</span><span class="w"> </span><span class="k">REFERENCES</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="k">ALL</span><span class="w"> </span><span class="n">TABLES</span><span class="w"> </span><span class="k">IN</span><span class="w"> </span><span class="k">SCHEMA</span><span class="w"> </span><span class="n">awa</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
 </span></code></pre></div>
 <p><strong>Your application doesn't migrate at startup.</strong> After the 0.7 migration, a 0.6 process that calls <code>migrate()</code> when it starts fails with <code>schema not migrated: expected version 40, found …</code>. A 0.6 pod that restarts during the rollout would then not come back. Move the call to a deploy step first.</p>
-<p><strong>Your code and scripts are ready.</strong> Read <a href="#what-changes-for-your-code">What changes for your code</a>, above all if you use unique jobs.</p>
+<p><strong>Your code and scripts are ready.</strong> Read <a href="#what-changes-for-your-code">What changes for your code</a>, above all if you use unique jobs. A few producers, mostly Rust builds with <code>serde_json</code>'s <code>preserve_order</code> feature, compute new unique keys in 0.7, so a job can be stored twice around the upgrade: <a href="#unique-keys-that-change">check whether yours is one</a>.</p>
 <p>Take a backup. There is no schema downgrade.</p>
 <h2 id="2-migrate">2. Migrate<a class="headerlink" href="#2-migrate" title="Permanent link">&para;</a></h2>
 <p>Pick a quiet moment. The migration is one transaction, and enqueues, claims and completions wait while it runs. It took about 5 seconds beside a live 0.6.20 worker on a small test database.</p>

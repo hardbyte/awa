@@ -34,8 +34,9 @@ changelog will say so explicitly.
 | **Rust API** (`awa`, `awa-model`, `awa-macros`, `awa-testing`, `awa-seaorm`) | All `pub` items documented on docs.rs. Semver enforcement in CI is planned ([#402](https://github.com/hardbyte/awa/issues/402), `cargo-semver-checks`); until it lands, breaks are caught by review and the changelog rule below. | `#[doc(hidden)]` items; anything behind an unstable feature flag; `awa-worker`/`awa-ui` internals not re-exported by `awa`. |
 | **Python API** (`awa-pg`) | Everything exported by `awa/__init__.py` and typed in the `.pyi` stubs (stub/API drift gated in CI per [#378](https://github.com/hardbyte/awa/issues/378)). Async and `_sync` counterparts per ADR-009. | Underscore-prefixed members; the raw PyO3 module layout. |
 | **Attempt guard** (ADR-042) | `<queue_storage_schema>.assert_attempt(job_id, run_lease, claim_slot, receipt_id, batch_id, batch_index, callback_id) RETURNS awa.job_state` from schema v078: its signature, that it holds the attempt for the rest of the caller's READ COMMITTED transaction, and its errors: `WA001` for an attempt that is no longer current, `55P03` when a closer holds the attempt's row, `0A000` outside READ COMMITTED, `22004` for a null `job_id` or `run_lease`. The Rust `AttemptToken`, `JobContext::assert_attempt_in_tx` and `AwaError::StaleAttempt`, and the Python `Job.attempt_token`, `Job.assert_attempt` and `awa.StaleAttempt`. | How the guard locks, and the budget the clients apply. |
-| **SQL producer contract** | `awa.insert_job_compat(...)` and, from schema v057, `awa.insert_jobs_compat_batch(...)`, as the [contract page](../reference/sql-producer-contract/index.md) describes them: signatures, semantics, SQLSTATEs, BLAKE3 `unique_key` derivation, and `ordering_key` shard hash, versioned against `awa.schema_version`. Both remain covered until [#342](https://github.com/hardbyte/awa/issues/342) ships `awa.insert_job(...)` with its contract artifacts and completes the documented migration/deprecation step. | Other internal functions and direct DML against storage tables. The physical implementation behind the compatibility entry points may change without changing its covered contract. |
-| **Preview clients** ([ADR-059](../adr/059-clients-in-other-languages/index.md); today `awa-blood`) | Nothing. Any release may change or remove one without notice. | All of it. The SQL producer contract they call is covered by the row above. |
+| **SQL producer contract** | `awa.insert_job(kind, queue, args, opts)` from 0.7.0 (schema v080), as [its page](../add-jobs-from-sql/index.md) describes it: the signature, the keys in `opts`, the result, the SQLSTATEs and the `unique_key` derivation. A minor release may add keys to `opts`. | The text of error messages. The functions it calls, and direct DML against storage tables. |
+| **SQL producer contract, lower level** | `awa.insert_job_compat(...)` and, from schema v057, `awa.insert_jobs_compat_batch(...)`, as the [contract page](../reference/sql-producer-contract/index.md) describes them: signatures, semantics, SQLSTATEs, BLAKE3 `unique_key` derivation, and `ordering_key` shard hash, versioned against `awa.schema_version`. They leave the state, the unique key and the JSON limits to the caller, so prefer `awa.insert_job` for a single job. Both stay covered until a release deprecates them under the policy above. | Other internal functions and direct DML against storage tables. The physical implementation behind these functions may change without changing their covered contract. |
+| **Preview clients** ([ADR-059](../adr/059-clients-in-other-languages/index.md); today `awa-blood`) | Nothing. Any release may change or remove one without notice. | All of it. The SQL producer contract they call is covered by the rows above. |
 | **Terminal read surface** | `{schema}.terminal_jobs` (per ADR-026), including its `output` column (ADR-048), and the documented public views. The `output` key in `errors` entries is documented but, like the rest of the error-entry shape, not covered. | `done_entries` physical layout and all segment/ring/ledger internals — compact batches mean not every completed job is physically a `done_entries` row. |
 | **HTTP admin API** | The documented endpoints and their response types (a typed, non-DAL response module in `awa-ui` — [#403](https://github.com/hardbyte/awa/issues/403); schemas listed in `ui-design.md`). The worker probe bodies (`/healthz`, `/readyz` field names, per `deployment.md`). A standalone `awa-api` crate is deferred until a second consumer exists ([#143](https://github.com/hardbyte/awa/issues/143), expected with the MCP server). | Handler internals; the embedded UI's asset paths; any endpoint not documented in `ui-design.md`. |
 | **Callback receiver contract** | The signed callback endpoints (ADR-018/021/027): paths under the configured prefix, signature scheme, payload shapes, error mapping. Identical between embedded router and `awa callbacks serve`. | — |
@@ -49,21 +50,14 @@ changelog will say so explicitly.
 The table above lists shipped contracts. Accepting an ADR does not add a public surface before its
 implementation, documentation, conformance evidence, and release note land together:
 
-- [#342](https://github.com/hardbyte/awa/issues/342) and ADR-043 reserve `awa.insert_job(...)` as the
-  future clean, single-signature SQL producer capability. Its final
-  `opts jsonb DEFAULT '{}'::jsonb` argument is the sole extension point, and PostgreSQL computes the
-  ADR-033 concurrency digest and shard authoritatively from logical keys. Until it ships,
-  `insert_job_compat` remains the covered transitional producer entry point rather than becoming
-  internal by documentation alone.
 - [ADR-042](../adr/042-caller-owned-finalization-transactions/index.md) reserves
   `<queue_storage_schema>.complete_job(...)` and its receipt/error/version semantics for
   caller-owned finalization. The function is not shipped and is not yet an active SQL worker
   surface.
-- [ADR-033](../adr/033-per-key-execution-control/index.md) adds the future domain-separated SHA-256
-  `concurrency_key` digest and ordering/concurrency shard-precedence vectors to #342's contract
-  gate; those promises become active only with the implementing release. The digest algorithm
-  differs from `unique_key`'s client-side BLAKE3 (ADR-002) by design — PostgreSQL computes the
-  concurrency digest authoritatively and has no native BLAKE3.
+- [ADR-033](../adr/033-per-key-execution-control/index.md) adds a `concurrency_key` option to
+  `awa.insert_job`, whose domain-separated SHA-256 digest PostgreSQL computes, and
+  ordering/concurrency shard-precedence vectors. Until the implementing release,
+  `awa.insert_job` refuses the option as unknown.
 
 The implementation PR for each surface must add or replace the corresponding table row, ship the
 referenced conformance artifacts, and record any transition from an older covered entry point in

@@ -2,7 +2,9 @@
 
 # SQL producer contract
 
-Two SQL functions add jobs from any language that can reach PostgreSQL. The [stability policy](../../stability/index.md#surfaces) covers them, and AWA's [clients for other languages](../../start/index.md) are built on them. This page is for people who write such a client, or who call the functions from an application.
+To add one job from an application, call [`awa.insert_job`](../../add-jobs-from-sql/index.md). It works out the state, the unique key and the limits for you. AWA 0.7.0 adds it, with schema version 80; 0.6 and rc.1 don't have it.
+
+This page describes the two functions beneath it, which leave those to the caller. Use them to add many jobs at once, to support an older schema, or to compute keys in your own client. The [stability policy](../../stability/index.md#surfaces) covers them, and AWA's [clients for other languages](../../start/index.md) are built on them.
 
 Both functions run in the caller's transaction, so a job commits or rolls back with the rest of it. Workers are woken when it commits.
 
@@ -49,7 +51,7 @@ FROM awa.insert_jobs_compat_batch(
 
 Each array has one element per job. Rows come back in the order given.
 
-Prefer this function whenever a transaction adds more than one job. It takes every unique key before it locks a queue, and gives way to a transaction that holds one of them. Separate `insert_job_compat` calls in one transaction hold a queue while they wait for the next key, which can deadlock with a single insert elsewhere. A few [deadlocks remain possible](../../migration-notes-0.7/index.md#v057-batch-inserts-give-way-to-per-row-producers), so still retry the whole transaction on `40P01`.
+Prefer this function to several single inserts, `awa.insert_job` included, whenever a transaction adds more than one job. It takes every unique key before it locks a queue, and gives way to a transaction that holds one of them. Separate calls in one transaction hold a queue while they wait for the next key, which can deadlock with a single insert elsewhere. A few [deadlocks remain possible](../../migration-notes-0.7/index.md#v057-batch-inserts-give-way-to-per-row-producers), so still retry the whole transaction on `40P01`.
 
 It is covered from schema version 57, or AWA 0.6.16 on the 0.6 line. The function is older, but gives way only from there. Before version 74, either function fails for a queue name longer than 59 bytes, and a batch then adds none of its jobs.
 
@@ -66,7 +68,7 @@ The casts let a driver send every value as text. Both functions return a row of 
 | tags | At most 20 |
 | args, metadata | No `\u0000`. **SQL doesn't check the next two, so the client must:** metadata is an object, and neither nests more than 100 levels deep. A worker can't read deeper JSON, and such a job stops its whole queue. |
 | unique_key, unique_states | [Below](#unique-keys). Set both or neither. |
-| ordering_key | Any bytes. Available jobs that share it keep their order on a queue with several [enqueue shards](../../configuration/index.md#sharding-the-enqueue-head-per-queue). A scheduled or retried job doesn't keep its key, so it can join another shard when it falls due. The batch function takes [its hash](#ordering-keys) instead. |
+| ordering_key | Any bytes. Available jobs that share it and a priority are claimed in the order they were added, though workers can run them at the same time and finish them in another. This also holds on a queue with several [enqueue shards](../../configuration/index.md#sharding-the-enqueue-head-per-queue). A scheduled or retried job doesn't keep its key, so it can join another shard when it falls due. The batch function takes [its hash](#ordering-keys) instead. |
 
 Metadata keys that start with `awa:` are [reserved](../../stability/index.md).
 
@@ -96,7 +98,7 @@ A period's number is the Unix time in seconds divided by the period's length, ro
 
 `unique_states` lists the states in which the job holds its key, as eight `0` or `1` characters: scheduled, available, running, completed, retryable, failed, cancelled, waiting_external. AWA's clients default to `11111000`.
 
-**A wrong key fails silently.** The job is stored, and so is its duplicate from another language. Test every client against the [vectors](#test-vectors).
+**A wrong key fails silently.** The job is stored, and so is its duplicate from another language. `awa.insert_job` computes the key itself, from the arguments as `jsonb` stores them, which [changes a few numbers](../../add-jobs-from-sql/index.md#how-a-unique-key-is-made). If you compute it, test every client against the [vectors](#test-vectors).
 
 ### Canonical JSON
 

@@ -93,6 +93,16 @@ The zero bytes between fields prevent ambiguous concatenation (e.g., kind="ab" +
 - **Not a standard cryptographic commitment:** BLAKE3 truncated to 128 bits is not suitable for adversarial collision resistance (an attacker with ~2^64 work could find a collision). This is irrelevant for Awa -- uniqueness keys are not security-critical, and the input space (job kind + args) is not adversarially controlled.
 - **Truncation discards bits:** Using the full 256-bit output would be "safer," but the 16 extra bytes per row and per index entry are wasted storage for no practical benefit.
 
+## Amendment: PostgreSQL computes the key too
+
+This record placed the computation in the clients, because PostgreSQL has no BLAKE3. A producer in any other language then had to hash the key itself, and a mistake there is silent: its job is stored, and so is the duplicate from another client.
+
+`awa.insert_job` therefore computes the key in PL/pgSQL, with BLAKE3 written out in migration v080. It costs the database about 0.04 ms for each 64 bytes hashed, against 0.3 ms for the insert itself. The Rust and Python clients still hash on their side, which keeps that work off the database for high-volume producers.
+
+The three must agree byte for byte. SQL hashes the arguments as `jsonb` stores them, and `jsonb` drops how a number was written, so the keys differ for a whole number written with an exponent and for `-0.0`. [The contract](../../add-jobs-from-sql/index.md#how-a-unique-key-is-made) says so.
+
+A second hash that PostgreSQL has built in, such as SHA-256, would have been simpler. But jobs added through it would not collide with those from Rust, Python and older releases, which is the point of the key.
+
 ## Relationship to ADR-057
 
 [ADR-057](../057-unique-claim-lifetime/index.md) decides how long a key stays claimed.
