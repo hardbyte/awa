@@ -3698,7 +3698,7 @@
 <tr>
 <td><a href="#v081-add-many-jobs-from-sql">v081</a></td>
 <td><code>awa.insert_jobs</code></td>
-<td></td>
+<td>Grants, if you have no default privileges</td>
 </tr>
 </tbody>
 </table>
@@ -3877,7 +3877,14 @@
 <h2 id="v080-add-jobs-from-sql">v080: add jobs from SQL<a class="headerlink" href="#v080-add-jobs-from-sql" title="Permanent link">&para;</a></h2>
 <p>v080 adds <a href="../add-jobs-from-sql/"><code>awa.insert_job</code></a> and five functions it uses: <code>awa.compute_unique_key</code>, <code>awa.unique_key_json</code>, <code>awa.blake3</code>, <code>awa.blake3_node</code> and <code>awa.check_storable_json</code>. It changes no table and takes no lock on one, and older binaries never call them. <code>awa.insert_job</code> runs with its caller's privileges, so a producer role needs what it needs for <code>awa.insert_job_compat</code>. If you revoke <code>EXECUTE</code> on Awa's functions from <code>PUBLIC</code> and set no default privileges, grant it on these six.</p>
 <h2 id="v081-add-many-jobs-from-sql">v081: add many jobs from SQL<a class="headerlink" href="#v081-add-many-jobs-from-sql" title="Permanent link">&para;</a></h2>
-<p>v081 adds <a href="../add-jobs-from-sql/#add-many-jobs"><code>awa.insert_jobs</code></a> and two functions it uses: <code>awa.resolve_job</code> and <code>awa.ordering_key_hash</code>. It replaces the body of <code>awa.insert_job</code>, which now calls <code>awa.resolve_job</code> and otherwise behaves the same. Like v080, it changes no table, takes no lock on one, and gives a caller no new privilege.</p>
+<p>v081 adds <a href="../add-jobs-from-sql/#add-many-jobs"><code>awa.insert_jobs</code></a> and two functions it uses: <code>awa.resolve_job</code> and <code>awa.ordering_key_hash</code>. It replaces the body of <code>awa.insert_job</code>, which now calls <code>awa.resolve_job</code> and otherwise behaves the same. Like v080, it changes no table and takes no lock on one, and both functions run with their caller's privileges.</p>
+<p><strong>If new functions in your database aren't executable by <code>PUBLIC</code> and you set no default privileges, <code>awa.insert_job</code> fails with <code>42501</code> after this migration</strong> until each producer role has <code>EXECUTE</code> on <code>awa.resolve_job</code>. To leave no gap, set the <a href="../security/database-roles/#runtime-grants">default privileges</a> before you migrate. Otherwise grant the new functions straight after it:</p>
+<div class="language-sql highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="k">GRANT</span><span class="w"> </span><span class="k">EXECUTE</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="k">FUNCTION</span>
+</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="w">  </span><span class="n">awa</span><span class="p">.</span><span class="n">resolve_job</span><span class="p">(</span><span class="nb">TEXT</span><span class="p">,</span><span class="w"> </span><span class="nb">TEXT</span><span class="p">,</span><span class="w"> </span><span class="n">JSONB</span><span class="p">,</span><span class="w"> </span><span class="n">JSONB</span><span class="p">),</span>
+</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a><span class="w">  </span><span class="n">awa</span><span class="p">.</span><span class="n">insert_jobs</span><span class="p">(</span><span class="n">JSONB</span><span class="p">,</span><span class="w"> </span><span class="n">JSONB</span><span class="p">),</span>
+</span><span id="__span-6-4"><a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a><span class="w">  </span><span class="n">awa</span><span class="p">.</span><span class="n">ordering_key_hash</span><span class="p">(</span><span class="n">BYTEA</span><span class="p">)</span>
+</span><span id="__span-6-5"><a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a><span class="w">  </span><span class="k">TO</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span><span class="w">  </span><span class="c1">-- repeat for each role that adds jobs</span>
+</span></code></pre></div>
 
 
 
