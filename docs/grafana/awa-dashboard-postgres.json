@@ -192,7 +192,7 @@
       "id": 100,
       "type": "stat",
       "title": "Waiting",
-      "description": "Available jobs that no worker has claimed yet. An upper bound: counted from the first waiting job of a lane to its last, so cancelled jobs in between still count.",
+      "description": "Available jobs that no worker has claimed yet. An upper bound: counted from the first waiting job of a lane to its last committed one, so cancelled jobs in that range still count.",
       "datasource": {
         "type": "datasource",
         "uid": "-- Dashboard --"
@@ -562,7 +562,7 @@
       "id": 110,
       "type": "table",
       "title": "Queues",
-      "description": "Every queue, longest waiting time first. The tiles above reuse its result. Waiting is an upper bound, counted from the first waiting job of a lane to its last, and Running comes from the runtimes' last snapshot. Overdue is how late the oldest due scheduled or retryable job is. Completed jobs leave storage as the ring rotates, so only the last minute is counted.",
+      "description": "Every queue, longest waiting time first. The tiles above reuse its result. Waiting is an upper bound, counted from the first waiting job of a lane to its last committed one, cancelled or not, and Running comes from the runtimes' last snapshot. Overdue is how late the oldest due scheduled or retryable job is. Completed jobs leave storage as the ring rotates, so only the last minute is counted.",
       "fieldConfig": {
         "defaults": {
           "noValue": "-",
