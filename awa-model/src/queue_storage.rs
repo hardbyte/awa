@@ -5650,6 +5650,69 @@ mod ready_segment_tests {
         assert_eq!(store.job_output_probe_count(), 1);
     }
 
+    /// A busy ring's idle probe stops at the ready rows, without even planning
+    /// over the other tables, whose locks prune needs.
+    #[sqlx::test(migrations = false)]
+    async fn the_idle_probe_of_a_busy_ring_leaves_the_other_tables_alone(pool: sqlx::PgPool) {
+        use super::QueueStorageConfig;
+
+        crate::migrations::run(&pool).await.unwrap();
+        let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
+        let parents = store.queue_ring_parents();
+        let mut probe = pool.acquire().await.unwrap();
+        sqlx::query("SET lock_timeout = '2s'")
+            .execute(&mut *probe)
+            .await
+            .unwrap();
+        let all_empty = QueueStorage::relations_all_empty(&mut probe, &parents);
+        assert!(all_empty.await.unwrap(), "nothing was enqueued yet");
+
+        store
+            .enqueue_batch(&pool, "idle_probe", 2, 1)
+            .await
+            .unwrap();
+        let mut locks = pool.begin().await.unwrap();
+        sqlx::query(crate::audited_sql(format!(
+            "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
+            parents[1..].join(", ")
+        )))
+        .execute(&mut *locks)
+        .await
+        .unwrap();
+        let all_empty = QueueStorage::relations_all_empty(&mut probe, &parents);
+        assert!(!all_empty.await.unwrap());
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn the_idle_probe_sees_a_row_in_any_table(pool: sqlx::PgPool) {
+        let tables: Vec<String> = (0..4).map(|n| format!("public.family_{n}")).collect();
+        let mut conn = pool.acquire().await.unwrap();
+        for table in &tables {
+            sqlx::query(crate::audited_sql(format!("CREATE TABLE {table} (n INT)")))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
+        for tables in [&tables[..0], &tables[..1], &tables[..]] {
+            let all_empty = QueueStorage::relations_all_empty(&mut conn, tables);
+            assert!(all_empty.await.unwrap());
+        }
+        for table in &tables {
+            for change in ["INSERT INTO {} VALUES (1)", "DELETE FROM {}"] {
+                sqlx::query(crate::audited_sql(change.replace("{}", table)))
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+                let all_empty = QueueStorage::relations_all_empty(&mut conn, &tables);
+                assert_eq!(
+                    all_empty.await.unwrap(),
+                    change.starts_with("DELETE"),
+                    "{change} on {table}"
+                );
+            }
+        }
+    }
+
     /// Callers waiting on a probe that fails do not each probe again, so an
     /// unreachable database costs about one acquire timeout, not one per
     /// waiting caller.
@@ -25678,21 +25741,36 @@ impl QueueStorage {
     }
 
     /// Idle-gate probe (#371): true when every relation in `relations` is
-    /// empty. Short-circuits on the first non-empty relation, so under
-    /// active traffic the extra cost over the existing busy gate is a
-    /// single `EXISTS ... LIMIT 1` probe; when the ring really is idle all
-    /// probes hit empty heaps. Same SQL shape (and lock strength —
-    /// AccessShare only) as the per-table busy checks above.
+    /// empty. The first goes in a statement of its own: planning a statement
+    /// locks every partition it names, and on a busy ring that would make
+    /// prune, which doesn't wait for most of its locks, give up. The ready
+    /// rows come first, so a busy ring stops there. The rest share one
+    /// statement, because outside a transaction each statement is one of its
+    /// own, and an idle database would run little else. Lock strength is
+    /// AccessShare only, as for the per-table busy checks above.
     async fn relations_all_empty(
         conn: &mut sqlx::PgConnection,
         relations: &[String],
     ) -> Result<bool, AwaError> {
-        for relation in relations {
-            if Self::relation_has_rows(conn, relation).await? {
-                return Ok(false);
-            }
+        let Some((first, rest)) = relations.split_first() else {
+            return Ok(true);
+        };
+        if Self::relation_has_rows(conn, first).await? {
+            return Ok(false);
         }
-        Ok(true)
+        if rest.is_empty() {
+            return Ok(true);
+        }
+        let any_rows = rest
+            .iter()
+            .map(|relation| format!("EXISTS (SELECT 1 FROM {relation} LIMIT 1)"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        sqlx::query_scalar(audited_sql(format!("SELECT NOT ({any_rows})")))
+            .persistent(false)
+            .fetch_one(conn)
+            .await
+            .map_err(map_sqlx_error)
     }
 
     /// Partitioned parents of every queue-ring family, for the idle gate.
