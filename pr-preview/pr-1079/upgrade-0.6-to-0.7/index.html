@@ -3181,14 +3181,19 @@
 <ul>
 <li><strong>A Rust build turns on <code>serde_json</code>'s <code>preserve_order</code> feature</strong>, and the fields of the args aren't in alphabetical order.</li>
 <li><strong>A Rust build turns on <code>arbitrary_precision</code></strong>, and the args come from JSON text with a number in another spelling, such as <code>1e2</code> for <code>100.0</code>.</li>
-<li><strong>A Rust build uses <code>serde_json</code> 1.0.146 or earlier</strong>, and the args hold a float of 1e16 or more. Applications on 1.0.147 or later already have the 0.7 key.</li>
+<li><strong>A Rust build uses <code>serde_json</code> 1.0.146 or earlier</strong>, and the args hold a float of 1e16 or more, or of -1e16 or less. Applications on 1.0.147 or later already have the 0.7 key.</li>
 <li><strong>A Python producer's args hold an integer from 2^63 to 2^64 - 1.</strong> 0.6 turned such an integer into a float, both for the key and in the stored args. 0.7.0-alpha.2 was the first release to keep it exact.</li>
 </ul>
-<p>In a Rust application, any dependency can turn a feature on. If this prints nothing, yours has neither:</p>
+<p>In a Rust application, any dependency can turn a feature on. Run this with the <code>-p</code>, <code>--target</code> and feature flags of your production build, since each of them can change the answer. If it prints nothing, that build has neither:</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>cargo<span class="w"> </span>tree<span class="w"> </span>-e<span class="w"> </span>features<span class="w"> </span>-i<span class="w"> </span>serde_json<span class="w"> </span><span class="p">|</span><span class="w"> </span>grep<span class="w"> </span>-E<span class="w"> </span><span class="s1">'preserve_order|arbitrary_precision'</span>
 </span></code></pre></div>
 <p>All other keys stay the same.</p>
-<p>A changed key doesn't match the key that a job from before the upgrade holds. Until those jobs are gone, and while old and new producers run side by side, the same job can be enqueued once under each key, and <code>cancel_by_unique_key</code> finds only jobs with the new one. If your handler can't take a duplicate, stop the old producers and let the queue drain before the new ones start.</p>
+<p>A changed key doesn't match the key that a job from before the upgrade holds. The same job can then be added again under its new key, and <code>cancel_by_unique_key</code> finds only jobs with the new one. This can happen:</p>
+<ul>
+<li><strong>While old and new producers run side by side</strong>, also when you roll producers back to 0.6.</li>
+<li><strong>As long as a job from before the upgrade still holds its key.</strong> That can be after it has finished. With the default <code>states</code>, a completed job holds its key until it is pruned, and with a period the key is held until the period ends.</li>
+</ul>
+<p>So draining the queue doesn't rule out a duplicate. If your handler can't take one, stop the old producers before the new ones start, and don't add a job again that 0.6 already added until its old key would have been released.</p>
 <h3 id="retries">Retries<a class="headerlink" href="#retries" title="Permanent link">&para;</a></h3>
 <p>Retry delays spread over a wider range: between half and one and a half times <code>2^attempt</code> seconds, where it was between 1 and 1.25 times. This applies to every worker as soon as the migration commits. <code>RetryAfter</code> and <code>Snooze</code> are unchanged.</p>
 <h3 id="cli-and-scripts">CLI and scripts<a class="headerlink" href="#cli-and-scripts" title="Permanent link">&para;</a></h3>
@@ -3223,6 +3228,7 @@
 <li><code>batch_size=</code> is gone from <code>retry_failed</code>, <code>discard_failed</code>, <code>drain_queue</code>, <code>bulk_retry_from_dlq</code>, <code>bulk_move_failed_to_dlq</code> and <code>purge_dlq</code>. Passing it raises <code>TypeError</code>.</li>
 <li><code>bulk_retry_from_dlq</code> and <code>purge_dlq</code> return the batch operation as a dict, not a count.</li>
 <li><code>purge_dlq(before_id=..., before_dlq_at=...)</code> is now <code>purge_dlq_before(...)</code>.</li>
+<li>Adding a job through <code>awa.Client</code> or <code>awa.AsyncClient</code> raises <code>awa.ValidationError</code> if its args or metadata hold an integer below -2^63 or above 2^64 - 1, whether or not the job is unique. 0.6 rounded such an integer to a float. Send it as a string.</li>
 <li><code>awa.schema_patches()</code> is gone. 0.7 has numbered migrations only.</li>
 <li><code>insert_many</code> on a transaction sends its jobs as one batch instead of one at a time, so large batches are much faster. It needs the same function as <a href="#rust">Rust's</a>, and refuses a batch with more than 1 GB of payload: split it.</li>
 </ul>
