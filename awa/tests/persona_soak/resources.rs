@@ -618,22 +618,33 @@ pub struct ConnectionOverrun {
     pub samples: Vec<(f64, i64, i64)>,
 }
 
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ConnectionJudgement {
+    /// Pairs of consecutive samples, and how many of them lay outside every disruption.
+    pub pairs: usize,
+    pub judged: usize,
+    pub overruns: Vec<ConnectionOverrun>,
+}
+
 /// A fleet holding more backends than its budget in two consecutive samples, neither
 /// inside a disruption.
 pub fn judge_connections(
     samples: &[ConnectionSample],
     spans: &[IntentSpan],
     grace_ms: i64,
-) -> Vec<ConnectionOverrun> {
+) -> ConnectionJudgement {
     let disrupted = |at_ms: i64| {
         super::intent::covering(spans, None, at_ms, grace_ms)
             .any(|span| span.intent == Intent::Disruption)
     };
+    let mut judgement = ConnectionJudgement::default();
     let mut overruns: BTreeMap<String, ConnectionOverrun> = BTreeMap::new();
     for pair in samples.windows(2) {
+        judgement.pairs += 1;
         if disrupted(pair[0].at_ms) || disrupted(pair[1].at_ms) {
             continue;
         }
+        judgement.judged += 1;
         for fleet in &pair[1].fleets {
             let Some(before) = pair[0].fleets.iter().find(|row| row.fleet == fleet.fleet) else {
                 continue;
@@ -658,7 +669,8 @@ pub fn judge_connections(
             }
         }
     }
-    overruns.into_values().collect()
+    judgement.overruns = overruns.into_values().collect();
+    judgement
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -713,7 +725,7 @@ pub struct ResourceVerdict {
     pub connection_peak_queues: usize,
     pub fleet_peaks: Vec<FleetConnections>,
     pub idle_check_peak: i64,
-    pub connection_overruns: Vec<ConnectionOverrun>,
+    pub connections: ConnectionJudgement,
     pub prepared_source: Option<String>,
     pub prepared_samples: usize,
     pub prepared_max: Option<PreparedSample>,
@@ -824,8 +836,8 @@ pub fn evaluate(shared: &Shared) {
         }
     }
     verdict.fleet_peaks = peaks.into_values().collect();
-    verdict.connection_overruns = judge_connections(&connections, &spans, grace_ms);
-    for overrun in &verdict.connection_overruns {
+    verdict.connections = judge_connections(&connections, &spans, grace_ms);
+    for overrun in &verdict.connections.overruns {
         shared.violation_at(
             "connection_budget_exceeded",
             overrun.first_at_ms,
@@ -1031,6 +1043,13 @@ pub fn render(out: &mut String, verdict: Option<&ResourceVerdict>, shared: &Shar
         verdict.connection_peak_queues,
         shared.budget.usable(),
         checks.connections_extra_per_runtime
+    );
+    let _ = writeln!(
+        out,
+        "- backends per fleet: judged in {} of {} pairs of consecutive samples; the others fell within {} s of a disruption, where no fleet's count is held against it",
+        verdict.connections.judged,
+        verdict.connections.pairs,
+        checks.pin_release.as_secs()
     );
     for fleet in &verdict.fleet_peaks {
         let _ = writeln!(
@@ -1282,15 +1301,19 @@ mod tests {
         log.window(None, Intent::Disruption, "kill", 40_000, 45_000);
         let spans = log.spans();
         let blip = [connections(0, 20), connections(15, 30), connections(30, 20)];
-        assert!(judge_connections(&blip, &spans, 0).is_empty());
+        assert!(judge_connections(&blip, &spans, 0).overruns.is_empty());
         let restart = [connections(30, 30), connections(45, 30)];
-        assert!(judge_connections(&restart, &spans, 0).is_empty());
+        let excused = judge_connections(&restart, &spans, 0);
+        assert!(excused.overruns.is_empty());
+        assert_eq!((excused.judged, excused.pairs), (0, 1));
         let held = [
             connections(60, 20),
             connections(75, 30),
             connections(90, 31),
         ];
-        let overruns = judge_connections(&held, &spans, 0);
+        let judgement = judge_connections(&held, &spans, 0);
+        assert_eq!((judgement.judged, judgement.pairs), (2, 2));
+        let overruns = judgement.overruns;
         assert_eq!(overruns.len(), 1);
         assert_eq!(overruns[0].first_at_ms, 75_000);
     }
