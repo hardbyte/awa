@@ -108,7 +108,7 @@ The function's own `opts` has one key:
 
 | Key | Value | When it isn't given |
 | --- | --- | --- |
-| `skip_duplicates` | `true` leaves out a job whose unique key is taken, by a stored job or by an earlier one in the array, and adds the rest | A duplicate is an error, `23505`, and no job is added |
+| `skip_duplicates` | `true` leaves out a job whose unique key is taken by a stored job, or that an earlier job in the array asks for, and adds the rest | A duplicate is an error, `23505`, and no job is added |
 
 The result has one row for each job in the array, in the same order. `position` counts from 1. A job that was skipped has its `unique_key`, and `NULL` for its `id`, `state` and `run_at`.
 
@@ -120,13 +120,20 @@ An error adds no job, and like any PostgreSQL error it aborts your transaction. 
 
 | SQLSTATE | Meaning | What to do |
 | --- | --- | --- |
-| `23505` | Another job holds the unique key | Treat the job as already added |
+| `23505` | Another job holds the unique key | After `awa.insert_job`, treat the job as already added. After `awa.insert_jobs`, no job was added: see [below](#a-duplicate-in-a-batch) |
 | `22023`, or another code in class `22` | The request is wrong: an unknown option, a value out of range, a date that doesn't exist, or JSON a worker couldn't read | Fix the request. A retry fails the same way |
 | `40P01` | PostgreSQL ended a [deadlock](#deadlocks) | Run the whole transaction again |
 | `42883` | The function isn't there | Upgrade to 0.7.0 or later, or 0.8.0 or later for `awa.insert_jobs`, and run `awa migrate` |
 | `42501` | The role lacks a privilege | See [Privileges](#privileges) |
 
 `awa.insert_jobs` starts the message of a wrong request with the job it is about, such as `job 3:`. The text of a message may change between releases. Handle any other code as you do for your own statements.
+
+### A duplicate in a batch
+
+One duplicate makes `awa.insert_jobs` fail with `23505`, and then none of the batch's jobs is added. The other holder of the key can even be a job in the same array, which isn't added either. So don't count the batch as done. Either:
+
+- call it again with `skip_duplicates`, and read each row: one with an `id` was added, and one without was a duplicate; or
+- take the duplicates out, and add the rest.
 
 ## Privileges
 

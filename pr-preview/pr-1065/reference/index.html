@@ -2596,7 +2596,7 @@
 <li><a href="rust/">Rust crates</a> for choosing between the facade, storage model, worker, testing, and SeaORM crates.</li>
 <li><a href="python/">Python API</a> for clients, job values, handler outcomes, and bridges.</li>
 <li><a href="../add-jobs-from-sql/">Add jobs from SQL</a> for <code>awa.insert_job</code> and <code>awa.insert_jobs</code>, their options, result and errors.</li>
-<li><a href="sql-producer-contract/">SQL producer contract</a> for the functions beneath it, which take a state, key and shard hash that you compute.</li>
+<li><a href="sql-producer-contract/">SQL producer contract</a> for the functions beneath it, which take a state and unique key that you compute, and for a batch the shard hash too.</li>
 <li><a href="../stability/">Stability policy</a> for the guarantees attached to stable, experimental, and development surfaces.</li>
 </ul>
 <p>Exact signatures live with the installed artifact: use <code>awa --help</code>, Python's shipped type information, and the <a href="https://docs.rs/crate/awa">AWA crate versions on docs.rs</a>. Select the version that matches your installed dependency; for 0.7, pick a prerelease such as <code>0.7.0-alpha.2</code>.</p>

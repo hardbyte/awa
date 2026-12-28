@@ -109,7 +109,17 @@ PostgreSQL computes the key that Rust computes for the same arguments, so either
 
     Rust widens an `f32` before it hashes the arguments, so `0.1` becomes `0.10000000149011612`. Blood sends `0.1`. The keys then differ, and the same job sent from both languages is stored twice without an error. Use `f64` in the job's Rust type too.
 
-A refused duplicate fails with `awa.Error.Duplicate`. PostgreSQL then aborts the transaction it was in, as it does for `Invalid`, so wrap the insert in `conn.savepoint` to carry on.
+A refused duplicate fails with `awa.Error.Duplicate`. From `insert_all`, that means none of its jobs was added, even if only one was a duplicate. PostgreSQL then aborts the transaction it was in, as it does for `Invalid`, so wrap the insert in `conn.savepoint` to carry on.
+
+### Upgrade from 0.7
+
+The 0.7 client computed the key itself, from the arguments before `jsonb` changed them. From 0.8, a unique job whose arguments hold `-0.0` or a float of 10¹⁶ or more gets a different key. A job that the old client added keeps its old key, so the new client can add the same job again. The same happens if you go back to 0.7, and while both versions run. Other jobs keep their keys.
+
+If a duplicate of such a job would do harm:
+
+1. Stop the producers that add it.
+2. Wait until the jobs they added no longer hold their keys. By default a job holds its key until it fails for good, is cancelled, or is [deleted after it completes](../configuration/index.md#retention-and-cleanup). With `period_seconds`, wait for the period to end.
+3. Start the producers with the other version.
 
 ## Retry deadlocks
 

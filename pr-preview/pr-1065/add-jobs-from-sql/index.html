@@ -2398,6 +2398,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Errors">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#a-duplicate-in-a-batch" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        A duplicate in a batch
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -2824,6 +2841,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Errors">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#a-duplicate-in-a-batch" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        A duplicate in a batch
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -3092,7 +3126,7 @@
 <tbody>
 <tr>
 <td><code>skip_duplicates</code></td>
-<td><code>true</code> leaves out a job whose unique key is taken, by a stored job or by an earlier one in the array, and adds the rest</td>
+<td><code>true</code> leaves out a job whose unique key is taken by a stored job, or that an earlier job in the array asks for, and adds the rest</td>
 <td>A duplicate is an error, <code>23505</code>, and no job is added</td>
 </tr>
 </tbody>
@@ -3113,7 +3147,7 @@
 <tr>
 <td><code>23505</code></td>
 <td>Another job holds the unique key</td>
-<td>Treat the job as already added</td>
+<td>After <code>awa.insert_job</code>, treat the job as already added. After <code>awa.insert_jobs</code>, no job was added: see <a href="#a-duplicate-in-a-batch">below</a></td>
 </tr>
 <tr>
 <td><code>22023</code>, or another code in class <code>22</code></td>
@@ -3138,6 +3172,12 @@
 </tbody>
 </table>
 <p><code>awa.insert_jobs</code> starts the message of a wrong request with the job it is about, such as <code>job 3:</code>. The text of a message may change between releases. Handle any other code as you do for your own statements.</p>
+<h3 id="a-duplicate-in-a-batch">A duplicate in a batch<a class="headerlink" href="#a-duplicate-in-a-batch" title="Permanent link">&para;</a></h3>
+<p>One duplicate makes <code>awa.insert_jobs</code> fail with <code>23505</code>, and then none of the batch's jobs is added. The other holder of the key can even be a job in the same array, which isn't added either. So don't count the batch as done. Either:</p>
+<ul>
+<li>call it again with <code>skip_duplicates</code>, and read each row: one with an <code>id</code> was added, and one without was a duplicate; or</li>
+<li>take the duplicates out, and add the rest.</li>
+</ul>
 <h2 id="privileges">Privileges<a class="headerlink" href="#privileges" title="Permanent link">&para;</a></h2>
 <p>Both functions run as their caller, who needs the <a href="../security/database-roles/#runtime-grants">runtime grants</a>. Those also let a role read, change and delete every job, so give them only to an application you would trust to run workers. AWA has no narrower role for producers yet. For one you can't trust that far, such as a public callback service, let a trusted service of yours add the jobs.</p>
 <h2 id="deadlocks">Deadlocks<a class="headerlink" href="#deadlocks" title="Permanent link">&para;</a></h2>

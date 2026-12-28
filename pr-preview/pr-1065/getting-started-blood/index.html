@@ -754,6 +754,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Unique jobs">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#upgrade-from-07" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Upgrade from 0.7
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -2746,6 +2763,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Unique jobs">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#upgrade-from-07" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Upgrade from 0.7
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -2905,7 +2939,15 @@
 <p class="admonition-title">Use <code>f64</code>, not <code>f32</code>, in the arguments of a unique job</p>
 <p>Rust widens an <code>f32</code> before it hashes the arguments, so <code>0.1</code> becomes <code>0.10000000149011612</code>. Blood sends <code>0.1</code>. The keys then differ, and the same job sent from both languages is stored twice without an error. Use <code>f64</code> in the job's Rust type too.</p>
 </div>
-<p>A refused duplicate fails with <code>awa.Error.Duplicate</code>. PostgreSQL then aborts the transaction it was in, as it does for <code>Invalid</code>, so wrap the insert in <code>conn.savepoint</code> to carry on.</p>
+<p>A refused duplicate fails with <code>awa.Error.Duplicate</code>. From <code>insert_all</code>, that means none of its jobs was added, even if only one was a duplicate. PostgreSQL then aborts the transaction it was in, as it does for <code>Invalid</code>, so wrap the insert in <code>conn.savepoint</code> to carry on.</p>
+<h3 id="upgrade-from-07">Upgrade from 0.7<a class="headerlink" href="#upgrade-from-07" title="Permanent link">&para;</a></h3>
+<p>The 0.7 client computed the key itself, from the arguments before <code>jsonb</code> changed them. From 0.8, a unique job whose arguments hold <code>-0.0</code> or a float of 10¹⁶ or more gets a different key. A job that the old client added keeps its old key, so the new client can add the same job again. The same happens if you go back to 0.7, and while both versions run. Other jobs keep their keys.</p>
+<p>If a duplicate of such a job would do harm:</p>
+<ol>
+<li>Stop the producers that add it.</li>
+<li>Wait until the jobs they added no longer hold their keys. By default a job holds its key until it fails for good, is cancelled, or is <a href="../configuration/#retention-and-cleanup">deleted after it completes</a>. With <code>period_seconds</code>, wait for the period to end.</li>
+<li>Start the producers with the other version.</li>
+</ol>
 <h2 id="retry-deadlocks">Retry deadlocks<a class="headerlink" href="#retry-deadlocks" title="Permanent link">&para;</a></h2>
 <p>Two transactions that each add several jobs can wait for each other's unique keys and queues, until PostgreSQL aborts one of them. To make that rare, add all of a transaction's jobs with one <code>insert_all</code>. It takes every unique key before it locks a queue, and gives way to another transaction that holds one. Several <code>insert</code> calls in one transaction don't, and can deadlock even with a single <code>insert</code> from another client.</p>
 <p>Retry when this happens. The abort undoes everything in the transaction, so run all of it again, your own statements included, and not only the insert. Here <code>place_order</code> is a function that holds the whole <code>conn.tx</code> block:</p>
