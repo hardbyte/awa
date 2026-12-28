@@ -235,26 +235,31 @@ async fn insert_jobs_answers_for_every_job_on_canonical_storage() {
     answers_for_every_job(db.pool()).await;
 }
 
-/// Another transaction releases a key after the batch has tried it for one job
-/// and before it could try it for a later one. An id must still stand beside the
-/// job that has it. The trigger holds the second try until the key is free.
+/// Another transaction releases a key after the batch has tried it for one job.
+/// An id must still stand beside the job that has it. The trigger holds the
+/// batch's second try, for whichever key it is, until the first key is free.
 async fn answers_when_a_key_is_released_midway(pool: &PgPool) {
-    let job = |n: u32| {
+    let job = |kind: &str, n: u32| {
         json!({
-            "kind": "u",
+            "kind": kind,
             "args": {"n": n},
             "opts": {"unique": {"by_args": false}},
         })
     };
-    let (holder, ..) = insert_job(pool, &job(0)).await.unwrap();
-    sqlx::raw_sql(
+    let (holder, .., key) = insert_job(pool, &job("u", 0)).await.unwrap();
+    // Queue storage takes keys in their order, so this one comes after.
+    let later_key = |n: &u32| {
+        let bytes = compute_unique_key(&format!("v{n}"), None, None, None);
+        Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect()) > key
+    };
+    let later = format!("v{}", (0..).find(later_key).unwrap());
+    sqlx::raw_sql(awa::audited_sql(format!(
         "CREATE SEQUENCE public.tries;
          CREATE FUNCTION public.hold_the_second_try() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
              IF nextval('public.tries') = 2 THEN
                  WHILE EXISTS (
-                     SELECT FROM awa.job_unique_claims AS claim
-                     WHERE claim.unique_key = NEW.unique_key
+                     SELECT FROM awa.job_unique_claims WHERE job_id = {holder}
                  ) LOOP
                      PERFORM pg_sleep(0.01);
                  END LOOP;
@@ -262,28 +267,29 @@ async fn answers_when_a_key_is_released_midway(pool: &PgPool) {
              RETURN NEW;
          END $$;
          CREATE TRIGGER hold_the_second_try BEFORE INSERT ON awa.job_unique_claims
-             FOR EACH ROW EXECUTE FUNCTION public.hold_the_second_try();",
-    )
+             FOR EACH ROW EXECUTE FUNCTION public.hold_the_second_try();"
+    )))
     .execute(pool)
     .await
     .unwrap();
 
-    let jobs = json!([job(1), {"kind": "plain"}, job(2), job(3)]);
+    let jobs = json!([job("u", 1), job(&later, 2), job("u", 3), job("u", 4)]);
     let batch = tokio::spawn({
         let (pool, jobs) = (pool.clone(), jobs.clone());
         async move { insert_jobs(&pool, &jobs, json!({"skip_duplicates": true})).await }
     });
-    let tries = async || -> i64 {
-        sqlx::query_scalar(
-            "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM public.tries",
-        )
-        .fetch_one(pool)
-        .await
-        .unwrap()
+    let second_try = async {
+        while !sqlx::query_scalar::<_, bool>("SELECT last_value >= 2 FROM public.tries")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     };
-    while !batch.is_finished() && tries().await < 2 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(20), second_try)
+        .await
+        .expect("the batch should try a second key");
     awa::model::admin::cancel(pool, holder).await.unwrap();
 
     let rows = tokio::time::timeout(Duration::from_secs(20), batch)
@@ -297,17 +303,13 @@ async fn answers_when_a_key_is_released_midway(pool: &PgPool) {
             let job = &jobs[*position as usize - 1];
             let stored = stored(pool, *id).await;
             assert_eq!(stored["kind"], job["kind"], "{position}");
-            assert_eq!(
-                stored["args"],
-                job.get("args").cloned().unwrap_or(json!({})),
-                "{position}"
-            );
+            assert_eq!(stored["args"], job["args"], "{position}");
         }
     }
     // The holder is still in `awa.jobs`, cancelled.
     let added = rows.iter().filter(|row| row.1.is_some()).count() as i64;
     assert_eq!(count(pool).await, added + 1);
-    // The key was taken when the first of the three asked, so the others don't get it.
+    // The key was taken when the first of its three jobs asked, so the others don't get it.
     let skipped: Vec<_> = rows.iter().map(|row| row.1.is_none()).collect();
     assert_eq!(skipped, [true, false, true, true]);
 }

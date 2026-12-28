@@ -119,6 +119,8 @@ If a duplicate of such a job would do harm:
 2. Wait until the jobs they added no longer hold their keys. By default a job holds its key until it fails for good, is cancelled, or is [deleted after it completes](configuration.md#retention-and-cleanup). With `period_seconds`, wait for the period to end.
 3. Start the producers with the other version.
 
+This doesn't make Blood agree with Rust or Python about these numbers. If they add the same jobs, send the number as text or as an integer from all of them.
+
 ## Retry deadlocks
 
 Two transactions that each add several jobs can wait for each other's unique keys and queues, until PostgreSQL aborts one of them. To make that rare, add all of a transaction's jobs with one `insert_all`. It takes every unique key before it locks a queue, and gives way to another transaction that holds one. Several `insert` calls in one transaction don't, and can deadlock even with a single `insert` from another client.
