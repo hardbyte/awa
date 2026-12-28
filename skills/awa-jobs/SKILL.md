@@ -141,8 +141,9 @@ is a duplicate; class `22` is a wrong request. Don't call
 `awa.insert_job_compat` in new code. The contract is
 `docs/add-jobs-from-sql.md`. For many jobs in one transaction, call
 `awa.insert_jobs(jobs, opts)` (from 0.8.0) instead, which deadlocks far less.
-`jobs` is a JSON array of `{"kind", "queue", "args", "opts"}` objects, and
-`{"skip_duplicates": true}` leaves out duplicates, whose rows have a null `id`.
+`jobs` is a JSON array of `{"kind", "queue", "args", "opts"}` objects.
+One duplicate (`23505`) means none of them was added, unless `opts` is
+`{"skip_duplicates": true}`, which leaves out duplicates: their rows have a null `id`.
 
 Enqueues and retries that commit their own transaction (`QueueStorage::enqueue_batch`,
 `enqueue_params_copy`, `retry_job`, DLQ retries) send their queue wake-ups in the

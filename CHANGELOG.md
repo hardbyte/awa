@@ -12,9 +12,10 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   unique key is taken and says which they were. It takes every unique key before
   it locks a queue, so prefer it when a transaction adds more than one job. See
   [Add many jobs](docs/add-jobs-from-sql.md#add-many-jobs). The Blood client now
-  uses both functions, and needs schema v081. If you grant `EXECUTE` on Awa's
-  functions one by one, `awa.insert_job` stops working until you
-  [grant the new ones](docs/migration-notes-0.7.md#v081-add-many-jobs-from-sql).
+  uses both functions, and needs schema v081. Its unique keys
+  [change for a few numbers](docs/getting-started-blood.md#upgrade-from-07). If
+  you grant `EXECUTE` on Awa's functions one by one, `awa.insert_job` stops working
+  until you [grant the new ones](docs/migration-notes-0.7.md#v081-add-many-jobs-from-sql).
 
 ## [0.7.0-rc.2] — 2026-12-29
 
