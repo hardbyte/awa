@@ -4,6 +4,10 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ## [Unreleased]
 
+### Fixed
+
+- **`awa.queue.lag` falls back to 0 when a queue drains** (#1074). The maintenance leader recorded no value for a queue without available jobs, so the gauge kept exporting the last age it saw: the dashboards showed a waiting job that was gone, and the queue lag alert could keep firing. No migration.
+
 ## [0.6.22] — 2026-12-25
 
 Recommended for everyone on 0.6. It fixes three ways one job could stop its whole queue, and jobs that ran again or lost their outcome although their handler had finished.
