@@ -20,7 +20,7 @@
 //! | `Unserved` | the same, for a queue no runtime serves |
 //! | `OperatorOp(kind)` | the same while the operation runs; the bounded-release check measures from its end |
 //! | `HoldsLocks` | every ring standing still and prune `blocked` without `pruned`, while a session holds locks on awa's tables on purpose |
-//! | `Disruption` | backends over a fleet budget while runtimes restart; admin latency samples during it are counted apart |
+//! | `Disruption` | backends over a fleet budget for a while as runtimes restart; admin latency samples during it are counted apart |
 //!
 //! A `Disruption` (every chaos window) does not excuse the maintenance-progress checks:
 //! chaos runs through most of a default soak, and a kill or a terminated connection

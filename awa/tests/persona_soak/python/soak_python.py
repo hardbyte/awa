@@ -12,6 +12,8 @@ Environment:
   SOAK_QUEUE_WORK, SOAK_QUEUE_DEADLINE, SOAK_QUEUE_SHARED   queue names
 
 Signals: SIGUSR1 stops producing (workers keep running); SIGTERM exits at once.
+
+An error that ends the process is printed as one `FATAL` line, and the exit status is 1.
 """
 
 import asyncio
@@ -21,6 +23,7 @@ import random
 import signal
 import sys
 import time
+import traceback
 from dataclasses import dataclass
 
 import awa
@@ -420,8 +423,14 @@ if __name__ == "__main__":
     # PyO3/tokio teardown can crash while Python unloads modules; exit without finalizers.
     signal.signal(signal.SIGTERM, exit_now)
     signal.signal(signal.SIGINT, exit_now)
+    status = 1
     try:
         asyncio.run(main())
+        status = 0
+    except BaseException as error:
+        traceback.print_exc()
+        reason = " ".join(str(error).split())[:300]
+        print(f"FATAL {ROLE}: {type(error).__name__}: {reason}", file=sys.stderr, flush=True)
     finally:
         sys.stdout.flush()
-        os._exit(0)
+        os._exit(status)
