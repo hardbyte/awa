@@ -9,19 +9,30 @@ priv struct Vector {
     args: str, canonical: str, kind: str, queue: Option<str>, by_args: bool, bucket: Option<i64>, key: str,
 }
 
+/// Checks every vector in a file under `../awa-model/tests/fixtures`, and returns how many it held.
+priv fn check_key_vectors(file: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let checked: u64 = 0
+    for line in std.sys.Fs.read_text("../awa-model/tests/fixtures/${file}")?.lines() {
+        let v: Vector = std.json.decode(line)?
+        let canonical = canonical_json(std.json.Value.parse(v.args)?)
+        assert canonical == v.canonical
+        let args: Option<str> = if v.by_args { .Some(canonical) } else { .None }
+        assert std.enc.hex_str(unique_key(v.kind, v.queue, args, v.bucket)) == v.key
+        checked += 1
+    }
+    checked
+}
+
 test "keys and canonical JSON match Awa's" {
     provide { std.sys.Host } {
-        let lines = std.sys.Fs.read_text("../awa-model/tests/fixtures/unique_key_vectors.jsonl")?.lines()
-        let checked: u64 = 0
-        for line in lines {
-            let v: Vector = std.json.decode(line)?
-            let canonical = canonical_json(std.json.Value.parse(v.args)?)
-            assert canonical == v.canonical
-            let args: Option<str> = if v.by_args { .Some(canonical) } else { .None }
-            assert std.enc.hex_str(unique_key(v.kind, v.queue, args, v.bucket)) == v.key
-            checked += 1
-        }
-        assert checked == 300
+        assert check_key_vectors("unique_key_vectors.jsonl")? == 300
+    }
+}
+
+/// One vector for each rule of the canonical JSON, which the generated vectors may not reach.
+test "keys and canonical JSON match Awa's at the edges" {
+    provide { std.sys.Host } {
+        assert check_key_vectors("unique_key_edge_cases.jsonl")? == 28
     }
 }
 

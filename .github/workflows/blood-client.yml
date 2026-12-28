@@ -10,9 +10,10 @@ on:
       - .github/workflows/blood-client.yml
       - awa-blood/**
       - awa-model/migrations/**
+      - awa-model/src/canonical_json.rs
       - awa-model/src/insert.rs
       - awa-model/src/unique.rs
-      - awa-model/tests/fixtures/*_vectors.jsonl
+      - awa-model/tests/fixtures/*.jsonl
       - awa-python/tests/test_other_language_client.py
       - awa/tests/other_language_client_test.rs
   pull_request:
