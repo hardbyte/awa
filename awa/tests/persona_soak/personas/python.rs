@@ -272,6 +272,10 @@ fn absorb_output(shared: &Shared, line: &str) {
         }
     } else if line.starts_with("MIGRATED") {
         stats.add("python_migrations", 1);
+    } else if line.starts_with("FATAL ") {
+        // The last words of a process that is exiting, so never dropped as a repeat.
+        shared.note("python", line);
+        stats.add("python_fatal_errors", 1);
     } else if line.starts_with("ERROR") || line.contains("Traceback") {
         if stats.get("python_error_lines") < 5 {
             shared.note("python", line.chars().take(200).collect::<String>());
