@@ -1,9 +1,10 @@
 //! `bulk_retry_from_dlq_matching` retries every matching job or none, though it
-//! moves the job bodies a chunk at a time.
+//! moves the jobs a chunk at a time, and their bodies stay in PostgreSQL.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use awa::{JobFilter, JobState, QueueStorage, QueueStorageConfig};
+use awa::{audited_sql, JobFilter, JobState, QueueStorage, QueueStorageConfig};
+use awa_model::batch_operations::{self, BatchOperationSpec, SubmitBatchOperation};
 use awa_model::{admin, dlq, AwaError};
 use awa_testing::setup::TestDatabase;
 use sqlx::PgPool;
@@ -92,6 +93,74 @@ async fn a_bulk_retry_of_many_chunks_revives_every_job_whole() {
             claimed.into_iter().collect::<BTreeSet<_>>(),
             ids.into_iter().collect::<BTreeSet<_>>()
         );
+    }
+}
+
+/// Every row of `table` as text, which can hold numbers `serde_json` can't.
+async fn bodies(pool: &PgPool, table: &str) -> Vec<(i64, String, Option<String>)> {
+    sqlx::query_as(audited_sql(format!(
+        "SELECT job_id, args::text, (payload - 'progress')::text FROM awa.{table} ORDER BY job_id"
+    )))
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// An error history has no limit, so the bodies must not pass through the
+/// client. `serde_json` can't read 1e400: a client that read a body holding it
+/// would write a stand-in back.
+#[tokio::test]
+async fn a_bulk_retry_leaves_job_bodies_in_postgres() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool();
+    for by_batch_operation in [false, true] {
+        seed(pool, "a", 2, 3).await;
+        sqlx::query(
+            "UPDATE awa.dlq_entries
+             SET args = '{\"huge\": 1e400}',
+                 payload = payload || '{\"metadata\": {\"huge\": 1e400}}'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let before = bodies(pool, "dlq_entries").await;
+        assert_eq!(before.len(), 3);
+
+        let filter = JobFilter::new().queue("a");
+        if by_batch_operation {
+            batch_operations::submit_batch_operation(
+                pool,
+                SubmitBatchOperation {
+                    spec: BatchOperationSpec::RetryFromDlq,
+                    filter,
+                    submitted_by: None,
+                    allow_all: false,
+                },
+            )
+            .await
+            .unwrap();
+            for _ in 0..10 {
+                batch_operations::run_one_batch_operation_chunk(pool, uuid::Uuid::new_v4(), 100)
+                    .await
+                    .unwrap();
+            }
+        } else {
+            dlq::bulk_retry_from_dlq_matching(pool, &filter, false)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(bodies(pool, "ready_entries").await, before);
+        let progress: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM awa.ready_entries WHERE payload ? 'progress'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(progress, 0);
+        sqlx::query("TRUNCATE awa.ready_entries, awa.ready_segments")
+            .execute(pool)
+            .await
+            .unwrap();
     }
 }
 
