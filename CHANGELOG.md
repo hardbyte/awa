@@ -7,6 +7,7 @@ Notable changes between releases. Detailed migration notes for storage transitio
 ### Fixed
 
 - **`awa.queue.lag` falls back to 0 when a queue drains** (#1074). The maintenance leader recorded no value for a queue without available jobs, so the gauge kept exporting the last age it saw: the dashboards showed a waiting job that was gone, and the queue lag alert could keep firing. No migration.
+- **A job cancelled at the moment it comes due no longer runs as well.** A cancel that met the promotion of a scheduled or retried job, a move of the job to another queue or priority, or priority aging could report success while a worker ran the job, which was then recorded as both cancelled and completed. If a worker takes the job first, the cancel now stops that attempt, as it does for any running job. In the same moment, changing a job's queue or priority could run it twice, and cancelling one could report it as not found. No migration.
 
 ## [0.6.22] — 2026-12-25
 
