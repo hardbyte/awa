@@ -84,7 +84,7 @@ Call it in `FROM`, as above. PostgreSQL expands `SELECT (awa.insert_job(...)).*`
 
 The job exists once your transaction commits, and that commit also wakes the workers. If the transaction rolls back, there was no job.
 
-In a long transaction, add the job near the end. From the call until the transaction ends, other producers that add a job to the same queue and priority wait for it, whichever client they use. Jobs with `run_at` neither wait nor make others wait. With several [enqueue shards](../configuration/index.md#sharding-the-enqueue-head-per-queue), only jobs on the same shard wait.
+In a long transaction, add the job near the end. From the call until the transaction ends, other producers that add a job to the same queue and priority wait for it, whichever client they use. Jobs with `run_at` neither wait nor make others wait. With several [enqueue shards](../configuration/index.md#sharding-the-enqueue-head-per-queue), only jobs on the same shard wait, with one exception: while the first job ever in a queue and priority is being added, jobs on every shard wait.
 
 ## Errors
 
@@ -158,7 +158,7 @@ The key is the first 16 bytes of the BLAKE3 hash of these parts, joined by a zer
 3. The `args`, with `by_args`, as [canonical JSON](../reference/sql-producer-contract/index.md#canonical-json).
 4. The number of the period, counted from the Unix epoch, as eight bytes with the lowest first.
 
-`jsonb` keeps a number's value but not how it was written, and the key follows what `jsonb` keeps. The Rust and Python clients see the number first. So their key differs from SQL's for a whole number written with an exponent, which Python and Rust do with floats from 10¹⁶ up and Java from 10⁷ up, and for `-0.0`. A 32-bit float in a Rust type is another such value, because Rust widens `0.1` to `0.10000000149011612`. If a value like these has to be unique across clients, send it as text or as an integer.
+`jsonb` keeps a number's value but not how it was written, and SQL makes the key from that value, [rounded as Rust rounds it](#unique-jobs). The Rust and Python clients see the number first. So their key differs from SQL's for a whole number written with an exponent, which Python and Rust do with floats from 10¹⁶ up and Java from 10⁷ up, and for `-0.0`. A 32-bit float in a Rust type is another such value, because Rust widens `0.1` to `0.10000000149011612`. If a value like these has to be unique across clients, send it as text or as an integer.
 
 ## Moving from `insert_job_compat`
 
