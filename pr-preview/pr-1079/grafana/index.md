@@ -130,7 +130,7 @@ A [partitioned queue](../configuration/index.md#partitioned-queues) is several p
 
 Every tile and the **Queues** table share one query a minute. No panel reads the `awa.jobs` view, which visits every retained job and takes many seconds on a busy fleet; they read the live storage tables instead, as awa's own queue metrics do. The **Recent work** row runs its two queries only while it is open.
 
-- **Waiting** counts each lane from its first waiting job to its last, so it can include jobs cancelled in between, and briefly one that was just claimed. It is 0 when no job waits. **Running** comes from each runtime's last snapshot.
+- **Waiting** counts each lane from its first waiting job to its last committed one, so it can include jobs cancelled after the first, and briefly one that was just claimed. It is 0 when no job waits. **Running** comes from each runtime's last snapshot.
 - Failure counts include jobs in the dead-letter queue, by the time they failed, not the time they were moved.
 - **Failures in the last hour** (in the **Recent work** row) shows the first 200 characters of each latest error as your handlers wrote it. If errors can hold sensitive text, remove that panel or limit who can open the dashboard.
 
