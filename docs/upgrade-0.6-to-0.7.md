@@ -43,7 +43,7 @@ REVOKE TRIGGER, REFERENCES ON ALL TABLES IN SCHEMA awa FROM awa_runtime;
 
 **Your application doesn't migrate at startup.** After the 0.7 migration, a 0.6 process that calls `migrate()` when it starts fails with `schema not migrated: expected version 40, found …`. A 0.6 pod that restarts during the rollout would then not come back. Move the call to a deploy step first.
 
-**Your code and scripts are ready.** Read [What changes for your code](#what-changes-for-your-code), above all if you use unique jobs.
+**Your code and scripts are ready.** Read [What changes for your code](#what-changes-for-your-code), above all if you use unique jobs. A few producers, mostly Rust builds with `serde_json`'s `preserve_order` feature, compute new unique keys in 0.7, so a job can be stored twice around the upgrade: [check whether yours is one](#unique-keys-that-change).
 
 Take a backup. There is no schema downgrade.
 

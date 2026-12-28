@@ -129,8 +129,8 @@ awa::insert_with(&mut *tx, &SendEmail { to, subject },
     InsertOpts { queue: "email".into(), priority: 1, ..Default::default() }).await?;
 ```
 
-**Any other language** — from 0.7, call `awa.insert_job(kind, queue, args, opts)`
-through the application's own driver and transaction. `opts` is JSON
+**Any other language** — from 0.7.0 (0.6 and 0.7.0-rc.1 don't have it), call
+`awa.insert_job(kind, queue, args, opts)` through the application's own driver and transaction. `opts` is JSON
 (`{"priority": 1, "run_at": "2027-01-31T09:00:00Z", "unique": {"period_seconds":
 3600}}`) and takes `priority`, `max_attempts`, `run_at`, `metadata`, `tags`,
 `unique`, `ordering_key` and `ordering_key_hex`. Any other key is an error,

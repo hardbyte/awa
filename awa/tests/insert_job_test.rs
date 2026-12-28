@@ -272,6 +272,7 @@ async fn sql_matches_the_shared_vectors() {
     let db = TestDatabase::queue_storage().await;
     let from_text = include_str!("../../awa-model/tests/fixtures/unique_key_vectors.jsonl")
         .lines()
+        .chain(include_str!("../../awa-model/tests/fixtures/unique_key_edge_cases.jsonl").lines())
         .map(|line| serde_json::from_str::<Value>(line).unwrap());
     let typed = include_str!("../../awa-model/tests/fixtures/typed_args_vectors.jsonl")
         .lines()
