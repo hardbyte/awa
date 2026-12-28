@@ -10,6 +10,23 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// The size of a runtime's pool, and how long it waits for a connection: a minute unless
+/// set, so that a disruption delays the harness and the runtimes rather than failing them.
+#[derive(Debug, Clone, Copy)]
+pub struct RuntimePool {
+    pub size: u32,
+    pub acquire_timeout: Option<Duration>,
+}
+
+impl From<u32> for RuntimePool {
+    fn from(size: u32) -> Self {
+        Self {
+            size,
+            acquire_timeout: None,
+        }
+    }
+}
+
 /// Opens a pool whose connections carry `application_name`, so the oracle and the
 /// chaos persona can tell the runtimes apart in `pg_stat_activity`.
 pub async fn connect_pool(
@@ -30,7 +47,7 @@ pub async fn connect_pool_with_timeout(
     connect_pool_with_timeouts(
         url,
         application_name,
-        max_connections,
+        max_connections.into(),
         statement_timeout,
         None,
     )
@@ -49,7 +66,7 @@ pub async fn connect_sampler_pool(
     connect_pool_with_timeouts(
         url,
         application_name,
-        max_connections,
+        max_connections.into(),
         Some(timeouts.statement),
         Some(timeouts.lock),
     )
@@ -65,7 +82,7 @@ pub struct SamplerTimeouts {
 async fn connect_pool_with_timeouts(
     url: &str,
     application_name: &str,
-    max_connections: u32,
+    pool: RuntimePool,
     statement_timeout: Option<Duration>,
     lock_timeout: Option<Duration>,
 ) -> Result<PgPool, sqlx::Error> {
@@ -85,8 +102,8 @@ async fn connect_pool_with_timeouts(
         options = options.options(settings);
     }
     PgPoolOptions::new()
-        .max_connections(max_connections)
-        .acquire_timeout(Duration::from_secs(60))
+        .max_connections(pool.size)
+        .acquire_timeout(pool.acquire_timeout.unwrap_or(Duration::from_secs(60)))
         .connect_with(options)
         .await
 }
@@ -307,7 +324,7 @@ impl ClientHost {
         url: String,
         label: String,
         persona: Persona,
-        pool_size: u32,
+        pool: RuntimePool,
         worker_threads: usize,
         factory: ClientFactory,
     ) -> Result<Self, String> {
@@ -328,9 +345,15 @@ impl ClientHost {
                 .build()
                 .map_err(|error| format!("build runtime: {error}"))?;
             let (pool, client) = runtime.block_on(async {
-                let pool = connect_pool(&url, &format!("soak_{thread_label}"), pool_size)
-                    .await
-                    .map_err(|error| format!("connect pool: {error}"))?;
+                let pool = connect_pool_with_timeouts(
+                    &url,
+                    &format!("soak_{thread_label}"),
+                    pool,
+                    None,
+                    None,
+                )
+                .await
+                .map_err(|error| format!("connect pool: {error}"))?;
                 let client = super::gate_metrics::build_client(metrics_identity.as_ref(), || {
                     factory(pool.clone())
                 });
