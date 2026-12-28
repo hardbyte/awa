@@ -3,6 +3,11 @@
 //! heartbeat, then takes every free connection for longer than the wait. The jobs must
 //! keep running where they are: a job started again while its handler still holds it was
 //! rescued from a live runtime.
+//!
+//! A hold must disturb nothing but this runtime, because other personas' checks go on being
+//! judged through it. So the runtime never leads maintenance, which would stop promotion,
+//! rescue and rotation for every queue while it waits, and a second runtime with a pool of
+//! the usual size can lead when no other persona has one.
 
 use super::super::config::Persona;
 use super::super::db::{connect_pool, ClientFactory, RuntimePool};
@@ -21,6 +26,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const QUEUE: &str = "awa_soak_small_pool";
+/// A runtime must serve a queue. Nothing is enqueued here.
+const LEADER_QUEUE: &str = "awa_soak_small_pool_leader";
+const LEADER_POOL_SIZE: u32 = 8;
 const POOL_SIZE: u32 = 6;
 const JOBS_PER_ROUND: usize = 8;
 /// Twice a round's jobs, so that a rescued job finds a worker while its first handler
@@ -112,16 +120,22 @@ impl Worker for SmallPoolWorker {
     }
 }
 
-fn client_factory(shared: Arc<Shared>) -> ClientFactory {
+fn client_factory(
+    shared: Arc<Shared>,
+    queue_name: &'static str,
+    workers: u32,
+    may_lead: bool,
+) -> ClientFactory {
     let held = Arc::new(Mutex::new(HashSet::new()));
     Arc::new(move |pool| {
         let builder = Client::builder(pool)
-            .queue(QUEUE, queue(WORKERS))
+            .queue(queue_name, queue(workers))
             .register_worker(SmallPoolWorker {
                 shared: shared.clone(),
                 held: held.clone(),
             });
         attach_events(tune(builder, &shared), &shared, &["small_pool_job"])
+            .maintenance_leader(may_lead)
             .build()
             .expect("build small pool client")
     })
@@ -146,6 +160,18 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
     let heartbeat = shared.config.heartbeat_interval;
     let round = Round::new(heartbeat, shared.config.heartbeat_staleness);
     let queue_info = shared.queues.register(QUEUE, persona, false);
+    let leader_queue = shared.queues.register(LEADER_QUEUE, persona, false);
+    let leader = Fleet::start(
+        &shared,
+        "small-pool-leader",
+        persona,
+        1,
+        LEADER_POOL_SIZE,
+        2,
+        vec![(leader_queue, 1)],
+        client_factory(shared.clone(), LEADER_QUEUE, 1, true),
+    )
+    .await?;
     let fleet = Fleet::start(
         &shared,
         "small-pool",
@@ -157,7 +183,7 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
         },
         2,
         vec![(queue_info.clone(), WORKERS as i64)],
-        client_factory(shared.clone()),
+        client_factory(shared.clone(), QUEUE, WORKERS, false),
     )
     .await?;
     let producer_pool = connect_pool(
@@ -216,8 +242,10 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
             break;
         }
         if let Some(pool) = fleet.pool_of(0).await {
-            shared.chaos_window(round.hold + round.acquire_timeout);
+            // The runtime cannot claim during the hold, so its own queue is not stalled.
+            queue_info.hold();
             let held = hold_connections(&shared, &pool, round.hold).await;
+            queue_info.release();
             shared.stats(persona).add("holds", 1);
             shared.stats(persona).add("connections_held", held as i64);
         }
@@ -233,6 +261,7 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
     );
     shared.drain_stop.wait().await;
     fleet.shutdown_all(Duration::from_secs(20), &shared).await;
+    leader.shutdown_all(Duration::from_secs(20), &shared).await;
     producer_pool.close().await;
     Ok(())
 }

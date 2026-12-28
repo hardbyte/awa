@@ -56,20 +56,42 @@ where version skew actually lands. The `pyproject.toml` classifiers therefore
 track the support window, not the test matrix. When a new CPython ships, add it
 to the matrix and drop the oldest.
 
-### Skipped CI jobs
+### What CI runs, and when
 
-On a pull request, a CI job is skipped when it has already passed on the same
-inputs. A job that succeeds writes a pass marker to the Actions cache. The
-marker's key is the job name plus a digest of the git tree hashes of the paths
-the job reads, so a push that touches only `docs/` or `CHANGELOG.md` re-runs
-nothing. Markers from `main` serve every pull request; markers from a pull
-request serve only that pull request. Pushes to `main` and release branches,
-and manual runs (`workflow_dispatch`), never skip. The `Select PR checks` step
-summary lists the jobs a run skipped. To re-run a job that a marker skipped,
-run the workflow manually on the branch. The paths each job
-reads are listed in the `changes` job in `.github/workflows/ci.yml`. If a job
-starts reading a new top-level path, check that the path is not in
-`not_code`.
+| Run | Jobs | Skips jobs that passed on the same inputs |
+| --- | --- | --- |
+| Pull request; push to `main` | Quick jobs: lint, build, bridges, lints | yes |
+| Pull request labelled `full-ci` | Also every test suite, on PostgreSQL 18 with the claim path on 16, and Python 3.15 | yes |
+| Nightly on `main` | Everything on every version, and the Windows wheels | yes |
+| Weekly on `main`; push that changes the version; push to a release branch; manual run | The same | no |
+
+`scripts/ci_plan.py` holds these rules, the version lists and the paths each job
+reads. To run every version on a pull request's branch, start the workflow by
+hand: `gh workflow run ci.yml --ref <branch>`.
+
+A pull request without the label reaches `main` with its test suites unrun, and
+the nightly run is the first to try them. Label a change to Rust, SQL or the
+Python SDK before it merges, or run the suites elsewhere as below.
+
+**Skipped jobs.** A job that succeeds writes a pass marker to the Actions cache.
+The marker's key is the job name plus a digest of the git tree hashes of the
+paths the job reads and of its versions, so a push that touches only `docs/` or
+`CHANGELOG.md` re-runs nothing. Markers from `main` serve every pull request;
+markers from a pull request serve only that pull request. The `Select PR checks`
+step summary lists the jobs a run skipped. If a job starts reading a new
+top-level path, check that the path is not in `NOT_CODE`.
+
+**Tests run elsewhere.** `scripts/external-ci.py` runs the slowest suites on your
+own machine, which needs Docker and the Rust and Python toolchains, and prints a
+summary tied to the commit. `--post` records each suite as a commit status, and
+a `full-ci` run then skips it if the inputs are the same. Post before you add
+the label. Only accounts with write access can create a status, so a fork cannot
+vouch for itself; read an outside contributor's code before you run it.
+
+**Releases.** `release.yml` publishes only if one CI run passed every job on the
+tagged commit with nothing skipped, which the `Full CI passed` job records.
+Merging the release-prep pull request starts that run. For another commit, start
+it by hand on the branch and tag once it is green.
 
 ### Contention-sensitive assertions in the nightly suites
 
