@@ -601,6 +601,17 @@ async fn a_served_list_keeps_only_the_latest_errors() {
             .await
             .unwrap();
         assert_eq!(attempts(&dead[0].job), whole);
+        let preview = batch_operations::preview_batch_operation(
+            &pool,
+            BatchOperationSpec::Cancel,
+            JobFilter::new().queue(QUEUE),
+        )
+        .await
+        .unwrap();
+        assert!(!preview.sample.is_empty());
+        for job in &preview.sample {
+            assert_eq!(attempts(job), latest);
+        }
         let job = admin::get_job(&pool, ids[5]).await.unwrap();
         assert_eq!(attempts(&job), whole);
     }

@@ -62,6 +62,8 @@ Then add headroom for:
 - producer traffic sharing the same pool
 - health checks and admin queries
 
+Too small a pool puts running jobs at risk, not just throughput. A heartbeat that finds no free connection within the pool's acquire timeout (30 seconds by default) fails, and Awa tries again about a second later. If none gets through within `heartbeat_staleness` (90 seconds by default), rescue may take a job that is still running and run it again. If the logs show `Failed to send heartbeat` or slow heartbeat passes, enlarge the pool first, then shorten [`heartbeat_interval`](configuration.md#heartbeat-detecting-crashed-workers) to 15 seconds.
+
 Examples:
 
 - one queue, light worker-only process: `10` is a reasonable start

@@ -4,6 +4,27 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ## [Unreleased]
 
+## [0.7.0-rc.2] — 2026-12-29
+
+The second candidate for 0.7.0. It fixes what longer testing of rc.1 found, and
+adds `awa.insert_job`, so any language can add jobs. When you upgrade from 0.6,
+read the rc.1, alpha.2 and alpha.1 sections below too.
+
+### Known issues
+
+- The two [known issues of rc.1](#070-rc1--2026-12-26) remain: an upgraded
+  database can't turn on parked slots or claim routing while workers run a
+  prerelease, and on an overloaded server a storage ring can stop turning for a
+  few minutes.
+
+### Upgrading
+
+- **From rc.1, run `awa migrate`** for schema v080. It adds functions and
+  changes no table, and rc.1 workers keep running beside it.
+- **Unique keys change for a few applications**, mostly Rust ones that build
+  with `serde_json`'s `preserve_order`:
+  [check whether yours is one](docs/upgrade-0.6-to-0.7.md#unique-keys-that-change).
+
 ### Added
 
 - **Clients in other languages can now ship as early previews**, and the first
@@ -58,7 +79,8 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   past 600 MB. PostgreSQL now drops the older entries. `GET /api/jobs/{id}` and
   `GET /api/dlq/{id}` still return them all, and nothing changes in what is
   stored. In Rust, `find_jobs_with_latest_errors` and
-  `find_dlq_with_latest_errors` read lists the same way.
+  `find_dlq_with_latest_errors` read lists the same way. The sample jobs in the
+  preview of a batch operation are cut the same way, in every client.
 - **Draining a queue leaves out jobs enqueued after it started.** An available
   job enqueued while the drain worked through the scheduled ones was cancelled
   too. The drain also reaches a waiting job whose callback times out while it
@@ -83,6 +105,14 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   the `awa` schema on the `search_path`. An insert returned a `ColumnDecode`
   error after it had stored the job, so a caller that tried again stored it
   twice, and a worker never ran scheduled or retried jobs.
+- **One missed heartbeat no longer puts running jobs at risk of being run
+  twice** ([#1073](https://github.com/hardbyte/awa/issues/1073)). With the
+  default timings, a heartbeat that waited 30 seconds for a pool connection and
+  failed was followed by the next one only 90 seconds after the last success,
+  which is when rescue may take the job. A failed heartbeat is now tried again
+  after about a second, then at growing intervals while it keeps failing. If
+  this happens to you, the pool is
+  [too small](docs/deployment.md#connection-pool-sizing).
 
 ## [0.7.0-rc.1] — 2026-12-26
 
