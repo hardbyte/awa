@@ -12519,6 +12519,7 @@ impl QueueStorage {
         loop {
             // The savepoint lets a try that finds the job on another lane give
             // back the heads it holds before it waits for that lane's.
+            // isolation: a savepoint, at the enclosing transaction's level
             let mut step = tx.begin().await.map_err(map_sqlx_error)?;
             let lanes = self
                 .lock_claim_heads_of_jobs_tx(&mut step, &[job_id])
