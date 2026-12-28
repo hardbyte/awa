@@ -75,6 +75,9 @@ impl Worker for MiaWorker {
             }
             "cancel" => {
                 work(ctx, args.work_ms.min(1_000)).await;
+                self.shared
+                    .ledger
+                    .mark(ctx.job.id, flag::RETURNED_CANCELLED);
                 return Ok(JobResult::Cancel("rejected by validation".into()));
             }
             // The first attempt overruns its deadline; later attempts often recover.
