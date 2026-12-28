@@ -390,48 +390,90 @@ BEGIN
             USING ERRCODE = SQLSTATE, HINT = v_hint;
     END;
 
-    -- A skipped job has no row in the batch's result, which doesn't say which
-    -- it was. Jobs with the same key, mask and state either all claim the key,
-    -- and at most the first of them is stored, or none do, and all of them are.
-    -- So the n-th stored job of such a group is the n-th one requested.
+    -- With skip_duplicates, only the first job that claims a key is passed on.
+    -- The batch tries a key once for each job that claims it, and another
+    -- transaction can release the key in between. It would then skip the first
+    -- job and store a later one, and its result has no row for a skipped job,
+    -- so nothing there says which of them was stored.
+    --
+    -- What the batch returns for a job that claims a key is found by the key,
+    -- which no other job passed on claims. A job that claims none is always
+    -- stored, and those come back in the order they were passed on.
     RETURN QUERY
     WITH requested AS MATERIALIZED (
         SELECT
-            request.position,
-            coalesce(request.unique_key, '') AS claim_key,
-            coalesce(request.unique_states, '') AS claim_states,
-            request.state,
+            request.*,
+            claim.key AS claim_key,
+            NOT v_skip OR claim.key IS NULL OR 1 = row_number() OVER (
+                PARTITION BY claim.key ORDER BY request.position
+            ) AS passed_on
+        FROM unnest(
+            v_kinds, v_queues, v_args, v_states, v_priorities, v_max_attempts,
+            v_run_ats, v_metadata, v_tags, v_unique_keys, v_unique_states,
+            v_ordering_hashes
+        ) WITH ORDINALITY AS request (
+            kind, queue, args, state, priority, max_attempts,
+            run_at, metadata, tags, unique_key, unique_states,
+            ordering_hash, position
+        )
+        CROSS JOIN LATERAL (
+            SELECT CASE WHEN awa.job_state_in_bitmask(
+                request.unique_states::bit(8), request.state::awa.job_state
+            ) THEN request.unique_key END AS key
+        ) AS claim
+    ), passed AS (
+        SELECT
+            requested.position,
+            requested.claim_key,
             row_number() OVER (
-                PARTITION BY request.unique_key, request.unique_states, request.state
-                ORDER BY request.position
+                PARTITION BY requested.claim_key ORDER BY requested.position
             ) AS n
-        FROM unnest(v_unique_keys, v_unique_states, v_states)
-            WITH ORDINALITY AS request (unique_key, unique_states, state, position)
+        FROM requested
+        WHERE requested.passed_on
+    ), batch AS MATERIALIZED (
+        SELECT
+            array_agg(kind ORDER BY position) AS kinds,
+            array_agg(queue ORDER BY position) AS queues,
+            array_agg(args ORDER BY position) AS args,
+            array_agg(state ORDER BY position) AS states,
+            array_agg(priority ORDER BY position) AS priorities,
+            array_agg(max_attempts ORDER BY position) AS max_attempts,
+            array_agg(run_at ORDER BY position) AS run_ats,
+            array_agg(metadata ORDER BY position) AS metadata,
+            array_agg(tags ORDER BY position) AS tags,
+            array_agg(unique_key ORDER BY position) AS unique_keys,
+            array_agg(unique_states ORDER BY position) AS unique_states,
+            array_agg(ordering_hash ORDER BY position) AS ordering_hashes
+        FROM requested
+        WHERE requested.passed_on
     ), stored AS MATERIALIZED (
         SELECT
             job.id,
             job.run_at,
-            coalesce(job.unique_key, '') AS claim_key,
-            coalesce(job.unique_states::text, '') AS claim_states,
-            job.state::text AS state,
-            row_number() OVER (
-                PARTITION BY job.unique_key, job.unique_states, job.state
-                ORDER BY job.ordinality
-            ) AS n
-        FROM awa.insert_jobs_compat_batch(
-            v_kinds, v_queues, v_args, v_states, v_priorities, v_max_attempts,
-            v_run_ats, v_metadata, v_tags, v_unique_keys, v_unique_states,
-            v_ordering_hashes, v_skip
+            claim.key AS claim_key,
+            row_number() OVER (PARTITION BY claim.key ORDER BY job.ordinality) AS n
+        FROM batch
+        CROSS JOIN LATERAL awa.insert_jobs_compat_batch(
+            batch.kinds, batch.queues, batch.args, batch.states, batch.priorities,
+            batch.max_attempts, batch.run_ats, batch.metadata, batch.tags,
+            batch.unique_keys, batch.unique_states, batch.ordering_hashes, v_skip
         ) WITH ORDINALITY AS job
+        CROSS JOIN LATERAL (
+            SELECT CASE WHEN awa.job_state_in_bitmask(job.unique_states, job.state)
+                THEN job.unique_key END AS key
+        ) AS claim
     )
     SELECT
         requested.position,
         stored.id,
         CASE WHEN stored.id IS NOT NULL THEN requested.state END,
         stored.run_at,
-        v_unique_keys[requested.position]
+        requested.unique_key
     FROM requested
-    LEFT JOIN stored USING (claim_key, claim_states, state, n)
+    LEFT JOIN passed USING (position)
+    LEFT JOIN stored
+        ON coalesce(stored.claim_key, '') = coalesce(passed.claim_key, '')
+        AND stored.n = passed.n
     ORDER BY requested.position;
 END;
 $$;
