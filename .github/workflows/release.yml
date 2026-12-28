@@ -114,32 +114,42 @@ jobs:
           echo "ok: pg-session-lock ${version} on crates.io matches this commit"
 
   # ─── Exact-candidate gate ────────────────────────────────────────
-  # Require the complete CI workflow triggered by the merge push to have
-  # passed on this exact commit before the release rehearsal or publication.
+  # Require a complete CI run on this exact commit before the release rehearsal
+  # or publication: one run in which every job ran and passed, with nothing
+  # skipped because it passed before and nothing run outside Actions. ci.yml's
+  # `full-ci-passed` job is that verdict. A push that changes the version makes
+  # one; any other commit needs a manual run. Pull-request runs never count.
   candidate-ci:
     name: Verify exact-candidate CI
     needs: [version-check]
     runs-on: ubuntu-latest
     steps:
-      - name: Require successful branch-push CI on this SHA
+      - name: Require a complete CI run on this SHA
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          count=$(gh api -X GET \
+          runs=$(gh api -X GET \
             "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs" \
             -f head_sha="${EXPECTED_SHA}" \
-            -f event=push \
             -f status=success \
             -f per_page=100 \
-            --jq '.total_count')
-          if [ "$count" -lt 1 ]; then
-            echo "::error::No successful branch-push CI run exists for ${EXPECTED_SHA}."
-            echo "Merge the release-prep PR, wait for the automatically triggered full CI run on the release branch, then tag that exact commit."
-            exit 1
-          fi
-          echo "Found ${count} successful exact-SHA branch-push CI run(s) for ${EXPECTED_SHA}."
+            --jq '.workflow_runs[] | select(.event == "push" or .event == "schedule" or .event == "workflow_dispatch") | .id')
+          for run in $runs; do
+            verdict=$(gh api --paginate \
+              "repos/${GITHUB_REPOSITORY}/actions/runs/${run}/jobs?per_page=100" \
+              --jq '.jobs[] | select(.name == "Full CI passed" and .conclusion == "success") | .id')
+            if [ -n "$verdict" ]; then
+              echo "Run ${run} passed every CI job on ${EXPECTED_SHA}."
+              exit 0
+            fi
+          done
+          echo "::error::No complete CI run has passed on ${EXPECTED_SHA}."
+          echo "Merging the release-prep pull request starts one, because it changes the version."
+          echo "For any other commit at the tip of a branch, run: gh workflow run ci.yml --ref <branch>"
+          echo "When it is green, re-run this job."
+          exit 1
 
   # ─── Cross-compile CLI binaries ──────────────────────────────────────
   # ─── Adversarial upgrade rehearsal gate (#427 / #383) ───────────────
