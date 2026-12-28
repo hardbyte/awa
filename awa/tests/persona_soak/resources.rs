@@ -469,6 +469,7 @@ pub struct BackendGrowth {
     pub baseline_kib: i64,
     pub end_kib: i64,
     pub growth_kib: i64,
+    pub limit_kib: i64,
     pub span_seconds: f64,
     /// Run time of the first judged sample.
     pub baseline_at_ms: i64,
@@ -480,7 +481,9 @@ pub struct BackendGrowth {
 pub struct MemoryJudgement {
     pub not_evaluated: Option<String>,
     pub judged: Vec<BackendGrowth>,
+    /// Growth of the memory all pooled backends held at the same time.
     pub total_growth_kib: i64,
+    pub total_limit_kib: i64,
     pub over_backend_limit: Vec<BackendGrowth>,
     pub over_total_limit: bool,
 }
@@ -492,10 +495,32 @@ fn median(values: &mut [i64]) -> i64 {
 
 type BackendSeries = (String, Vec<(i64, i64)>);
 
+const BACKEND_GROWTH_PER_HOUR_KIB: i64 = 1024;
+
+/// The total may grow by this share of its baseline when that is more than the configured
+/// limit, because it moves with how many backends each restarted runtime has open.
+const TOTAL_GROWTH_SHARE: i64 = 10;
+
+/// The growth of the total from the first third of the samples to the last, by their
+/// medians, and the baseline. `totals` is in time order.
+fn total_growth(totals: &[i64]) -> (i64, i64) {
+    let third = totals.len() / 3;
+    if third == 0 {
+        return (0, 0);
+    }
+    let baseline = median(&mut totals[..third].to_vec());
+    let end = median(&mut totals[totals.len() - third..].to_vec());
+    (end - baseline, baseline)
+}
+
 /// Judges each pooled backend over at least `min_window_ms` once `warmup_ms` has passed
 /// both since the load began and since the backend was first seen, so a backend opened by
 /// a restarted runtime gets its own warm-up. Its growth is the median of its last three
-/// judged samples less the median of its first three.
+/// judged samples less the median of its first three. A backend keeps meeting tables and
+/// plans it hasn't cached yet, so its limit rises by [`BACKEND_GROWTH_PER_HOUR_KIB`].
+///
+/// The total is what the pooled backends held at the same time, so a backend that closed
+/// no longer counts. See [`total_growth`].
 pub fn judge_backend_memory(
     samples: &[BackendSample],
     is_pooled: impl Fn(&str) -> bool,
@@ -520,6 +545,16 @@ pub fn judge_backend_memory(
             .1
             .push((sample.at_ms, kib));
     }
+    let mut totals: BTreeMap<i64, i64> = BTreeMap::new();
+    for (application, points) in series.values() {
+        if application != IDLE_CHECK_APPLICATION {
+            for (at_ms, kib) in points {
+                if *at_ms >= load_started_ms + warmup_ms {
+                    *totals.entry(*at_ms).or_default() += kib;
+                }
+            }
+        }
+    }
     let mut longest = 0;
     let mut judgement = MemoryJudgement::default();
     for ((pid, _), (application, mut points)) in series {
@@ -543,6 +578,7 @@ pub fn judge_backend_memory(
             baseline_kib,
             end_kib,
             growth_kib: end_kib - baseline_kib,
+            limit_kib: backend_limit_kib + span * BACKEND_GROWTH_PER_HOUR_KIB / 3_600_000,
             span_seconds: span as f64 / 1000.0,
             baseline_at_ms: points.first().map_or(0, |first| first.0),
             series: points
@@ -562,19 +598,16 @@ pub fn judge_backend_memory(
     judgement
         .judged
         .sort_by_key(|backend| std::cmp::Reverse(backend.growth_kib));
-    judgement.total_growth_kib = judgement
-        .judged
-        .iter()
-        .filter(|backend| !backend.idle_check)
-        .map(|backend| backend.growth_kib.max(0))
-        .sum();
+    let (growth_kib, baseline_kib) = total_growth(&totals.into_values().collect::<Vec<_>>());
+    judgement.total_growth_kib = growth_kib;
+    judgement.total_limit_kib = total_limit_kib.max(baseline_kib / TOTAL_GROWTH_SHARE);
     judgement.over_backend_limit = judgement
         .judged
         .iter()
-        .filter(|backend| backend.growth_kib > backend_limit_kib)
+        .filter(|backend| backend.growth_kib > backend.limit_kib)
         .cloned()
         .collect();
-    judgement.over_total_limit = judgement.total_growth_kib > total_limit_kib;
+    judgement.over_total_limit = judgement.total_growth_kib > judgement.total_limit_kib;
     judgement
 }
 
@@ -740,7 +773,7 @@ pub fn evaluate(shared: &Shared) {
                 backend.growth_kib as f64 / 1024.0,
                 backend.end_kib as f64 / 1024.0,
                 backend.span_seconds,
-                checks.pg_memory_backend_growth_mib
+                backend.limit_kib as f64 / 1024.0
             ),
             vec![series_row(backend)],
         );
@@ -756,10 +789,9 @@ pub fn evaluate(shared: &Shared) {
                 .min()
                 .unwrap_or(0),
             format!(
-                "the {} judged pooled backends grew {:.1} MiB together after the warm-up (limit {:.0} MiB); see pg-backends.csv",
-                verdict.memory.judged.iter().filter(|backend| !backend.idle_check).count(),
+                "the memory held by all pooled backends at the same time grew {:.1} MiB after the warm-up (limit {:.0} MiB); see pg-backends.csv",
                 verdict.memory.total_growth_kib as f64 / 1024.0,
-                checks.pg_memory_total_growth_mib
+                verdict.memory.total_limit_kib as f64 / 1024.0
             ),
             verdict.memory.judged.iter().take(10).map(series_row).collect(),
         );
@@ -945,15 +977,16 @@ pub fn render(out: &mut String, verdict: Option<&ResourceVerdict>, shared: &Shar
                 .collect();
             let _ = writeln!(
                 out,
-                "- private memory per pooled backend (RssAnon, {}): {} backends judged after a {} s warm-up over at least {} s; largest growth {:.1} MiB (limit {:.0}), together {:.1} MiB (limit {:.0}) ([pg-backends.csv](pg-backends.csv))",
+                "- private memory per pooled backend (RssAnon, {}): {} backends judged after a {} s warm-up over at least {} s; largest growth {:.1} MiB (limit {:.0} plus {} an hour), all held at the same time {:.1} MiB (limit {:.0}) ([pg-backends.csv](pg-backends.csv))",
                 verdict.memory_source.as_deref().unwrap_or("?"),
                 pooled.len(),
                 checks.pg_memory_warmup.as_secs(),
                 checks.pg_memory_min_window.as_secs(),
                 pooled.first().map_or(0.0, |backend| backend.growth_kib as f64 / 1024.0),
                 checks.pg_memory_backend_growth_mib,
+                BACKEND_GROWTH_PER_HOUR_KIB / 1024,
                 verdict.memory.total_growth_kib as f64 / 1024.0,
-                checks.pg_memory_total_growth_mib,
+                verdict.memory.total_limit_kib as f64 / 1024.0,
             );
             for backend in pooled.iter().take(5) {
                 let _ = writeln!(
@@ -1154,6 +1187,53 @@ mod tests {
             judge_backend_memory(&samples, pooled, 0, 300_000, 600_000, 24 * 1024, 64 * 1024);
         assert!(judgement.over_backend_limit.is_empty());
         assert!(judgement.over_total_limit, "{}", judgement.total_growth_kib);
+    }
+
+    #[test]
+    fn replaced_backends_do_not_add_up_in_the_total() {
+        // Twelve hours in which each hour's backends grow 20 MiB, then close.
+        let samples: Vec<BackendSample> = (0..12)
+            .flat_map(|hour| {
+                (0..10).flat_map(move |index| {
+                    (0..60).map(move |minute| {
+                        backend(
+                            (hour * 60 + minute) * 60,
+                            500 + (hour * 10 + index) as i32,
+                            &format!("soak_tom_{index}"),
+                            17.0 + minute as f64 / 3.0,
+                        )
+                    })
+                })
+            })
+            .collect();
+        let judgement =
+            judge_backend_memory(&samples, pooled, 0, 300_000, 600_000, 24 * 1024, 64 * 1024);
+        assert_eq!(judgement.judged.len(), 120);
+        assert!(
+            !judgement.over_total_limit,
+            "{}",
+            judgement.total_growth_kib
+        );
+    }
+
+    #[test]
+    fn a_backend_limit_rises_with_the_time_it_was_watched() {
+        let steady = |hours: i64, growth_mib: f64| -> Vec<BackendSample> {
+            (0..=hours * 60)
+                .map(|minute| {
+                    let share = minute as f64 / (hours * 60) as f64;
+                    backend(minute * 60, 601, "soak_tom_0", 17.0 + growth_mib * share)
+                })
+                .collect()
+        };
+        let over = |samples: &[BackendSample]| {
+            !judge_backend_memory(samples, pooled, 0, 300_000, 600_000, 24 * 1024, 64 * 1024)
+                .over_backend_limit
+                .is_empty()
+        };
+        assert!(!over(&steady(12, 28.0)));
+        assert!(over(&steady(1, 35.0)));
+        assert!(over(&steady(12, 40.0)));
     }
 
     #[test]

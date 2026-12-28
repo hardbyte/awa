@@ -2,7 +2,7 @@
 //! needs and the lifecycle operations the operator and chaos personas use.
 
 use super::config::Persona;
-use super::db::{ClientFactory, ClientHost};
+use super::db::{ClientFactory, ClientHost, RuntimePool};
 use super::registry::QueueInfo;
 use super::shared::Shared;
 use sqlx::PgPool;
@@ -17,7 +17,7 @@ pub struct Fleet {
     /// Every runtime in the fleet serves these queues with this many workers.
     served: Vec<(Arc<QueueInfo>, i64)>,
     factory: ClientFactory,
-    pool_size: u32,
+    pool: RuntimePool,
     worker_threads: usize,
     url: String,
     hosts: Mutex<Vec<Option<ClientHost>>>,
@@ -31,7 +31,7 @@ impl Fleet {
         name: &str,
         persona: Persona,
         replicas: usize,
-        pool_size: u32,
+        pool: impl Into<RuntimePool>,
         worker_threads: usize,
         served: Vec<(Arc<QueueInfo>, i64)>,
         factory: ClientFactory,
@@ -43,7 +43,7 @@ impl Fleet {
             name,
             persona,
             replicas,
-            pool_size,
+            pool,
             worker_threads,
             served,
             factory,
@@ -60,24 +60,25 @@ impl Fleet {
         name: &str,
         persona: Persona,
         replicas: usize,
-        pool_size: u32,
+        pool: impl Into<RuntimePool>,
         worker_threads: usize,
         served: Vec<(Arc<QueueInfo>, i64)>,
         factory: ClientFactory,
     ) -> Result<Arc<Self>, String> {
+        let pool = pool.into();
         let budget_label = name.to_string();
         let granted = shared.budget.reserve(
             &budget_label,
-            pool_size * replicas as u32,
+            pool.size * replicas as u32,
             2 * replicas as u32,
         );
-        let pool_size = (granted / replicas as u32).max(2);
+        let size = (granted / replicas as u32).max(2);
         let fleet = Arc::new(Self {
             name: name.to_string(),
             persona,
             served,
             factory,
-            pool_size,
+            pool: RuntimePool { size, ..pool },
             worker_threads,
             url,
             hosts: Mutex::new(Vec::new()),
@@ -100,7 +101,7 @@ impl Fleet {
             self.url.clone(),
             format!("{}_{index}", self.name),
             self.persona,
-            self.pool_size,
+            self.pool,
             self.worker_threads,
             self.factory.clone(),
         )
@@ -133,7 +134,7 @@ impl Fleet {
 
     /// Connections in each runtime's pool.
     pub fn pool_size(&self) -> u32 {
-        self.pool_size
+        self.pool.size
     }
 
     /// Each live runtime's label, its tokio runtime and its pool.

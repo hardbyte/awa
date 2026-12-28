@@ -34,10 +34,12 @@ pub enum Persona {
     ClaimAbandon,
     /// Producers that enqueue inside their own REPEATABLE READ and SERIALIZABLE transactions.
     Txn,
+    /// A runtime with few connections, all of them taken away now and then.
+    SmallPool,
 }
 
 impl Persona {
-    pub const ALL: [Persona; 15] = [
+    pub const ALL: [Persona; 16] = [
         Persona::Mia,
         Persona::Tom,
         Persona::Priya,
@@ -53,6 +55,7 @@ impl Persona {
         Persona::ShardOps,
         Persona::ClaimAbandon,
         Persona::Txn,
+        Persona::SmallPool,
     ];
 
     pub fn name(self) -> &'static str {
@@ -72,6 +75,7 @@ impl Persona {
             Persona::ShardOps => "shardops",
             Persona::ClaimAbandon => "abandon",
             Persona::Txn => "txn",
+            Persona::SmallPool => "smallpool",
         }
     }
 
@@ -92,7 +96,7 @@ impl FromStr for Persona {
             .into_iter()
             .find(|persona| persona.name() == value.trim().to_ascii_lowercase())
             .ok_or_else(|| {
-                format!("unknown persona {value:?}; expected one of mia,tom,priya,sam,alex,chaos,watchers,support,uiops,impatient,python,fanout,shardops,abandon,txn")
+                format!("unknown persona {value:?}; expected one of mia,tom,priya,sam,alex,chaos,watchers,support,uiops,impatient,python,fanout,shardops,abandon,txn,smallpool")
             })
     }
 }
