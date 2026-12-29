@@ -4,6 +4,13 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ## [Unreleased]
 
+### Fixed
+
+- **Draining a queue no longer leaves behind a job that is coming due at that
+  moment.** The drain skipped a scheduled or retryable job while it was being
+  promoted, and the job ran later. The drain now waits for it, and fails after
+  10 seconds if another transaction still holds the job.
+
 ## [0.7.0-rc.3] — 2026-12-30
 
 The third candidate for 0.7.0. It fixes what longer testing of rc.2 found. The

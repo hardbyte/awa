@@ -2099,8 +2099,12 @@ where
 /// On queue storage this also drains the queue's stripes: queues named
 /// `<queue>#<digits>`. Jobs enqueued after the drain starts are left alone.
 ///
-/// Queue storage commits the drain in chunks. If a later chunk fails, the jobs
-/// of the earlier ones stay cancelled, and the error does not say how many
+/// A scheduled or retryable job that another transaction has locked is waited
+/// for, usually because it is being promoted. If it stays locked for 10
+/// seconds, the drain fails.
+///
+/// Queue storage commits the drain in chunks. If it fails, the jobs of the
+/// chunks before that stay cancelled, and the error does not say how many
 /// they were. Draining again finishes the rest, along with any jobs enqueued
 /// since. For exact totals, use a `cancel` batch operation filtered on the
 /// queue.

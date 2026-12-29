@@ -479,6 +479,22 @@ ADR-054 states the obligations these leave on a mover, and `AwaParkedSlots` chec
 
 `CancelledOrRun` and `NothingOverlooked` hold with both guards. A cancel gives back every head before it waits for a new set, so the model takes a set in one step and leaves the order within it to `AwaStorageLockOrder`. Not modelled: the time limit on the tries, after which a job that keeps moving is reported as not cancelled, several jobs in one cancel, and moves of a job, which use the same lock step, filter and new try. `cancel_unlocked_lane_test` covers the last on PostgreSQL.
 
+## Queue drain and heartbeat passes
+
+`AwaDrainQueue` models `QueueStorage::drain_queue`.
+
+| Model | Code |
+| --- | --- |
+| `Order` | the passes in the order the function makes them |
+| `Old`, `New`, `BoundReady` | jobs with an ID below and past `job_id_bound`, and that bound in `cancel_available_chunk_tx` |
+| `PromoteOpen`, `PromoteCommit` | `promote_lane_tx`, whose deleted deferred row stays visible but locked until it commits |
+| `DrainDeferred` | `cancel_deferred_chunk_tx`, with `SKIP LOCKED` |
+| `Look`, `Waited` | the read of deferred rows that are left, then `wait_for_deferred_row` for each, before the pass runs again |
+
+Not modelled: batches, a waiting job whose callback resumes it during the drain, a drain that fails because a row stays locked, and a change of queue or priority during the drain. A job moved to another lane after the lane ends were read, or whose ready row is locked, is left behind.
+
+`AwaHeartbeatTiming`, in `core/`, models `run_on_grid` and one pass of `HeartbeatService`. `Rest` is the pause after a pass and `failed_pass_retry_delay`; `StopAtTimeout` is `PassWrites::no_connection`. `Slow` stands for any wait that ends in time, including the retries of claims another transaction holds. Rescue is the `Staleness` bound alone.
+
 ## Parked slots (#779)
 
 `AwaParkedSlots` models one lane across two ring slots and the two parked slots of ADR-058. A claim is one step, because `AwaClaimTargetBound` covers its statements, but its evidence commits before the cursor passes it, and a cancel finds its row in one step and tombstones it in another.
