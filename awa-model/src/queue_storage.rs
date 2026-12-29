@@ -79,6 +79,10 @@ pub const RESCUED_EXPIRED_DUPLICATE_ERROR: &str =
 pub const RESCUED_TIMED_OUT_DUPLICATE_ERROR: &str =
     "rescued as duplicate: callback timed out and unique claim held by a newer job";
 const DRAIN_BATCH_SIZE: i64 = 1_000;
+
+/// How long a drain waits for a scheduled or retryable row that another
+/// transaction has locked before it fails.
+const DRAIN_ROW_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 // The planner overestimates the drain statements enough to JIT-compile them,
 // which takes seconds against milliseconds of execution.
 const DRAIN_TRANSACTION_BEGIN: &str =
@@ -15339,7 +15343,9 @@ impl QueueStorage {
     /// scheduled, retryable and available jobs are cancelled a chunk at a
     /// time, each chunk in its own transaction, so a large backlog costs a
     /// few statements per chunk rather than per job and holds row locks for
-    /// one chunk at a time. Rows another transaction has locked are skipped.
+    /// one chunk at a time. A scheduled or retryable row that another
+    /// transaction has locked is waited for at the end of its pass; a locked
+    /// available row is skipped.
     pub(crate) async fn drain_queue(&self, pool: &PgPool, queue: &str) -> Result<u64, AwaError> {
         let schema = self.schema();
         let job_id_bound: i64 = sqlx::query_scalar(audited_sql(format!(
@@ -15389,6 +15395,33 @@ impl QueueStorage {
             after_job_id = last_job_id;
         }
 
+        // The pass skipped rows that other transactions had locked. Most are
+        // being promoted: until that commits, the job has no ready row either,
+        // so the pass below would miss it too. Wait for each row, then cancel
+        // by ID, which follows the job to its lane.
+        let skipped: Vec<i64> = sqlx::query_scalar(audited_sql(format!(
+            r#"
+            SELECT job_id
+            FROM {schema}.deferred_jobs
+            WHERE {queues}
+              AND state IN ('scheduled', 'retryable')
+              AND job_id < $2
+            ORDER BY job_id
+            "#,
+            queues = queue_and_stripes_sql("queue", "$1"),
+        )))
+        .bind(queue)
+        .bind(job_id_bound)
+        .fetch_all(pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        for job_id in &skipped {
+            self.wait_for_deferred_row(pool, *job_id).await?;
+        }
+        for chunk in skipped.chunks(DRAIN_BATCH_SIZE as usize) {
+            drained += self.cancel_jobs_by_ids(pool, chunk).await?.len() as u64;
+        }
+
         // Read after the deferred pass, so jobs promoted while it ran are
         // drained from the ready lanes.
         let mut lanes: Vec<DrainLane> = sqlx::query_as(audited_sql(format!(
@@ -15435,6 +15468,27 @@ impl QueueStorage {
         self.skip_spent_claim_prefixes(pool, &drained_lanes).await?;
 
         Ok(drained)
+    }
+
+    /// Wait until no other transaction holds the deferred row of `job_id`,
+    /// for at most [`DRAIN_ROW_LOCK_TIMEOUT`]. The transaction holds nothing
+    /// else while it waits: no other row, so it can't be part of a deadlock,
+    /// and no ring partition, so it can't hold up prune.
+    async fn wait_for_deferred_row(&self, pool: &PgPool, job_id: i64) -> Result<(), AwaError> {
+        let mut tx = pool
+            .begin_with(DRAIN_TRANSACTION_BEGIN)
+            .await
+            .map_err(map_sqlx_error)?;
+        set_lock_timeout_tx(&mut tx, DRAIN_ROW_LOCK_TIMEOUT).await?;
+        sqlx::query(audited_sql(format!(
+            "SELECT 1 FROM {}.deferred_jobs WHERE job_id = $1 FOR UPDATE",
+            self.schema()
+        )))
+        .bind(job_id)
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)
     }
 
     /// Cancel up to [`DRAIN_BATCH_SIZE`] scheduled and retryable jobs of

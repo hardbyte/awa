@@ -149,3 +149,88 @@ async fn a_job_whose_callback_times_out_during_a_drain_is_cancelled() {
     assert_eq!(state(pool, scheduled).await, JobState::Cancelled);
     assert_eq!(state(pool, waiting).await, JobState::Cancelled);
 }
+
+/// Promotion takes a job's scheduled row and writes its ready row in one
+/// transaction. While that is open, another transaction sees the scheduled
+/// row locked and no ready row.
+#[tokio::test]
+async fn a_job_being_promoted_during_a_drain_is_cancelled() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool();
+    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
+    // The key is claimed only once the job is available, so its promotion
+    // waits for `holder`, which has claimed the same key.
+    let unique = UniqueOpts {
+        states: 1 << JobState::Available.bit_position(),
+        ..Default::default()
+    };
+    let due = insert(
+        pool,
+        1,
+        InsertOpts {
+            run_at: Some(chrono::Utc::now() + Duration::from_millis(200)),
+            unique: Some(unique.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut holder = pool.begin().await.unwrap();
+    let holder_pid = backend_pid(&mut holder).await;
+    let opts = InsertOpts {
+        queue: QUEUE.into(),
+        unique: Some(unique),
+        ..Default::default()
+    };
+    insert_with(&mut *holder, &DrainedJob { n: 1 }, opts)
+        .await
+        .unwrap();
+    let promotion = tokio::spawn({
+        let pool = pool.clone();
+        async move { store.promote_due(&pool, JobState::Scheduled, 10).await }
+    });
+    wait_until_blocked(pool, holder_pid).await;
+
+    let mut drain = tokio::spawn({
+        let pool = pool.clone();
+        async move { admin::drain_queue(&pool, QUEUE).await }
+    });
+    let early = tokio::time::timeout(Duration::from_secs(2), &mut drain).await;
+    holder.rollback().await.unwrap();
+    assert_eq!(promotion.await.unwrap().unwrap(), 1);
+    let drained = match early {
+        Ok(drained) => drained,
+        Err(_) => drain.await,
+    };
+    assert_eq!(drained.unwrap().unwrap(), 1);
+    assert_eq!(state(pool, due).await, JobState::Cancelled);
+}
+
+/// A drain that can't get at a scheduled job says so.
+#[tokio::test]
+async fn a_drain_fails_when_a_scheduled_job_stays_locked() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool();
+    let scheduled = insert(
+        pool,
+        1,
+        InsertOpts {
+            run_at: Some(chrono::Utc::now() + Duration::from_secs(3600)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM awa.deferred_jobs WHERE job_id = $1 FOR UPDATE")
+        .bind(scheduled)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    let drained = tokio::time::timeout(Duration::from_secs(30), admin::drain_queue(pool, QUEUE));
+    assert!(drained.await.expect("the wait is bounded").is_err());
+
+    holder.rollback().await.unwrap();
+    assert_eq!(admin::drain_queue(pool, QUEUE).await.unwrap(), 1);
+    assert_eq!(state(pool, scheduled).await, JobState::Cancelled);
+}

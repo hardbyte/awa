@@ -214,6 +214,15 @@ AwaAttemptGuard.tla            ;; AwaAttemptGuardWaitForRow.cfg          ;; Temp
 AwaAttemptGuard.tla            ;; AwaAttemptGuardKeepAll.cfg             ;; Temporal property OthersPrune was violated ;; the lookup keeps its table locks and prune stops
 AwaAttemptGuard.tla            ;; AwaAttemptGuardKeepParent.cfg          ;; Temporal property ParkingRuns was violated ;; a row lock taken through the leases parent stops parking
 AwaAttemptGuard.tla            ;; AwaAttemptGuardRescueWaits.cfg         ;; Temporal property OthersEnd was violated ;; a rescue that waits for guarded rows holds up its batch
+AwaDrainQueue.tla              ;; -                                      ;; pass ;; a drain cancels every job that was there and none that came later
+AwaDrainQueue.tla              ;; AwaDrainQueueNoBound.cfg               ;; NewLeftAlone is violated ;; available jobs without the job ID bound (#1066)
+AwaDrainQueue.tla              ;; AwaDrainQueueWaitingLast.cfg           ;; OldIsDrained is violated ;; a callback times out before the drain reaches waiting jobs (#1066)
+AwaDrainQueue.tla              ;; AwaDrainQueueOneLook.cfg               ;; OldIsDrained is violated ;; the drain skips a job whose promotion is open
+core/AwaHeartbeatTiming.tla    ;; -                                      ;; pass ;; 55 seconds without a connection cost no live attempt
+core/AwaHeartbeatTiming.tla    ;; AwaHeartbeatTimingSlow.cfg             ;; pass ;; nor do 30 seconds without one and 20 of slower waits
+core/AwaHeartbeatTiming.tla    ;; AwaHeartbeatTimingNoRetry.cfg          ;; NoLiveRescue is violated ;; a failed pass is followed by a whole interval of rest (#1073)
+core/AwaHeartbeatTiming.tla    ;; AwaHeartbeatTimingWaitAgain.cfg        ;; NoLiveRescue is violated ;; each write of a pass waits out the pool timeout
+core/AwaHeartbeatTiming.tla    ;; AwaHeartbeatTimingTooLong.cfg          ;; NoLiveRescue is violated ;; a minute without a connection
 AwaReadyBodyJoins.tla          ;; -                                      ;; pass ;; leases and terminal rows find their own ready row after aging, moves, retries and cancels
 AwaReadyBodyJoins.tla          ;; AwaReadyBodyJoinsByPriority.cfg        ;; LeaseFindsItsBody is violated ;; matching a lease on its claimed priority (#969)
 AwaReadyBodyJoins.tla          ;; AwaReadyBodyJoinsBySeq.cfg             ;; LeaseFindsItsBody is violated ;; two lanes share a lane_seq

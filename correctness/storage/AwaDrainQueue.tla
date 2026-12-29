@@ -1,0 +1,126 @@
+---------------------------- MODULE AwaDrainQueue ----------------------------
+(***************************************************************************)
+(* `drain_queue` beside enqueues, promotion, callback timeouts and claims.  *)
+(*                                                                         *)
+(* The drain reads the job ID sequence, then makes a pass over waiting,    *)
+(* deferred and available jobs, each in statements of their own.  Jobs     *)
+(* move between those states meanwhile.  Old is a job that exists when the *)
+(* drain starts, New one that is enqueued later, so its ID is past the     *)
+(* bound.                                                                  *)
+(*                                                                         *)
+(* A promotion is two steps.  Until it commits, other transactions see the *)
+(* deferred row, but locked, and no ready row.                             *)
+(***************************************************************************)
+EXTENDS Naturals, Sequences
+
+CONSTANTS
+    Order,          \* the order of the passes
+    BoundReady,     \* the pass over available jobs applies the ID bound
+    LookAgain       \* rows the deferred pass skipped are cancelled by ID after it
+
+Old == "old"
+New == "new"
+Jobs == {Old, New}
+WaitingFirst == <<"waiting", "deferred", "look", "skipped", "lanes", "ready">>
+WaitingLast  == <<"deferred", "look", "skipped", "lanes", "ready", "waiting">>
+
+VARIABLES
+    state,      \* committed: "none", "waiting", "deferred", "ready",
+                \* "running", "cancelled"
+    promoting,  \* jobs in an open promotion
+    step,       \* passes the drain has done
+    skipped,    \* deferred jobs left after the deferred pass
+    inRange,    \* jobs whose ready row was within the lane ends it read
+    ran         \* jobs a worker claimed
+
+vars == <<state, promoting, step, skipped, inRange, ran>>
+
+Init ==
+    /\ state \in [Jobs -> {"none", "waiting", "deferred", "ready"}]
+    /\ state[New] = "none" /\ state[Old] # "none"
+    /\ promoting = {} /\ step = 0 /\ skipped = {} /\ inRange = {} /\ ran = {}
+
+Pass(p) == step < Len(Order) /\ Order[step + 1] = p /\ step' = step + 1
+Ended == step = Len(Order)
+
+----------------------------------------------------------------------------
+Enqueue ==
+    /\ state[New] = "none"
+    /\ \E s \in {"deferred", "ready"} : state' = [state EXCEPT ![New] = s]
+    /\ UNCHANGED <<promoting, step, skipped, inRange, ran>>
+
+CallbackTimesOut(j) ==
+    /\ state[j] = "waiting"
+    /\ state' = [state EXCEPT ![j] = "deferred"]
+    /\ UNCHANGED <<promoting, step, skipped, inRange, ran>>
+
+\* The lane position comes from a sequence, so the lane end includes it even
+\* before the promotion commits.
+PromoteOpen(j) ==
+    /\ state[j] = "deferred" /\ j \notin promoting
+    /\ promoting' = promoting \cup {j}
+    /\ UNCHANGED <<state, step, skipped, inRange, ran>>
+
+PromoteCommit(j) ==
+    /\ j \in promoting
+    /\ promoting' = promoting \ {j}
+    /\ state' = [state EXCEPT ![j] = "ready"]
+    /\ UNCHANGED <<step, skipped, inRange, ran>>
+
+Claim(j) ==
+    /\ state[j] = "ready"
+    /\ state' = [state EXCEPT ![j] = "running"]
+    /\ ran' = ran \cup {j}
+    /\ UNCHANGED <<promoting, step, skipped, inRange>>
+
+----------------------------------------------------------------------------
+Cancel(js) == state' = [j \in Jobs |-> IF j \in js THEN "cancelled" ELSE state[j]]
+
+DrainWaiting ==
+    /\ Pass("waiting")
+    /\ Cancel({j \in {Old} : state[j] = "waiting"})
+    /\ UNCHANGED <<promoting, skipped, inRange, ran>>
+
+DrainDeferred ==
+    /\ Pass("deferred")
+    /\ Cancel({j \in {Old} : state[j] = "deferred" /\ j \notin promoting})
+    /\ UNCHANGED <<promoting, skipped, inRange, ran>>
+
+Look ==
+    /\ Pass("look")
+    /\ skipped' = IF LookAgain THEN {j \in {Old} : state[j] = "deferred"} ELSE {}
+    /\ UNCHANGED <<state, promoting, inRange, ran>>
+
+\* `cancel_jobs_by_ids` waits for a locked row and follows a job that moves, up
+\* to a running attempt.  AwaCancelLanes models how.
+DrainSkipped ==
+    /\ Pass("skipped")
+    /\ skipped \cap promoting = {}
+    /\ Cancel(skipped)
+    /\ UNCHANGED <<promoting, skipped, inRange, ran>>
+
+ReadLanes ==
+    /\ Pass("lanes")
+    /\ inRange' = {j \in Jobs : state[j] = "ready" \/ j \in promoting}
+    /\ UNCHANGED <<state, promoting, skipped, ran>>
+
+DrainReady ==
+    /\ Pass("ready")
+    /\ Cancel({j \in inRange : state[j] = "ready" /\ (BoundReady => j = Old)})
+    /\ UNCHANGED <<promoting, skipped, inRange, ran>>
+
+Next ==
+    \/ Enqueue
+    \/ \E j \in Jobs : \/ CallbackTimesOut(j) \/ PromoteOpen(j)
+                       \/ PromoteCommit(j) \/ Claim(j)
+    \/ DrainWaiting \/ DrainDeferred \/ Look \/ DrainSkipped \/ ReadLanes \/ DrainReady
+
+Spec == Init /\ [][Next]_vars
+
+----------------------------------------------------------------------------
+\* A job enqueued after the drain started is left alone.
+NewLeftAlone == state[New] # "cancelled"
+
+\* A job that was there and that no worker took is cancelled.
+OldIsDrained == Ended /\ Old \notin ran => state[Old] = "cancelled"
+=============================================================================
