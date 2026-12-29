@@ -50,7 +50,7 @@ try {
   await db.query("BEGIN");
   await db.query("INSERT INTO orders VALUES (42)");
   // The kind picks the handler, so it must match the worker's name for the job.
-  const job = await insert(db, "send_email", { to: "ada@example.com", template: "receipt" }, { queue: "email" });
+  const job = await insert(db, "send_email", { to: "ada@example.com", subject: "Your receipt" }, { queue: "email" });
   await db.query("COMMIT");
   console.log(`job ${job.id} is ${job.state}`);
 } catch (error) {

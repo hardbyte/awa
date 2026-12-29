@@ -57,7 +57,7 @@ Replace `main.blood`:
 namespace shop
 
 @derive(std.Json)
-struct SendEmail { to: str, template: str }
+struct SendEmail { to: str, subject: str }
 
 // The kind picks the handler, so it must match the worker's name for the job.
 impl awa.Job for SendEmail { fn kind() -> str { "send_email" } }
@@ -71,7 +71,7 @@ pub fn main() fails { awa.Error, pg.Error, std.NotFound } {
         // The order and its job commit together, or neither does.
         conn.tx { mut c =>
             let _ = c.simple_query("INSERT INTO orders VALUES (42)")?
-            let job = awa.insert(mut c, SendEmail { to: "ada@example.com", template: "receipt" }, awa.Options { queue: "email" })?
+            let job = awa.insert(mut c, SendEmail { to: "ada@example.com", subject: "Your receipt" }, awa.Options { queue: "email" })?
             std.sys.Stdio.write_out("job ${job.id} is ${job.state}\n") ?? ()
         }?
     }
