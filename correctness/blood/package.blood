@@ -1,0 +1,6 @@
+/// Blood versions of some of Awa's TLA+ models. Nothing depends on this package.
+Package {
+    name: "awa-models"
+    caps: []
+    deps: [Dep { name: "verify", source: .Blood, caps: [] }]
+}

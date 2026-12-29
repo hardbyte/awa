@@ -1,0 +1,324 @@
+/// How long one unique key stays claimed (ADR-057): the jobs that ask for it, the queue slots they
+/// finish in, queue prune, and the sweep for claims that have lost their job.
+///
+/// The Blood version of `../storage/AwaUniqueClaimLifetime.tla`, action for action.
+namespace awa_models.unique_claim_lifetime
+
+priv const MAX_JOBS: u64 = 3
+priv const MAX_SWEEPERS: u64 = 2
+
+/// The key's row in `job_unique_claims`.
+@derive(Eq, Hash, Copy)
+priv enum Claim {
+    Free,
+    Job(u8),
+    /// By a job that an older release pruned.
+    Leaked,
+    /// For a period whose job prune has removed.
+    Held,
+}
+
+/// Where a job's row is.
+@derive(Eq, Hash, Copy)
+priv enum Place { Nowhere, Slot(u8), Dlq }
+
+@derive(Eq, Hash, Copy)
+priv enum Job { New, Live, Done, Failed, Gone, Purged }
+
+/// What a sweep's snapshot saw. TRUNCATE empties a slot for older snapshots too, so a prune takes its
+/// jobs out of the snapshot, and the snapshot does not find the failed ones that the prune carried
+/// forward.
+@derive(Eq, Hash, Copy)
+priv struct Sweep { priv saw: Claim, priv places: [Place; 3] }
+
+@derive(Eq, Hash, Copy)
+priv struct State {
+    priv claim: Claim,
+    priv places: [Place; 3],
+    priv jobs: [Job; 3],
+    /// The open slot.
+    priv current: u8,
+    /// Whether the period in the key has ended.
+    priv over: bool,
+    priv sweeps: [Sweep; 2],
+    /// The jobs' options: whether their unique states include `completed` and `failed`, and whether
+    /// they were inserted with `unique_for_period`.
+    priv keeps_done: bool,
+    priv keeps_failed: bool,
+    priv period: bool,
+}
+
+@derive(Eq, Hash, Copy)
+priv enum Act {
+    Enqueue(u8), Complete(u8), Fail(u8), MoveToDlq(u8), PurgeDlq(u8), Retry(u8),
+    Rotate,
+    Prune { slot: u8, carry: bool },
+    SweepLook(u8), SweepDelete(u8),
+    PeriodEnds,
+}
+
+/// The five switches are all on in production.
+@derive(Copy)
+priv struct Model {
+    /// Prune deletes the claims of the jobs it removes.
+    priv release_at_prune: bool = true,
+    /// Prune keeps such a claim until its period ends.
+    priv hold_period: bool = true,
+    /// Prune and the sweep delete a claim only if it still names the job they saw.
+    priv match_owner: bool = true,
+    /// The sweep locks the job tables before its snapshot, so no prune commits while it runs.
+    priv table_lock: bool = true,
+    /// A retry whose key another job holds is refused, and leaves the job where it was.
+    priv retry_claims: bool = true,
+    priv jobs: u64 = 2,
+    /// The maintenance leader and the `awa storage release-unique-claims` command.
+    priv sweepers: u64 = 2,
+}
+
+priv const NOWHERE: [Place; 3] = [.Nowhere, .Nowhere, .Nowhere]
+
+priv fn enqueue(m: Model, s: State, job: u8) -> Option<State> {
+    let j = job.to_u64()
+    if !(s.jobs[j] is .New) || !(s.claim is .Free) { return .None }
+    for i in 0..j { if s.jobs[i] is .New { return .None } }
+    // The window is part of the key, so nothing asks for it once it has ended.
+    if s.period && s.over { return .None }
+    let n = s
+    n.claim = .Job(job)
+    n.jobs[j] = .Live
+    n.places[j] = .Slot(s.current)
+    .Some(n)
+}
+
+priv fn finish(s: State, job: u8, result: Job) -> Option<State> {
+    let j = job.to_u64()
+    if !(s.jobs[j] is .Live) { return .None }
+    let n = s
+    n.jobs[j] = result
+    let keeps = if result is .Done { s.keeps_done } else { s.keeps_failed }
+    if !keeps && s.claim == .Job(job) { n.claim = .Free }
+    .Some(n)
+}
+
+priv fn move_to_dlq(s: State, job: u8) -> Option<State> {
+    let j = job.to_u64()
+    if !(s.jobs[j] is .Failed) || !(s.places[j] is .Slot(_)) { return .None }
+    let n = s
+    n.places[j] = .Dlq
+    .Some(n)
+}
+
+/// DLQ retention, or an operator. This frees the key even inside a period.
+priv fn purge_dlq(s: State, job: u8) -> Option<State> {
+    let j = job.to_u64()
+    if !(s.places[j] is .Dlq) { return .None }
+    let n = s
+    n.places[j] = .Nowhere
+    n.jobs[j] = .Purged
+    if s.claim == .Job(job) { n.claim = .Free }
+    .Some(n)
+}
+
+/// From its slot or from the DLQ. Another job may have taken a key that this one gave up when it failed.
+priv fn retry(m: Model, s: State, job: u8) -> Option<State> {
+    let j = job.to_u64()
+    if !(s.jobs[j] is .Failed) { return .None }
+    if m.retry_claims && !(s.claim is .Free) && s.claim != .Job(job) { return .None }
+    let n = s
+    if s.claim is .Free { n.claim = .Job(job) }
+    n.jobs[j] = .Live
+    n.places[j] = .Slot(s.current)
+    .Some(n)
+}
+
+priv fn rotate(s: State) -> Option<State> {
+    let used = false
+    for j in 0..MAX_JOBS {
+        if s.places[j] == .Slot(1 - s.current) { return .None }
+        if s.places[j] == .Slot(s.current) { used = true }
+    }
+    if !used { return .None }
+    let n = s
+    n.current = 1 - s.current
+    .Some(n)
+}
+
+/// Failed jobs move to the open slot (`carry`), or go with the rest once their retention is over.
+priv fn prune(m: Model, s: State, slot: u8, carry: bool) -> Option<State> {
+    if slot == s.current { return .None }
+    if m.table_lock { for w in 0..MAX_SWEEPERS { if !(s.sweeps[w].saw is .Free) { return .None } } }
+    let n = s
+    let used = false
+    let removed = false
+    let owner_removed = false
+    for j in 0..MAX_JOBS {
+        if s.places[j] == .Slot(slot) {
+            used = true
+            if s.jobs[j] is .Live { return .None }
+            if carry && s.jobs[j] is .Failed {
+                n.places[j] = .Slot(s.current)
+            } else {
+                n.places[j] = .Nowhere
+                n.jobs[j] = .Gone
+                removed = true
+                if s.claim == .Job(j.to_u8()) { owner_removed = true }
+            }
+        }
+        for w in 0..MAX_SWEEPERS {
+            if s.sweeps[w].places[j] == .Slot(slot) { n.sweeps[w].places[j] = .Nowhere }
+        }
+    }
+    if !used { return .None }
+    let releases = if m.match_owner { owner_removed } else { removed && !(s.claim is .Free) }
+    if m.release_at_prune && releases {
+        n.claim = if m.hold_period && s.period && !s.over { .Held } else { .Free }
+    }
+    .Some(n)
+}
+
+priv fn sweep_look(s: State, sweeper: u8) -> Option<State> {
+    let w = sweeper.to_u64()
+    if !(s.sweeps[w].saw is .Free) || s.claim is .Free { return .None }
+    let n = s
+    n.sweeps[w] = Sweep { saw: s.claim, places: s.places }
+    .Some(n)
+}
+
+priv fn sweep_delete(m: Model, s: State, sweeper: u8) -> Option<State> {
+    let w = sweeper.to_u64()
+    let saw = s.sweeps[w].saw
+    let stale = match saw {
+        .Free => return .None,
+        .Held => s.over,
+        .Leaked => true,
+        .Job(j) => s.sweeps[w].places[j.to_u64()] is .Nowhere,
+    }
+    let n = s
+    if stale && (s.claim == saw || !m.match_owner) { n.claim = .Free }
+    n.sweeps[w] = Sweep { saw: .Free, places: NOWHERE }
+    .Some(n)
+}
+
+priv fn next(m: Model, s: State, a: Act) -> Option<State> {
+    match a {
+        .Enqueue(j) => enqueue(m, s, j),
+        .Complete(j) => finish(s, j, .Done),
+        .Fail(j) => finish(s, j, .Failed),
+        .MoveToDlq(j) => move_to_dlq(s, j),
+        .PurgeDlq(j) => purge_dlq(s, j),
+        .Retry(j) => retry(m, s, j),
+        .Rotate => rotate(s),
+        .Prune { slot, carry } => prune(m, s, slot, carry),
+        .SweepLook(w) => sweep_look(s, w),
+        .SweepDelete(w) => sweep_delete(m, s, w),
+        .PeriodEnds => if s.period && !s.over { let n = s; n.over = true; .Some(n) } else { .None },
+    }
+}
+
+priv fn offer(m: Model, s: State, mut out: Vec<Act>, a: Act) {
+    if next(m, s, a) is .Some(_) { out.push(a) }
+}
+
+priv fn broken_law(name: str) -> verify.FailureId { verify.FailureId.invariant(name, .Custom("violated")) }
+
+impl verify.Model<State, Act> for Model {
+    fn init(_m: Self, mut out: Vec<State>) {
+        let claims: [Claim; 2] = [.Free, .Leaked]
+        for c in 0..2 {
+            for options in 0u8..8 {
+                out.push(State {
+                    claim: claims[c],
+                    places: NOWHERE,
+                    jobs: [.New, .New, .New],
+                    current: 0,
+                    over: false,
+                    sweeps: [Sweep { saw: .Free, places: NOWHERE }, Sweep { saw: .Free, places: NOWHERE }],
+                    keeps_done: (options & 1) != 0,
+                    keeps_failed: (options & 2) != 0,
+                    period: (options & 4) != 0,
+                })
+            }
+        }
+    }
+    fn actions(m: Self, s: State, mut out: Vec<Act>) {
+        for i in 0..m.jobs {
+            let j = i.to_u8()
+            offer(m, s, mut out, .Enqueue(j))
+            offer(m, s, mut out, .Complete(j))
+            offer(m, s, mut out, .Fail(j))
+            offer(m, s, mut out, .MoveToDlq(j))
+            offer(m, s, mut out, .PurgeDlq(j))
+            offer(m, s, mut out, .Retry(j))
+        }
+        for i in 0..m.sweepers {
+            offer(m, s, mut out, .SweepLook(i.to_u8()))
+            offer(m, s, mut out, .SweepDelete(i.to_u8()))
+        }
+        for slot in 0u8..2 {
+            offer(m, s, mut out, .Prune { slot, carry: true })
+            offer(m, s, mut out, .Prune { slot, carry: false })
+        }
+        offer(m, s, mut out, .Rotate)
+        offer(m, s, mut out, .PeriodEnds)
+    }
+    fn step(m: Self, s: State, a: Act) -> Option<State> { next(m, s, a) }
+    fn check(_m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        let asked: u64 = 0
+        let purged = false
+        for j in 0..MAX_JOBS {
+            let job = s.jobs[j]
+            if !(job is .New) { asked += 1 }
+            if job is .Purged { purged = true }
+            // A retained job in one of its unique states owns the key, so no two jobs can share it.
+            let retained = job is .Live || job is .Done && s.keeps_done || job is .Failed && s.keeps_failed
+            if retained && s.claim != .Job(j.to_u8()) { broken.push(broken_law("RetainedOwnsKey")) }
+            // A pruned job does not go on refusing duplicates.
+            if s.claim == .Job(j.to_u8()) && job is .Gone | .Purged { broken.push(broken_law("NoStrandedKey")) }
+        }
+        // One job per period, even if prune removes that job first, unless it failed and was purged
+        // from the DLQ.
+        if s.period && s.keeps_done && s.keeps_failed && !purged && asked > 1 {
+            broken.push(broken_law("OncePerPeriod"))
+        }
+    }
+}
+
+priv fn explored(m: Model) -> verify.Explored<State, Act, verify.Exact<Model, State>> {
+    verify.spec<Model, State, Act>(m).try_explore(.{ name: "unique-claim-lifetime" })
+}
+
+// The counts are TLC's for the same configuration, so a change to this version alone fails here.
+
+test "two jobs and two sweeps keep every law" {
+    let found = explored(Model {})
+    found.verdict.assert_proved()
+    assert found.space.states_len() == 177486
+}
+
+test "three jobs and one sweep keep every law" {
+    let found = explored(Model { jobs: 3, sweepers: 1 })
+    found.verdict.assert_proved()
+    assert found.space.states_len() == 303874
+}
+
+priv fn breaks(name: str, m: Model, law: str) -> verify.BreakVerdict {
+    verify.breaks(name, explored(m).verdict, op: .Some(law.clone()), kind: .None)
+}
+
+test "each rule is needed" {
+    verify.assert_all_break([
+        breaks("a pruned job keeps its key (#577)", Model { release_at_prune: false }, "NoStrandedKey"),
+        breaks("prune ends a period early", Model { hold_period: false }, "OncePerPeriod"),
+        breaks(
+            "releasing by key alone drops the claim of another job",
+            Model { match_owner: false },
+            "RetainedOwnsKey",
+        ),
+        breaks(
+            "a sweep misses a failed job that prune carries forward",
+            Model { table_lock: false },
+            "RetainedOwnsKey",
+        ),
+        breaks("a retry takes a key another job holds", Model { retry_claims: false }, "RetainedOwnsKey"),
+    ])
+}

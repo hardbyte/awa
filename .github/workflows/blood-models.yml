@@ -1,0 +1,51 @@
+name: Blood models
+
+# An experiment beside the TLA+ models, so it has a workflow of its own: a release needs a green `CI`
+# run, and a problem here must not hold one up.
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - .github/workflows/blood-models.yml
+      - correctness/blood/**
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # The same release as `toolchain` in correctness/blood/workspace.blood. The commit is the tag's, and
+  # the installer checks the download against the release's checksums.
+  BLOOD_VERSION: 0.0.23
+  BLOOD_COMMIT: f3fc22cb0beab5bef698feaf274a7d472deb61af
+  BLOOD_INSTALLER_SHA256: efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
+
+jobs:
+  test:
+    name: Blood models
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Blood
+        run: |
+          installer="$RUNNER_TEMP/install-blood.sh"
+          curl -fsSL -o "$installer" \
+            "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
+          echo "$BLOOD_INSTALLER_SHA256  $installer" | sha256sum --check
+          sh "$installer" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check every model
+        working-directory: correctness/blood
+        run: |
+          blood pkg fetch
+          blood check
+          blood lint
+          blood test --release
