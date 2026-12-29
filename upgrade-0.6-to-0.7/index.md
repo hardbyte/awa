@@ -190,6 +190,8 @@ Retry delays spread over a wider range: between half and one and a half times `2
 
 ### Deprecated
 
+`InsertOpts::deadline_duration` in Rust never had any effect. Set `deadline_duration` on the queue instead; jobs that need a different one go on a queue of their own.
+
 Queue stripes (`queue_stripe_count`) still work and are removed in 0.8. See [Moving off queue stripes](../concepts/scaling-a-hot-queue/index.md#moving-off-queue-stripes). The old canonical storage engine is removed in 0.8 too.
 
 The [changelog](https://github.com/hardbyte/awa/blob/main/CHANGELOG.md) lists every change.
