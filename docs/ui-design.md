@@ -56,8 +56,8 @@ The frontend is a React 19 SPA built with Vite and embedded into the binary via 
 GET  /api/stats                         Dashboard summary (`{counts, available_is_estimate}`)
 GET  /api/stats/timeseries?minutes=60   Bucketed counts for sparklines
 
-GET  /api/jobs?state=&kind=&queue=&tag=&limit=&before_id=
-GET  /api/jobs/:id
+GET  /api/jobs?state=&kind=&queue=&tag=&limit=&before_id=   Latest 5 errors of each job
+GET  /api/jobs/:id                      The job with every error
 POST /api/jobs/:id/retry
 POST /api/jobs/:id/cancel
 POST /api/jobs/bulk-retry               { ids: [...], report_skipped? }

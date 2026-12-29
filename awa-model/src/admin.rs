@@ -3,7 +3,7 @@ use crate::dlq::DlqMetadata;
 use crate::error::AwaError;
 use crate::isolation::BeginReadCommitted;
 use crate::job::{JobRow, JobState};
-use crate::queue_storage::QueueStorage;
+use crate::queue_storage::{ErrorHistory, QueueStorage};
 use crate::read_transaction::{
     read_until_untruncated, GuardedSnapshot, PruneGate, TruncationGuard,
 };
@@ -1778,6 +1778,7 @@ async fn list_queue_storage_jobs(
     store: &QueueStorage,
     pool: &PgPool,
     filter: &ListJobsFilter,
+    errors: ErrorHistory,
 ) -> Result<Vec<JobRow>, AwaError> {
     let limit = filter.limit.unwrap_or(100).clamp(1, 1000);
     let candidate_limit = if filter.tag.is_some() {
@@ -1804,7 +1805,7 @@ async fn list_queue_storage_jobs(
         }
 
         for job_id in &ids {
-            let Some(job) = store.load_job(pool, *job_id).await? else {
+            let Some(job) = store.load_job_with_errors(pool, *job_id, errors).await? else {
                 continue;
             };
 
@@ -4156,15 +4157,39 @@ pub struct ListJobsFilter {
 
 /// List jobs matching the given filter.
 pub async fn list_jobs(pool: &PgPool, filter: &ListJobsFilter) -> Result<Vec<JobRow>, AwaError> {
+    list_jobs_with_errors(pool, filter, ErrorHistory::Full).await
+}
+
+/// [`list_jobs`], where each job carries only its latest errors, for `awa
+/// serve`. 0.7 names this `find_jobs_with_latest_errors`.
+#[doc(hidden)]
+pub async fn list_jobs_with_latest_errors(
+    pool: &PgPool,
+    filter: &ListJobsFilter,
+) -> Result<Vec<JobRow>, AwaError> {
+    list_jobs_with_errors(pool, filter, ErrorHistory::Latest).await
+}
+
+async fn list_jobs_with_errors(
+    pool: &PgPool,
+    filter: &ListJobsFilter,
+    errors: ErrorHistory,
+) -> Result<Vec<JobRow>, AwaError> {
     if let Some(store) = active_queue_storage(pool).await? {
-        return list_queue_storage_jobs(&store, pool, filter).await;
+        return list_queue_storage_jobs(&store, pool, filter, errors).await;
     }
 
     let limit = filter.limit.unwrap_or(100);
 
-    let rows = sqlx::query_as::<_, JobRow>(
+    let rows = sqlx::query_as::<_, JobRow>(&format!(
         r#"
-        SELECT * FROM awa.jobs
+        SELECT
+            id, kind, queue, args, state, priority, attempt, run_lease, max_attempts,
+            run_at, heartbeat_at, deadline_at, attempted_at, finalized_at, created_at,
+            {errors} AS errors, metadata, tags, unique_key, callback_id,
+            callback_timeout_at, callback_filter, callback_on_complete,
+            callback_on_fail, callback_transform, progress
+        FROM awa.jobs
         WHERE ($1::awa.job_state IS NULL OR state = $1)
           AND ($2::text IS NULL OR kind = $2)
           AND ($3::text IS NULL OR queue = $3)
@@ -4173,7 +4198,8 @@ pub async fn list_jobs(pool: &PgPool, filter: &ListJobsFilter) -> Result<Vec<Job
         ORDER BY id DESC
         LIMIT $6
         "#,
-    )
+        errors = errors.errors_sql(),
+    ))
     .bind(filter.state)
     .bind(&filter.kind)
     .bind(&filter.queue)

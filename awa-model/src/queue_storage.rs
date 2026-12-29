@@ -1152,6 +1152,55 @@ fn done_payload_projection(done_alias: &str, ready_alias: &str) -> String {
     )
 }
 
+/// Error entries a job carries in a list that keeps only the latest ones. A
+/// job listed with this many may have more.
+const LISTED_ERRORS: usize = 5;
+
+/// How much of each job's error history a read loads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ErrorHistory {
+    Full,
+    /// The latest [`LISTED_ERRORS`]. A history has no limit, so a page of
+    /// whole ones can take hundreds of megabytes to decode; PostgreSQL drops
+    /// the rest instead of sending it.
+    Latest,
+}
+
+impl ErrorHistory {
+    /// SQL for `payload`, a jsonb expression, with this much history.
+    pub(crate) fn payload_sql(self, payload: &str) -> String {
+        match self {
+            Self::Full => payload.to_string(),
+            Self::Latest => format!(
+                "CASE WHEN jsonb_path_exists({payload}, 'strict $.errors[{LISTED_ERRORS}]', silent => true) \
+                 THEN jsonb_set({payload}, '{{errors}}', \
+                     jsonb_path_query_array({payload}, '$.errors[last - {before_last} to last]')) \
+                 ELSE {payload} END",
+                before_last = LISTED_ERRORS - 1,
+            ),
+        }
+    }
+
+    /// SQL for the `errors` array of a canonical job with this much history.
+    pub(crate) fn errors_sql(self) -> String {
+        match self {
+            Self::Full => "errors".to_string(),
+            Self::Latest => format!(
+                "CASE WHEN cardinality(errors) > {LISTED_ERRORS} \
+                 THEN errors[cardinality(errors) - {before_last}:] ELSE errors END",
+                before_last = LISTED_ERRORS - 1,
+            ),
+        }
+    }
+
+    fn trim(self, job: &mut JobRow) {
+        if let (Self::Latest, Some(errors)) = (self, job.errors.as_mut()) {
+            let dropped = errors.len().saturating_sub(LISTED_ERRORS);
+            errors.drain(..dropped);
+        }
+    }
+}
+
 fn done_row_projection(done_alias: &str, ready_alias: &str) -> String {
     let payload = done_payload_projection(done_alias, ready_alias);
     format!(
@@ -15622,8 +15671,18 @@ impl QueueStorage {
     }
 
     pub async fn load_job(&self, pool: &PgPool, job_id: i64) -> Result<Option<JobRow>, AwaError> {
+        self.load_job_with_errors(pool, job_id, ErrorHistory::Full)
+            .await
+    }
+
+    pub(crate) async fn load_job_with_errors(
+        &self,
+        pool: &PgPool,
+        job_id: i64,
+        errors: ErrorHistory,
+    ) -> Result<Option<JobRow>, AwaError> {
         crate::read_transaction::read_until_untruncated(|guard| {
-            self.load_job_in_snapshot(pool, job_id, guard)
+            self.load_job_in_snapshot(pool, job_id, errors, guard)
         })
         .await
     }
@@ -15634,6 +15693,7 @@ impl QueueStorage {
         &self,
         pool: &PgPool,
         job_id: i64,
+        errors: ErrorHistory,
         guard: crate::read_transaction::TruncationGuard,
     ) -> Result<(Option<JobRow>, bool), AwaError> {
         let schema = self.schema();
@@ -15641,6 +15701,9 @@ impl QueueStorage {
         let closure_batch_rel = format!("{schema}.lease_claim_closure_batches");
         let closed_evidence =
             receipt_closed_evidence_sql(schema, &closure_rel, &closure_batch_rel, "claims");
+        let payload = errors.payload_sql("payload");
+        let ready_payload = errors.payload_sql("ready.payload");
+        let done_payload = errors.payload_sql("COALESCE(done.payload, ready.payload)");
         let mut candidates = Vec::new();
         // A job moves between these relations as it is promoted, claimed,
         // completed or dead-lettered. Read them all from one snapshot so a
@@ -15724,7 +15787,7 @@ impl QueueStorage {
                 created_at,
                 unique_key,
                 unique_states,
-                COALESCE(payload, '{{}}'::jsonb) AS payload
+                COALESCE({payload}, '{{}}'::jsonb) AS payload
             FROM ({ready_sources}) AS ready
             WHERE ready.job_id = $1
               AND NOT EXISTS (
@@ -15769,7 +15832,7 @@ impl QueueStorage {
                 created_at,
                 unique_key,
                 unique_states,
-                COALESCE(payload, '{{}}'::jsonb) AS payload
+                COALESCE({payload}, '{{}}'::jsonb) AS payload
             FROM {schema}.deferred_jobs
             WHERE job_id = $1
             "#,
@@ -15823,7 +15886,7 @@ impl QueueStorage {
                 attempt.callback_on_complete,
                 attempt.callback_on_fail,
                 attempt.callback_transform,
-                COALESCE(ready.payload, '{{}}'::jsonb) AS payload,
+                COALESCE({ready_payload}, '{{}}'::jsonb) AS payload,
                 attempt.progress,
                 attempt.callback_result
             FROM {schema}.leases AS lease
@@ -15907,7 +15970,7 @@ impl QueueStorage {
                 attempt.callback_on_complete,
                 attempt.callback_on_fail,
                 attempt.callback_transform,
-                COALESCE(ready.payload, '{{}}'::jsonb) AS payload,
+                COALESCE({ready_payload}, '{{}}'::jsonb) AS payload,
                 attempt.progress,
                 attempt.callback_result
             FROM {schema}.lease_claims AS claims
@@ -16002,7 +16065,7 @@ impl QueueStorage {
                 attempt.callback_on_complete,
                 attempt.callback_on_fail,
                 attempt.callback_transform,
-                COALESCE(ready.payload, '{{}}'::jsonb) AS payload,
+                COALESCE({ready_payload}, '{{}}'::jsonb) AS payload,
                 attempt.progress,
                 attempt.callback_result
             FROM {schema}.lease_claim_batches AS claim_batches
@@ -16120,7 +16183,7 @@ impl QueueStorage {
                 COALESCE(done.created_at, ready.created_at, done.finalized_at) AS created_at,
                 COALESCE(done.unique_key, ready.unique_key) AS unique_key,
                 COALESCE(done.unique_states, ready.unique_states) AS unique_states,
-                COALESCE(done.payload, ready.payload, '{{}}'::jsonb) AS payload
+                COALESCE({done_payload}, '{{}}'::jsonb) AS payload
             FROM {schema}.done_entries AS done
             LEFT JOIN LATERAL (
                 SELECT *
@@ -16155,7 +16218,7 @@ impl QueueStorage {
                 ready.created_at,
                 ready.unique_key,
                 ready.unique_states,
-                COALESCE(ready.payload, '{{}}'::jsonb) AS payload
+                COALESCE({ready_payload}, '{{}}'::jsonb) AS payload
             FROM ({completion_sources}) AS batch
             CROSS JOIN LATERAL unnest(
                 batch.job_ids,
@@ -16222,7 +16285,7 @@ impl QueueStorage {
                 created_at,
                 unique_key,
                 unique_states,
-                COALESCE(payload, '{{}}'::jsonb) AS payload,
+                COALESCE({payload}, '{{}}'::jsonb) AS payload,
                 dlq_reason,
                 dlq_at,
                 original_run_lease
@@ -16251,13 +16314,17 @@ impl QueueStorage {
             .await
             .map_err(map_sqlx_error)?;
         drop(begin_guard);
-        let job = candidates.into_iter().max_by_key(|job| {
+        let mut job = candidates.into_iter().max_by_key(|job| {
             (
                 job.run_lease,
                 transition_timestamp(job),
                 state_rank(job.state),
             )
         });
+        if let Some(job) = &mut job {
+            // An attempt whose ready row left its lane was read whole.
+            errors.trim(job);
+        }
         Ok((job, untruncated))
     }
 

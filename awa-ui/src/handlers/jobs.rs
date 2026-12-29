@@ -108,7 +108,7 @@ pub async fn list_jobs(
         before_id: params.before_id,
         limit: params.limit,
     };
-    let jobs = admin::list_jobs(&state.pool, &filter).await?;
+    let jobs = admin::list_jobs_with_latest_errors(&state.pool, &filter).await?;
     Ok(Json(JobResponse::from_rows(&state.pool, jobs).await?))
 }
 
