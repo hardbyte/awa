@@ -6,6 +6,7 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ### Fixed
 
+- **`awa serve`'s job lists send only each job's latest 5 errors** (#1071). `GET /api/jobs` and `GET /api/dlq` sent whole error histories, which have no limit: ten clients that listed 100 jobs with 1,000 errors each took `awa serve` to about 1 GB, now under 30 MB. PostgreSQL drops the older entries. `GET /api/jobs/{id}` and `GET /api/dlq/{id}` still return them all, and so do the CLI, Python and Rust. An API client that reads `errors` from a list sees at most 5 entries. No migration.
 - **`awa.queue.lag` falls back to 0 when a queue drains** (#1074). The maintenance leader recorded no value for a queue without available jobs, so the gauge kept exporting the last age it saw: the dashboards showed a waiting job that was gone, and the queue lag alert could keep firing. No migration.
 - **A job cancelled at the moment it comes due no longer runs as well.** A cancel that met the promotion of a scheduled or retried job, a move of the job to another queue or priority, or priority aging could report success while a worker ran the job, which was then recorded as both cancelled and completed. If a worker takes the job first, the cancel now stops that attempt, as it does for any running job. In the same moment, changing a job's queue or priority could run it twice, and cancelling one could report it as not found. No migration.
 

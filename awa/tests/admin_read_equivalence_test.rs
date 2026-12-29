@@ -9,6 +9,7 @@
 //! rather than a copy of it.
 
 use awa::model::admin::{self, JobKindOverview, ListJobsFilter};
+use awa::model::dlq::{self, ListDlqFilter};
 use awa::model::{insert_many, migrations, InsertOpts, InsertParams, QueueStorage};
 use awa::{JobRow, JobState, QueueStorageConfig};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -609,6 +610,84 @@ async fn list_jobs_matches_the_current_jobs_definition() -> TestResult {
                 .map(|job| job.id)
                 .collect();
             assert_eq!(actual, expected, "list_jobs tagged {tag}");
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }
+    .await;
+    fixture.close().await?;
+    result
+}
+
+fn attempts(job: &JobRow) -> Vec<u64> {
+    job.errors
+        .iter()
+        .flatten()
+        .map(|entry| entry["attempt"].as_u64().unwrap())
+        .collect()
+}
+
+/// The lists `awa serve` sends trim each job's error history to the latest
+/// entries, for a job in any state. Every other read returns all of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_served_list_keeps_only_the_latest_errors() -> TestResult {
+    let mut fixture = Fixture::new().await?;
+    let result = async {
+        fixture.build_mix().await?;
+        let pool = &fixture.pool;
+        let everything = ListJobsFilter {
+            limit: Some(1000),
+            ..Default::default()
+        };
+        for entries in [8, 6, 5, 1] {
+            let errors: Vec<_> = (1..=entries)
+                .map(|n| serde_json::json!({ "error": "boom", "attempt": n }))
+                .collect();
+            for table in [
+                "ready_entries",
+                "done_entries",
+                "deferred_jobs",
+                "dlq_entries",
+            ] {
+                sqlx::query(&format!(
+                    "UPDATE awa.{table} SET payload = COALESCE(payload, '{{}}') || $1"
+                ))
+                .bind(serde_json::json!({ "errors": errors }))
+                .execute(pool)
+                .await?;
+            }
+            let whole: Vec<u64> = (1..=entries).collect();
+            let latest = &whole[whole.len().saturating_sub(5)..];
+
+            let served = admin::list_jobs_with_latest_errors(pool, &everything).await?;
+            let full = admin::list_jobs(pool, &everything).await?;
+            assert_eq!(served.len(), full.len());
+            for state in ALL_STATES {
+                assert!(served.iter().any(|job| job.state == state), "{state}");
+            }
+            for (job, full_job) in served.iter().zip(&full) {
+                let context = format!("{} job with {entries} errors", job.state);
+                assert_eq!(attempts(job), latest, "{context}");
+                assert_eq!(attempts(full_job), whole, "{context}");
+                let mut trimmed = full_job.clone();
+                trimmed.errors.clone_from(&job.errors);
+                assert_eq!(
+                    serde_json::json!(job),
+                    serde_json::json!(trimmed),
+                    "{context}"
+                );
+            }
+
+            let filter = ListDlqFilter::default();
+            let dead = dlq::list_dlq_with_latest_errors(pool, &filter).await?;
+            assert_eq!(dead.len(), 3);
+            for row in &dead {
+                assert_eq!(attempts(&row.job), latest);
+                let job = admin::get_job(pool, row.job.id).await?;
+                assert_eq!(attempts(&job), whole);
+            }
+            for row in dlq::list_dlq(pool, &filter).await? {
+                assert_eq!(attempts(&row.job), whole);
+            }
         }
         Ok::<_, Box<dyn std::error::Error>>(())
     }

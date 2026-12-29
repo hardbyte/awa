@@ -37,7 +37,7 @@ pub async fn list_dlq(
         before_dlq_at: params.before_dlq_at,
         limit: params.limit,
     };
-    let rows = dlq::list_dlq(&state.pool, &filter).await?;
+    let rows = dlq::list_dlq_with_latest_errors(&state.pool, &filter).await?;
     Ok(Json(rows))
 }
 

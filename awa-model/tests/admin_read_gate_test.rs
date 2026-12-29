@@ -37,6 +37,9 @@ fn gated_reads(pool: &PgPool) -> Vec<(&'static str, Read)> {
             &p,
             &ListJobsFilter::default()
         )),
+        read!("list_jobs_with_latest_errors", |p| {
+            admin::list_jobs_with_latest_errors(&p, &ListJobsFilter::default())
+        }),
         read!("state_counts", |p| admin::state_counts(&p)),
         read!("job_kind_overviews", |p| admin::job_kind_overviews(&p)),
         read!("job_kind_overview", |p| admin::job_kind_overview(&p, "k")),
@@ -62,6 +65,7 @@ const GATED_NAMES: &[&str] = &[
     "queue_overviews",
     "queue_overview",
     "list_jobs",
+    "list_jobs_with_latest_errors",
     "state_counts",
     "job_kind_overviews",
     "job_kind_overview",
@@ -99,6 +103,7 @@ const UNGATED: &[(&str, &[&str])] = &[
             "list_batch_operations",
             "get_batch_operation",
             "list_dlq",
+            "list_dlq_with_latest_errors",
             "get_dlq_job",
             "dlq_depth",
             "dlq_depth_by_queue",

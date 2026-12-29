@@ -1201,3 +1201,88 @@ async fn test_dlq_reads_are_empty_before_queue_storage_is_active() {
         .await
         .expect("failed to drop test database");
 }
+
+/// The job lists carry each job's latest errors on either storage engine; the
+/// job's own routes carry them all.
+#[tokio::test]
+async fn test_job_lists_carry_only_the_latest_errors() {
+    let url = awa_testing::setup::database_url();
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .expect("failed to connect admin pool");
+    let database = format!("awa_ui_list_errors_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE DATABASE {database}"))
+        .execute(&admin)
+        .await
+        .expect("failed to create test database");
+    let options = sqlx::postgres::PgConnectOptions::from_str(&url)
+        .expect("database url should parse")
+        .database(&database);
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options)
+        .await
+        .expect("failed to connect test database");
+    awa_model::migrations::run(&pool)
+        .await
+        .expect("failed to run migrations");
+
+    let errors: Vec<_> = (1..=8)
+        .map(|n| serde_json::json!({ "error": "bad", "attempt": n }))
+        .collect();
+    let latest = serde_json::json!(errors[3..]);
+    let all = serde_json::json!(errors);
+    for table in ["jobs_hot", "dlq_entries"] {
+        let lists: &[&str] = if table == "dlq_entries" {
+            awa_testing::setup::activate_queue_storage(&pool).await;
+            &["/api/jobs?kind=listed", "/api/dlq?kind=listed"]
+        } else {
+            awa_testing::setup::reset_to_canonical(&pool).await;
+            &["/api/jobs?kind=listed"]
+        };
+        let insert = if table == "dlq_entries" {
+            "INSERT INTO awa.dlq_entries
+                 (job_id, kind, queue, args, priority, run_lease, dlq_reason,
+                  original_run_lease, payload)
+             VALUES (9001, 'listed', 'q', '{}', 2, 1, 'bad', 1,
+                     jsonb_build_object('errors', to_jsonb($1::jsonb[])))
+             RETURNING job_id"
+        } else {
+            "INSERT INTO awa.jobs_hot (kind, queue, args, state, finalized_at, errors)
+             VALUES ('listed', 'q', '{}', 'failed', now(), $1)
+             RETURNING id"
+        };
+        let job: i64 = sqlx::query_scalar(insert)
+            .bind(&errors)
+            .fetch_one(&pool)
+            .await
+            .expect("failed to seed the job");
+        let app = awa_ui::router(pool.clone(), Duration::ZERO)
+            .await
+            .expect("router should build");
+        for list in lists {
+            let rows = get_json(&app, list).await;
+            assert_eq!(rows.as_array().map(Vec::len), Some(1), "{table} {list}");
+            assert_eq!(rows[0]["errors"], latest, "{table} {list}");
+        }
+        assert_eq!(
+            get_json(&app, &format!("/api/jobs/{job}")).await["errors"],
+            all,
+            "{table}"
+        );
+        if table == "dlq_entries" {
+            assert_eq!(
+                get_json(&app, &format!("/api/dlq/{job}")).await["errors"],
+                all
+            );
+        }
+    }
+
+    pool.close().await;
+    sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .expect("failed to drop test database");
+}
