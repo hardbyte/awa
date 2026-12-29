@@ -1,0 +1,40 @@
+{
+  "name": "awa-client",
+  "version": "0.0.0",
+  "description": "Adds jobs to an Awa queue from TypeScript or JavaScript (early preview)",
+  "private": true,
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hardbyte/awa.git",
+    "directory": "awa-typescript"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "check": "tsc --noEmit -p .",
+    "prepare": "tsc -p tsconfig.build.json",
+    "test": "node --test 'test/*.test.ts'"
+  },
+  "dependencies": {
+    "@noble/hashes": "^2.5.1"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "@types/pg": "8.23.1",
+    "pg": "8.23.1",
+    "postgres": "4.4.0",
+    "typescript": "7.1.2"
+  }
+}
