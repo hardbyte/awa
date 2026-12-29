@@ -650,3 +650,66 @@ async fn batches_need_a_scope_and_a_positive_batch_size() {
     .expect_err("zero batch size");
     assert!(matches!(zero, AwaError::Validation(_)), "{zero:?}");
 }
+
+/// The bodies of `ids` in `table` as text, which can hold numbers `serde_json`
+/// can't.
+async fn bodies(pool: &PgPool, table: &str, ids: &[i64]) -> Vec<(i64, String, Option<String>)> {
+    sqlx::query_as(&format!(
+        "SELECT job_id, args::text, (payload - 'progress')::text FROM awa.{table}
+         WHERE job_id = ANY($1) ORDER BY job_id"
+    ))
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+    .expect("job bodies")
+}
+
+/// An error history has no limit, so the bodies must not pass through the
+/// client. `serde_json` can't read 1e400: a client that read a body holding it
+/// would write a stand-in back.
+#[tokio::test]
+async fn a_retry_leaves_job_bodies_in_postgres() {
+    let _guard = GUARD.lock().await;
+    let pool = queue_storage_pool().await;
+    for in_batches in [true, false] {
+        let queue = unique_name("dlq_bodies");
+        let ids = [
+            seed_plain(&pool, "bodies", &queue, 20).await,
+            seed_plain(&pool, "bodies", &queue, 10).await,
+        ];
+        sqlx::query(
+            "UPDATE awa.dlq_entries
+             SET args = '{\"huge\": 1e400}',
+                 payload = '{\"metadata\": {\"huge\": 1e400}, \"errors\": [{\"error\": \"first\"}],
+                             \"progress\": {\"percent\": 50}}'
+             WHERE job_id = ANY($1)",
+        )
+        .bind(ids)
+        .execute(&pool)
+        .await
+        .expect("set bodies");
+        let before = bodies(&pool, "dlq_entries", &ids).await;
+        assert_eq!(before.len(), 2);
+
+        let filter = by_queue(&queue);
+        let retried = if in_batches {
+            batch(&pool, &filter, 10, BulkCursor::default()).await.count
+        } else {
+            dlq::bulk_retry_from_dlq(&pool, &filter, false)
+                .await
+                .expect("bulk retry")
+        };
+        assert_eq!(retried, 2);
+        assert!(in_dlq(&pool, &ids).await.is_empty());
+        assert_eq!(bodies(&pool, "ready_entries", &ids).await, before);
+        let progress: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM awa.ready_entries
+             WHERE job_id = ANY($1) AND payload ? 'progress'",
+        )
+        .bind(ids)
+        .fetch_one(&pool)
+        .await
+        .expect("count progress");
+        assert_eq!(progress, 0);
+    }
+}
