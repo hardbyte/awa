@@ -7,7 +7,7 @@
 use crate::bulk::{BulkBatch, BulkCursor};
 use crate::error::AwaError;
 use crate::job::JobRow;
-use crate::queue_storage::QueueStorage;
+use crate::queue_storage::{ErrorHistory, QueueStorage};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -219,6 +219,24 @@ pub async fn bulk_move_failed_to_dlq(
 }
 
 pub async fn list_dlq(pool: &PgPool, filter: &ListDlqFilter) -> Result<Vec<DlqRow>, AwaError> {
+    list_dlq_with_errors(pool, filter, ErrorHistory::Full).await
+}
+
+/// [`list_dlq`], where each job carries only its latest errors, for `awa
+/// serve`. 0.7 names this `find_dlq_with_latest_errors`.
+#[doc(hidden)]
+pub async fn list_dlq_with_latest_errors(
+    pool: &PgPool,
+    filter: &ListDlqFilter,
+) -> Result<Vec<DlqRow>, AwaError> {
+    list_dlq_with_errors(pool, filter, ErrorHistory::Latest).await
+}
+
+async fn list_dlq_with_errors(
+    pool: &PgPool,
+    filter: &ListDlqFilter,
+    errors: ErrorHistory,
+) -> Result<Vec<DlqRow>, AwaError> {
     let store = active_queue_storage(pool).await?;
     let schema = store.schema();
     let rows: Vec<QueueStorageDlqRow> = sqlx::query_as(&format!(
@@ -238,7 +256,7 @@ pub async fn list_dlq(pool: &PgPool, filter: &ListDlqFilter) -> Result<Vec<DlqRo
             finalized_at,
             created_at,
             unique_key,
-            payload,
+            {payload} AS payload,
             dlq_reason,
             dlq_at,
             original_run_lease
@@ -258,7 +276,8 @@ pub async fn list_dlq(pool: &PgPool, filter: &ListDlqFilter) -> Result<Vec<DlqRo
           )
         ORDER BY dlq_at DESC, job_id DESC
         LIMIT $6
-        "#
+        "#,
+        payload = errors.payload_sql("payload"),
     ))
     .bind(&filter.kind)
     .bind(&filter.queue)
