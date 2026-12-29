@@ -213,6 +213,11 @@ pub struct InsertOpts {
     pub priority: i16,
     pub max_attempts: i16,
     pub run_at: Option<DateTime<Utc>>,
+    /// Has no effect: an attempt's deadline comes from its queue.
+    #[deprecated(
+        since = "0.7.0",
+        note = "never had any effect; set `deadline_duration` on the queue's `QueueConfig`"
+    )]
     pub deadline_duration: Option<chrono::Duration>,
     pub metadata: serde_json::Value,
     pub tags: Vec<String>,
@@ -226,6 +231,7 @@ pub struct InsertOpts {
 }
 
 impl Default for InsertOpts {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             queue: "default".to_string(),

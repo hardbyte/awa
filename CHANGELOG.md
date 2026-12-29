@@ -4,6 +4,12 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ## [Unreleased]
 
+### Deprecated
+
+- **`InsertOpts::deadline_duration`** (Rust). It never had any effect: an
+  attempt's deadline comes from its queue. Set `deadline_duration` on the
+  queue's `QueueConfig` instead.
+
 ### Fixed
 
 - **A job cancelled at the moment it comes due no longer runs as well.** A

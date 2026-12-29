@@ -95,14 +95,6 @@ fn run_at() -> impl Strategy<Value = Option<DateTime<Utc>>> {
     ]
 }
 
-fn deadline() -> impl Strategy<Value = Option<chrono::Duration>> {
-    prop_oneof![
-        3 => Just(None),
-        2 => (-3_600i64..86_400).prop_map(|secs| Some(chrono::Duration::seconds(secs))),
-        1 => any::<i64>().prop_map(chrono::Duration::try_milliseconds),
-    ]
-}
-
 fn unique() -> impl Strategy<Value = Option<UniqueOpts>> {
     let period = prop_oneof![
         Just(None),
@@ -138,7 +130,6 @@ fn request() -> impl Strategy<Value = Request> {
         int_field(1, 4),
         int_field(1, 1000),
         run_at(),
-        deadline(),
         json_payload(),
         prop::collection::vec(tag(), 0..23),
         unique(),
@@ -152,7 +143,6 @@ fn request() -> impl Strategy<Value = Request> {
                 priority,
                 max_attempts,
                 run_at,
-                deadline_duration,
                 metadata,
                 tags,
                 unique,
@@ -165,11 +155,11 @@ fn request() -> impl Strategy<Value = Request> {
                     priority,
                     max_attempts,
                     run_at,
-                    deadline_duration,
                     metadata,
                     tags,
                     unique,
                     ordering_key,
+                    ..InsertOpts::default()
                 },
             },
         )
