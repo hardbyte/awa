@@ -34,6 +34,8 @@ export interface InsertedJob {
  *
  * `awa.insert_jobs_compat_batch` takes every unique key before it locks a lane, which
  * `awa.insert_job_compat` called row by row can't do. It returns rows in input order.
+ *
+ * `json_to_recordset` turns a JSON null into an SQL NULL, which the function refuses as `args`.
  */
 const INSERT_SQL = `
 SELECT inserted.id::text AS id,
@@ -42,7 +44,7 @@ SELECT inserted.id::text AS id,
 FROM (
     SELECT array_agg(kind ORDER BY ord) AS kinds,
            array_agg(queue ORDER BY ord) AS queues,
-           array_agg(args ORDER BY ord) AS args,
+           array_agg(coalesce(args, 'null') ORDER BY ord) AS args,
            array_agg(state ORDER BY ord) AS states,
            array_agg(priority ORDER BY ord) AS priorities,
            array_agg(max_attempts ORDER BY ord) AS max_attempts,

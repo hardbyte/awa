@@ -86,6 +86,13 @@ test("a batch is all or none, and answers in the order asked", async () => {
   assert.deepEqual(await insertAll(db, []), []);
 });
 
+test("null arguments are stored as JSON null", async () => {
+  const queue = freshQueue();
+  await insertAll(db, [{ kind: "k", args: null, queue }, { kind: "k", args: {}, queue }]);
+  const { rows } = await db.query("SELECT args::text FROM awa.jobs WHERE queue = $1 ORDER BY id", [queue]);
+  assert.deepEqual(rows, [{ args: "null" }, { args: "{}" }]);
+});
+
 test("an ordering key picks the shard that PostgreSQL picks for it", async () => {
   // insert_job_compat hashes the key itself, so the two agree only if this client's hash is right.
   const schema = (await db.query("SELECT awa.active_queue_storage_schema() AS name")).rows[0].name;
