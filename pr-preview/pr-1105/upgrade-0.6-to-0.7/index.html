@@ -3113,8 +3113,8 @@
 
 <h1 id="upgrading-from-06-to-07">Upgrading from 0.6 to 0.7<a class="headerlink" href="#upgrading-from-06-to-07" title="Permanent link">&para;</a></h1>
 <p>This guide takes a running 0.6 fleet to 0.7 without downtime for your application. You migrate the database first, then roll the workers and producers. Jobs keep running throughout, apart from a pause of a few seconds while the migration holds its locks.</p>
-<p><strong>Go to <a href="https://github.com/hardbyte/awa/releases/tag/v0.6.23">0.6.23</a> first</strong>, every process and <code>awa migrate</code>. Before 0.6.23, a job cancelled at the moment it came due could still run. Workers up to 0.6.20 also have the <a href="#2-migrate">cron problem</a> below.</p>
-<p>The steps work from 0.6.20 or later. If you start from a release before 0.6.23, also read the upgrade notes of the 0.6 releases you skip, because 0.7 includes their changes. For an older release, or if queue storage isn't active, start with <a href="#other-starting-points">Other starting points</a>.</p>
+<p><strong>We recommend going to <a href="https://github.com/hardbyte/awa/releases/tag/v0.6.23">0.6.23</a> first</strong>, every process and <code>awa migrate</code>. Before 0.6.23, a job cancelled at the moment it came due could still run. Workers up to 0.6.20 also have the <a href="#2-migrate">cron problem</a> below.</p>
+<p>The steps also work straight from 0.6.20 or later. If you start from a release before 0.6.23, also read the upgrade notes of the 0.6 releases you skip, because 0.7 includes their changes. For an older release, or if queue storage isn't active, start with <a href="#other-starting-points">Other starting points</a>.</p>
 <div class="admonition note">
 <p class="admonition-title">0.7 is in pre-release</p>
 <p>Rehearse this on a copy of your database first.</p>
