@@ -3,7 +3,7 @@ use crate::bulk::{self, BulkBatch, BulkCursor, BulkError, BulkIds};
 use crate::dlq::{ListDlqFilter, RetryFromDlqOpts};
 use crate::error::AwaError;
 use crate::insert::prepare_row_raw;
-use crate::isolation::BeginReadCommitted;
+use crate::isolation::{begin_read_committed_on, BeginReadCommitted};
 use crate::readable::ReadableJson;
 use crate::reschedule::MAX_DELAY;
 use crate::storage_footprint_sql::brin_fsm_empty_pages_sql;
@@ -2925,6 +2925,87 @@ type GroupedClaimCursorAdvances = BTreeMap<
     ),
 >;
 type TerminalCounterKey = (i32, i64, String, i16, i16, i16);
+
+/// How long a cancel keeps trying a job that other transactions keep moving
+/// before reporting it as not cancelled.
+const CANCEL_BUSY_BUDGET: Duration = Duration::from_secs(5);
+
+/// What a transaction found when it looked for a job to cancel.
+enum JobCancel {
+    Cancelled(Box<CancelJobTxResult>),
+    /// Finished, gone, or a running attempt that stayed busy.
+    NotCancelled,
+    /// The job reached a ready lane while the transaction looked for it, and
+    /// the transaction may not hold that lane's claim head. Roll back, so no
+    /// head is waited for out of order, and look again.
+    Moved,
+}
+
+/// The lanes whose claim heads a transaction holds. No claim can take a job
+/// from them until the transaction ends, and every claim that committed
+/// before is visible to its next statement.
+#[derive(Default)]
+struct HeldLanes {
+    queues: Vec<String>,
+    priorities: Vec<i16>,
+    enqueue_shards: Vec<i16>,
+}
+
+impl HeldLanes {
+    fn is_empty(&self) -> bool {
+        self.queues.is_empty()
+    }
+
+    /// SQL true when the ready row `alias` is on a held lane, with the lanes
+    /// bound at `$2`, `$3` and `$4`. `OFFSET 0` keeps it a filter on the rows
+    /// the statement finds by job id, not a join the planner can start from.
+    fn holds_sql(alias: &str) -> String {
+        format!(
+            "EXISTS (
+                SELECT 1
+                FROM unnest($2::text[], $3::smallint[], $4::smallint[])
+                    AS held(queue, priority, enqueue_shard)
+                WHERE held.queue = {alias}.queue
+                  AND held.priority = {alias}.priority
+                  AND held.enqueue_shard = {alias}.enqueue_shard
+                OFFSET 0
+            )"
+        )
+    }
+}
+
+/// Paces the tries of a transaction whose job moved to another lane.
+struct MovedRetry {
+    deadline: Option<Instant>,
+    pause: Duration,
+}
+
+impl MovedRetry {
+    fn new() -> Self {
+        Self {
+            deadline: None,
+            pause: Duration::from_millis(5),
+        }
+    }
+
+    /// Whether [`CANCEL_BUSY_BUDGET`] has passed since the first try that
+    /// found the job on another lane.
+    fn spent(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// Roll `tx` back, which releases its locks, and wait before the next
+    /// try.
+    async fn pause(&mut self, tx: sqlx::Transaction<'_, Postgres>) -> Result<(), AwaError> {
+        tx.rollback().await.map_err(map_sqlx_error)?;
+        self.deadline
+            .get_or_insert_with(|| Instant::now() + CANCEL_BUSY_BUDGET);
+        tokio::time::sleep(self.pause).await;
+        self.pause = (self.pause * 2).min(Duration::from_millis(100));
+        Ok(())
+    }
+}
 
 struct CancelJobTxResult {
     row: JobRow,
@@ -10381,17 +10462,21 @@ impl QueueStorage {
         Ok(None)
     }
 
-    /// Cancel `job_id`, leaving its unique-claim change in the result for the
-    /// caller to apply.
+    /// Cancel `job_id` on a transaction that holds the claim heads of
+    /// `lanes`, locked by [`Self::lock_claim_heads_of_jobs_tx`] for this job
+    /// among others. It looks for a running attempt, then a ready row, then a
+    /// scheduled or retryable row, in statements of their own, so a job that
+    /// is promoted or moved meanwhile can be missed by all of them. The
+    /// result carries the job's unique-claim change for the caller to apply.
     async fn cancel_job_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         job_id: i64,
-    ) -> Result<Option<CancelJobTxResult>, AwaError> {
+        lanes: &HeldLanes,
+    ) -> Result<JobCancel, AwaError> {
         let schema = self.schema();
-        self.lock_claim_heads_of_jobs_tx(tx, &[job_id]).await?;
         if let Some(result) = self.cancel_materialized_job_lease_tx(tx, job_id).await? {
-            return Ok(Some(result));
+            return Ok(JobCancel::Cancelled(Box::new(result)));
         }
 
         if self.lease_claim_receipts() {
@@ -10429,20 +10514,94 @@ impl QueueStorage {
                         .await
                         .map_err(map_sqlx_error)?;
                         self.notify_cancellation_tx(tx, job_id, run_lease).await?;
-                        return Ok(Some(CancelJobTxResult {
+                        return Ok(JobCancel::Cancelled(Box::new(CancelJobTxResult {
                             row: done.into_job_row()?,
                             claim_change,
                             claim_cursor_advance: None,
                             lane: None,
-                        }));
+                        })));
                     }
                 }
             }
             if let Some(result) = self.cancel_materialized_job_lease_tx(tx, job_id).await? {
-                return Ok(Some(result));
+                return Ok(JobCancel::Cancelled(Box::new(result)));
             }
         }
 
+        let result = match self.cancel_ready_job_tx(tx, job_id, lanes).await? {
+            Some(result) => Some(result),
+            None => self.cancel_deferred_job_tx(tx, job_id).await?,
+        };
+        Ok(match result {
+            Some(result) => JobCancel::Cancelled(Box::new(result)),
+            None if self.job_moved_tx(tx, job_id, lanes).await? => JobCancel::Moved,
+            None => JobCancel::NotCancelled,
+        })
+    }
+
+    /// Whether `job_id` reached a ready lane after the transaction locked
+    /// `lanes`, so that the statements since then can have missed it: it has a
+    /// ready row on another lane, whether or not a claim has taken it there,
+    /// or one on a held lane that still waits for a claim.
+    async fn job_moved_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        job_id: i64,
+        lanes: &HeldLanes,
+    ) -> Result<bool, AwaError> {
+        let schema = self.schema();
+        let held = HeldLanes::holds_sql("ready");
+        let claimed = self.ready_row_claimed_sql("ready");
+        sqlx::query_scalar(&format!(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM {schema}.ready_entries AS ready
+                JOIN {schema}.queue_claim_heads AS claims
+                  ON claims.queue = ready.queue
+                 AND claims.priority = ready.priority
+                 AND claims.enqueue_shard = ready.enqueue_shard
+                WHERE ready.job_id = $1
+                  AND (
+                      NOT {held}
+                      OR (
+                          ready.lane_seq >= {schema}.sequence_next_value(claims.seq_name)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM {schema}.ready_tombstones AS tomb
+                              WHERE tomb.queue = ready.queue
+                                AND tomb.priority = ready.priority
+                                AND tomb.enqueue_shard = ready.enqueue_shard
+                                AND tomb.lane_seq = ready.lane_seq
+                                AND tomb.ready_slot = ready.ready_slot
+                                AND tomb.ready_generation = ready.ready_generation
+                          )
+                          AND NOT ({claimed})
+                      )
+                  )
+            )
+            "#
+        ))
+        .bind(job_id)
+        .bind(&lanes.queues)
+        .bind(&lanes.priorities)
+        .bind(&lanes.enqueue_shards)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)
+    }
+
+    /// Cancel `job_id` if it waits unclaimed on one of the held `lanes`.
+    async fn cancel_ready_job_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        job_id: i64,
+        lanes: &HeldLanes,
+    ) -> Result<Option<CancelJobTxResult>, AwaError> {
+        if lanes.is_empty() {
+            return Ok(None);
+        }
+        let schema = self.schema();
+        let held = HeldLanes::holds_sql("ready");
         let claimed = self.ready_row_claimed_sql("ready");
         let ready: Option<ReadyTransitionRow> = sqlx::query_as(&format!(
             r#"
@@ -10454,6 +10613,7 @@ impl QueueStorage {
                  AND claims.priority = ready.priority
                  AND claims.enqueue_shard = ready.enqueue_shard
                 WHERE ready.job_id = $1
+                  AND {held}
                   AND ready.lane_seq >= {schema}.sequence_next_value(claims.seq_name)
                   AND NOT EXISTS (
                       SELECT 1 FROM {schema}.ready_tombstones AS tomb
@@ -10500,6 +10660,9 @@ impl QueueStorage {
             "#
         ))
         .bind(job_id)
+        .bind(&lanes.queues)
+        .bind(&lanes.priorities)
+        .bind(&lanes.enqueue_shards)
         .fetch_optional(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
@@ -10535,7 +10698,16 @@ impl QueueStorage {
                 lane: None,
             }));
         }
+        Ok(None)
+    }
 
+    /// Cancel `job_id` if it is scheduled or retryable.
+    async fn cancel_deferred_job_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        job_id: i64,
+    ) -> Result<Option<CancelJobTxResult>, AwaError> {
+        let schema = self.schema();
         let deferred: Option<DeferredJobRow> = sqlx::query_as(&format!(
             r#"
             DELETE FROM {schema}.deferred_jobs
@@ -10612,22 +10784,52 @@ impl QueueStorage {
     }
 
     pub async fn cancel_job(&self, pool: &PgPool, job_id: i64) -> Result<Option<JobRow>, AwaError> {
-        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
-        let result = self.cancel_job_tx(&mut tx, job_id).await?;
-        self.apply_cancel_claim_changes_tx(&mut tx, result.as_slice())
-            .await?;
-        if let Some((queue, priority)) = result.as_ref().and_then(|result| result.lane.as_ref()) {
-            self.ensure_lane(&mut tx, queue, *priority, 0).await?;
+        let mut conn = pool.acquire().await.map_err(map_sqlx_error)?;
+        let result = self.cancel_job_on(&mut conn, job_id).await?;
+        drop(conn);
+        let Some(result) = result else {
+            return Ok(None);
+        };
+        if let Some(advance) = result.claim_cursor_advance.as_ref() {
+            self.advance_claim_cursors(pool, std::slice::from_ref(advance))
+                .await;
         }
-        tx.commit().await.map_err(map_sqlx_error)?;
-        if let Some(result) = result {
-            if let Some(advance) = result.claim_cursor_advance.as_ref() {
-                self.advance_claim_cursors(pool, std::slice::from_ref(advance))
-                    .await;
+        Ok(Some(result.row))
+    }
+
+    /// Cancel `job_id` in a transaction of its own on `conn`, or in a
+    /// savepoint when `conn` is in one already.
+    async fn cancel_job_on(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        job_id: i64,
+    ) -> Result<Option<CancelJobTxResult>, AwaError> {
+        let mut retry = MovedRetry::new();
+        loop {
+            let mut tx = begin_read_committed_on(conn)
+                .await
+                .map_err(map_sqlx_error)?;
+            let lanes = self.lock_claim_heads_of_jobs_tx(&mut tx, &[job_id]).await?;
+            let result = match self.cancel_job_tx(&mut tx, job_id, &lanes).await? {
+                JobCancel::Cancelled(result) => Some(*result),
+                JobCancel::Moved if !retry.spent() => {
+                    retry.pause(tx).await?;
+                    continue;
+                }
+                JobCancel::Moved => {
+                    tracing::info!(job_id, "cancel left a job that kept moving between lanes");
+                    None
+                }
+                JobCancel::NotCancelled => None,
+            };
+            self.apply_cancel_claim_changes_tx(&mut tx, result.as_slice())
+                .await?;
+            if let Some((queue, priority)) = result.as_ref().and_then(|result| result.lane.as_ref())
+            {
+                self.ensure_lane(&mut tx, queue, *priority, 0).await?;
             }
-            Ok(Some(result.row))
-        } else {
-            Ok(None)
+            tx.commit().await.map_err(map_sqlx_error)?;
+            return Ok(result);
         }
     }
 
@@ -10658,15 +10860,10 @@ impl QueueStorage {
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         job_id: i64,
     ) -> Result<Option<JobRow>, AwaError> {
-        let Some(result) = self.cancel_job_tx(tx, job_id).await? else {
-            return Ok(None);
-        };
-        self.apply_cancel_claim_changes_tx(tx, std::slice::from_ref(&result))
-            .await?;
-        if let Some((queue, priority)) = &result.lane {
-            self.ensure_lane(tx, queue, *priority, 0).await?;
-        }
-        Ok(Some(result.row))
+        Ok(self
+            .cancel_job_on(tx.as_mut(), job_id)
+            .await?
+            .map(|result| result.row))
     }
 
     pub async fn cancel_jobs_by_ids(
@@ -10678,26 +10875,56 @@ impl QueueStorage {
             return Ok(Vec::new());
         }
 
-        let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
-        self.lock_claim_heads_of_jobs_tx(&mut tx, ids).await?;
+        let mut retry = MovedRetry::new();
+        let (rows, claim_cursor_advances) = loop {
+            let mut tx = pool.begin_read_committed().await.map_err(map_sqlx_error)?;
+            let cancelled = self
+                .cancel_jobs_by_ids_inner_tx(&mut tx, ids, retry.spent())
+                .await?;
+            match cancelled {
+                Some(cancelled) => {
+                    tx.commit().await.map_err(map_sqlx_error)?;
+                    break cancelled;
+                }
+                None => retry.pause(tx).await?,
+            }
+        };
+        self.advance_claim_cursors(pool, &claim_cursor_advances)
+            .await;
+        Ok(rows)
+    }
+
+    /// Cancel `ids` with one key-ordered unique-claim pass, after locking the
+    /// claim heads of their lanes and before ensuring any lane. `None` when a
+    /// job moved to another lane meanwhile and the transaction must roll back
+    /// and start again; with `leave_moved`, that job is left out instead.
+    async fn cancel_jobs_by_ids_inner_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        ids: &[i64],
+        leave_moved: bool,
+    ) -> Result<Option<(Vec<JobRow>, Vec<ClaimCursorAdvance>)>, AwaError> {
+        let held = self.lock_claim_heads_of_jobs_tx(tx, ids).await?;
         if self.lease_claim_receipts() {
             // Completion batches take these locks in one statement, in key
             // order; taking them one job at a time could deadlock with one.
             let mut attempts = Vec::new();
             for job_id in ids {
-                if let Some(run_lease) = self.open_receipt_run_lease_tx(&mut tx, *job_id).await? {
+                if let Some(run_lease) = self.open_receipt_run_lease_tx(tx, *job_id).await? {
                     attempts.push((*job_id, run_lease));
                 }
             }
-            self.lock_receipt_attempt_keys_tx(&mut tx, &attempts)
-                .await?;
+            self.lock_receipt_attempt_keys_tx(tx, &attempts).await?;
         }
         let mut results = Vec::with_capacity(ids.len());
         for job_id in ids {
-            results.extend(self.cancel_job_tx(&mut tx, *job_id).await?);
+            match self.cancel_job_tx(tx, *job_id, &held).await? {
+                JobCancel::Cancelled(result) => results.push(*result),
+                JobCancel::Moved if !leave_moved => return Ok(None),
+                JobCancel::Moved | JobCancel::NotCancelled => {}
+            }
         }
-        self.apply_cancel_claim_changes_tx(&mut tx, &results)
-            .await?;
+        self.apply_cancel_claim_changes_tx(tx, &results).await?;
         let mut rows = Vec::with_capacity(results.len());
         let mut claim_cursor_advances = Vec::new();
         let mut lanes = BTreeSet::new();
@@ -10709,12 +10936,9 @@ impl QueueStorage {
             rows.push(result.row);
         }
         for (queue, priority) in &lanes {
-            self.ensure_lane(&mut tx, queue, *priority, 0).await?;
+            self.ensure_lane(tx, queue, *priority, 0).await?;
         }
-        tx.commit().await.map_err(map_sqlx_error)?;
-        self.advance_claim_cursors(pool, &claim_cursor_advances)
-            .await;
-        Ok(rows)
+        Ok(Some((rows, claim_cursor_advances)))
     }
 
     /// Cancel every available, scheduled, retryable and waiting job in
@@ -11342,11 +11566,15 @@ impl QueueStorage {
     /// Lock the claim heads of the lanes holding ready rows of `job_ids`, so
     /// the transaction's next statement sees any claim of those rows that was
     /// in progress. See [`Self::lock_claim_heads_tx`].
+    ///
+    /// Returns the lanes it locked. A job can reach another lane afterwards,
+    /// by promotion, a retry, a move or priority aging, and may be claimed
+    /// there unseen, so take a job out of a lane only if it is one of these.
     async fn lock_claim_heads_of_jobs_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         job_ids: &[i64],
-    ) -> Result<(), AwaError> {
+    ) -> Result<HeldLanes, AwaError> {
         self.lock_claim_heads_of_jobs_with_wait_tx(tx, job_ids, false)
             .await
     }
@@ -11356,12 +11584,12 @@ impl QueueStorage {
         tx: &mut sqlx::Transaction<'_, Postgres>,
         job_ids: &[i64],
         nowait: bool,
-    ) -> Result<(), AwaError> {
+    ) -> Result<HeldLanes, AwaError> {
         let schema = self.schema();
         let wait_clause = if nowait { "NOWAIT" } else { "" };
-        sqlx::query(&format!(
+        let lanes: Vec<(String, i16, i16)> = sqlx::query_as(&format!(
             r#"
-            SELECT 1
+            SELECT claims.queue, claims.priority, claims.enqueue_shard
             FROM {schema}.queue_claim_heads AS claims
             WHERE (claims.queue, claims.priority, claims.enqueue_shard) IN (
                 SELECT ready.queue, ready.priority, ready.enqueue_shard
@@ -11373,10 +11601,16 @@ impl QueueStorage {
             "#
         ))
         .bind(job_ids)
-        .execute(tx.as_mut())
+        .fetch_all(tx.as_mut())
         .await
         .map_err(map_sqlx_error)?;
-        Ok(())
+        let mut held = HeldLanes::default();
+        for (queue, priority, enqueue_shard) in lanes {
+            held.queues.push(queue);
+            held.priorities.push(priority);
+            held.enqueue_shards.push(enqueue_shard);
+        }
+        Ok(held)
     }
 
     /// Lock the claim heads of `lanes`. A claim holds its lane's head until
@@ -12274,17 +12508,52 @@ impl QueueStorage {
         Ok(true)
     }
 
-    async fn move_ready_batch_fields_tx<'a>(
+    /// Lock the ready lane of `job_id` and its row there, for a move out of
+    /// that lane. `None` when the job doesn't wait unclaimed on a ready lane.
+    async fn lock_ready_job_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         job_id: i64,
-        queue: Option<&str>,
-        priority: Option<i16>,
-    ) -> Result<ReadyBatchMoveResult, AwaError> {
+    ) -> Result<Option<ReadyTransitionRow>, AwaError> {
+        let mut retry = MovedRetry::new();
+        loop {
+            // The savepoint lets a try that finds the job on another lane give
+            // back the heads it holds before it waits for that lane's.
+            // isolation: a savepoint, at the enclosing transaction's level
+            let mut step = tx.begin().await.map_err(map_sqlx_error)?;
+            let lanes = self
+                .lock_claim_heads_of_jobs_tx(&mut step, &[job_id])
+                .await?;
+            let ready = self
+                .ready_job_on_lanes_tx(&mut step, job_id, &lanes)
+                .await?;
+            if ready.is_none()
+                && !retry.spent()
+                && self.job_moved_tx(&mut step, job_id, &lanes).await?
+            {
+                retry.pause(step).await?;
+                continue;
+            }
+            step.commit().await.map_err(map_sqlx_error)?;
+            return Ok(ready);
+        }
+    }
+
+    /// Lock and return the ready row of `job_id` if it waits unclaimed on one
+    /// of the held `lanes`.
+    async fn ready_job_on_lanes_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        job_id: i64,
+        lanes: &HeldLanes,
+    ) -> Result<Option<ReadyTransitionRow>, AwaError> {
+        if lanes.is_empty() {
+            return Ok(None);
+        }
         let schema = self.schema();
-        self.lock_claim_heads_of_jobs_tx(tx, &[job_id]).await?;
+        let held = HeldLanes::holds_sql("ready");
         let claimed = self.ready_row_claimed_sql("ready");
-        let ready: Option<ReadyTransitionRow> = sqlx::query_as(&format!(
+        sqlx::query_as(&format!(
             r#"
             WITH target AS (
                 SELECT ready.*
@@ -12294,6 +12563,7 @@ impl QueueStorage {
                  AND claims.priority = ready.priority
                  AND claims.enqueue_shard = ready.enqueue_shard
                 WHERE ready.job_id = $1
+                  AND {held}
                   AND ready.lane_seq >= {schema}.sequence_next_value(claims.seq_name)
                   AND NOT EXISTS (
                       SELECT 1 FROM {schema}.ready_tombstones AS tomb
@@ -12332,11 +12602,23 @@ impl QueueStorage {
             "#
         ))
         .bind(job_id)
+        .bind(&lanes.queues)
+        .bind(&lanes.priorities)
+        .bind(&lanes.enqueue_shards)
         .fetch_optional(tx.as_mut())
         .await
-        .map_err(map_sqlx_error)?;
+        .map_err(map_sqlx_error)
+    }
 
-        let Some(ready) = ready else {
+    async fn move_ready_batch_fields_tx<'a>(
+        &self,
+        tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
+        job_id: i64,
+        queue: Option<&str>,
+        priority: Option<i16>,
+    ) -> Result<ReadyBatchMoveResult, AwaError> {
+        let schema = self.schema();
+        let Some(ready) = self.lock_ready_job_tx(tx, job_id).await? else {
             return Ok(ReadyBatchMoveResult { moved: false });
         };
 
