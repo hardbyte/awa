@@ -4,12 +4,38 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ## [Unreleased]
 
-### Fixed
+## [0.6.23] — 2026-12-29
+
+Recommended for everyone on 0.6, and most of all if you cancel or move scheduled jobs, or if your jobs collect long error histories. A cancelled job could still run, and `awa serve` could grow past 1 GB while it listed or retried jobs that had failed many times.
+
+0.6.22 reached crates.io but not PyPI, and it has no Docker image. If you use Awa from Python, the CLI or Docker, this release also brings you everything in [0.6.22](https://github.com/hardbyte/awa/blob/v0.6.23/CHANGELOG.md#0622--2026-12-25), so follow the notes for 0.6.21 below.
+
+### Upgrading
+
+**From 0.6.22,** there is nothing to migrate.
+
+**From 0.6.21 or earlier:**
+
+- **Run `awa migrate`.** The schema version does not change. It replaces the function behind the `awa.jobs` view with a faster one, and earlier 0.6 workers run the same before and after it.
+- **Inserts from Rust and Python now refuse `args` and `metadata` nested more than 100 levels deep.** Workers can't read a job back from about 128 levels.
+- **A unique job can now end as cancelled with `claimed as duplicate`.** This happens only when its `states` name `running` but leave out `available`, and an identical job holds the key. Before, it stopped the queue.
+- **Coming from a release before 0.6.21, also read the notes of each release in between.**
+
+**From any 0.6 release:**
+
+- **If a script reads errors from the HTTP job lists, change it before you upgrade `awa serve`.** `GET /api/jobs` and `GET /api/dlq` now return at most 5 errors for each job, the latest ones. Read `GET /api/jobs/{id}` or `GET /api/dlq/{id}` for all of them. The CLI, Python and Rust still return every error.
+- **Upgrade everything that cancels jobs or changes their queue or priority, not only the workers.** The bug affects queue storage, and the fix is in the process that sends the cancel or the change: your application, the CLI, `awa serve`, or a worker that runs batch operations. One on an earlier release keeps the bug until you upgrade it.
+- **Old and new versions run together, in any order.** To go back, start the earlier version again and leave the database as it is.
+
+### Changed
 
 - **`awa serve`'s job lists send only each job's latest 5 errors** (#1071). `GET /api/jobs` and `GET /api/dlq` sent whole error histories, which have no limit: ten clients that listed 100 jobs with 1,000 errors each took `awa serve` to about 1 GB, now under 30 MB. PostgreSQL drops the older entries. `GET /api/jobs/{id}` and `GET /api/dlq/{id}` still return them all, and so do the CLI, Python and Rust. An API client that reads `errors` from a list sees at most 5 entries. No migration.
-- **`awa.queue.lag` falls back to 0 when a queue drains** (#1074). The maintenance leader recorded no value for a queue without available jobs, so the gauge kept exporting the last age it saw: the dashboards showed a waiting job that was gone, and the queue lag alert could keep firing. No migration.
+
+### Fixed
+
 - **A job cancelled at the moment it comes due no longer runs as well.** A cancel that met the promotion of a scheduled or retried job, a move of the job to another queue or priority, or priority aging could report success while a worker ran the job, which was then recorded as both cancelled and completed. If a worker takes the job first, the cancel now stops that attempt, as it does for any running job. In the same moment, changing a job's queue or priority could run it twice, and cancelling one could report it as not found. No migration.
 - **Retrying dead letters in bulk no longer makes `awa serve` grow with their error histories.** Each batch of up to 1,000 jobs was read whole, and an error history has no limit. With 1,000 errors a job, 16 bulk retries of 300 jobs took `awa serve` to 1.8 GB, most of it freed memory that the process kept; 3,500 jobs with 25 errors each took it to 180 MB. PostgreSQL now moves the jobs itself, and in the same tests the server stays under 60 MB and 20 MB. This covers `POST /api/dlq/bulk-retry`, `awa dlq retry-bulk`, Python's `bulk_retry_from_dlq` and the Rust functions behind them. A dead letter whose arguments or metadata a worker can't read, such as a number `1e400` from SQL, also keeps them, where a retry used to replace them by a note. No migration.
+- **`awa.queue.lag` falls back to 0 when a queue drains** (#1074). The maintenance leader recorded no value for a queue without available jobs, so the gauge kept exporting the last age it saw: the dashboards showed a waiting job that was gone, and the queue lag alert could keep firing. No migration.
 
 ## [0.6.22] — 2026-12-25
 
