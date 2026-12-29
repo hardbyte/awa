@@ -9,8 +9,14 @@ on:
     paths: &paths
       - .github/workflows/blood-models.yml
       - correctness/blood/**
+      - awa-model/src/unique_claims.rs
+      - awa/tests/unique_claim_replay_test.rs
   pull_request:
     paths: *paths
+  schedule:
+    # Prune, retry and the DLQ are all over the storage code, and the replay is too slow for each of its
+    # pull requests.
+    - cron: "43 14 * * 1"
   workflow_dispatch:
 
 concurrency:
@@ -49,3 +55,46 @@ jobs:
           blood check
           blood lint
           blood test --release
+
+  replay:
+    name: Replay the unique key model on Awa
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: awa_test
+        ports:
+          - 5432:5432
+        options: >-
+          --shm-size=256m
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/awa_test
+      SQLX_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Blood
+        run: |
+          installer="$RUNNER_TEMP/install-blood.sh"
+          curl -fsSL -o "$installer" \
+            "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
+          echo "$BLOOD_INSTALLER_SHA256  $installer" | sha256sum --check
+          sh "$installer" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Print the walks
+        working-directory: correctness/blood
+        run: |
+          blood pkg fetch
+          blood run awa_models.unique_claim_lifetime.main > "$RUNNER_TEMP/walks.jsonl"
+      - name: Repeat them on Awa
+        env:
+          AWA_MODEL_WALKS: ${{ runner.temp }}/walks.jsonl
+        run: cargo test -p awa --test unique_claim_replay_test -- --ignored --nocapture

@@ -1,0 +1,191 @@
+/// Prints walks that together take every step of the model, for `awa/tests/unique_claim_replay_test.rs`
+/// to repeat on Awa itself.
+///
+/// The walks run one transaction at a time, so a sweep is one step here, and the interleavings with a
+/// sweep that is under way stay a matter for the model alone.
+namespace awa_models.unique_claim_lifetime
+
+/// One step for Awa to repeat. A refused one is a request the model forbids, and leaves the state as it
+/// is.
+@derive(Eq, Copy)
+priv struct Edge { priv act: Act, priv refused: bool, priv to: u64 }
+
+priv struct Graph { priv states: Vec<State>, priv edges: Vec<Vec<Edge>> }
+
+priv fn job_name(job: Job) -> str {
+    match job { .Live => "live", .Done => "done", .Failed => "failed", .New | .Gone | .Purged => "none" }
+}
+
+/// What Awa must show after a step: who has the key, and each job's state and place.
+@derive(std.Json)
+priv struct Seen { claim: str, jobs: Vec<str> }
+
+@derive(std.Json)
+priv struct Step { act: str, refused: bool, then: Seen }
+
+/// One walk from an initial state, with the options its jobs share.
+@derive(std.Json)
+priv struct Walk { keeps_done: bool, keeps_failed: bool, period: bool, start: Seen, steps: Vec<Step> }
+
+priv fn describe(m: Model, s: State) -> Seen {
+    let claim = match s.claim {
+        .Free => "free",
+        .Leaked => "leaked",
+        .Held => "held",
+        .Job(j) => "job $j",
+    }
+    let jobs: Vec<str> = []
+    for j in 0..m.jobs {
+        let place = match s.places[j] {
+            .Nowhere => "",
+            .Dlq => " in dlq",
+            .Slot(slot) => if slot == s.current { " in open" } else { " in sealed" },
+        }
+        jobs.push("${job_name(s.jobs[j])}$place")
+    }
+    Seen { claim, jobs }
+}
+
+priv fn act_name(a: Act) -> str {
+    match a {
+        .Enqueue(j) => "enqueue $j",
+        .Complete(j) => "complete $j",
+        .Fail(j) => "fail $j",
+        .MoveToDlq(j) => "move_to_dlq $j",
+        .PurgeDlq(j) => "purge_dlq $j",
+        .Retry(j) => "retry $j",
+        .Rotate => "rotate",
+        .Prune { carry, .. } => if carry { "prune_and_carry" } else { "prune" },
+        .SweepLook(_) | .SweepDelete(_) => "sweep",
+        .PeriodEnds => "period_ends",
+    }
+}
+
+/// A sweep that starts and ends with nothing in between.
+priv fn sweep(m: Model, s: State) -> Option<State> {
+    let .Some(seen) = sweep_look(s, 0) else { return .None }
+    sweep_delete(m, seen, 0)
+}
+
+/// Whether Awa should be asked for `a` although the model forbids it: another job, or a period, has the
+/// key, or the slot still has a live job.
+priv fn refusable(m: Model, s: State, a: Act) -> bool {
+    match a {
+        .Enqueue(j) => { let free = s; free.claim = .Free; enqueue(m, free, j) is .Some(_) },
+        .Retry(j) => s.jobs[j.to_u64()] is .Failed,
+        .Prune { slot, .. } => {
+            for j in 0..m.jobs {
+                if slot != s.current && s.places[j] == .Slot(slot) && s.jobs[j] is .Live { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn number_of(mut g: Graph, mut numbers: std.Map<State, u64>, s: State) -> u64 {
+    if numbers.get_cloned(s) is .Some(n) { return n }
+    let n = g.states.len()
+    g.states.push(s)
+    g.edges.push([])
+    numbers.insert(s, n)
+    n
+}
+
+priv fn graph(m: Model) -> Graph {
+    let g = Graph { states: [], edges: [] }
+    let numbers = std.Map.new<State, u64>()
+    let starts: Vec<State> = []
+    verify.Model.init(m, mut starts)
+    for s in starts { let _ = number_of(mut g, mut numbers, s) }
+    let at: u64 = 0
+    while at < g.states.len() {
+        let s = g.states[at]
+        let acts: Vec<Act> = [.SweepLook(0), .PeriodEnds, .Rotate]
+        for carry in [true, false] { acts.push(.Prune { slot: 1 - s.current, carry }) }
+        for i in 0..m.jobs {
+            let j = i.to_u8()
+            acts.push(.Enqueue(j)); acts.push(.Complete(j)); acts.push(.Fail(j))
+            acts.push(.MoveToDlq(j)); acts.push(.PurgeDlq(j)); acts.push(.Retry(j))
+        }
+        for act in acts {
+            let after = if act is .SweepLook(_) { sweep(m, s) } else { next(m, s, act) }
+            if after is .Some(to) {
+                let n = number_of(mut g, mut numbers, to)
+                g.edges[at].push(Edge { act, refused: false, to: n })
+            } else if refusable(m, s, act) {
+                g.edges[at].push(Edge { act, refused: true, to: at })
+            }
+        }
+        at += 1
+    }
+    g
+}
+
+/// The shortest way from `from` to a state with a step that no walk has taken yet, that step included.
+priv fn way_to_new(g: Graph, taken: Vec<Vec<bool>>, from: u64) -> Option<Vec<(u64, u64)>> {
+    let back: std.Map<u64, (u64, u64)> = std.Map.new()
+    let queue: Vec<u64> = [from]
+    let head: u64 = 0
+    while head < queue.len() {
+        let at = queue[head]
+        head += 1
+        for e in 0..g.edges[at].len() {
+            let to = g.edges[at][e].to
+            if !taken[at][e] {
+                let way: Vec<(u64, u64)> = [(at, e)]
+                let cur = at
+                while cur != from {
+                    let .Some(step) = back.get_cloned(cur) else { return .None }
+                    way.push(step)
+                    cur = step.0
+                }
+                way.reverse()
+                return .Some(way)
+            }
+            if to != from && back.get_cloned(to) is .None {
+                back.insert(to, (at, e))
+                queue.push(to)
+            }
+        }
+    }
+    .None
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m = Model { sweepers: 1 }
+    let g = graph(m)
+    let taken = [Vec.filled<bool>(row.len(), false) for row in g.edges]
+    let roots: Vec<State> = []
+    verify.Model.init(m, mut roots)
+    for root in 0..roots.len() {
+        while way_to_new(g, taken, root) is .Some(first) {
+            let start = roots[root]
+            let steps: Vec<Step> = []
+            let way = first
+            while true {
+                for step in way {
+                    let edge = g.edges[step.0][step.1]
+                    taken[step.0][step.1] = true
+                    steps.push(Step { act: act_name(edge.act), refused: edge.refused, then: describe(m, g.states[edge.to]) })
+                }
+                let last = way[way.len() - 1]
+                let here = g.edges[last.0][last.1].to
+                let .Some(more) = way_to_new(g, taken, here) else { break }
+                way = more
+            }
+            let walk = Walk {
+                keeps_done: start.keeps_done,
+                keeps_failed: start.keeps_failed,
+                period: start.period,
+                start: describe(m, start),
+                steps,
+            }
+            std.sys.Stdio.write_out(std.json.encode(walk))?
+            std.sys.Stdio.write_out("\n")?
+        }
+    }
+    let edges: u64 = 0
+    for row in g.edges { edges += row.len() }
+    std.sys.Stdio.eprintln("${g.states.len()} states, $edges steps")
+}

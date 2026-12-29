@@ -309,6 +309,8 @@ The Rust `retry_from_dlq` contract says: if a replacement owns the unique-claim 
 | `SweepLook`, `SweepDelete` | the snapshot and the delete of `release_stale_unique_claims`; `TableLock` is its `ACCESS SHARE` lock on the job tables |
 | `Leaked` | a claim left by a release before 0.6.21 |
 
+`unique_claim_replay_test` repeats every step of the model on Awa, one transaction at a time.
+
 Not modelled: several schemas, cancelled jobs and DLQ purge, which release the key like `Finish`, and an older leader that prunes without a hold. `unique_claim_lifetime_test` covers the first two.
 
 ## ADR-023 receipt-plane coverage
