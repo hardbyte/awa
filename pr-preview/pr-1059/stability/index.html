@@ -2149,6 +2149,8 @@
       
         
       
+        
+      
     
     
     
@@ -2277,6 +2279,34 @@
     
   
     Python API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../add-jobs-from-sql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Add jobs from SQL
   
 
     
@@ -2909,13 +2939,18 @@ changelog will say so explicitly.</p>
 </tr>
 <tr>
 <td><strong>SQL producer contract</strong></td>
-<td><code>awa.insert_job_compat(...)</code> and, from schema v057, <code>awa.insert_jobs_compat_batch(...)</code>, as the <a href="../reference/sql-producer-contract/">contract page</a> describes them: signatures, semantics, SQLSTATEs, BLAKE3 <code>unique_key</code> derivation, and <code>ordering_key</code> shard hash, versioned against <code>awa.schema_version</code>. Both remain covered until <a href="https://github.com/hardbyte/awa/issues/342">#342</a> ships <code>awa.insert_job(...)</code> with its contract artifacts and completes the documented migration/deprecation step.</td>
-<td>Other internal functions and direct DML against storage tables. The physical implementation behind the compatibility entry points may change without changing its covered contract.</td>
+<td><code>awa.insert_job(kind, queue, args, opts)</code> from 0.7.0 (schema v080), as <a href="../add-jobs-from-sql/">its page</a> describes it: the signature, the keys in <code>opts</code>, the result, the SQLSTATEs and the <code>unique_key</code> derivation. A minor release may add keys to <code>opts</code>.</td>
+<td>The text of error messages. The functions it calls, and direct DML against storage tables.</td>
+</tr>
+<tr>
+<td><strong>SQL producer contract, lower level</strong></td>
+<td><code>awa.insert_job_compat(...)</code> and, from schema v057, <code>awa.insert_jobs_compat_batch(...)</code>, as the <a href="../reference/sql-producer-contract/">contract page</a> describes them: signatures, semantics, SQLSTATEs, BLAKE3 <code>unique_key</code> derivation, and <code>ordering_key</code> shard hash, versioned against <code>awa.schema_version</code>. They leave the state, the unique key and the JSON limits to the caller, so prefer <code>awa.insert_job</code> for a single job. Both stay covered until a release deprecates them under the policy above.</td>
+<td>Other internal functions and direct DML against storage tables. The physical implementation behind these functions may change without changing their covered contract.</td>
 </tr>
 <tr>
 <td><strong>Preview clients</strong> (<a href="../adr/059-clients-in-other-languages/">ADR-059</a>; today <code>awa-blood</code> and <code>awa-typescript</code>)</td>
 <td>Nothing. Any release may change or remove one without notice.</td>
-<td>All of it. The SQL producer contract they call is covered by the row above.</td>
+<td>All of it. The SQL producer contract they call is covered by the rows above.</td>
 </tr>
 <tr>
 <td><strong>Terminal read surface</strong></td>
@@ -2958,21 +2993,14 @@ changelog will say so explicitly.</p>
 <p>The table above lists shipped contracts. Accepting an ADR does not add a public surface before its
 implementation, documentation, conformance evidence, and release note land together:</p>
 <ul>
-<li><a href="https://github.com/hardbyte/awa/issues/342">#342</a> and ADR-043 reserve <code>awa.insert_job(...)</code> as the
-  future clean, single-signature SQL producer capability. Its final
-  <code>opts jsonb DEFAULT '{}'::jsonb</code> argument is the sole extension point, and PostgreSQL computes the
-  ADR-033 concurrency digest and shard authoritatively from logical keys. Until it ships,
-  <code>insert_job_compat</code> remains the covered transitional producer entry point rather than becoming
-  internal by documentation alone.</li>
 <li><a href="../adr/042-caller-owned-finalization-transactions/">ADR-042</a> reserves
   <code>&lt;queue_storage_schema&gt;.complete_job(...)</code> and its receipt/error/version semantics for
   caller-owned finalization. The function is not shipped and is not yet an active SQL worker
   surface.</li>
-<li><a href="../adr/033-per-key-execution-control/">ADR-033</a> adds the future domain-separated SHA-256
-  <code>concurrency_key</code> digest and ordering/concurrency shard-precedence vectors to #342's contract
-  gate; those promises become active only with the implementing release. The digest algorithm
-  differs from <code>unique_key</code>'s client-side BLAKE3 (ADR-002) by design — PostgreSQL computes the
-  concurrency digest authoritatively and has no native BLAKE3.</li>
+<li><a href="../adr/033-per-key-execution-control/">ADR-033</a> adds a <code>concurrency_key</code> option to
+  <code>awa.insert_job</code>, whose domain-separated SHA-256 digest PostgreSQL computes, and
+  ordering/concurrency shard-precedence vectors. Until the implementing release,
+  <code>awa.insert_job</code> refuses the option as unknown.</li>
 </ul>
 <p>The implementation PR for each surface must add or replace the corresponding table row, ship the
 referenced conformance artifacts, and record any transition from an older covered entry point in

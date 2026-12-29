@@ -2141,6 +2141,8 @@
       
         
       
+        
+      
     
     
     
@@ -2266,6 +2268,34 @@
     
   
     Python API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../add-jobs-from-sql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Add jobs from SQL
   
 
     
@@ -3059,7 +3089,7 @@
 <h2 id="implementation">Implementation<a class="headerlink" href="#implementation" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Outcome surface.</strong> <code>Outcome::{Completed, Retried, Exhausted, Cancelled, WaitingForCallback, Rescued}</code>. <code>Started</code> is intentionally excluded — claim-time enqueue would join the dispatcher's hot path, and the durable-side-effect use case for "job started" is uncommon. Observation belongs to <code>on_event</code>. <code>on_started_enqueue</code> is not blocked by anything in this design; whether to add it is left as an open question rather than a v1 commitment.</li>
-<li><strong>Builder API.</strong> Each outcome has a pair of builders: <code>on_&lt;outcome&gt;_enqueue</code> (closure returns <code>JobArgs</code>) and <code>on_&lt;outcome&gt;_enqueue_with</code> (closure returns <code>Option&lt;EnqueueRequest&lt;F&gt;&gt;</code>: <code>Some</code> with <code>InsertOpts</code> overrides — queue, priority, max_attempts, metadata, tags, unique, run_at, deadline_duration, ordering_key — or <code>None</code> to enqueue nothing, per the <a href="#amendment-conditional-registered-follow-ups">amendment</a>).</li>
+<li><strong>Builder API.</strong> Each outcome has a pair of builders: <code>on_&lt;outcome&gt;_enqueue</code> (closure returns <code>JobArgs</code>) and <code>on_&lt;outcome&gt;_enqueue_with</code> (closure returns <code>Option&lt;EnqueueRequest&lt;F&gt;&gt;</code>: <code>Some</code> with <code>InsertOpts</code> overrides — queue, priority, max_attempts, metadata, tags, unique, run_at, ordering_key — or <code>None</code> to enqueue nothing, per the <a href="#amendment-conditional-registered-follow-ups">amendment</a>).</li>
 <li><strong>Closure signatures</strong> carry the per-outcome context: Completed/WaitingForCallback: <code>(args, &amp;job_row)</code>; Cancelled: <code>(args, &amp;job_row, &amp;reason)</code>; Retried: <code>(args, &amp;job_row, &amp;error, attempt, next_run_at)</code>; Exhausted: <code>(args, &amp;job_row, &amp;error, attempt)</code>; Rescued: <code>(args, &amp;job_row, RescueReason)</code>.</li>
 <li><strong>Rescued event variant.</strong> Maintenance rescues fire <code>JobEvent::Rescued { args, job, reason: RescueReason }</code> alongside the follow-up spec dispatch, keeping rescue context distinct from Retried/Exhausted rather than overloading either.</li>
 </ul>

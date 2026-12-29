@@ -48,7 +48,7 @@ Each DLQ row carries:
     - Anything else is the reason an operator passed to `awa dlq move`.
 - `dlq_at` — when the job entered the DLQ.
 - `original_run_lease` — the run-lease the job held at the moment it failed.
-- The full error history from the `payload.errors[]` array.
+- The full error history from the `payload.errors[]` array. `GET /api/dlq` returns the latest 5 entries of each job; `GET /api/dlq/{id}` returns them all.
 - Original args, payload, queue, kind, and lifecycle timestamps.
 
 ## Retrying

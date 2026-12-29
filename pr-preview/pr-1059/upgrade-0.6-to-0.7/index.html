@@ -1908,6 +1908,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Unique jobs">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#unique-keys-that-change" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Unique keys that change
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
         
           <li class="md-nav__item">
@@ -2403,6 +2420,8 @@
       
         
       
+        
+      
     
     
     
@@ -2528,6 +2547,34 @@
     
   
     Python API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../add-jobs-from-sql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Add jobs from SQL
   
 
     
@@ -2896,6 +2943,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Unique jobs">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#unique-keys-that-change" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Unique keys that change
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
         
           <li class="md-nav__item">
@@ -3076,7 +3140,7 @@
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="k">REVOKE</span><span class="w"> </span><span class="k">TRIGGER</span><span class="p">,</span><span class="w"> </span><span class="k">REFERENCES</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="k">ALL</span><span class="w"> </span><span class="n">TABLES</span><span class="w"> </span><span class="k">IN</span><span class="w"> </span><span class="k">SCHEMA</span><span class="w"> </span><span class="n">awa</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
 </span></code></pre></div>
 <p><strong>Your application doesn't migrate at startup.</strong> After the 0.7 migration, a 0.6 process that calls <code>migrate()</code> when it starts fails with <code>schema not migrated: expected version 40, found …</code>. A 0.6 pod that restarts during the rollout would then not come back. Move the call to a deploy step first.</p>
-<p><strong>Your code and scripts are ready.</strong> Read <a href="#what-changes-for-your-code">What changes for your code</a>, above all if you use unique jobs.</p>
+<p><strong>Your code and scripts are ready.</strong> Read <a href="#what-changes-for-your-code">What changes for your code</a>, above all if you use unique jobs. A few producers, mostly Rust builds with <code>serde_json</code>'s <code>preserve_order</code> feature, compute new unique keys in 0.7, so a job can be stored twice around the upgrade: <a href="#unique-keys-that-change">check whether yours is one</a>.</p>
 <p>Take a backup. There is no schema downgrade.</p>
 <h2 id="2-migrate">2. Migrate<a class="headerlink" href="#2-migrate" title="Permanent link">&para;</a></h2>
 <p>Pick a quiet moment. The migration is one transaction, and enqueues, claims and completions wait while it runs. It took about 5 seconds beside a live 0.6.20 worker on a small test database.</p>
@@ -3142,6 +3206,24 @@
 <p>A unique key is now released when its job is pruned, which on a busy queue can be seconds after the job finishes. In 0.6.20 the key of a pruned job stayed claimed for ever. 0.6.21 and later already behave this way.</p>
 <p>If you rely on a finished job to block duplicates for a while, including with <code>by_period</code>, use <code>unique_for_period</code> (Rust) or <code>unique_opts={"period": ...}</code> (Python). The key is then held until the window ends. The hold is reliable from the first window that starts after every worker has been upgraded; a window that is open during the rollout can still accept a duplicate.</p>
 <p>The maintenance leader deletes claims that earlier releases left behind. <code>awa storage release-unique-claims</code> does it at once, and <code>--dry-run</code> counts them.</p>
+<h4 id="unique-keys-that-change">Unique keys that change<a class="headerlink" href="#unique-keys-that-change" title="Permanent link">&para;</a></h4>
+<p>A job that is unique by its args gets a different key in 0.7 in these cases:</p>
+<ul>
+<li><strong>A Rust build turns on <code>serde_json</code>'s <code>preserve_order</code> feature</strong>, and the fields of the args aren't in alphabetical order.</li>
+<li><strong>A Rust build turns on <code>arbitrary_precision</code></strong>, and the args come from JSON text with a number in another spelling, such as <code>1e2</code> for <code>100.0</code>.</li>
+<li><strong>A Rust build uses <code>serde_json</code> 1.0.146 or earlier</strong>, and the args hold a float of 1e16 or more, or of -1e16 or less. Applications on 1.0.147 or later already have the 0.7 key.</li>
+<li><strong>A Python producer's args hold an integer from 2^63 to 2^64 - 1.</strong> 0.6 turned such an integer into a float, both for the key and in the stored args. 0.7.0-alpha.2 was the first release to keep it exact.</li>
+</ul>
+<p>In a Rust application, any dependency can turn a feature on. Run this with the <code>-p</code>, <code>--target</code> and feature flags of your production build, since each of them can change the answer. If it prints nothing, that build has neither:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>cargo<span class="w"> </span>tree<span class="w"> </span>-e<span class="w"> </span>features<span class="w"> </span>-i<span class="w"> </span>serde_json<span class="w"> </span><span class="p">|</span><span class="w"> </span>grep<span class="w"> </span>-E<span class="w"> </span><span class="s1">'preserve_order|arbitrary_precision'</span>
+</span></code></pre></div>
+<p>All other keys stay the same.</p>
+<p>A changed key doesn't match the key that a job from before the upgrade holds. The same job can then be added again under its new key, and <code>cancel_by_unique_key</code> finds only jobs with the new one. This can happen:</p>
+<ul>
+<li><strong>While old and new producers run side by side</strong>, also when you roll producers back to 0.6.</li>
+<li><strong>As long as a job from before the upgrade still holds its key.</strong> That can be after it has finished. With the default <code>states</code>, a completed job holds its key until it is pruned, and with a period the key is held until the period ends.</li>
+</ul>
+<p>So draining the queue doesn't rule out a duplicate. If your handler can't take one, stop the old producers before the new ones start, and don't add a job again that 0.6 already added until its old key would have been released.</p>
 <h3 id="retries">Retries<a class="headerlink" href="#retries" title="Permanent link">&para;</a></h3>
 <p>Retry delays spread over a wider range: between half and one and a half times <code>2^attempt</code> seconds, where it was between 1 and 1.25 times. This applies to every worker as soon as the migration commits. <code>RetryAfter</code> and <code>Snooze</code> are unchanged.</p>
 <h3 id="cli-and-scripts">CLI and scripts<a class="headerlink" href="#cli-and-scripts" title="Permanent link">&para;</a></h3>
@@ -3176,6 +3258,7 @@
 <li><code>batch_size=</code> is gone from <code>retry_failed</code>, <code>discard_failed</code>, <code>drain_queue</code>, <code>bulk_retry_from_dlq</code>, <code>bulk_move_failed_to_dlq</code> and <code>purge_dlq</code>. Passing it raises <code>TypeError</code>.</li>
 <li><code>bulk_retry_from_dlq</code> and <code>purge_dlq</code> return the batch operation as a dict, not a count.</li>
 <li><code>purge_dlq(before_id=..., before_dlq_at=...)</code> is now <code>purge_dlq_before(...)</code>.</li>
+<li>Adding a job through <code>awa.Client</code> or <code>awa.AsyncClient</code> raises <code>awa.ValidationError</code> if its args or metadata hold an integer below -2^63 or above 2^64 - 1, whether or not the job is unique. 0.6 rounded such an integer to a float. Send it as a string.</li>
 <li><code>awa.schema_patches()</code> is gone. 0.7 has numbered migrations only.</li>
 <li><code>insert_many</code> on a transaction sends its jobs as one batch instead of one at a time, so large batches are much faster. It needs the same function as <a href="#rust">Rust's</a>, and refuses a batch with more than 1 GB of payload: split it.</li>
 </ul>
@@ -3193,9 +3276,11 @@
 <h3 id="http-api">HTTP API<a class="headerlink" href="#http-api" title="Permanent link">&para;</a></h3>
 <ul>
 <li><code>GET /api/jobs</code>, <code>/api/jobs/count</code> and <code>/api/dlq</code> answer 400 to a query parameter they don't know. 0.6 ignored it.</li>
+<li><code>GET /api/jobs</code> and <code>GET /api/dlq</code> return only each job's latest 5 errors. Read <code>/api/jobs/{id}</code> or <code>/api/dlq/{id}</code> for the whole history. The sample jobs in the preview of a batch operation are cut the same way, in every client.</li>
 <li>To retry or purge dead letters by any filter, use <code>POST /api/dlq/retry-matching</code> and <code>/api/dlq/purge-matching</code>. The old <code>/bulk-retry</code> and <code>/bulk-purge</code> accept only the fields they had in 0.6.</li>
 </ul>
 <h3 id="deprecated">Deprecated<a class="headerlink" href="#deprecated" title="Permanent link">&para;</a></h3>
+<p><code>InsertOpts::deadline_duration</code> in Rust never had any effect. Set <code>deadline_duration</code> on the queue instead; jobs that need a different one go on a queue of their own.</p>
 <p>Queue stripes (<code>queue_stripe_count</code>) still work and are removed in 0.8. See <a href="../concepts/scaling-a-hot-queue/#moving-off-queue-stripes">Moving off queue stripes</a>. The old canonical storage engine is removed in 0.8 too.</p>
 <p>The <a href="https://github.com/hardbyte/awa/blob/main/CHANGELOG.md">changelog</a> lists every change.</p>
 <h2 id="if-the-migration-is-refused">If the migration is refused<a class="headerlink" href="#if-the-migration-is-refused" title="Permanent link">&para;</a></h2>
@@ -3246,9 +3331,9 @@
 <p><strong>0.6.2 to 0.6.19.</strong> Upgrade to 0.6.20 first, workers and <code>awa migrate</code> both, then follow this guide. 0.6.2 is the oldest release that 0.7 accepts beside it.</p>
 <p><strong>0.6.0 or 0.6.1.</strong> Upgrade every process to 0.6.20 before anything else. These two can damage a newer schema if they run <code>awa migrate</code> on it (<a href="https://github.com/hardbyte/awa/issues/392">#392</a>).</p>
 <p><strong>0.6 with the storage transition unfinished.</strong> Finish it on 0.6, following <a href="../upgrade-0.5-to-0.6/#phase-2-06-rollout">Upgrade 0.5 to 0.6</a>:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>awa<span class="w"> </span>storage<span class="w"> </span>prepare<span class="w"> </span>--engine<span class="w"> </span>queue_storage
-</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>awa<span class="w"> </span>storage<span class="w"> </span>enter-mixed-transition
-</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>awa<span class="w"> </span>storage<span class="w"> </span>finalize<span class="w"> </span>--wait
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a>awa<span class="w"> </span>storage<span class="w"> </span>prepare<span class="w"> </span>--engine<span class="w"> </span>queue_storage
+</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a>awa<span class="w"> </span>storage<span class="w"> </span>enter-mixed-transition
+</span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a>awa<span class="w"> </span>storage<span class="w"> </span>finalize<span class="w"> </span>--wait
 </span></code></pre></div>
 <p><strong>0.5.</strong> Go through 0.6: upgrade to 0.6.20, finish the storage transition, then follow this guide. 0.7 does not migrate a 0.5 database that holds jobs.</p>
 <p><strong>A new database.</strong> Run <code>awa migrate</code>. None of this applies.</p>

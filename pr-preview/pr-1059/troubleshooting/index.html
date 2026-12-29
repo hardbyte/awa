@@ -2822,6 +2822,8 @@
       
         
       
+        
+      
     
     
     
@@ -2947,6 +2949,34 @@
     
   
     Python API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../add-jobs-from-sql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Add jobs from SQL
   
 
     
@@ -4133,6 +4163,7 @@ engine wedges identically but logs <code>error: unique conflict</code> instead):
 <li>confirm the worker process actually called <code>start()</code></li>
 <li>make sure the pool is not exhausted</li>
 </ul>
+<p>If the log shows <code>Maintenance can't get a connection from this runtime's pool; handing leadership to another runtime</code>, that runtime's pool had no free connection for 10 seconds. Look for what holds them: handlers that query the database, producers sharing the pool, or a server that is out of connections. Enlarge the pool, or start the runtime with <code>maintenance_leader(false)</code>.</p>
 <h3 id="no-runtime-may-lead">No Runtime May Lead<a class="headerlink" href="#no-runtime-may-lead" title="Permanent link">&para;</a></h3>
 <p>A runtime started with <code>maintenance_leader(false)</code> (Python <code>maintenance_leader=False</code>) never takes leadership. If every live runtime is started that way, leadership stays vacant: jobs that are already available still run, but scheduled and retryable jobs stop being promoted, abandoned attempts are not rescued, and queue storage stops rotating. An alert on a missing maintenance leader fires and does not clear on its own.</p>
 <p>Signs:</p>

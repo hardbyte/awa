@@ -2315,6 +2315,8 @@
       
         
       
+        
+      
     
     
     
@@ -2440,6 +2442,34 @@
     
   
     Python API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../add-jobs-from-sql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Add jobs from SQL
   
 
     
@@ -3014,7 +3044,7 @@
 </span><span id="__span-2-11"><a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a><span class="w">    </span><span class="p">})</span>
 </span><span id="__span-2-12"><a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a><span class="w">    </span><span class="p">.</span><span class="n">build</span><span class="p">()</span><span class="o">?</span><span class="p">;</span>
 </span></code></pre></div>
-<p>There is one builder per outcome, plus a <code>_with</code> variant whose closure returns <code>Option&lt;EnqueueRequest&lt;F&gt;&gt;</code>. Return <code>Some</code> to override <code>InsertOpts</code> on the follow-up (queue, priority, max_attempts, metadata, tags, unique, run_at, deadline_duration, ordering_key), or <code>None</code> to enqueue nothing (<a href="#conditional-follow-ups">Conditional follow-ups</a>):</p>
+<p>There is one builder per outcome, plus a <code>_with</code> variant whose closure returns <code>Option&lt;EnqueueRequest&lt;F&gt;&gt;</code>. Return <code>Some</code> to override <code>InsertOpts</code> on the follow-up (queue, priority, max_attempts, metadata, tags, unique, run_at, ordering_key), or <code>None</code> to enqueue nothing (<a href="#conditional-follow-ups">Conditional follow-ups</a>):</p>
 <table>
 <thead>
 <tr>

@@ -2141,6 +2141,8 @@
       
         
       
+        
+      
     
     
     
@@ -2266,6 +2268,34 @@
     
   
     Python API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../add-jobs-from-sql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Add jobs from SQL
   
 
     
@@ -2627,10 +2657,6 @@ themes from this document: <strong>operations</strong> (WS-3, D3, D5), <strong>o
 <td>M4</td>
 </tr>
 <tr>
-<td>#342 SQL producer contract</td>
-<td>M4, D6. The SQL enqueue functions are not a stable surface in 0.7.</td>
-</tr>
-<tr>
 <td>#401 transactional completion</td>
 <td>M4</td>
 </tr>
@@ -2656,6 +2682,9 @@ themes from this document: <strong>operations</strong> (WS-3, D3, D5), <strong>o
 </tr>
 </tbody>
 </table>
+<h1 id="342-the-sql-producer-contract-is-in-07-as-awainsert_job-the-contract-it-computes">342, the SQL producer contract, is in 0.7 as <code>awa.insert_job</code> (<a href="../add-jobs-from-sql/">the contract</a>). It computes<a class="headerlink" href="#342-the-sql-producer-contract-is-in-07-as-awainsert_job-the-contract-it-computes" title="Permanent link">&para;</a></h1>
+<p><code>unique_key</code> in PostgreSQL rather than leaving it to the client. The <code>concurrency_key</code> option, its digest and
+its vectors move to 0.8 with #340.</p>
 <h1 id="14-job-dependencies-m4-d7-is-not-planned-for-any-release-the-issue-was-closed-on-2026-12-26">14 job dependencies (M4, D7) is not planned for any release: the issue was closed on 2026-12-26.<a class="headerlink" href="#14-job-dependencies-m4-d7-is-not-planned-for-any-release-the-issue-was-closed-on-2026-12-26" title="Permanent link">&para;</a></h1>
 <p>See <a href="../adr/034-job-dependencies/">ADR-034</a>.</p>
 <p>Consequences for the sections below:</p>
@@ -3003,7 +3032,7 @@ this roadmap and not yet filed.</p>
 <tr>
 <td><strong>#342</strong> SQL producer contract</td>
 <td>P1</td>
-<td>Introduce <code>awa.insert_job</code> as the single-signature public capability (D6), backed by internal compatibility/storage helpers. Its one extension point is a final <code>opts jsonb DEFAULT '{}'::jsonb</code> argument; optional keys evolve additively without overloads. Document request/result/error semantics versioned against <code>schema_version</code>; compute the domain-separated SHA-256 <code>concurrency_key</code> digest (PostgreSQL's built-in <code>sha256()</code> — <code>unique_key</code> stays client-side BLAKE3 per ADR-002) and ADR-033 shard precedence (<code>ordering_key</code>, else <code>concurrency_key</code>, else rotor) authoritatively in PostgreSQL rather than trusting a client shard; publish cross-language BLAKE3 <code>unique_key</code>, SHA-256 concurrency-digest, and routing vectors; provide a conformance script any producer implementation can run against a live schema; and ship <code>docs/sql-producer-contract.md</code>. Reference snippets (Node/Go) are <em>examples</em>, explicitly unsupported — no official third-language clients (issue's own out-of-scope).</td>
+<td>Introduce <code>awa.insert_job</code> as the single-signature public capability (D6), backed by internal compatibility/storage helpers. Its one extension point is a final <code>opts jsonb DEFAULT '{}'::jsonb</code> argument; optional keys evolve additively without overloads. Document request/result/error semantics versioned against <code>schema_version</code>; compute the domain-separated SHA-256 <code>concurrency_key</code> digest (PostgreSQL's built-in <code>sha256()</code> — <code>unique_key</code> stays client-side BLAKE3 per ADR-002) and ADR-033 shard precedence (<code>ordering_key</code>, else <code>concurrency_key</code>, else rotor) authoritatively in PostgreSQL rather than trusting a client shard; publish cross-language BLAKE3 <code>unique_key</code>, SHA-256 concurrency-digest, and routing vectors; provide a conformance script any producer implementation can run against a live schema; and ship <code>docs/add-jobs-from-sql.md</code>. Reference snippets (Node/Go) are <em>examples</em>, explicitly unsupported — no official third-language clients (issue's own out-of-scope).</td>
 </tr>
 <tr>
 <td><strong>#81 / #83</strong> Research</td>

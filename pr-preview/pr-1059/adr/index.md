@@ -11,7 +11,7 @@ Each record preserves its status, context, decision, consequences, and alternati
 | # | Decision | Summary | Status |
 | --: | --- | --- | --- |
 | 001 | [Postgres-only](001-postgres-only/index.md) | Single storage backend, no pluggable adapter layer. |  |
-| 002 | [BLAKE3 uniqueness](002-blake3-uniqueness/index.md) | Uniqueness keys hashed with BLAKE3, claims in `awa.job_unique_claims`. |  |
+| 002 | [BLAKE3 uniqueness](002-blake3-uniqueness/index.md) | Uniqueness keys hashed with BLAKE3 over exactly defined bytes, claims in `awa.job_unique_claims`. |  |
 | 003 | [Heartbeat + deadline hybrid](003-heartbeat-deadline-hybrid/index.md) | Two independent rescue paths cover crash and runaway failure modes. |  |
 | 004 | [PyO3 async bridge](004-pyo3-async-bridge/index.md) | Python workers are callbacks invoked by the Rust runtime via PyO3. |  |
 | 005 | [Priority aging](005-priority-aging/index.md) | Effective priority aging prevents starvation; canonical uses maintenance aging, queue storage uses claim-time aging. |  |

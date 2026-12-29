@@ -80,7 +80,7 @@ The defaults are those of Rust's `InsertOpts`:
 | `runAt` | A `Date` that schedules the job |
 | `metadata`, `tags` | An object, and up to 20 tags |
 | `unique` | Refuses a job while an equal one holds its key, and can hold the key until a period ends. See [Unique jobs](#unique-jobs). |
-| `orderingKey` | Keeps order when the queue has several [enqueue shards](../configuration/index.md). A job that is scheduled or retried loses it. |
+| `orderingKey` | Jobs that share it and a priority are claimed in the order they were added, even when the queue has several [enqueue shards](../configuration/index.md). A scheduled or retried job loses it. |
 
 `insertAll(db, jobs)` adds many jobs in one statement, all or none. Each job is an object with `kind`, `args` and any of these options.
 
@@ -125,6 +125,6 @@ An insert locks its queue and priority until the transaction ends. Two transacti
 - Work jobs, or read, cancel or retry them.
 - Skip duplicates in a batch. One duplicate refuses the whole `insertAll`.
 - Link a job to the caller's trace by itself. Set `awa:traceparent` in `metadata` to a W3C `traceparent` to do that.
-- Match unique keys with every build of a Rust application. `serde_json`'s `preserve_order` feature changes the keys, and so does a version before 1.0.147 for floats of 10<sup>16</sup> and up. The [contract page](../reference/sql-producer-contract/index.md#canonical-json) has the details.
+- Always match the unique keys of Rust and Python applications older than 0.7. The upgrade guide lists [the keys that differ](../upgrade-0.6-to-0.7/index.md#unique-keys-that-change).
 
 It is tested on Node.js 22 with `pg` and postgres.js. Bun, Deno and other drivers aren't tested.

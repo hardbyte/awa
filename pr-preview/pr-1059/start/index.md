@@ -10,11 +10,12 @@ All AWA clients use the same PostgreSQL schema and job model. Choose by where th
 | A Rust producer only | [`awa-model`](../reference/rust/index.md#producers-without-workers) | Enqueue and inspect jobs without the worker runtime |
 | A Python producer and worker | [`awa-pg`](../getting-started-python/index.md) | Async and sync clients plus the compiled worker runtime |
 | A Python web request with an open transaction | [`awa.bridge`](../bridge-adapters/index.md) | Enqueue on the application's asyncpg, psycopg, SQLAlchemy, or Django transaction |
+| A producer in any other language | [`awa.insert_job`](../add-jobs-from-sql/index.md) | One SQL function, from 0.7.0, called through your own PostgreSQL driver and transaction |
 | An operator or migration job | [`awa-cli`](cli/index.md) | Migrations, health checks, queue/job inspection, DLQ administration, and the web UI |
 | A producer in TypeScript or JavaScript | [`awa-typescript`](../getting-started-typescript/index.md) | Early preview: adds jobs only, and may change or be removed in any release |
 | A producer in Blood | [`awa-blood`](../getting-started-blood/index.md) | Early preview: adds jobs only, and may change or be removed in any release |
 
-A client marked early preview carries no compatibility promise. [ADR-059](../adr/059-clients-in-other-languages/index.md) says what that means, and what a client for another language needs. Without one, a producer can call the [SQL producer contract](../reference/sql-producer-contract/index.md) directly.
+A client marked early preview carries no compatibility promise. [ADR-059](../adr/059-clients-in-other-languages/index.md) says what that means, and what a client for another language needs. Without one, a producer can call [`awa.insert_job`](../add-jobs-from-sql/index.md) directly, or the [batch function](../reference/sql-producer-contract/index.md#add-many-jobs) for many jobs at once.
 
 ## What every deployment needs
 

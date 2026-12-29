@@ -2298,6 +2298,8 @@
       
         
       
+        
+      
     
     
     
@@ -2423,6 +2425,34 @@
     
   
     Python API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../add-jobs-from-sql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Add jobs from SQL
   
 
     
@@ -2879,7 +2909,7 @@
 </li>
 <li><code>dlq_at</code> — when the job entered the DLQ.</li>
 <li><code>original_run_lease</code> — the run-lease the job held at the moment it failed.</li>
-<li>The full error history from the <code>payload.errors[]</code> array.</li>
+<li>The full error history from the <code>payload.errors[]</code> array. <code>GET /api/dlq</code> returns the latest 5 entries of each job; <code>GET /api/dlq/{id}</code> returns them all.</li>
 <li>Original args, payload, queue, kind, and lifecycle timestamps.</li>
 </ul>
 <h2 id="retrying">Retrying<a class="headerlink" href="#retrying" title="Permanent link">&para;</a></h2>

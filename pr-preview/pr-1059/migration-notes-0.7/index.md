@@ -2,7 +2,7 @@
 
 # 0.7 migration notes
 
-What each schema version from v041 to v077 changes, which locks it takes, and how it behaves beside older binaries. You don't need this page for a normal upgrade: [Upgrading from 0.6 to 0.7](../upgrade-0.6-to-0.7/index.md) has the steps. Use it to plan a migration window, to run the SQL with your own tool, or to look up an error.
+What each schema version from v041 to v080 changes, which locks it takes, and how it behaves beside older binaries. You don't need this page for a normal upgrade: [Upgrading from 0.6 to 0.7](../upgrade-0.6-to-0.7/index.md) has the steps. Use it to plan a migration window, to run the SQL with your own tool, or to look up an error.
 
 `awa migrate` applies every pending version in one transaction. A lock that one version takes is held until the last one commits, so treat the whole range as a single short pause of enqueues, claims and completions.
 
@@ -41,6 +41,7 @@ What each schema version from v041 to v077 changes, which locks it takes, and ho
 | [v073](#v073-who-may-create-lanes) | Who may create lanes | New roles |
 | [v074](#v074-long-queue-names) | Long queue names | |
 | [v075](#v075-new-databases-start-on-queue-storage), [v079](#v079-new-databases-start-with-parked-slots-and-claim-routing) | New databases | |
+| [v080](#v080-add-jobs-from-sql) | `awa.insert_job` | |
 
 There is no v072.
 
@@ -321,3 +322,7 @@ Binaries before v078 never call the function, and they respect a guard that anot
 An external migration tool has to run v079 in a `READ COMMITTED` transaction, PostgreSQL's default. Otherwise it warns and leaves both off.
 
 Turning on claim routing now also grants the runtime roles what they need.
+
+## v080: add jobs from SQL
+
+v080 adds [`awa.insert_job`](../add-jobs-from-sql/index.md) and five functions it uses: `awa.compute_unique_key`, `awa.unique_key_json`, `awa.blake3`, `awa.blake3_node` and `awa.check_storable_json`. It changes no table and takes no lock on one, and older binaries never call them. `awa.insert_job` runs with its caller's privileges, so a producer role needs what it needs for `awa.insert_job_compat`. If you revoke `EXECUTE` on Awa's functions from `PUBLIC` and set no default privileges, grant it on these six.

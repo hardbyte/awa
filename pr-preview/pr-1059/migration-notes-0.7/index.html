@@ -2279,6 +2279,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#v080-add-jobs-from-sql" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v080: add jobs from SQL
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -2623,6 +2634,8 @@
       
         
       
+        
+      
     
     
     
@@ -2748,6 +2761,34 @@
     
   
     Python API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../add-jobs-from-sql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Add jobs from SQL
   
 
     
@@ -3459,6 +3500,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#v080-add-jobs-from-sql" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v080: add jobs from SQL
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -3488,7 +3540,7 @@
 
 
 <h1 id="07-migration-notes">0.7 migration notes<a class="headerlink" href="#07-migration-notes" title="Permanent link">&para;</a></h1>
-<p>What each schema version from v041 to v077 changes, which locks it takes, and how it behaves beside older binaries. You don't need this page for a normal upgrade: <a href="../upgrade-0.6-to-0.7/">Upgrading from 0.6 to 0.7</a> has the steps. Use it to plan a migration window, to run the SQL with your own tool, or to look up an error.</p>
+<p>What each schema version from v041 to v080 changes, which locks it takes, and how it behaves beside older binaries. You don't need this page for a normal upgrade: <a href="../upgrade-0.6-to-0.7/">Upgrading from 0.6 to 0.7</a> has the steps. Use it to plan a migration window, to run the SQL with your own tool, or to look up an error.</p>
 <p><code>awa migrate</code> applies every pending version in one transaction. A lock that one version takes is held until the last one commits, so treat the whole range as a single short pause of enqueues, claims and completions.</p>
 <h2 id="summary">Summary<a class="headerlink" href="#summary" title="Permanent link">&para;</a></h2>
 <p>0.6.20 workers and producers keep working beside every version. The locks that make them wait come from v042, which reinstalls storage, and stay until the end. v045 holds the cron and runtime tables in the same way.</p>
@@ -3644,6 +3696,11 @@
 <tr>
 <td><a href="#v075-new-databases-start-on-queue-storage">v075</a>, <a href="#v079-new-databases-start-with-parked-slots-and-claim-routing">v079</a></td>
 <td>New databases</td>
+<td></td>
+</tr>
+<tr>
+<td><a href="#v080-add-jobs-from-sql">v080</a></td>
+<td><code>awa.insert_job</code></td>
 <td></td>
 </tr>
 </tbody>
@@ -3820,6 +3877,8 @@
 <p><code>awa migrate</code> turns on <a href="../parked-slots-and-claim-routing/">parked slots and compact claim routing</a> in a database that never held a job or a worker. A database that was used before is not changed: turn them on yourself once every worker runs 0.7.0 or later. A custom storage schema is not changed either.</p>
 <p>An external migration tool has to run v079 in a <code>READ COMMITTED</code> transaction, PostgreSQL's default. Otherwise it warns and leaves both off.</p>
 <p>Turning on claim routing now also grants the runtime roles what they need.</p>
+<h2 id="v080-add-jobs-from-sql">v080: add jobs from SQL<a class="headerlink" href="#v080-add-jobs-from-sql" title="Permanent link">&para;</a></h2>
+<p>v080 adds <a href="../add-jobs-from-sql/"><code>awa.insert_job</code></a> and five functions it uses: <code>awa.compute_unique_key</code>, <code>awa.unique_key_json</code>, <code>awa.blake3</code>, <code>awa.blake3_node</code> and <code>awa.check_storable_json</code>. It changes no table and takes no lock on one, and older binaries never call them. <code>awa.insert_job</code> runs with its caller's privileges, so a producer role needs what it needs for <code>awa.insert_job_compat</code>. If you revoke <code>EXECUTE</code> on Awa's functions from <code>PUBLIC</code> and set no default privileges, grant it on these six.</p>
 
 
 

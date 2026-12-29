@@ -45,7 +45,7 @@ REVOKE TRIGGER, REFERENCES ON ALL TABLES IN SCHEMA awa FROM awa_runtime;
 
 **Your application doesn't migrate at startup.** After the 0.7 migration, a 0.6 process that calls `migrate()` when it starts fails with `schema not migrated: expected version 40, found …`. A 0.6 pod that restarts during the rollout would then not come back. Move the call to a deploy step first.
 
-**Your code and scripts are ready.** Read [What changes for your code](#what-changes-for-your-code), above all if you use unique jobs.
+**Your code and scripts are ready.** Read [What changes for your code](#what-changes-for-your-code), above all if you use unique jobs. A few producers, mostly Rust builds with `serde_json`'s `preserve_order` feature, compute new unique keys in 0.7, so a job can be stored twice around the upgrade: [check whether yours is one](#unique-keys-that-change).
 
 Take a backup. There is no schema downgrade.
 
@@ -125,6 +125,30 @@ If you rely on a finished job to block duplicates for a while, including with `b
 
 The maintenance leader deletes claims that earlier releases left behind. `awa storage release-unique-claims` does it at once, and `--dry-run` counts them.
 
+#### Unique keys that change
+
+A job that is unique by its args gets a different key in 0.7 in these cases:
+
+- **A Rust build turns on `serde_json`'s `preserve_order` feature**, and the fields of the args aren't in alphabetical order.
+- **A Rust build turns on `arbitrary_precision`**, and the args come from JSON text with a number in another spelling, such as `1e2` for `100.0`.
+- **A Rust build uses `serde_json` 1.0.146 or earlier**, and the args hold a float of 1e16 or more, or of -1e16 or less. Applications on 1.0.147 or later already have the 0.7 key.
+- **A Python producer's args hold an integer from 2^63 to 2^64 - 1.** 0.6 turned such an integer into a float, both for the key and in the stored args. 0.7.0-alpha.2 was the first release to keep it exact.
+
+In a Rust application, any dependency can turn a feature on. Run this with the `-p`, `--target` and feature flags of your production build, since each of them can change the answer. If it prints nothing, that build has neither:
+
+```bash
+cargo tree -e features -i serde_json | grep -E 'preserve_order|arbitrary_precision'
+```
+
+All other keys stay the same.
+
+A changed key doesn't match the key that a job from before the upgrade holds. The same job can then be added again under its new key, and `cancel_by_unique_key` finds only jobs with the new one. This can happen:
+
+- **While old and new producers run side by side**, also when you roll producers back to 0.6.
+- **As long as a job from before the upgrade still holds its key.** That can be after it has finished. With the default `states`, a completed job holds its key until it is pruned, and with a period the key is held until the period ends.
+
+So draining the queue doesn't rule out a duplicate. If your handler can't take one, stop the old producers before the new ones start, and don't add a job again that 0.6 already added until its old key would have been released.
+
 ### Retries
 
 Retry delays spread over a wider range: between half and one and a half times `2^attempt` seconds, where it was between 1 and 1.25 times. This applies to every worker as soon as the migration commits. `RetryAfter` and `Snooze` are unchanged.
@@ -143,6 +167,7 @@ Retry delays spread over a wider range: between half and one and a half times `2
 - `batch_size=` is gone from `retry_failed`, `discard_failed`, `drain_queue`, `bulk_retry_from_dlq`, `bulk_move_failed_to_dlq` and `purge_dlq`. Passing it raises `TypeError`.
 - `bulk_retry_from_dlq` and `purge_dlq` return the batch operation as a dict, not a count.
 - `purge_dlq(before_id=..., before_dlq_at=...)` is now `purge_dlq_before(...)`.
+- Adding a job through `awa.Client` or `awa.AsyncClient` raises `awa.ValidationError` if its args or metadata hold an integer below -2^63 or above 2^64 - 1, whether or not the job is unique. 0.6 rounded such an integer to a float. Send it as a string.
 - `awa.schema_patches()` is gone. 0.7 has numbered migrations only.
 - `insert_many` on a transaction sends its jobs as one batch instead of one at a time, so large batches are much faster. It needs the same function as [Rust's](#rust), and refuses a batch with more than 1 GB of payload: split it.
 
@@ -160,9 +185,12 @@ Retry delays spread over a wider range: between half and one and a half times `2
 ### HTTP API
 
 - `GET /api/jobs`, `/api/jobs/count` and `/api/dlq` answer 400 to a query parameter they don't know. 0.6 ignored it.
+- `GET /api/jobs` and `GET /api/dlq` return only each job's latest 5 errors. Read `/api/jobs/{id}` or `/api/dlq/{id}` for the whole history. The sample jobs in the preview of a batch operation are cut the same way, in every client.
 - To retry or purge dead letters by any filter, use `POST /api/dlq/retry-matching` and `/api/dlq/purge-matching`. The old `/bulk-retry` and `/bulk-purge` accept only the fields they had in 0.6.
 
 ### Deprecated
+
+`InsertOpts::deadline_duration` in Rust never had any effect. Set `deadline_duration` on the queue instead; jobs that need a different one go on a queue of their own.
 
 Queue stripes (`queue_stripe_count`) still work and are removed in 0.8. See [Moving off queue stripes](../concepts/scaling-a-hot-queue/index.md#moving-off-queue-stripes). The old canonical storage engine is removed in 0.8 too.
 

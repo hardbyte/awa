@@ -2287,6 +2287,8 @@
       
         
       
+        
+      
     
     
     
@@ -2412,6 +2414,34 @@
     
   
     Python API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../add-jobs-from-sql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Add jobs from SQL
   
 
     
@@ -2901,7 +2931,7 @@
 </tr>
 <tr>
 <td><code>orderingKey</code></td>
-<td>Keeps order when the queue has several <a href="../configuration/">enqueue shards</a>. A job that is scheduled or retried loses it.</td>
+<td>Jobs that share it and a priority are claimed in the order they were added, even when the queue has several <a href="../configuration/">enqueue shards</a>. A scheduled or retried job loses it.</td>
 </tr>
 </tbody>
 </table>
@@ -2960,7 +2990,7 @@
 <li>Work jobs, or read, cancel or retry them.</li>
 <li>Skip duplicates in a batch. One duplicate refuses the whole <code>insertAll</code>.</li>
 <li>Link a job to the caller's trace by itself. Set <code>awa:traceparent</code> in <code>metadata</code> to a W3C <code>traceparent</code> to do that.</li>
-<li>Match unique keys with every build of a Rust application. <code>serde_json</code>'s <code>preserve_order</code> feature changes the keys, and so does a version before 1.0.147 for floats of 10<sup>16</sup> and up. The <a href="../reference/sql-producer-contract/#canonical-json">contract page</a> has the details.</li>
+<li>Always match the unique keys of Rust and Python applications older than 0.7. The upgrade guide lists <a href="../upgrade-0.6-to-0.7/#unique-keys-that-change">the keys that differ</a>.</li>
 </ul>
 <p>It is tested on Node.js 22 with <code>pg</code> and postgres.js. Bun, Deno and other drivers aren't tested.</p>
 
