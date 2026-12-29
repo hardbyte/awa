@@ -70,7 +70,7 @@ function write(value: unknown, path: string, depth: number): string {
   }
   // The tag rather than the prototype, which differs for objects from another realm.
   const tag = Object.prototype.toString.call(value);
-  if (tag !== "[object Object]" || "toJSON" in value) {
+  if (tag !== "[object Object]" || typeof (value as { toJSON?: unknown }).toJSON === "function") {
     refuse(path, `is ${tag === "[object Object]" ? "an object with toJSON" : tag}, not plain data; convert it to the JSON the worker expects`);
   }
   const fields = Object.entries(value)

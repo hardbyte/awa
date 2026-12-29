@@ -23,6 +23,10 @@ test("keys sort by UTF-8 bytes, and unset fields are left out", () => {
   assert.equal(json({ "\u{1f600}": 1, "\uff01": 2, b: undefined, a: [null] }), '{"a":[null],"\uff01":2,"\u{1f600}":1}');
 });
 
+test("toJSON as a plain field is data", () => {
+  assert.equal(json({ toJSON: "data" }), '{"toJSON":"data"}');
+});
+
 test("values that would change on the way are refused", () => {
   class Money { toJSON() { return "1.00"; } }
   const cases: [unknown, RegExp][] = [
