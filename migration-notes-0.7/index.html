@@ -3543,7 +3543,7 @@
 <p>What each schema version from v041 to v080 changes, which locks it takes, and how it behaves beside older binaries. You don't need this page for a normal upgrade: <a href="../upgrade-0.6-to-0.7/">Upgrading from 0.6 to 0.7</a> has the steps. Use it to plan a migration window, to run the SQL with your own tool, or to look up an error.</p>
 <p><code>awa migrate</code> applies every pending version in one transaction. A lock that one version takes is held until the last one commits, so treat the whole range as a single short pause of enqueues, claims and completions.</p>
 <h2 id="summary">Summary<a class="headerlink" href="#summary" title="Permanent link">&para;</a></h2>
-<p>0.6.20 workers and producers keep working beside every version. The locks that make them wait come from v042, which reinstalls storage, and stay until the end. v045 holds the cron and runtime tables in the same way.</p>
+<p>Workers and producers on 0.6.20 or later keep working beside every version. The locks that make them wait come from v042, which reinstalls storage, and stay until the end. v045 holds the cron and runtime tables in the same way.</p>
 <table>
 <thead>
 <tr>
@@ -3752,7 +3752,7 @@
 <p><strong>Older binaries after the switch.</strong></p>
 <ul>
 <li>Up to 0.6.18 they read the old columns, and fail on their next write to a ring.</li>
-<li>0.6.19 and 0.6.20 read the position through a function that follows the ledger. A worker therefore starts, claims and completes jobs, but can't rotate. While it leads maintenance, no storage is reclaimed.</li>
+<li>0.6.19 and later 0.6 releases read the position through a function that follows the ledger. A worker therefore starts, claims and completes jobs, but can't rotate. While it leads maintenance, no storage is reclaimed.</li>
 <li>Any 0.6 process that calls <code>migrate()</code> at startup fails with <code>schema not migrated</code>, before or after the switch.</li>
 </ul>
 <p><strong>Workers before 0.6.13</strong> don't apply job deadlines to claims made after the migration. Those jobs are rescued once a 0.7 worker leads maintenance.</p>

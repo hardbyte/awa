@@ -2936,7 +2936,7 @@
 </tr>
 <tr>
 <td>args, metadata</td>
-<td>No <code>\u0000</code>. <strong>SQL doesn't check the next two, so the client must:</strong> metadata is an object, and neither nests more than 100 levels deep. A worker can't read deeper JSON, and such a job stops its whole queue.</td>
+<td>No <code>\u0000</code>. <strong>SQL doesn't check the next two, so the client must:</strong> metadata is an object, and neither nests more than 100 levels deep. From about 128 levels a worker can't read the JSON, and fails the job. Before 0.6.22 and 0.7.0, the job stopped its whole queue.</td>
 </tr>
 <tr>
 <td>unique_key, unique_states</td>

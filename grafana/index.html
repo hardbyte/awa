@@ -3942,7 +3942,7 @@ datasource. Run the whole thing locally with <code>scripts/telemetry-e2e-local.s
 <td><code>awa.queue.lag</code></td>
 <td>Gauge (s)</td>
 <td>queue</td>
-<td>Age of the oldest available job, <code>0</code> when there is none. Before 0.7 the gauge kept its last value after a queue drained, until the leader restarted</td>
+<td>Age of the oldest available job, <code>0</code> when there is none. Before 0.6.23 and 0.7.0 the gauge kept its last value after a queue drained, until the leader restarted</td>
 </tr>
 <tr>
 <td><code>awa.queue.due.depth</code></td>

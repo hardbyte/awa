@@ -8,7 +8,7 @@ What each schema version from v041 to v080 changes, which locks it takes, and ho
 
 ## Summary
 
-0.6.20 workers and producers keep working beside every version. The locks that make them wait come from v042, which reinstalls storage, and stay until the end. v045 holds the cron and runtime tables in the same way.
+Workers and producers on 0.6.20 or later keep working beside every version. The locks that make them wait come from v042, which reinstalls storage, and stay until the end. v045 holds the cron and runtime tables in the same way.
 
 | Version | Change | Needs something from you |
 | --- | --- | --- |
@@ -108,7 +108,7 @@ v043 ([ADR-040](../adr/040-append-only-ring-rotation-ledger/index.md)) moves the
 **Older binaries after the switch.**
 
 - Up to 0.6.18 they read the old columns, and fail on their next write to a ring.
-- 0.6.19 and 0.6.20 read the position through a function that follows the ledger. A worker therefore starts, claims and completes jobs, but can't rotate. While it leads maintenance, no storage is reclaimed.
+- 0.6.19 and later 0.6 releases read the position through a function that follows the ledger. A worker therefore starts, claims and completes jobs, but can't rotate. While it leads maintenance, no storage is reclaimed.
 - Any 0.6 process that calls `migrate()` at startup fails with `schema not migrated`, before or after the switch.
 
 **Workers before 0.6.13** don't apply job deadlines to claims made after the migration. Those jobs are rescued once a 0.7 worker leads maintenance.

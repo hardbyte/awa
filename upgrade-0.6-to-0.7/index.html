@@ -3112,11 +3112,12 @@
 
 
 <h1 id="upgrading-from-06-to-07">Upgrading from 0.6 to 0.7<a class="headerlink" href="#upgrading-from-06-to-07" title="Permanent link">&para;</a></h1>
-<p>This guide takes a running 0.6.20 fleet to 0.7 without downtime for your application. You migrate the database first, then roll the workers and producers. Jobs keep running throughout, apart from a pause of a few seconds while the migration holds its locks.</p>
-<p>If you run something other than 0.6.20 or later with queue storage active, start with <a href="#other-starting-points">Other starting points</a>.</p>
+<p>This guide takes a running 0.6 fleet to 0.7 without downtime for your application. You migrate the database first, then roll the workers and producers. Jobs keep running throughout, apart from a pause of a few seconds while the migration holds its locks.</p>
+<p><strong>We recommend going to <a href="https://github.com/hardbyte/awa/releases/tag/v0.6.23">0.6.23</a> first</strong>, every process and <code>awa migrate</code>. Before 0.6.23, a job cancelled at the moment it came due could still run. Workers up to 0.6.20 also have the <a href="#2-migrate">cron problem</a> below.</p>
+<p>The steps also work straight from 0.6.20 or later. If you start from a release before 0.6.23, also read the upgrade notes of the 0.6 releases you skip, because 0.7 includes their changes. For an older release, or if queue storage isn't active, start with <a href="#other-starting-points">Other starting points</a>.</p>
 <div class="admonition note">
 <p class="admonition-title">0.7 is in pre-release</p>
-<p>Rehearse this on a copy of your database first. If 0.6.21 or later is available when you upgrade, go through it: its workers don't have the <a href="#2-migrate">cron problem</a> below.</p>
+<p>Rehearse this on a copy of your database first.</p>
 </div>
 <h2 id="1-check-before-you-migrate">1. Check before you migrate<a class="headerlink" href="#1-check-before-you-migrate" title="Permanent link">&para;</a></h2>
 <p><strong>Storage is on the current engine.</strong> This must report <code>state</code> as <code>active</code> and <code>current_engine</code> as <code>queue_storage</code>. Otherwise <code>awa migrate</code> refuses; see <a href="#other-starting-points">Other starting points</a>.</p>
@@ -3135,7 +3136,7 @@
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="k">FROM</span><span class="w"> </span><span class="n">pg_default_acl</span>
 </span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="k">WHERE</span><span class="w"> </span><span class="n">defaclnamespace</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'awa'</span><span class="p">::</span><span class="n">regnamespace</span><span class="p">;</span>
 </span></code></pre></div>
-<p><strong>The runtime role can't add objects.</strong> <code>awa migrate</code> refuses, changing nothing, if a role other than the owner holds <code>CREATE</code> on the schema or <code>TRIGGER</code> on its tables, which <code>GRANT ALL</code> includes. First run <code>awa migrate</code> once with your 0.6.20 CLI, so that 0.6 no longer needs <code>CREATE</code>. Then:</p>
+<p><strong>The runtime role can't add objects.</strong> <code>awa migrate</code> refuses, changing nothing, if a role other than the owner holds <code>CREATE</code> on the schema or <code>TRIGGER</code> on its tables, which <code>GRANT ALL</code> includes. First run <code>awa migrate</code> once with your 0.6 CLI, so that 0.6 no longer needs <code>CREATE</code>. Then:</p>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="k">REVOKE</span><span class="w"> </span><span class="k">CREATE</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="k">SCHEMA</span><span class="w"> </span><span class="n">awa</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="k">REVOKE</span><span class="w"> </span><span class="k">TRIGGER</span><span class="p">,</span><span class="w"> </span><span class="k">REFERENCES</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="k">ALL</span><span class="w"> </span><span class="n">TABLES</span><span class="w"> </span><span class="k">IN</span><span class="w"> </span><span class="k">SCHEMA</span><span class="w"> </span><span class="n">awa</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">awa_runtime</span><span class="p">;</span>
 </span></code></pre></div>
@@ -3154,7 +3155,7 @@
 </span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>awa<span class="w"> </span>--database-url<span class="w"> </span><span class="s2">"</span><span class="nv">$DATABASE_URL</span><span class="s2">"</span><span class="w"> </span>storage<span class="w"> </span>lane-sequences<span class="w">    </span><span class="c1"># exit code 0</span>
 </span></code></pre></div>
 <p>If jobs stop being claimed and the 0.6 workers log <code>permission denied</code>, the runtime role lacks access to the new objects. Run the <a href="../security/database-roles/#runtime-grants">runtime grants</a>, including the statements that follow them.</p>
-<p><strong>If you use cron,</strong> a 0.6.20 worker can log <code>cached plan must not change result type</code> and fire schedules late, for up to 30 minutes, until its database connections are replaced. Roll the workers promptly. If some must stay up, close the idle connections of the runtime role once:</p>
+<p><strong>If you use cron and still run 0.6.20,</strong> a worker can log <code>cached plan must not change result type</code> and fire schedules late, for up to 30 minutes, until its database connections are replaced. Roll the workers promptly. If some must stay up, close the idle connections of the runtime role once:</p>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="k">SELECT</span><span class="w"> </span><span class="k">count</span><span class="p">(</span><span class="n">pg_terminate_backend</span><span class="p">(</span><span class="n">pid</span><span class="p">))</span>
 </span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="k">FROM</span><span class="w"> </span><span class="n">pg_stat_activity</span>
 </span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a><span class="k">WHERE</span><span class="w"> </span><span class="n">datname</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">current_database</span><span class="p">()</span>
@@ -3164,7 +3165,7 @@
 </span></code></pre></div>
 <p>This needs membership in that role or <code>pg_signal_backend</code>, and closes idle connections of anything else that uses the role.</p>
 <h2 id="3-roll-the-workers-and-producers">3. Roll the workers and producers<a class="headerlink" href="#3-roll-the-workers-and-producers" title="Permanent link">&para;</a></h2>
-<p>Deploy 0.7 as you would any release. 0.6.20 and 0.7 processes work side by side on the migrated database.</p>
+<p>Deploy 0.7 as you would any release. 0.6 and 0.7 processes work side by side on the migrated database.</p>
 <p>Migrating first matters: a 0.7 worker refuses to start on a 0.6 schema.</p>
 <p><strong>Decide when to give up the way back.</strong> About 10 minutes after the last 0.6 worker is gone, the maintenance leader switches the storage rings to their 0.7 bookkeeping. That is the point of no return: see <a href="#roll-back">Roll back</a>. To be able to go back for longer, start every 0.7 worker with <code>ring_authority_auto_flip(false)</code> on the client builder (Python: <code>client.start(ring_authority_auto_flip=False)</code>). The switch also never happens while a 0.6 worker is live. Check the state at any time:</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>awa<span class="w"> </span>--database-url<span class="w"> </span><span class="s2">"</span><span class="nv">$DATABASE_URL</span><span class="s2">"</span><span class="w"> </span>storage<span class="w"> </span>flip-ring-authority<span class="w"> </span>--check
@@ -3192,7 +3193,7 @@
 </tr>
 <tr>
 <td>After the migration, <code>authority=columns</code></td>
-<td>Deploy 0.6.20 again. It runs on the migrated schema. Leave the schema as it is.</td>
+<td>Deploy your 0.6 release again. It runs on the migrated schema. Leave the schema as it is.</td>
 </tr>
 <tr>
 <td>After the switch, <code>authority=ledger</code></td>
@@ -3230,7 +3231,7 @@
 <table>
 <thead>
 <tr>
-<th>0.6.20</th>
+<th>0.6</th>
 <th>0.7</th>
 </tr>
 </thead>
@@ -3269,14 +3270,14 @@
 <li>awa uses sqlx 0.9.1, and <code>awa-seaorm</code> uses sea-orm 2.0. Upgrade them together with awa. sqlx accepts only <code>&amp;'static str</code> as SQL; wrap a query you build at run time in <code>awa::audited_sql</code> after validating what you interpolate.</li>
 <li><code>JobRow</code> and <code>callback_contract::CompletePayload</code> are <code>#[non_exhaustive]</code>, so struct literals of them no longer compile.</li>
 <li><code>BatchOperationFilter</code> is now <code>JobFilter</code>, with <code>states</code> and <code>tags</code> lists.</li>
-<li>The <code>awa::bulk</code> module and the <code>*_batch</code> admin functions of 0.6.19 are gone. Use batch operations.</li>
+<li>The <code>awa::bulk</code> module and the <code>*_batch</code> admin functions are gone. Use batch operations.</li>
 <li>Closures passed to <code>on_*_enqueue_with</code> return <code>Option&lt;EnqueueRequest&lt;_&gt;&gt;</code>. Wrap the existing result in <code>Some(...)</code>.</li>
 <li><code>#[derive(JobArgs)]</code> rejects unknown <code>#[awa(...)]</code> keys.</li>
 </ul>
 <h3 id="http-api">HTTP API<a class="headerlink" href="#http-api" title="Permanent link">&para;</a></h3>
 <ul>
 <li><code>GET /api/jobs</code>, <code>/api/jobs/count</code> and <code>/api/dlq</code> answer 400 to a query parameter they don't know. 0.6 ignored it.</li>
-<li><code>GET /api/jobs</code> and <code>GET /api/dlq</code> return only each job's latest 5 errors. Read <code>/api/jobs/{id}</code> or <code>/api/dlq/{id}</code> for the whole history. The sample jobs in the preview of a batch operation are cut the same way, in every client.</li>
+<li><code>GET /api/jobs</code> and <code>GET /api/dlq</code> return only each job's latest 5 errors, as in 0.6.23. Read <code>/api/jobs/{id}</code> or <code>/api/dlq/{id}</code> for the whole history. The sample jobs in the preview of a batch operation are cut the same way, in every client.</li>
 <li>To retry or purge dead letters by any filter, use <code>POST /api/dlq/retry-matching</code> and <code>/api/dlq/purge-matching</code>. The old <code>/bulk-retry</code> and <code>/bulk-purge</code> accept only the fields they had in 0.6.</li>
 </ul>
 <h3 id="deprecated">Deprecated<a class="headerlink" href="#deprecated" title="Permanent link">&para;</a></h3>
@@ -3299,7 +3300,7 @@
 </tr>
 <tr>
 <td><code>requires all live runtimes to be version 0.6.2 or newer</code></td>
-<td>Upgrade the workers it names to 0.6.20.</td>
+<td>Upgrade the workers it names to 0.6.23.</td>
 </tr>
 <tr>
 <td><code>unsafe ownership or privileges in the awa schema</code></td>
@@ -3328,14 +3329,14 @@
 </ul>
 <p>A schema that looks like awa storage but isn't in use is skipped with a warning. The full rules are in <a href="../migration-notes-0.7/#schema-trust-checks">Schema trust checks</a>.</p>
 <h2 id="other-starting-points">Other starting points<a class="headerlink" href="#other-starting-points" title="Permanent link">&para;</a></h2>
-<p><strong>0.6.2 to 0.6.19.</strong> Upgrade to 0.6.20 first, workers and <code>awa migrate</code> both, then follow this guide. 0.6.2 is the oldest release that 0.7 accepts beside it.</p>
-<p><strong>0.6.0 or 0.6.1.</strong> Upgrade every process to 0.6.20 before anything else. These two can damage a newer schema if they run <code>awa migrate</code> on it (<a href="https://github.com/hardbyte/awa/issues/392">#392</a>).</p>
+<p><strong>0.6.2 to 0.6.19.</strong> Upgrade to 0.6.23 first, workers and <code>awa migrate</code> both, then follow this guide. 0.6.2 is the oldest release that 0.7 accepts beside it.</p>
+<p><strong>0.6.0 or 0.6.1.</strong> Upgrade every process to 0.6.23 before anything else. These two can damage a newer schema if they run <code>awa migrate</code> on it (<a href="https://github.com/hardbyte/awa/issues/392">#392</a>).</p>
 <p><strong>0.6 with the storage transition unfinished.</strong> Finish it on 0.6, following <a href="../upgrade-0.5-to-0.6/#phase-2-06-rollout">Upgrade 0.5 to 0.6</a>:</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a>awa<span class="w"> </span>storage<span class="w"> </span>prepare<span class="w"> </span>--engine<span class="w"> </span>queue_storage
 </span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a>awa<span class="w"> </span>storage<span class="w"> </span>enter-mixed-transition
 </span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a>awa<span class="w"> </span>storage<span class="w"> </span>finalize<span class="w"> </span>--wait
 </span></code></pre></div>
-<p><strong>0.5.</strong> Go through 0.6: upgrade to 0.6.20, finish the storage transition, then follow this guide. 0.7 does not migrate a 0.5 database that holds jobs.</p>
+<p><strong>0.5.</strong> Go through 0.6: upgrade to 0.6.23, finish the storage transition, then follow this guide. 0.7 does not migrate a 0.5 database that holds jobs.</p>
 <p><strong>A new database.</strong> Run <code>awa migrate</code>. None of this applies.</p>
 <h2 id="details">Details<a class="headerlink" href="#details" title="Permanent link">&para;</a></h2>
 <p><a href="../migration-notes-0.7/">0.7 migration notes</a> describe each schema version from v041, the locks it takes and how it behaves beside older binaries.</p>
