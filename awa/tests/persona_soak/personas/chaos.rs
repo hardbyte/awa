@@ -131,12 +131,14 @@ async fn terminate_runtime_connections(shared: &Arc<Shared>, pool: &PgPool, rng:
         .add("connections_terminated", killed as i64);
 }
 
-/// How long a pool exhaustion holds every connection of a runtime. No heartbeat of its
-/// jobs is written meanwhile.
+/// How long a pool exhaustion keeps a runtime short of connections, from the first one it
+/// takes to their release. No heartbeat of the runtime's jobs may be written meanwhile.
 pub const POOL_HOLD: Duration = Duration::from_secs(20);
 
-/// Takes every connection of one runtime's pool for `hold`, starving its heartbeats
-/// and claims the way a connection-pool exhaustion bug would.
+/// Takes every connection of one runtime's pool that it can get and gives them back after
+/// `hold`, starving its heartbeats and claims the way a connection-pool exhaustion bug
+/// would. A maintenance leader keeps the connection of its lock, so the step may never
+/// have them all: `hold` includes the time spent collecting.
 async fn exhaust_pool(shared: &Arc<Shared>, rng: &mut Rng, hold: Duration) {
     let Some(&name) = rng.pick(&RUNTIME_FLEETS) else {
         return;
@@ -161,11 +163,11 @@ async fn exhaust_pool(shared: &Arc<Shared>, rng: &mut Rng, hold: Duration) {
     );
     shared.chaos_window(hold + Duration::from_secs(40));
     let mut held = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while held.len() < size && Instant::now() < deadline {
-        if let Ok(Ok(connection)) =
-            tokio::time::timeout(Duration::from_secs(2), pool.acquire()).await
-        {
+    let started = Instant::now();
+    let release = started + hold;
+    while held.len() < size && Instant::now() < release && !shared.load_stop.is_stopped() {
+        let wait = Duration::from_secs(2).min(release.saturating_duration_since(Instant::now()));
+        if let Ok(Ok(connection)) = tokio::time::timeout(wait, pool.acquire()).await {
             held.push(connection);
         }
     }
@@ -173,7 +175,18 @@ async fn exhaust_pool(shared: &Arc<Shared>, rng: &mut Rng, hold: Duration) {
     shared
         .stats(Persona::Chaos)
         .add("pool_connections_held", held.len() as i64);
-    shared.load_stop.sleep(hold).await;
+    shared
+        .load_stop
+        .sleep(release.saturating_duration_since(Instant::now()))
+        .await;
+    shared.note(
+        "chaos",
+        format!(
+            "released {} of {size} connections of {name} replica {index} after {:.1}s",
+            held.len(),
+            started.elapsed().as_secs_f64()
+        ),
+    );
     drop(held);
 }
 
