@@ -365,6 +365,7 @@ The oracle checks, while the load runs and again after it stops:
 
 - a job attempt with more than one terminal row (`done_entries`, `dlq_entries`, compact receipt completions), a job reported completed twice, and a job that is terminal and still available, deferred or leased
 - a cancelled job nobody asked to cancel, an operator cancel that overwrote a completion, and a handler that started after its operator cancel committed
+- at the library's heartbeat timings, a live job started a second time while its first handler still runs; an attempt past its deadline, or whose job an operator cancelled or retried, may overlap. At the soak's default timings an exhausted pool outlasts the staleness, so such starts are only counted (`overlapping_live`). The Python and claim-and-abandon processes aren't covered
 - a queue with claimable jobs and idle workers whose claim cursor stops advancing (stall), and scheduled jobs overdue beyond a threshold (promotion stall)
 - a lost job: enqueued, never terminal after the system quiesces, and not removed by an operator action; a cron fire that produced more than one job
 - transactional producers: a ready row of the txn persona's queues in an older ring generation than a row at an earlier position of the same lane (`lane_generation_order`), checked for every committed row against its neighbours in the lane within about 250 ms (rows already pruned are counted as not checked) and for the whole lanes every 5 s while the load runs

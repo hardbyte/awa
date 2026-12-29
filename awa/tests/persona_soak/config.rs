@@ -1,5 +1,6 @@
 //! Run configuration, read from the environment.
 
+use super::personas::chaos::POOL_HOLD;
 use crate::ci_timing::{scaled_staleness, scaled_timeout};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -410,6 +411,13 @@ fn completion_stall(stall: Duration, load: Duration) -> Result<Duration, String>
 }
 
 impl SoakConfig {
+    /// Whether a live job's heartbeat stays fresh through everything the soak does to its
+    /// runtime, so that nothing may start the job a second time. The longest silence is a
+    /// pool exhaustion with a heartbeat interval before it and one after.
+    pub fn live_jobs_stay_fresh(&self) -> bool {
+        self.heartbeat_staleness > POOL_HOLD + 2 * self.heartbeat_interval
+    }
+
     pub fn from_env() -> Result<Self, String> {
         let database_url = env_string("AWA_SOAK_DATABASE_URL").ok_or(
             "AWA_SOAK_DATABASE_URL is required (postgres://user:pass@host:port/awa_soak_<name>)",
