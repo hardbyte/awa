@@ -86,6 +86,14 @@ The three rotate-and-prune branches now run in a loop of their own, one at a tim
 
 The ring loop also holds back long admin reads when they keep prune blocked. Overlapping reads can leave a sealed partition locked for as long as a dashboard is open, whatever prune's own lock wait. So the long admin reads and the batch-operation scans take a shared advisory lock, the prune gate, before they read. After two blocked prunes in a row on one ring, the leader takes the gate exclusively: the reads in progress finish, new ones wait, and the loop prunes every ring for up to 5 s before it lets them go on. The leader waits at most 30 s for the reads in progress, and holds no snapshot meanwhile. Claims, completions, heartbeats and reads of a single job never take the gate. The reads wait on connections of their own pool, which can be the leader's, so the leader waits and prunes on up to three connections outside it, open only for that pass. While the leader waits, the loop keeps rotating and pruning, and only this loop prunes, so a gated pass never overlaps another prune or parking.
 
+## Amendment: a leader without connections hands over
+
+All of these loops take connections from the leader's own pool, which its handlers use too. In a three-hour soak, scheduled jobs in 103 queues were promoted up to 45.6 s late while a runtime's whole pool was held for 45 s. That runtime was probably the leader, and a leader kept its lock whatever its pool did. The leader now checks its pool every two seconds. If the pool has no connection for 10 s, the session that holds the lock looks for another live runtime that may lead, and gives the lock up if there is one. It then stays out of the election for two election intervals, and at least 20 s, so that the other runtime wins.
+
+With no other runtime the leader keeps the lock. Giving it up would help nobody, and every new term starts the rescue timers from zero.
+
+A connection reserved for maintenance would keep recovery going without a hand-over, but it costs one more connection in every process, and one is not enough for all the loops.
+
 ## Alternatives considered
 
 - **A `lock_timeout` on each hygiene statement.** Bounds lock waits but not long scans, and every new statement has to remember it.
