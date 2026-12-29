@@ -119,7 +119,7 @@ specific, so follow the matching upgrade doc. The 0.6 → 0.7 upgrade is the
 current worked example and its shape generalizes:
 
 1. **Stepping stone first.** Roll the entire fleet to 0.6.2 or later before
-   applying the 0.7 (v043) ring-rotation migration; go to 0.6.20 or later.
+   applying the 0.7 (v043) ring-rotation migration; go to 0.6.23.
    0.6.0/0.6.1 misclassify a newer schema destructively (#392).
 2. **Finalize storage.** A 0.7 binary refuses `awa migrate` unless the storage
    transition is finalized (`storage status` shows `state=active`,
