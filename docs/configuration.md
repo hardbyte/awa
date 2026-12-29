@@ -475,7 +475,7 @@ One runtime at a time is the maintenance leader. It promotes scheduled and retry
 | `ClientBuilder::leader_check_interval` (Rust) | `30s` | How often the leader checks that its lock session is still alive. |
 | `ClientBuilder::maintenance_leader` (Rust) / `maintenance_leader` (Python) | `true` | Whether the runtime contends for leadership at all. |
 
-The intervals change how quickly leadership moves, not where it lands: any runtime can win the lock. To keep leadership off some deployments, such as GPU or bulk workers whose pools are sized for their jobs, start them with `maintenance_leader(false)`:
+Any runtime can win the lock. A leader with no free pool connection for 10 seconds [hands over](deployment.md#connection-pool-sizing). To keep leadership off some deployments, such as GPU or bulk workers whose pools are sized for their jobs, start them with `maintenance_leader(false)`:
 
 ```rust
 let client = Client::builder(pool)
@@ -495,7 +495,7 @@ A runtime started this way never tries the lock, even when it is the only runtim
 - **Register rescue follow-ups on the runtimes that may lead.** Rescue runs on the leader, so `Rescued` lifecycle hooks and `Rescued` enqueue specs fire from the leader's registrations. One registered only on an opted-out runtime never fires. This already holds for any runtime that is not leading; opting out makes it permanent.
 - **Keep periodic job declarations identical across runtimes that declare the same name.** Every opted-out runtime writes its own declarations each `cron_sync_interval`, as the leader does. An unchanged declaration writes nothing, but two runtimes that declare one name differently, as during a rolling deploy that changes a schedule, overwrite each other until the old runtimes are gone.
 - **Configure maintenance on the runtimes that may lead.** Settings that only the leader uses, such as retention, rescue intervals, per-queue retention overrides and the queue-storage prune lock timeout, have no effect on an opted-out runtime.
-- **Reporting needs the `runtime_maintenance_eligibility` schema patch.** `awa migrate` adds the `awa.runtime_maintenance_eligibility` table, which opted-out runtimes write to and `awa control status`, the admin API (`leader_eligible_instances`, and `maintenance_leader` per instance) and the admin UI read. The runtime role needs `SELECT, INSERT, DELETE` on it, which the default privileges in [security](security.md) grant. Without the patch, or without the grants, an opted-out runtime still never leads but is shown as eligible, and it logs a warning at startup. Runtimes from before the option always contend and are shown as eligible.
+- **Reporting needs the `runtime_maintenance_eligibility` schema patch.** `awa migrate` adds the `awa.runtime_maintenance_eligibility` table, which opted-out runtimes write to and `awa control status`, the admin API (`leader_eligible_instances`, and `maintenance_leader` per instance) and the admin UI read. The runtime role needs `SELECT, INSERT, DELETE` on it, which the default privileges in [security](security.md) grant. Without the patch, or without the grants, an opted-out runtime still never leads but is shown as eligible, and it logs a warning at startup. A leader that cannot read the table never hands over, because it cannot tell which runtimes would take the lock. Runtimes from before the option always contend and are shown as eligible.
 
 ## Reliability timings: heartbeat, deadline, rescue
 
