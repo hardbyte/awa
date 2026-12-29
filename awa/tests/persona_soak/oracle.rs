@@ -5,6 +5,7 @@ use super::ledger::{expect, flag, samples_terminal_proof, JobRecord};
 use super::pgserver::PgWatch;
 use super::shared::Shared;
 use super::stop::Stop;
+use awa::model::queue_storage::open_receipt_running_claims_sql;
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -750,6 +751,28 @@ impl Oracle {
         }
     }
 
+    /// Claims no attempt has closed yet. A process killed while it held them leaves them
+    /// open, in no table the live count reads, until a stale-heartbeat pass rescues them.
+    /// `None` when the count could not be read.
+    async fn open_receipt_claims(&self, schema: &str) -> Option<i64> {
+        let open: Result<i64, _> = sqlx::query_scalar(awa::audited_sql(format!(
+            "SELECT count(*) FROM ({}) AS open_claims",
+            open_receipt_running_claims_sql(schema)
+        )))
+        .fetch_one(&self.pool)
+        .await;
+        match open {
+            Ok(open) => {
+                self.shared.samplers.ok("oracle.open_claims");
+                Some(open)
+            }
+            Err(error) => {
+                self.shared.sample_skipped("oracle.open_claims", &error);
+                None
+            }
+        }
+    }
+
     /// Waits for the system to quiesce after load stops. Returns true when no live
     /// work remains.
     pub async fn wait_quiescent(&mut self, timeout: Duration) -> bool {
@@ -796,17 +819,20 @@ impl Oracle {
                 .abandon
                 .open_claims
                 .load(std::sync::atomic::Ordering::Relaxed);
-            match live {
-                Ok(count)
-                    if in_flight == 0
-                        && python_active == 0
-                        && abandoned_open == 0
-                        && pending_terminal_proof == 0
-                        && count_is_idle(count) =>
-                {
-                    quiet_polls += 1
-                }
-                _ => quiet_polls = 0,
+            let mut open_claims = None;
+            let otherwise_idle = in_flight == 0
+                && python_active == 0
+                && abandoned_open == 0
+                && pending_terminal_proof == 0
+                && matches!(live, Ok(count) if count_is_idle(count));
+            if otherwise_idle {
+                // Read last, because it checks every retained claim for a closure.
+                open_claims = self.open_receipt_claims(&schema).await;
+            }
+            if open_claims.is_some_and(count_is_idle) {
+                quiet_polls += 1;
+            } else {
+                quiet_polls = 0;
             }
             if quiet_polls >= 3 {
                 return true;
@@ -815,7 +841,7 @@ impl Oracle {
                 self.shared.note(
                     "oracle",
                     format!(
-                        "not quiescent after {}s: handlers running={in_flight}, live rows={live:?}",
+                        "not quiescent after {}s: handlers running={in_flight}, live rows={live:?}, open claims={open_claims:?}",
                         timeout.as_secs()
                     ),
                 );
@@ -1629,6 +1655,25 @@ mod tests {
                 .any(|violation| violation.kind == "stuck_job"),
             "a handler return must not stand in for a terminal commit"
         );
+        run.drop().await;
+    }
+
+    #[tokio::test]
+    async fn a_claim_left_by_a_killed_process_is_not_quiet() {
+        let mut run = TestRun::create().await;
+        // The harness's job completes. The rest of its batch stays claimed, with no handler,
+        // lease or ready row, as a killed process leaves it.
+        run.store
+            .complete_runtime_batch(&run.pool, &[run.claim.clone()])
+            .await
+            .expect("commit completion");
+        super::super::terminal_proof::observe(&run.shared, &run.pool).await;
+        let schema = schema(&run.shared);
+        let open = run.oracle.open_receipt_claims(&schema).await;
+        assert!(open.is_some_and(|open| open > 0), "{open:?}");
+        assert!(!run.oracle.wait_quiescent(Duration::from_secs(8)).await);
+        run.store.reset(&run.pool).await.expect("drop the claims");
+        assert!(run.oracle.wait_quiescent(Duration::from_secs(30)).await);
         run.drop().await;
     }
 
