@@ -1818,7 +1818,6 @@ async fn dashboard_panels_have_observed_data() {
         InsertOpts {
             queue: queue.into(),
             max_attempts: 3,
-            deadline_duration: Some(chrono::Duration::hours(1)),
             ..Default::default()
         },
     )

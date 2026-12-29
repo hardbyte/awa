@@ -134,8 +134,8 @@ awa::insert_with(&mut *tx, &SendEmail { to, subject },
 (`{"priority": 1, "run_at": "2027-01-31T09:00:00Z", "unique": {"period_seconds":
 3600}}`) and takes `priority`, `max_attempts`, `run_at`, `metadata`, `tags`,
 `unique`, `ordering_key` and `ordering_key_hex`. Any other key is an error,
-including `queue`, which is its own argument, and `deadline_duration`, which SQL
-can't set. Unique keys match Rust's and Python's, except for arguments with
+including `queue`, which is its own argument, and `deadline_duration`, which is
+set on the queue. Unique keys match Rust's and Python's, except for arguments with
 floats from 1e16 up or `-0.0`: send those as text or integers. SQLSTATE `23505`
 is a duplicate; class `22` is a wrong request. Don't call
 `awa.insert_job_compat` for a single job in new code. The contract is
@@ -164,7 +164,8 @@ asyncpg / psycopg3 / SQLAlchemy / Django transaction.
 
 `InsertOpts` / keyword options: `queue`, `priority`, `max_attempts`, `run_at`
 (a future time starts the job `Scheduled` rather than `Available`),
-`deadline_duration`, `metadata`, `tags`, `unique`, `ordering_key`. On queue
+`metadata`, `tags`, `unique`, `ordering_key`. A job's deadline is its queue's
+`deadline_duration`, set where the worker declares the queue. On queue
 storage, order holds only within a lane, one per `(queue, priority,
 enqueue_shard)`: jobs in a lane come out in commit order, and a claim prefers
 the lane whose head has the best effective priority. Priority aging improves a

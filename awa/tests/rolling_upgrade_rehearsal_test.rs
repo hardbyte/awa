@@ -611,6 +611,8 @@ fn workload_client(
             QueueConfig {
                 max_workers: 4,
                 poll_interval: Duration::from_millis(20),
+                // Long enough for every handler, so that no attempt is rescued.
+                deadline_duration: ci_timing::scaled_timeout(Duration::from_secs(10)),
                 ..QueueConfig::default()
             },
         )
@@ -711,7 +713,6 @@ async fn bank_workload_batch(
         ),
         ("scheduled", "complete", 3, JobState::Completed, Some(1)),
         ("parked", "complete", 3, JobState::Cancelled, None),
-        ("deadline", "complete", 3, JobState::Completed, Some(1)),
     ];
 
     let mut parked_ids = Vec::new();
@@ -727,7 +728,6 @@ async fn bank_workload_batch(
                 "exhaust_retries" => opts.max_attempts = 2,
                 "scheduled" => opts.run_at = Some(Utc::now() + chrono::Duration::seconds(3)),
                 "parked" => opts.run_at = Some(Utc::now() + chrono::Duration::hours(1)),
-                "deadline" => opts.deadline_duration = Some(chrono::Duration::seconds(10)),
                 _ => {}
             }
             let inserted = insert_with(
@@ -1922,8 +1922,8 @@ async fn test_binary_first_current_refuses_v040_then_rolls_after_migration() {
 /// Migrate-first upgrade under the full designed-outcome workload: a backlog
 /// banked on the released artifact's v040 schema covers normal completions,
 /// controlled retries, terminal and exhausted failures, snoozes, handler and
-/// admin cancellations, callback waits, future-scheduled work,
-/// deadline-bearing jobs, and multi-second jobs; cron fires before and after
+/// admin cancellations, callback waits, future-scheduled work and
+/// multi-second jobs, all with a deadline; cron fires before and after
 /// the authority flip. Simple traffic keeps flowing on a shared queue and the
 /// released worker is hard-killed mid-window. Reconciliation loads every
 /// workload job from the discrete storage tables and requires its exact

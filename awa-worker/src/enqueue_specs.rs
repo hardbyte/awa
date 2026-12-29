@@ -101,8 +101,8 @@ impl<F: JobArgs> EnqueueRequest<F> {
 
     /// Replace the follow-up's [`InsertOpts`] wholesale — useful for fields
     /// without dedicated builder methods (`tags`, `run_at`,
-    /// `deadline_duration`, `ordering_key`). It also replaces anything set
-    /// earlier with `.queue()`, `.unique()` and the other builders.
+    /// `ordering_key`). It also replaces anything set earlier with
+    /// `.queue()`, `.unique()` and the other builders.
     pub fn with_opts(mut self, opts: InsertOpts) -> Self {
         self.opts = opts;
         self
