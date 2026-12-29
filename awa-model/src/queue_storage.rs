@@ -15378,11 +15378,11 @@ impl QueueStorage {
     ///
     /// Jobs enqueued after the drain starts are left alone, and so are running
     /// jobs. Waiting jobs, then scheduled and retryable ones, then available
-    /// ones are cancelled a chunk at a time, each chunk in its own transaction, so a large backlog costs a
-    /// few statements per chunk rather than per job and holds row locks for
-    /// one chunk at a time. A waiting, scheduled or retryable job
-    /// that another transaction has locked is waited for; a locked available
-    /// row is skipped.
+    /// ones are cancelled a chunk at a time, each chunk in its own
+    /// transaction, so a drain holds row locks for one chunk at a time.
+    /// Waiting jobs cost a few statements each, the others a few per chunk. A
+    /// waiting, scheduled or retryable job that another transaction has locked
+    /// is waited for; a locked available row is skipped.
     pub(crate) async fn drain_queue(&self, pool: &PgPool, queue: &str) -> Result<u64, AwaError> {
         let schema = self.schema();
         let job_id_bound: i64 = sqlx::query_scalar(audited_sql(format!(
