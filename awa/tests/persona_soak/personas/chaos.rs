@@ -131,6 +131,10 @@ async fn terminate_runtime_connections(shared: &Arc<Shared>, pool: &PgPool, rng:
         .add("connections_terminated", killed as i64);
 }
 
+/// How long a pool exhaustion holds every connection of a runtime. No heartbeat of its
+/// jobs is written meanwhile.
+pub const POOL_HOLD: Duration = Duration::from_secs(20);
+
 /// Takes every connection of one runtime's pool for `hold`, starving its heartbeats
 /// and claims the way a connection-pool exhaustion bug would.
 async fn exhaust_pool(shared: &Arc<Shared>, rng: &mut Rng, hold: Duration) {
@@ -237,9 +241,7 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
                 "python" => kill_python(&shared).await,
                 "leader" => terminate_leader(&shared, &pool).await,
                 "terminate" => terminate_runtime_connections(&shared, &pool, &mut rng).await,
-                "pool" => {
-                    exhaust_pool(&shared, &mut rng, Duration::from_secs(20).max(second(20.0))).await
-                }
+                "pool" => exhaust_pool(&shared, &mut rng, POOL_HOLD).await,
                 "idle" => {
                     tokio::spawn(idle_in_transaction(
                         shared.clone(),

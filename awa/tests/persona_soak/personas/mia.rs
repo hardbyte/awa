@@ -11,7 +11,7 @@ use super::super::rng::Rng;
 use super::super::shared::Shared;
 use super::{attach_events, backoff, queue, register_rows, tune};
 use awa::model::{insert, insert_many};
-use awa::{Client, InsertOpts, JobArgs, JobContext, JobError, JobResult, Worker};
+use awa::{Client, InsertOpts, JobArgs, JobContext, JobError, JobResult, QueueConfig, Worker};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,8 +19,8 @@ use std::time::Duration;
 pub const TRAIN_QUEUE: &str = "awa_soak_mia_train";
 pub const INFER_QUEUE: &str = "awa_soak_mia_infer";
 pub const DEADLINE_QUEUE: &str = "awa_soak_mia_deadline";
-/// Deadline given to jobs in the deadline queue; they run longer than this.
-const DEADLINE: chrono::Duration = chrono::Duration::seconds(6);
+/// Deadline of an attempt in the deadline queue; first attempts run longer than this.
+const DEADLINE: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Clone, Serialize, Deserialize, JobArgs)]
 pub struct MiaJob {
@@ -99,7 +99,13 @@ fn client_factory(shared: Arc<Shared>) -> ClientFactory {
         let builder = Client::builder(pool)
             .queue(TRAIN_QUEUE, queue(24))
             .queue(INFER_QUEUE, queue(16))
-            .queue(DEADLINE_QUEUE, queue(12))
+            .queue(
+                DEADLINE_QUEUE,
+                QueueConfig {
+                    deadline_duration: DEADLINE,
+                    ..queue(12)
+                },
+            )
             .register_worker(MiaWorker {
                 shared: shared.clone(),
             });
@@ -109,8 +115,8 @@ fn client_factory(shared: Arc<Shared>) -> ClientFactory {
     })
 }
 
-/// One enqueued job: queue, behaviour, how long it works, deadline, max attempts and
-/// the outcomes it may end in.
+/// One enqueued job: queue, behaviour, how long it works, max attempts and the
+/// outcomes it may end in.
 struct Plan {
     queue: &'static str,
     behavior: &'static str,
@@ -235,7 +241,6 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
                     InsertOpts {
                         queue: plan.queue.to_string(),
                         max_attempts: plan.max_attempts,
-                        deadline_duration: (plan.queue == DEADLINE_QUEUE).then_some(DEADLINE),
                         ..Default::default()
                     },
                 )

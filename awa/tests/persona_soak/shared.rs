@@ -532,7 +532,11 @@ impl Shared {
         let queue_index = queue.as_ref().map_or(u32::MAX, |queue| queue.index);
         let now = self.now_ms() as u32;
         let default_flags = if no_events { flag::NO_EVENTS } else { 0 };
-        let (ran_after_cancel, overlapped) = self.ledger.with(
+        let deadline_ms = job.deadline_at.map_or(0, |deadline| {
+            let left_ms = (deadline - chrono::Utc::now()).num_milliseconds();
+            (i64::from(now) + left_ms).clamp(1, i64::from(u32::MAX)) as u32
+        });
+        let (ran_after_cancel, second_start) = self.ledger.with(
             job.id,
             || {
                 JobRecord::new(
@@ -544,8 +548,13 @@ impl Shared {
                 )
             },
             |record| {
-                let overlapped = record.in_flight > 0;
-                record.overlapped |= overlapped;
+                let second_start = (record.in_flight > 0).then(|| SecondStart {
+                    excuse: record.second_start_excuse(now),
+                    start_ms: record.last_start_ms,
+                    run_lease: record.latest_run_lease,
+                    rescued: record.has(flag::RESCUED),
+                });
+                record.overlapped |= second_start.is_some();
                 record.in_flight = record.in_flight.saturating_add(1);
                 record.executions = record.executions.saturating_add(1);
                 record.max_attempt = record.max_attempt.max(job.attempt);
@@ -554,6 +563,7 @@ impl Shared {
                     record.first_start_ms = now.max(1);
                 }
                 record.last_start_ms = now;
+                record.deadline_ms = deadline_ms;
                 // Cancelling a running handler is cooperative: the attempt
                 // the cancel closed was claimed before it and may still reach
                 // its handler afterwards. The completion check below and the
@@ -563,7 +573,7 @@ impl Shared {
                 let ran_after_cancel = record.operator_cancel_ms != 0
                     && now > record.operator_cancel_ms
                     && record.operator_cancel_run_lease != Some(job.run_lease);
-                (ran_after_cancel, overlapped)
+                (ran_after_cancel, second_start)
             },
         );
         if ran_after_cancel {
@@ -576,8 +586,8 @@ impl Shared {
                 )],
             );
         }
-        if overlapped {
-            self.stats(persona).add("overlapping_executions", 1);
+        if let Some(first) = second_start {
+            self.report_second_start(persona, job, first);
         }
         if let Some(name) = job
             .metadata
@@ -613,6 +623,44 @@ impl Shared {
             _flight: InFlightGuard::new(queue),
             shared: self.clone(),
             job_id: job.id,
+        }
+    }
+
+    /// A job started while the handler of an earlier attempt still ran.
+    fn report_second_start(&self, persona: Persona, job: &JobRow, first: SecondStart) {
+        let stats = self.stats(persona);
+        stats.add("overlapping_executions", 1);
+        if let Some(reason) = first.excuse {
+            stats.add(&format!("overlapping_{reason}"), 1);
+            return;
+        }
+        stats.add("overlapping_live", 1);
+        let summary = format!(
+            "job {} on {} started again at attempt {} while the live attempt that started at \
+             {:.1}s still ran",
+            job.id,
+            job.queue,
+            job.attempt,
+            f64::from(first.start_ms) / 1000.0,
+        );
+        if self.config.live_jobs_stay_fresh() {
+            self.violation(
+                "live_job_started_twice",
+                summary,
+                vec![format!(
+                    "{{\"job_id\":{},\"queue\":\"{}\",\"attempt\":{},\"run_lease\":{},\
+                     \"first_start_ms\":{},\"first_run_lease\":{},\"rescued_event\":{}}}",
+                    job.id,
+                    job.queue,
+                    job.attempt,
+                    job.run_lease,
+                    first.start_ms,
+                    first.run_lease,
+                    first.rescued
+                )],
+            );
+        } else if stats.get("overlapping_live") <= SECOND_STARTS_NOTED {
+            self.note(persona.name(), summary);
         }
     }
 
@@ -704,6 +752,18 @@ impl Shared {
             );
         }
     }
+}
+
+/// Second starts of live jobs written to the timeline, for each persona. All are counted.
+const SECOND_STARTS_NOTED: i64 = 50;
+
+/// What the ledger held about the earlier attempt when a job started while that attempt's
+/// handler still ran.
+struct SecondStart {
+    excuse: Option<&'static str>,
+    start_ms: u32,
+    run_lease: i64,
+    rescued: bool,
 }
 
 pub struct ExecGuard {

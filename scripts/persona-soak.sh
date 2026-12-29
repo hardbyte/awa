@@ -41,7 +41,9 @@
 #                             harness's 3 s and 2 s; the library default for heartbeat rescue is 30 s)
 #   AWA_SOAK_HEARTBEAT_SECONDS, AWA_SOAK_STALENESS_SECONDS
 #                             heartbeat interval and heartbeat staleness of every runtime (default 2 s
-#                             and 12 s, so rescues happen often; the library's are 30 s and 90 s)
+#                             and 12 s, so rescues happen often; the library's are 30 s and 90 s).
+#                             At the library's, a live job that starts twice is a violation; at the
+#                             default 12 s an exhausted pool can cause it, so it is only counted
 #   AWA_SOAK_MEMORY_SLOPE_MIB_PER_100K, AWA_SOAK_MEMORY_WARMUP_SECONDS,
 #   AWA_SOAK_MEMORY_MIN_EXECUTIONS, AWA_SOAK_MEMORY_SAMPLE_SECONDS
 #                             memory growth gate: largest accepted growth of the soak process's
