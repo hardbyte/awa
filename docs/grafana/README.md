@@ -344,7 +344,7 @@ Published by the maintenance leader every `queue_stats_interval`.
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
 | `awa.queue.depth` | Gauge | queue, state | Jobs per queue and state. On queue storage `available` is an upper bound, and `0` when no job waits. Up to 0.7.0-rc.2 it could stay above 0 on an empty queue after a rolled-back insert or a server crash |
-| `awa.queue.lag` | Gauge (s) | queue | Age of the oldest available job, `0` when there is none. Before 0.7 the gauge kept its last value after a queue drained, until the leader restarted |
+| `awa.queue.lag` | Gauge (s) | queue | Age of the oldest available job, `0` when there is none. Before 0.6.23 and 0.7.0 the gauge kept its last value after a queue drained, until the leader restarted |
 | `awa.queue.due.depth` | Gauge | queue, state (`scheduled`, `retryable`) | Deferred jobs whose `run_at` has passed but that are not yet promoted |
 | `awa.queue.due.lag` | Gauge (s) | queue, state (`scheduled`, `retryable`) | Age of the oldest of those, `0` when none is due: the deferred counterpart of `awa.queue.lag`. It grows when promotion stops, which `awa.queue.depth{state="scheduled"}` can't tell from work scheduled for later |
 
