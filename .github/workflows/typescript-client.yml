@@ -12,7 +12,8 @@ on:
       - awa-model/migrations/**
       - awa-model/src/insert.rs
       - awa-model/src/unique.rs
-      - awa-model/tests/fixtures/**
+      - awa-model/tests/fixtures/*_vectors.jsonl
+      - awa-model/tests/fixtures/*_edge_cases.jsonl
       - awa/tests/other_language_client_test.rs
       - awa-python/tests/test_other_language_client.py
   pull_request:

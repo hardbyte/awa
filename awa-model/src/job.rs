@@ -1,11 +1,15 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sqlx::postgres::{PgHasArrayType, PgTypeInfo, Postgres};
 use sqlx::prelude::FromRow;
+use sqlx::TypeInfo;
 use std::fmt;
 
 /// Job states in the lifecycle state machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
-#[sqlx(type_name = "awa.job_state", rename_all = "snake_case")]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Encode, sqlx::Decode,
+)]
+#[sqlx(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum JobState {
     Scheduled,
@@ -16,6 +20,28 @@ pub enum JobState {
     Failed,
     Cancelled,
     WaitingExternal,
+}
+
+impl sqlx::Type<Postgres> for JobState {
+    fn type_info() -> PgTypeInfo {
+        PgTypeInfo::with_name("awa.job_state")
+    }
+
+    /// PostgreSQL leaves the schema out of a type's name when the session's
+    /// `search_path` includes it, as it does by default for a role named
+    /// `awa`. sqlx compares names, and refusing the short one would fail a
+    /// read of a row that an insert has already committed.
+    fn compatible(ty: &PgTypeInfo) -> bool {
+        [Self::type_info(), PgTypeInfo::with_name("job_state")]
+            .iter()
+            .any(|name| name.type_compatible(ty))
+    }
+}
+
+impl PgHasArrayType for JobState {
+    fn array_type_info() -> PgTypeInfo {
+        PgTypeInfo::array_of("awa.job_state")
+    }
 }
 
 impl fmt::Display for JobState {
@@ -187,6 +213,11 @@ pub struct InsertOpts {
     pub priority: i16,
     pub max_attempts: i16,
     pub run_at: Option<DateTime<Utc>>,
+    /// Has no effect: an attempt's deadline comes from its queue.
+    #[deprecated(
+        since = "0.7.0",
+        note = "never had any effect; set `deadline_duration` on the queue's `QueueConfig`"
+    )]
     pub deadline_duration: Option<chrono::Duration>,
     pub metadata: serde_json::Value,
     pub tags: Vec<String>,
@@ -200,6 +231,7 @@ pub struct InsertOpts {
 }
 
 impl Default for InsertOpts {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             queue: "default".to_string(),

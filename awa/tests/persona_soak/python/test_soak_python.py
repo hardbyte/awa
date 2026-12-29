@@ -29,6 +29,12 @@ class AsyncClient:
         while not Path(os.environ["SOAK_TEST_GATE"]).exists():
             await asyncio.sleep(0.01)
 
+        if "SOAK_TEST_FAILURE" in os.environ:
+            raise RuntimeError(os.environ["SOAK_TEST_FAILURE"])
+
+    async def close(self):
+        pass
+
     async def queue_stats(self):
         return []
 
@@ -71,11 +77,11 @@ class StartupDrainTests(unittest.TestCase):
             self.child.stderr.close()
         self.directory.cleanup()
 
-    def start(self, *, draining=False, extra_env=None):
+    def start(self, *, draining=False, role="full", extra_env=None):
         env = os.environ | (extra_env or {}) | {
             "PYTHONPATH": str(self.root),
             "SOAK_DATABASE_URL": "unused-by-the-fake-client",
-            "SOAK_ROLE": "full",
+            "SOAK_ROLE": role,
             "SOAK_DRAIN": "1" if draining else "0",
             "SOAK_TEST_GATE": str(self.gate),
             "SOAK_TEST_WORKERS": str(self.workers),
@@ -116,6 +122,24 @@ class StartupDrainTests(unittest.TestCase):
     def test_restart_during_drain_starts_workers_without_producers(self):
         self.start(draining=True)
         self.assert_draining_workers()
+
+    def test_an_error_is_printed_and_fails_the_process(self):
+        for role in ("full", "migrate_probe"):
+            with self.subTest(role=role):
+                self.gate.unlink(missing_ok=True)
+                self.start(role=role, extra_env={"SOAK_TEST_FAILURE": "connection lost\nin the middle"})
+                self.gate.touch()
+                output, errors = self.child.communicate(timeout=10)
+                self.assertEqual(self.child.returncode, 1)
+                self.assertIn(f"FATAL {role}: RuntimeError: connection lost in the middle\n", errors)
+                self.assertNotIn("CLOSED", output)
+
+    def test_a_probe_that_finishes_succeeds(self):
+        self.start(role="migrate_probe")
+        self.gate.touch()
+        output, errors = self.child.communicate(timeout=20)
+        self.assertEqual(self.child.returncode, 0, errors)
+        self.assertTrue(output.endswith("CLOSED\n"), output)
 
     def test_workers_use_the_timings_the_harness_passes(self):
         self.start(extra_env={

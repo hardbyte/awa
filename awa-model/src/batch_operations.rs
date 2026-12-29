@@ -356,6 +356,8 @@ pub struct BatchOperationCursor {
 #[derive(Debug, Clone, Serialize)]
 pub struct BatchOperationPreview {
     pub total_matched: i64,
+    /// Some of the matching jobs, each with only its latest
+    /// [`LISTED_ERRORS`](crate::filter::LISTED_ERRORS) errors.
     pub sample: Vec<JobRow>,
 }
 
@@ -521,6 +523,7 @@ pub async fn preview_batch_operation(
             max_id: i64::MAX,
             limit: PREVIEW_SAMPLE_LIMIT,
         },
+        crate::queue_storage::ErrorHistory::Latest,
     )
     .await?;
     Ok(BatchOperationPreview {
@@ -1234,7 +1237,12 @@ async fn settle_unreached(
         return Ok(0);
     }
     let eligible: Vec<i64> = store
-        .load_jobs_without_output(pool, job_ids, None)
+        .load_jobs_without_output(
+            pool,
+            job_ids,
+            crate::queue_storage::ErrorHistory::Latest,
+            None,
+        )
         .await?
         .into_iter()
         .filter(|(job, dead_lettered)| {

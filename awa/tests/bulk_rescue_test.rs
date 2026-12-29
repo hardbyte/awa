@@ -256,6 +256,10 @@ async fn rescued_rows(pool: &PgPool, queue: &str) -> i64 {
 /// a heartbeat. The triggers run inside the closing statement, after rescue
 /// holds the attempt's lock, so no later heartbeat can land.
 ///
+/// A lease's age is measured at `clock_timestamp()`, as `closed_at` is for a
+/// claim. Rescue reads its cutoff from the runtime's clock after `BEGIN`, so
+/// measured at `now()` a lease at the cutoff looks microseconds too young.
+///
 /// A rescue closes a compact claim. Once the claim ring is full, a parked
 /// attempt (ADR-058) is a lease instead, and its rescue deletes that. A move
 /// deletes the lease too, but inserts it again in the same statement.
@@ -292,7 +296,7 @@ async fn record_rescued_heartbeats(pool: &PgPool) {
         LANGUAGE plpgsql AS $$
         BEGIN
             INSERT INTO public.rescued_claim_heartbeats
-            SELECT OLD.job_id, OLD.queue, now() - COALESCE(
+            SELECT OLD.job_id, OLD.queue, clock_timestamp() - COALESCE(
                 (SELECT attempt.heartbeat_at FROM awa.attempt_state AS attempt
                  WHERE attempt.job_id = OLD.job_id AND attempt.run_lease = OLD.run_lease),
                 OLD.heartbeat_at)

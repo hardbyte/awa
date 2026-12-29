@@ -4,7 +4,8 @@
 //! `insert_many` or `insert_many_copy` on the transaction, works a little more while it
 //! holds the lane lock, and commits. Many producers share three queues, one of them
 //! sharded, so an enqueue often waits on its lane's lock while the queue ring rotates.
-//! Serialization failures (40001) are retried in a fresh transaction.
+//! Serialization failures (40001) are retried in a fresh transaction, and so is running
+//! out of predicate locks (53200), after a pause for other transactions to free some.
 //!
 //! Stresses the ready-ring generation an enqueue writes when its snapshot predates a
 //! ring rotation and a lane-lock wait: a job placed in an older generation than a job
@@ -40,8 +41,8 @@ pub const SHARDED_QUEUE: &str = "awa_soak_txn_sharded";
 const ENQUEUE_SHARDS: i16 = 2;
 const WORKERS_PER_QUEUE: u32 = 12;
 const MAX_BATCH: u64 = 4;
-/// Serialization failures one transaction may retry before it is given up.
-const MAX_SERIALIZATION_RETRIES: u32 = 20;
+/// Retries of one transaction, for either cause, before it is given up.
+const MAX_RETRIES: u32 = 20;
 /// How often newly committed rows are compared with their lane neighbours. Prune may remove
 /// a misplaced row soon after its commit, so this stays well below the rotation interval.
 const PLACEMENT_EVERY: Duration = Duration::from_millis(250);
@@ -127,10 +128,10 @@ fn client_factory(shared: Arc<Shared>) -> ClientFactory {
     })
 }
 
-fn is_serialization_failure(error: &AwaError) -> bool {
+fn has_sqlstate(error: &AwaError, sqlstate: &str) -> bool {
     match error {
         AwaError::Database(sqlx::Error::Database(database)) => {
-            database.code().as_deref() == Some("40001")
+            database.code().as_deref() == Some(sqlstate)
         }
         _ => false,
     }
@@ -427,12 +428,24 @@ async fn produce(
                     placement.committed(rows.iter().map(|row| row.id));
                     break;
                 }
-                Err(error) if is_serialization_failure(&error) => {
-                    stats.add(&format!("serialization_retries_{}", isolation.label()), 1);
+                Err(error) if has_sqlstate(&error, "40001") || has_sqlstate(&error, "53200") => {
+                    let out_of_locks = has_sqlstate(&error, "53200");
+                    let cause = if out_of_locks {
+                        "out_of_locks"
+                    } else {
+                        "serialization"
+                    };
+                    stats.add(&format!("{cause}_retries_{}", isolation.label()), 1);
                     retries += 1;
-                    if retries > MAX_SERIALIZATION_RETRIES {
-                        stats.add("serialization_gave_up", 1);
+                    if retries > MAX_RETRIES {
+                        stats.add(&format!("{cause}_gave_up"), 1);
                         break;
+                    }
+                    if out_of_locks {
+                        let pause = Duration::from_millis(rng.range(100, 500));
+                        if shared.load_stop.sleep(pause).await {
+                            break;
+                        }
                     }
                 }
                 Err(error) => {

@@ -6,6 +6,81 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ### Added
 
+- **A TypeScript client is in early preview.** `awa-typescript` adds jobs from
+  TypeScript or JavaScript, singly or in batches, in your own transactions and
+  with the same unique keys as Rust. It doesn't work them, and it isn't on npm.
+  See [the guide](docs/getting-started-typescript.md).
+
+### Deprecated
+
+- **`InsertOpts::deadline_duration`** (Rust). It never had any effect: an
+  attempt's deadline comes from its queue. Set `deadline_duration` on the
+  queue's `QueueConfig` instead.
+
+### Fixed
+
+- **A job cancelled at the moment it comes due no longer runs as well.** A
+  cancel that met the promotion of a scheduled or retried job, a move of the
+  job to another queue or priority, or priority aging could report success
+  while a worker ran the job, which was then recorded as both cancelled and
+  completed. This affected single and bulk cancels, cancels by unique key and
+  batch operations. If a worker takes the job first, the cancel now stops that
+  attempt, as it does for any running job.
+- **Changing a job's queue or priority at that moment no longer runs it
+  twice.** The change is refused when a worker has the job.
+- **Cancelling a job while it is being promoted no longer reports it as not
+  found.**
+- **Retrying dead letters in bulk no longer makes `awa serve` or a worker grow
+  with their error histories.** The jobs moved 100 at a time, but each 100 were
+  read whole, and an error history has no limit. With 1,000 errors a job, 20
+  bulk retries of 300 jobs took `awa serve` to 687 MB, most of it freed memory
+  that the process kept. PostgreSQL now moves the jobs itself, so the same
+  retries stay under 20 MB and take about a third of the time. This covers
+  `POST /api/dlq/bulk-retry`, `dlq::bulk_retry_from_dlq_matching` and
+  `retry_from_dlq` batch operations, which the web UI, the CLI and Python use.
+  No migration.
+- **A maintenance leader without free connections hands over.** Jobs that held
+  every connection of the leader's pool stopped promotion, rescue and ring
+  rotation for every queue in the database, for as long as they held them. After
+  10 seconds the leader now gives the lock up, if another live runtime may lead.
+  No migration.
+- **An idle worker sends fewer transactions.** Each check whether a storage ring
+  is idle ran one transaction for every table of the ring. The tables after the
+  first now share one. No migration.
+- **A bulk retry keeps arguments that a worker can't read.** A dead letter from
+  SQL whose arguments or metadata hold a number such as `1e400` had them
+  replaced by a note that they couldn't be read. They are now kept as they are.
+- **An empty queue no longer reports waiting jobs** (#1074, queue storage). A
+  rolled-back insert, or a PostgreSQL server that restarts after a crash, skips
+  positions in a queue, and `awa.queue.depth{state="available"}` counted them as
+  jobs until the queue's next job arrived, even with workers running. It now
+  counts from the first waiting job to the last committed one, so inserts not
+  yet committed don't count either. The Postgres dashboard's *Waiting* had the
+  same fault: import it again. No migration.
+
+## [0.7.0-rc.2] — 2026-12-29
+
+The second candidate for 0.7.0. It fixes what longer testing of rc.1 found, and
+adds `awa.insert_job`, so any language can add jobs. When you upgrade from 0.6,
+read the rc.1, alpha.2 and alpha.1 sections below too.
+
+### Known issues
+
+- The two [known issues of rc.1](#070-rc1--2026-12-26) remain: an upgraded
+  database can't turn on parked slots or claim routing while workers run a
+  prerelease, and on an overloaded server a storage ring can stop turning for a
+  few minutes.
+
+### Upgrading
+
+- **From rc.1, run `awa migrate`** for schema v080. It adds functions and
+  changes no table, and rc.1 workers keep running beside it.
+- **Unique keys change for a few applications**, mostly Rust ones that build
+  with `serde_json`'s `preserve_order`:
+  [check whether yours is one](docs/upgrade-0.6-to-0.7.md#unique-keys-that-change).
+
+### Added
+
 - **Clients in other languages can now ship as early previews**, and the first
   is for Blood. A preview may change or be removed in any release.
   [ADR-059](docs/adr/059-clients-in-other-languages.md) sets what a client needs
@@ -13,26 +88,78 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   your own transactions and with the same unique keys as Rust. It doesn't work
   them, and Blood itself is pre-alpha. See
   [the guide](docs/getting-started-blood.md).
-- **A TypeScript client is in early preview.** `awa-typescript` adds jobs from
-  TypeScript or JavaScript, singly or in batches, in your own transactions and
-  with the same unique keys as Rust. It doesn't work them, and it isn't on npm.
-  See [the guide](docs/getting-started-typescript.md).
+- **`awa.insert_job` adds a job from SQL, so any language can be a producer**
+  (migration v080). It takes a kind, a queue, arguments and a JSON object of
+  options, and works out the rest in PostgreSQL: the starting state, the unique
+  key, its period, and whether a worker can read the job. Its unique keys are
+  the ones Rust and Python compute, so the clients refuse each other's
+  duplicates, except for arguments with a few unusual numbers such as `-0.0`.
+  [Add jobs from SQL](docs/add-jobs-from-sql.md) is the contract and lists
+  those numbers, and `scripts/sql-producer-conformance` checks a producer
+  against it.
 - **The SQL batch insert, `awa.insert_jobs_compat_batch`, is now covered** by
   the [stability policy](docs/stability.md). Clients in other languages can add
   many jobs with far fewer deadlocks than separate inserts, and should still
   retry on `40P01`. The new
   [SQL producer contract](docs/reference/sql-producer-contract.md) page
   documents it, `awa.insert_job_compat`, the unique key hash and the shared test
-  vectors. Neither function changed.
+  vectors. Neither function changed, and both stay covered beside
+  `awa.insert_job`.
 
 ### Fixed
 
+- **`awa serve` no longer grows with worker restarts.** The queue summary behind
+  the Queues page read the full snapshot of every worker stopped in the last 24
+  hours, up to 16 KB each, so `awa serve` could reach gigabytes after thousands
+  of restarts. PostgreSQL now counts the stopped ones; the numbers shown are the
+  same. Workers sharing a fleet rate limit also read only live workers now.
+- **Retrying many dead letters at once no longer takes gigabytes.**
+  `dlq::bulk_retry_from_dlq_matching` and `POST /api/dlq/bulk-retry` loaded
+  every matching job whole, and a job retried many times carries a long error
+  history: 3,500 jobs with 300 errors each took `awa serve` to 1.1 GB, now under
+  50 MB. They move 100 jobs at a time, still in one transaction that retries
+  every job or none. The CLI, the Python client and the web UI use batch
+  operations and were not affected.
+- **`awa serve`'s job lists send only each job's latest 5 errors.** `GET
+  /api/jobs` and `GET /api/dlq` sent whole error histories, which have no limit,
+  so a page of 100 jobs that had failed 300 times each could take `awa serve`
+  past 600 MB. PostgreSQL now drops the older entries. `GET /api/jobs/{id}` and
+  `GET /api/dlq/{id}` still return them all, and nothing changes in what is
+  stored. In Rust, `find_jobs_with_latest_errors` and
+  `find_dlq_with_latest_errors` read lists the same way. The sample jobs in the
+  preview of a batch operation are cut the same way, in every client.
+- **Draining a queue leaves out jobs enqueued after it started.** An available
+  job enqueued while the drain worked through the scheduled ones was cancelled
+  too. The drain also reaches a waiting job whose callback times out while it
+  runs. 0.6.20 and later 0.6 releases already did both; 0.7.0-alpha.2 and
+  0.7.0-rc.1 do not.
+- **The same unique job now has the same key in every build.** The key hashed
+  whatever `serde_json` printed, and any crate in an application's build can
+  change that with the `preserve_order` or `arbitrary_precision` feature. One
+  application then stored a job that another had already enqueued. awa now
+  writes the JSON it hashes, [ADR-002](docs/adr/002-blake3-uniqueness.md#exact-key-bytes)
+  defines it, and shared test keys hold the Rust and Python clients to it.
+  **Keys change for Rust applications that build with `preserve_order`**, and
+  for a few others, so their jobs can be enqueued twice around the upgrade:
+  [check whether yours is one](docs/upgrade-0.6-to-0.7.md#unique-keys-that-change).
 - **Completing jobs stays fast while many long-running jobs are parked.** The
   check that a finished job has no lease could read every parked one for each
   job, under a plan PostgreSQL had kept from when none were parked. With 4,000
   parked, completing 100 jobs could take 0.9 s; it now takes less than 0.1 s.
   Ordinary completions no longer look among the parked jobs, and completing
   parked ones reads them at most once.
+- **Rust and Python clients work as a database role named `awa`**, or with
+  the `awa` schema on the `search_path`. An insert returned a `ColumnDecode`
+  error after it had stored the job, so a caller that tried again stored it
+  twice, and a worker never ran scheduled or retried jobs.
+- **One missed heartbeat no longer puts running jobs at risk of being run
+  twice** ([#1073](https://github.com/hardbyte/awa/issues/1073)). With the
+  default timings, a heartbeat that waited 30 seconds for a pool connection and
+  failed was followed by the next one only 90 seconds after the last success,
+  which is when rescue may take the job. A failed heartbeat is now tried again
+  after about a second, then at growing intervals while it keeps failing. If
+  this happens to you, the pool is
+  [too small](docs/deployment.md#connection-pool-sizing).
 
 ## [0.7.0-rc.1] — 2026-12-26
 

@@ -1,5 +1,6 @@
 //! Run configuration, read from the environment.
 
+use super::personas::chaos::POOL_HOLD;
 use crate::ci_timing::{scaled_staleness, scaled_timeout};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -34,10 +35,12 @@ pub enum Persona {
     ClaimAbandon,
     /// Producers that enqueue inside their own REPEATABLE READ and SERIALIZABLE transactions.
     Txn,
+    /// A runtime with few connections, all of them taken away now and then.
+    SmallPool,
 }
 
 impl Persona {
-    pub const ALL: [Persona; 15] = [
+    pub const ALL: [Persona; 16] = [
         Persona::Mia,
         Persona::Tom,
         Persona::Priya,
@@ -53,6 +56,7 @@ impl Persona {
         Persona::ShardOps,
         Persona::ClaimAbandon,
         Persona::Txn,
+        Persona::SmallPool,
     ];
 
     pub fn name(self) -> &'static str {
@@ -72,6 +76,7 @@ impl Persona {
             Persona::ShardOps => "shardops",
             Persona::ClaimAbandon => "abandon",
             Persona::Txn => "txn",
+            Persona::SmallPool => "smallpool",
         }
     }
 
@@ -92,7 +97,7 @@ impl FromStr for Persona {
             .into_iter()
             .find(|persona| persona.name() == value.trim().to_ascii_lowercase())
             .ok_or_else(|| {
-                format!("unknown persona {value:?}; expected one of mia,tom,priya,sam,alex,chaos,watchers,support,uiops,impatient,python,fanout,shardops,abandon,txn")
+                format!("unknown persona {value:?}; expected one of mia,tom,priya,sam,alex,chaos,watchers,support,uiops,impatient,python,fanout,shardops,abandon,txn,smallpool")
             })
     }
 }
@@ -215,8 +220,11 @@ pub struct ChecksConfig {
     pub pg_memory_total_growth_mib: f64,
     /// Backends a runtime may hold beyond its pool size. Its `LISTEN` connections and the
     /// leader's lock come out of the pool, and the leader's detached idle-check connection
-    /// is counted apart under its own `application_name`.
+    /// is counted apart under its own `application_name`. The fleet that leads maintenance
+    /// may also hold the connections of a gated prune, whatever this is set to.
     pub connections_extra_per_runtime: u32,
+    /// How long a fleet may stay over its connection budget while a disruption excuses it.
+    pub connections_overrun_max: Duration,
     /// Largest accepted number of named prepared statements on one runtime connection.
     pub prepared_statements_max: i64,
     /// Idle phase after the run quiesced: its length, the part left out while the rings
@@ -300,6 +308,10 @@ impl ChecksConfig {
                 .unwrap_or(160.0),
             connections_extra_per_runtime: env_parse("AWA_SOAK_CONNECTIONS_EXTRA_PER_RUNTIME")
                 .unwrap_or(0),
+            connections_overrun_max: scaled_timeout(seconds(
+                "AWA_SOAK_CONNECTIONS_OVERRUN_SECONDS",
+                120,
+            )),
             prepared_statements_max: env_parse("AWA_SOAK_PREPARED_STATEMENTS_MAX").unwrap_or(110),
             idle: seconds("AWA_SOAK_IDLE_SECONDS", 90),
             idle_warmup: seconds("AWA_SOAK_IDLE_WARMUP_SECONDS", 30),
@@ -399,6 +411,13 @@ fn completion_stall(stall: Duration, load: Duration) -> Result<Duration, String>
 }
 
 impl SoakConfig {
+    /// Whether a live job's heartbeat stays fresh through everything the soak does to its
+    /// runtime, so that nothing may start the job a second time. The longest silence is a
+    /// pool exhaustion with a heartbeat interval before it and one after.
+    pub fn live_jobs_stay_fresh(&self) -> bool {
+        self.heartbeat_staleness > POOL_HOLD + 2 * self.heartbeat_interval
+    }
+
     pub fn from_env() -> Result<Self, String> {
         let database_url = env_string("AWA_SOAK_DATABASE_URL").ok_or(
             "AWA_SOAK_DATABASE_URL is required (postgres://user:pass@host:port/awa_soak_<name>)",

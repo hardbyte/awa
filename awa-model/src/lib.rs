@@ -3,6 +3,7 @@ pub mod admin;
 pub mod batch_operations;
 pub mod bridge;
 pub mod callback_contract;
+mod canonical_json;
 pub mod cron;
 pub mod cron_reconciliation;
 pub use cron_reconciliation::PeriodicReconciliation;

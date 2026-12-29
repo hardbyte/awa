@@ -52,6 +52,9 @@ pub mod flag {
     pub const SRC_BURST: u32 = 1 << 16;
     pub const SRC_COPY: u32 = 1 << 17;
     pub const SRC_STEADY: u32 = 1 << 18;
+    /// The handler was about to return a cancel. The cancelled event follows the commit, so
+    /// a runtime killed in between never reports it.
+    pub const RETURNED_CANCELLED: u32 = 1 << 19;
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +72,8 @@ pub struct JobRecord {
     pub terminal_run_lease: Option<i64>,
     pub first_start_ms: u32,
     pub last_start_ms: u32,
+    /// The deadline of the attempt that started last, 0 if it has none.
+    pub deadline_ms: u32,
     pub completed_events: u8,
     pub exhausted_events: u8,
     pub cancel_events: u8,
@@ -97,12 +102,28 @@ impl JobRecord {
             terminal_run_lease: None,
             first_start_ms: 0,
             last_start_ms: 0,
+            deadline_ms: 0,
             completed_events: 0,
             exhausted_events: 0,
             cancel_events: 0,
             completed_event_ms: 0,
             operator_cancel_ms: 0,
             operator_cancel_run_lease: None,
+        }
+    }
+
+    /// Why a job may start at `now_ms` while a handler of an earlier attempt still runs:
+    /// that attempt was over, which its handler may take a while to notice. `None` if it
+    /// was a live attempt that something took the job from.
+    pub fn second_start_excuse(&self, now_ms: u32) -> Option<&'static str> {
+        if self.deadline_ms != 0 && now_ms >= self.deadline_ms {
+            Some("past_deadline")
+        } else if self.has(flag::DLQ_RETRIED) {
+            Some("operator_retried")
+        } else if self.operator_cancel_ms != 0 || self.has(flag::OPERATOR_REMOVED) {
+            Some("operator_cancelled")
+        } else {
+            None
         }
     }
 
@@ -267,5 +288,29 @@ impl Ledger {
 
     pub fn cron_fire_count(&self) -> usize {
         self.cron_fires.lock().expect("cron fires").len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_live_attempt_leaves_a_second_start_without_an_excuse() {
+        let record = |deadline_ms, flags| JobRecord {
+            in_flight: 1,
+            deadline_ms,
+            ..JobRecord::new(Persona::Mia, 0, 0, expect::ANY_TERMINAL, flags)
+        };
+        assert_eq!(record(0, 0).second_start_excuse(5_000), None);
+        assert_eq!(record(5_001, 0).second_start_excuse(5_000), None);
+        assert_eq!(record(0, flag::RESCUED).second_start_excuse(5_000), None);
+        assert!(record(5_000, 0).second_start_excuse(5_000).is_some());
+        for excused in [flag::DLQ_RETRIED, flag::OPERATOR_REMOVED] {
+            assert!(record(0, excused).second_start_excuse(5_000).is_some());
+        }
+        let mut cancelled = record(0, 0);
+        cancelled.operator_cancel_ms = 4_000;
+        assert!(cancelled.second_start_excuse(5_000).is_some());
     }
 }

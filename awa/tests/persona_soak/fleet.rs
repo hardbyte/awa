@@ -2,11 +2,11 @@
 //! needs and the lifecycle operations the operator and chaos personas use.
 
 use super::config::Persona;
-use super::db::{ClientFactory, ClientHost};
+use super::db::{ClientFactory, ClientHost, RuntimePool};
 use super::registry::QueueInfo;
 use super::shared::Shared;
 use sqlx::PgPool;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -17,10 +17,12 @@ pub struct Fleet {
     /// Every runtime in the fleet serves these queues with this many workers.
     served: Vec<(Arc<QueueInfo>, i64)>,
     factory: ClientFactory,
-    pool_size: u32,
+    pool: RuntimePool,
     worker_threads: usize,
     url: String,
     hosts: Mutex<Vec<Option<ClientHost>>>,
+    /// Runtimes a restart is still shutting down.
+    stopping: AtomicUsize,
     budget_label: String,
 }
 
@@ -31,7 +33,7 @@ impl Fleet {
         name: &str,
         persona: Persona,
         replicas: usize,
-        pool_size: u32,
+        pool: impl Into<RuntimePool>,
         worker_threads: usize,
         served: Vec<(Arc<QueueInfo>, i64)>,
         factory: ClientFactory,
@@ -43,7 +45,7 @@ impl Fleet {
             name,
             persona,
             replicas,
-            pool_size,
+            pool,
             worker_threads,
             served,
             factory,
@@ -60,27 +62,29 @@ impl Fleet {
         name: &str,
         persona: Persona,
         replicas: usize,
-        pool_size: u32,
+        pool: impl Into<RuntimePool>,
         worker_threads: usize,
         served: Vec<(Arc<QueueInfo>, i64)>,
         factory: ClientFactory,
     ) -> Result<Arc<Self>, String> {
+        let pool = pool.into();
         let budget_label = name.to_string();
         let granted = shared.budget.reserve(
             &budget_label,
-            pool_size * replicas as u32,
+            pool.size * replicas as u32,
             2 * replicas as u32,
         );
-        let pool_size = (granted / replicas as u32).max(2);
+        let size = (granted / replicas as u32).max(2);
         let fleet = Arc::new(Self {
             name: name.to_string(),
             persona,
             served,
             factory,
-            pool_size,
+            pool: RuntimePool { size, ..pool },
             worker_threads,
             url,
             hosts: Mutex::new(Vec::new()),
+            stopping: AtomicUsize::new(0),
             budget_label,
         });
         for index in 0..replicas {
@@ -100,7 +104,7 @@ impl Fleet {
             self.url.clone(),
             format!("{}_{index}", self.name),
             self.persona,
-            self.pool_size,
+            self.pool,
             self.worker_threads,
             self.factory.clone(),
         )
@@ -131,9 +135,16 @@ impl Fleet {
             .collect()
     }
 
+    /// Runtimes that may hold connections: the live ones, and those a restart is still
+    /// shutting down, whose pools close last.
+    pub async fn connected_runtimes(&self) -> usize {
+        let hosts = self.hosts.lock().await;
+        hosts.iter().flatten().count() + self.stopping.load(Ordering::Relaxed)
+    }
+
     /// Connections in each runtime's pool.
     pub fn pool_size(&self) -> u32 {
-        self.pool_size
+        self.pool.size
     }
 
     /// Each live runtime's label, its tokio runtime and its pool.
@@ -158,15 +169,17 @@ impl Fleet {
 
     /// Stops runtime `index` gracefully and starts a fresh one in its place.
     pub async fn restart(&self, index: usize, timeout: Duration) -> Result<bool, String> {
-        let old = self
-            .hosts
-            .lock()
-            .await
-            .get_mut(index)
-            .and_then(Option::take);
+        let old = {
+            let mut hosts = self.hosts.lock().await;
+            let old = hosts.get_mut(index).and_then(Option::take);
+            self.stopping
+                .fetch_add(usize::from(old.is_some()), Ordering::Relaxed);
+            old
+        };
         let Some(old) = old else { return Ok(false) };
         self.release_capacity();
         old.shutdown(timeout).await;
+        self.stopping.fetch_sub(1, Ordering::Relaxed);
         let fresh = self.spawn_host(index).await?;
         self.hosts.lock().await[index] = Some(fresh);
         Ok(true)

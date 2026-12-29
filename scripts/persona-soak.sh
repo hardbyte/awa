@@ -11,7 +11,8 @@
 # Environment:
 #   AWA_SOAK_SECONDS          load phase length per engine (default 900)
 #   AWA_SOAK_PERSONAS         comma list, default all of mia,tom,priya,sam,alex,chaos,
-#                             watchers,support,uiops,impatient,python,fanout,shardops,abandon,txn
+#                             watchers,support,uiops,impatient,python,fanout,shardops,abandon,txn,
+#                             smallpool
 #   AWA_SOAK_SEED             fixes the workload mix and chaos schedule
 #   AWA_SOAK_SCALE            multiplies rates and queue counts (default 1)
 #   AWA_SOAK_SHARDOPS_SCALE   multiplies the shardops persona's rates on its own (default 1)
@@ -40,7 +41,9 @@
 #                             harness's 3 s and 2 s; the library default for heartbeat rescue is 30 s)
 #   AWA_SOAK_HEARTBEAT_SECONDS, AWA_SOAK_STALENESS_SECONDS
 #                             heartbeat interval and heartbeat staleness of every runtime (default 2 s
-#                             and 12 s, so rescues happen often; the library's are 30 s and 90 s)
+#                             and 12 s, so rescues happen often; the library's are 30 s and 90 s).
+#                             At the library's, a live job that starts twice is a violation; at the
+#                             default 12 s an exhausted pool can cause it, so it is only counted
 #   AWA_SOAK_MEMORY_SLOPE_MIB_PER_100K, AWA_SOAK_MEMORY_WARMUP_SECONDS,
 #   AWA_SOAK_MEMORY_MIN_EXECUTIONS, AWA_SOAK_MEMORY_SAMPLE_SECONDS
 #                             memory growth gate: largest accepted growth of the soak process's

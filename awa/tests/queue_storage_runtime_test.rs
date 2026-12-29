@@ -23725,39 +23725,41 @@ async fn test_queue_prune_outlasts_a_brief_reader_of_another_partition() {
         .await
         .with_prune_lock_timeout(Duration::from_millis(400))
         .unwrap();
-    // The reader is released by polling, which a busy machine can delay past
-    // prune's patience, so one success in several rounds is enough.
+    // A busy machine can still delay the reader's release past prune's patience,
+    // so one success in several rounds is enough.
     for _ in 0..10 {
+        // Holding the segment too keeps prune queued until the test lets it go,
+        // so the reader's few milliseconds start when prune gets the segment.
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE awa_qs_prune_brief_reader.ready_segments_0 IN ACCESS SHARE MODE")
+            .execute(holder.as_mut())
+            .await
+            .unwrap();
         let mut reader = pool.begin().await.unwrap();
         sqlx::query("LOCK TABLE awa_qs_prune_brief_reader.done_entries_0 IN ACCESS SHARE MODE")
             .execute(reader.as_mut())
             .await
             .unwrap();
-        let watch = pool.clone();
-        let release = tokio::spawn(async move {
-            loop {
-                let segment_held: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (
-                         SELECT 1 FROM pg_locks
-                         WHERE relation = 'awa_qs_prune_brief_reader.ready_segments_0'::regclass
-                           AND mode = 'AccessExclusiveLock' AND granted)",
-                )
-                .fetch_one(&watch)
-                .await
-                .unwrap();
-                if segment_held {
-                    break;
-                }
-            }
+        let watch = &pool;
+        let release = async move {
+            wait_for_lock_waiter(
+                watch,
+                "LOCK TABLE awa_qs_prune_brief_reader.ready_segments_0",
+            )
+            .await;
+            holder.rollback().await.unwrap();
             // Stay past the first request for this partition.
             tokio::time::sleep(Duration::from_millis(8)).await;
             reader.rollback().await.unwrap();
-        });
-        let outcome = store.prune_oldest(&pool, Duration::ZERO).await.unwrap();
-        // The watcher can miss a request that prune has already given up.
-        release.abort();
-        let _ = release.await;
-        match outcome {
+        };
+        let prune = store.prune_oldest(&pool, Duration::ZERO);
+        tokio::pin!(prune);
+        let outcome = tokio::select! {
+            // Prune can also give up before the test sees it queue.
+            outcome = &mut prune => outcome,
+            () = release => prune.await,
+        };
+        match outcome.unwrap() {
             PruneOutcome::Pruned { slot: 0, .. } => return,
             PruneOutcome::Blocked { slot: 0 } => {}
             other => panic!("unexpected prune outcome: {other:?}"),

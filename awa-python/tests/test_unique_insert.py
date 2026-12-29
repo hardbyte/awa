@@ -472,3 +472,46 @@ def test_unique_insert_in_sync_transaction(sync_client):
             queue="uniq_stx",
             unique_opts={"by_args": True},
         )
+
+
+@pytest.mark.parametrize(
+    "unique_opts, sql_unique",
+    [
+        ({"by_args": True}, "{}"),
+        ({"by_queue": True, "by_args": False}, '{"by_queue": true, "by_args": false}'),
+        ({"period": 3155760000}, '{"period_seconds": 3155760000}'),
+    ],
+)
+def test_python_and_sql_refuse_each_other_s_duplicate(sync_client, unique_opts, sql_unique):
+    """`awa.insert_job` computes the key that Python does, whoever comes first."""
+    c = sync_client
+    job = SendEmail(to="zoë@example.com", subject='"tab\t" 1.5')
+    insert_sql = (
+        "SELECT id FROM awa.insert_job('send_email', 'uniq_sql', "
+        "jsonb_build_object('to', 'zoë@example.com', 'subject', E'\"tab\\t\" 1.5'), "
+        f"'{{\"unique\": {sql_unique}}}')"
+    )
+
+    def insert_from_sql():
+        tx = c.transaction()
+        try:
+            tx.execute(insert_sql)
+            tx.commit()
+        except Exception:
+            tx.rollback()
+            raise
+
+    def clear():
+        tx = c.transaction()
+        tx.execute("DELETE FROM awa.jobs WHERE queue = 'uniq_sql'")
+        tx.commit()
+
+    clear()
+    insert_from_sql()
+    with pytest.raises(awa.UniqueConflict):
+        c.insert(job, queue="uniq_sql", unique_opts=unique_opts)
+
+    clear()
+    c.insert(job, queue="uniq_sql", unique_opts=unique_opts)
+    with pytest.raises(awa.UniqueConflict):
+        insert_from_sql()

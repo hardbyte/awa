@@ -80,9 +80,22 @@ impl Worker for SharedQueueWorker {
     }
 }
 
+/// How long Python may take to start and install its SIGUSR1 handler. Before that the
+/// signal kills it.
+const SIGNAL_HANDLER_GRACE: Duration = Duration::from_secs(5);
+
+/// How long to wait before the signal that stops producers, or `None` when there are none.
+fn stop_signal_delay(draining: bool, age: Duration) -> Option<Duration> {
+    (!draining).then(|| SIGNAL_HANDLER_GRACE.saturating_sub(age))
+}
+
 /// Handle to the running Python process, shared with the chaos persona.
 pub struct PythonProcess {
     child: Option<Child>,
+    /// When `child` was started.
+    started: Instant,
+    /// `child` was started with `SOAK_DRAIN=1`, so it has no producers to stop.
+    draining: bool,
     ledger_path: PathBuf,
     python: PathBuf,
     restarts: u32,
@@ -259,6 +272,10 @@ fn absorb_output(shared: &Shared, line: &str) {
         }
     } else if line.starts_with("MIGRATED") {
         stats.add("python_migrations", 1);
+    } else if line.starts_with("FATAL ") {
+        // The last words of a process that is exiting, so never dropped as a repeat.
+        shared.note("python", line);
+        stats.add("python_fatal_errors", 1);
     } else if line.starts_with("ERROR") || line.contains("Traceback") {
         if stats.get("python_error_lines") < 5 {
             shared.note("python", line.chars().take(200).collect::<String>());
@@ -314,11 +331,14 @@ impl PythonHandle {
         let mut process = self.process.lock().await;
         let python = process.python.clone();
         let ledger_path = process.ledger_path.clone();
+        let draining = shared.load_stop.is_stopped();
         match restart_if_needed(&mut process.child, || {
             spawn(shared, &python, &ledger_path, "full")
         }) {
             Ok(Some(reason)) => {
                 process.restarts += 1;
+                process.started = Instant::now();
+                process.draining = draining;
                 shared
                     .stats(Persona::Python)
                     .add("python_unexpected_exits", 1);
@@ -352,6 +372,7 @@ impl PythonHandle {
             .python_active
             .store(0, std::sync::atomic::Ordering::Relaxed);
         process.restarts += 1;
+        let draining = shared.load_stop.is_stopped();
         let child = spawn(
             shared,
             &process.python.clone(),
@@ -359,6 +380,8 @@ impl PythonHandle {
             "full",
         )?;
         process.child = Some(child);
+        process.started = Instant::now();
+        process.draining = draining;
         shared.stats(Persona::Python).add("python_kills", 1);
         Ok(())
     }
@@ -663,6 +686,8 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
     let handle = Arc::new(PythonHandle {
         process: tokio::sync::Mutex::new(PythonProcess {
             child: Some(child),
+            started: Instant::now(),
+            draining: false,
             ledger_path: ledger_path.clone(),
             python: python.clone(),
             restarts: 0,
@@ -705,14 +730,11 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
     // this signal or the liveness/evidence checks during the fixed drain grace.
     let errors = begin_drain(
         async {
-            if let Some(pid) = handle
-                .process
-                .lock()
-                .await
-                .child
-                .as_ref()
-                .and_then(Child::id)
-            {
+            // Held while waiting, so that chaos can't replace the process in between.
+            let process = handle.process.lock().await;
+            let delay = stop_signal_delay(process.draining, process.started.elapsed());
+            if let (Some(delay), Some(pid)) = (delay, process.child.as_ref().and_then(Child::id)) {
+                tokio::time::sleep(delay).await;
                 match std::process::Command::new("kill")
                     .args(["-USR1", &pid.to_string()])
                     .status()
@@ -897,6 +919,17 @@ mod lifecycle_tests {
         assert!(result.is_some(), "a dead drain worker needs a replacement");
         assert!(child.is_some());
         child.as_mut().unwrap().wait().await.unwrap();
+    }
+
+    #[test]
+    fn the_stop_signal_waits_for_a_new_process_and_skips_a_draining_one() {
+        let second = Duration::from_secs(1);
+        assert_eq!(stop_signal_delay(false, 60 * second), Some(Duration::ZERO));
+        assert_eq!(
+            stop_signal_delay(false, second),
+            Some(SIGNAL_HANDLER_GRACE - second)
+        );
+        assert_eq!(stop_signal_delay(true, second), None);
     }
 
     #[tokio::test]

@@ -81,7 +81,7 @@ pub struct RingLog {
 
 const SAMPLE_EVERY: Duration = Duration::from_secs(10);
 /// `MaintenanceService`'s leader election lock.
-const LEADER_LOCK_KEY: i64 = 0x4157_415f_4d41_494e;
+pub const LEADER_LOCK_KEY: i64 = 0x4157_415f_4d41_494e;
 
 /// Reads the queue ring's pin and the maintenance leader every ten seconds until `stop`.
 pub async fn sample(shared: Arc<Shared>, pool: PgPool, stop: Stop) {
@@ -222,11 +222,21 @@ fn attribute(row: &Value, key: &str) -> String {
     }
 }
 
+/// The last of `points`, which are in time order, at or before `at_ms`.
+fn latest(points: &[(i64, f64)], at_ms: i64) -> Option<&(i64, f64)> {
+    points[..points.partition_point(|point| point.0 <= at_ms)].last()
+}
+
 impl Series {
+    /// Keeps only the points the checks read, so `rows` can come straight from the file.
     /// `epoch_offset_ms` is the epoch time of the run's start.
-    pub fn from_rows(rows: &[Value], epoch_offset_ms: i64) -> Self {
+    pub fn from_rows(
+        rows: impl IntoIterator<Item = Result<Value, String>>,
+        epoch_offset_ms: i64,
+    ) -> Result<Self, String> {
         let mut series = Series::default();
         for row in rows {
+            let row = &row?;
             let at_ms = row["at_ms"].as_i64().unwrap_or_default() - epoch_offset_ms;
             let name = row["name"].as_str().unwrap_or_default();
             let value = row["value"].as_f64().unwrap_or_default();
@@ -270,7 +280,7 @@ impl Series {
                 points.sort_by_key(|point| point.0);
             }
         }
-        series
+        Ok(series)
     }
 
     /// The cumulative `metric` count for `ring` and `outcome` as of `at_ms`.
@@ -279,13 +289,7 @@ impl Series {
             .get(&(metric.to_string(), ring.to_string(), outcome.to_string()))
             .map_or(0.0, |sets| {
                 sets.values()
-                    .filter_map(|points| {
-                        points
-                            .iter()
-                            .take_while(|point| point.0 <= at_ms)
-                            .last()
-                            .map(|point| point.1)
-                    })
+                    .filter_map(|points| latest(points, at_ms).map(|point| point.1))
                     .sum()
             })
     }
@@ -310,7 +314,7 @@ impl Series {
         self.pins
             .iter()
             .filter_map(|(lane, points)| {
-                let point = points.iter().take_while(|point| point.0 <= at_ms).last()?;
+                let point = latest(points, at_ms)?;
                 (point.1 > 0.0 && at_ms - point.0 <= LEADING_WITHIN_MS).then_some((lane, point.1))
             })
             .collect()
@@ -722,11 +726,11 @@ pub struct ProgressVerdict {
     pub op_releases: Vec<OpRelease>,
 }
 
-/// Runs the maintenance-progress checks over the captured rows and raises violations.
-pub fn evaluate(shared: &Shared, rows: Result<&[Value], &str>) -> ProgressVerdict {
+/// Runs the maintenance-progress checks over the captured series and raises violations.
+pub fn evaluate(shared: &Shared, series: Result<&Series, &str>) -> ProgressVerdict {
     let checks = &shared.config.checks;
-    let rows = match rows {
-        Ok(rows) => rows,
+    let series = match series {
+        Ok(series) => series,
         Err(reason) => {
             return ProgressVerdict {
                 not_evaluated: Some(reason.to_string()),
@@ -734,7 +738,6 @@ pub fn evaluate(shared: &Shared, rows: Result<&[Value], &str>) -> ProgressVerdic
             }
         }
     };
-    let series = Series::from_rows(rows, shared.started_epoch_ms);
     let spans = shared.intents.spans();
     let progress = shared.progress.snapshot();
     let leaders = shared.rings.leaders.lock().expect("leaders").clone();
@@ -746,17 +749,19 @@ pub fn evaluate(shared: &Shared, rows: Result<&[Value], &str>) -> ProgressVerdic
         progress_window_ms: checks.pinned_age_max.as_millis() as i64,
     };
     let verdict = ProgressVerdict {
-        not_evaluated: (!rows.iter().any(|row| row["name"] == RING_GENERATION))
+        not_evaluated: series
+            .generation
+            .is_empty()
             .then(|| "the capture holds no ring generation".to_string()),
-        ring_stalls: ring_stalls(&series, &context, checks.ring_stall.as_millis() as i64),
+        ring_stalls: ring_stalls(series, &context, checks.ring_stall.as_millis() as i64),
         prune_starvation: prune_starvation(
-            &series,
+            series,
             &context,
             checks.prune_blocked_window.as_millis() as i64,
             checks.prune_blocked_min,
         ),
         unexplained_pins: unexplained_pins(
-            &series,
+            series,
             &context,
             checks.pinned_age_max.as_millis() as i64,
         ),
@@ -914,6 +919,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn series_of(rows: Vec<Value>) -> Series {
+        Series::from_rows(rows.into_iter().map(Ok), 0).expect("rows in memory")
+    }
+
     fn row(at_s: i64, name: &str, attributes: Value, value: f64) -> Value {
         json!({"at_ms": at_s * 1000, "name": name, "attributes": attributes, "value": value})
     }
@@ -982,7 +991,7 @@ mod tests {
 
     #[test]
     fn an_unexplained_stuck_ring_fails_and_an_idle_one_passes() {
-        let series = Series::from_rows(&stuck_ring(300, Some("tom_7")), 0);
+        let series = series_of(stuck_ring(300, Some("tom_7")));
         let progress = HashMap::new();
         let stalls = ring_stalls(&series, &context(&[], &progress), 180_000);
         assert_eq!(stalls.len(), 1);
@@ -998,13 +1007,13 @@ mod tests {
                 ]
             })
             .collect();
-        let series = Series::from_rows(&idle, 0);
+        let series = series_of(idle);
         assert!(ring_stalls(&series, &context(&[], &progress), 180_000).is_empty());
     }
 
     #[test]
     fn a_ring_held_by_a_paused_queue_or_a_progressing_backlog_passes() {
-        let series = Series::from_rows(&stuck_ring(300, Some("alex_a")), 0);
+        let series = series_of(stuck_ring(300, Some("alex_a")));
         let log = IntentLog::default();
         log.window(Some("alex_a"), Intent::Paused, "pause", 0, 290_000);
         let spans = log.spans();
@@ -1059,7 +1068,7 @@ mod tests {
                 ]
             })
             .collect();
-        let series = Series::from_rows(&rows, 0);
+        let series = series_of(rows);
         let progress = HashMap::new();
         let judge = |leader: Leader| {
             let leaders: Vec<(i64, Leader)> =
@@ -1081,7 +1090,7 @@ mod tests {
 
     #[test]
     fn an_old_pin_without_intent_or_progress_fails_once_per_lane() {
-        let series = Series::from_rows(&stuck_ring(300, Some("tom_7")), 0);
+        let series = series_of(stuck_ring(300, Some("tom_7")));
         let log = IntentLog::default();
         log.window(Some("other"), Intent::Paused, "unrelated", 0, 300_000);
         let spans = log.spans();
@@ -1097,7 +1106,7 @@ mod tests {
     fn pins_are_not_judged_while_another_process_leads() {
         let mut rows = stuck_ring(300, Some("tom_7"));
         rows.retain(|row| row["name"] != PRUNE_ATTEMPTS);
-        let series = Series::from_rows(&rows, 0);
+        let series = series_of(rows);
         let progress = HashMap::new();
         assert!(unexplained_pins(&series, &context(&[], &progress), 120_000).is_empty());
     }
@@ -1112,7 +1121,7 @@ mod tests {
             rows.push(prune(at_s, "queue", "blocked", blocked));
             rows.push(prune(at_s, "queue", "pruned", pruned));
         }
-        let series = Series::from_rows(&rows, 0);
+        let series = series_of(rows);
         let progress = HashMap::new();
         let episodes = prune_starvation(&series, &context(&[], &progress), 120_000, 10);
         assert_eq!(episodes.len(), 1);
@@ -1142,7 +1151,7 @@ mod tests {
                 ]
             })
             .collect();
-        let series = Series::from_rows(&rows, 0);
+        let series = series_of(rows);
         let progress = HashMap::new();
         assert!(prune_starvation(&series, &context(&[], &progress), 120_000, 10).is_empty());
     }

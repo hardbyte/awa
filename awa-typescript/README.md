@@ -2,6 +2,8 @@
 
 Adds jobs to an [Awa](https://github.com/hardbyte/awa) queue from TypeScript or JavaScript. It doesn't work them: that takes a Rust or Python worker on the same database.
 
+[hardbyte](https://github.com/hardbyte) maintains it.
+
 **This may change or be removed in any release, and it isn't on npm.** [ADR-059](../docs/adr/059-clients-in-other-languages.md) has the terms for every preview client, and [the guide](../docs/getting-started-typescript.md) shows how to install and use it.
 
 | File | Holds |

@@ -528,6 +528,95 @@ async fn bulk_action_kinds_wait_for_the_fleet() {
     assert_eq!(submitted, 1);
 }
 
+/// A served list trims each job's error history to the latest entries, for a
+/// job in any state; every other read returns all of it.
+#[tokio::test]
+async fn a_served_list_keeps_only_the_latest_errors() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool().clone();
+    let schema = QueueStorage::active_schema(&pool).await.unwrap().unwrap();
+    let store = QueueStorage::from_existing_schema(schema.clone()).unwrap();
+    let ids = seed_queue_storage(&pool, &store).await;
+    let attempts = |job: &JobRow| -> Vec<u64> {
+        job.errors
+            .iter()
+            .flatten()
+            .map(|entry| entry["attempt"].as_u64().unwrap())
+            .collect()
+    };
+    let page = JobPage {
+        limit: 100,
+        ..Default::default()
+    };
+
+    for entries in [8, 6, 5, 1] {
+        let errors: Vec<_> = (1..=entries)
+            .map(|n| json!({ "error": "boom", "attempt": n }))
+            .collect();
+        for table in [
+            "ready_entries",
+            "done_entries",
+            "deferred_jobs",
+            "dlq_entries",
+        ] {
+            sqlx::query(awa::audited_sql(format!(
+                "UPDATE {schema}.{table} SET payload = COALESCE(payload, '{{}}') || $1"
+            )))
+            .bind(json!({ "errors": errors }))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let whole: Vec<u64> = (1..=entries).collect();
+        let latest = whole[whole.len().saturating_sub(5)..].to_vec();
+
+        let served = admin::find_jobs_with_latest_errors(&pool, &JobFilter::new(), page)
+            .await
+            .unwrap();
+        let full = admin::find_jobs_with_source(&pool, &JobFilter::new(), page)
+            .await
+            .unwrap();
+        assert_eq!(served.len(), ids.len());
+        let states: BTreeSet<_> = served
+            .iter()
+            .map(|(job, _)| job.state.to_string())
+            .collect();
+        assert_eq!(states.len(), 7, "{states:?}");
+        for ((job, dlq), (full_job, full_dlq)) in served.iter().zip(&full) {
+            let context = format!("{} job with {entries} errors", job.state);
+            assert_eq!(attempts(job), latest, "{context}");
+            assert_eq!(attempts(full_job), whole, "{context}");
+            assert_eq!(dlq, full_dlq, "{context}");
+            let mut trimmed = full_job.clone();
+            trimmed.errors = job.errors.clone();
+            assert_eq!(json!(job), json!(trimmed), "{context}");
+        }
+
+        let dead = dlq::find_dlq_with_latest_errors(&pool, &JobFilter::new(), DlqPage::default())
+            .await
+            .unwrap();
+        assert_eq!(dead.len(), 1);
+        assert_eq!(attempts(&dead[0].job), latest);
+        let dead = dlq::find_dlq(&pool, &JobFilter::new(), DlqPage::default())
+            .await
+            .unwrap();
+        assert_eq!(attempts(&dead[0].job), whole);
+        let preview = batch_operations::preview_batch_operation(
+            &pool,
+            BatchOperationSpec::Cancel,
+            JobFilter::new().queue(QUEUE),
+        )
+        .await
+        .unwrap();
+        assert!(!preview.sample.is_empty());
+        for job in &preview.sample {
+            assert_eq!(attempts(job), latest);
+        }
+        let job = admin::get_job(&pool, ids[5]).await.unwrap();
+        assert_eq!(attempts(&job), whole);
+    }
+}
+
 #[tokio::test]
 async fn dlq_paths_share_the_filter() {
     let db = TestDatabase::queue_storage().await;

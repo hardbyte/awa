@@ -26,14 +26,14 @@ const asRust: Reviver = (_key, value, { source }) => {
 const parse = (text: string) => JSON.parse(text, asRust as (key: string, value: unknown) => unknown);
 
 test("keys and canonical JSON match Awa's", () => {
-  const lines = readLines("unique_key_vectors.jsonl");
-  assert.equal(lines.length, 300);
+  const lines = [...readLines("unique_key_vectors.jsonl"), ...readLines("unique_key_edge_cases.jsonl")];
+  assert.equal(lines.length, 328);
   for (const line of lines) {
     const vector = JSON.parse(line);
     // A bucket can be beyond what a number holds, so take its digits from the line.
     const bucket = /"bucket":(-?\d+)/.exec(line)?.[1];
     const canonical = canonicalJson(parse(vector.args), "args");
-    assert.equal(canonical, vector.canonical);
+    assert.equal(canonical, vector.canonical, vector.why);
     const key = computeUniqueKey(
       vector.kind,
       vector.queue ?? undefined,

@@ -5,11 +5,20 @@ on:
     branches: [main, "release/**"]
   pull_request:
     types: [opened, synchronize, reopened, labeled, ready_for_review]
+  # A push to main runs only the quick jobs. The whole matrix runs here instead:
+  # nightly for what changed since it last passed, and once a week for
+  # everything. scripts/ci_plan.py knows the weekly entry by its text.
+  schedule:
+    - cron: "17 13 * * 0-5"
+    - cron: "17 13 * * 6"
   workflow_dispatch:
 
+# A newer push cancels the run before it on a pull request or a release branch.
+# Everywhere else a run belongs to its commit and finishes, so merging again
+# does not cancel the run a release is waiting for.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ (github.event.action == 'labeled' && github.event.label.name != 'full-ci') && format('-label-{0}', github.run_id) || '' }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/') && github.ref) || github.sha }}${{ (github.event.action == 'labeled' && github.event.label.name != 'full-ci') && format('-label-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/')) }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -25,13 +34,20 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      full: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
-      rust: ${{ steps.filter.outputs.rust }}
-      python: ${{ steps.filter.outputs.python }}
-      frontend: ${{ steps.filter.outputs.frontend }}
-      skills: ${{ steps.filter.outputs.skills }}
-      tla: ${{ steps.filter.outputs.tla }}
-      keys: ${{ steps.keys.outputs.keys }}
+      full: ${{ steps.plan.outputs.full }}
+      complete: ${{ steps.plan.outputs.complete }}
+      reuse: ${{ steps.plan.outputs.reuse }}
+      rust_test_matrix: ${{ steps.plan.outputs.rust_test_matrix }}
+      queue_storage_matrix: ${{ steps.plan.outputs.queue_storage_matrix }}
+      python_matrix: ${{ steps.plan.outputs.python_matrix }}
+      # Only a pull request is filtered by path. Elsewhere the pass markers
+      # skip what did not change.
+      rust: ${{ github.event_name != 'pull_request' || steps.filter.outputs.rust }}
+      python: ${{ github.event_name != 'pull_request' || steps.filter.outputs.python }}
+      frontend: ${{ github.event_name != 'pull_request' || steps.filter.outputs.frontend }}
+      skills: ${{ github.event_name != 'pull_request' || steps.filter.outputs.skills }}
+      tla: ${{ github.event_name != 'pull_request' || steps.filter.outputs.tla }}
+      keys: ${{ steps.plan.outputs.keys }}
       found: ${{ steps.passed.outputs.found }}
       passed: ${{ steps.passed.outputs.passed }}
     steps:
@@ -50,6 +66,7 @@ jobs:
               - '**/*.sql'
               - '**/.sqlx/**'
               - 'scripts/ci-test-shard.sh'
+              - 'scripts/sql-producer-conformance/**'
               - 'scripts/check-otel-range.sh'
               - 'scripts/check-advisory-locks.py'
               - 'scripts/tests/test_check_advisory_locks.py'
@@ -57,7 +74,11 @@ jobs:
               - 'scripts/tests/test_check_transaction_isolation.py'
               - 'scripts/check-package-layers.py'
               - 'scripts/tests/test_check_package_layers.py'
+              - 'scripts/ci_plan.py'
+              - 'scripts/external-ci.py'
+              - 'scripts/tests/test_ci_plan.py'
               - '**/pyproject.toml'
+              - 'awa-model/tests/fixtures/**'
               - 'docs/security/database-roles.md'
               - '.github/workflows/ci.yml'
             python:
@@ -73,94 +94,104 @@ jobs:
               - 'correctness/**'
               - '.github/workflows/ci.yml'
       # Pass markers. A job that succeeds records its key in the Actions cache
-      # (see `pass-markers`), and a later pull-request run whose inputs hash
-      # to the same key skips that job. A key is the job name plus a digest of
-      # the git tree hashes the job reads, so any change under those paths
-      # (including .github, which holds this workflow) misses. Pushes to main,
-      # release branches and manual runs never skip, so every merge still runs
-      # in full and catches drift the key cannot see: the floating stable
-      # toolchain, `-alpine` images and unpinned Python test dependencies.
+      # (see `pass-markers`), and a later run whose inputs hash to the same key
+      # skips that job. scripts/ci_plan.py computes the keys, and says which
+      # runs may skip: pull requests, pushes to main and the nightly run.
+      # Release branches, version changes, the weekly run and manual runs never
+      # do.
       #
       # Markers can only be trusted because cache lookups are scoped by ref: a
       # pull-request run sees entries from its own merge ref and its base
       # branch, never another pull request's. Look markers up only through
       # actions/cache, never by listing caches through the REST API, which
       # would let a fork's run forge a pass for everyone.
+      #
+      # A pull request may also skip a suite that passed on another machine
+      # (scripts/external-ci.py). That pass is a commit status, which only an
+      # account with write access can create: a fork's workflow token is
+      # read-only.
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Compute pass-marker keys
-        id: keys
+      - name: Read passes recorded outside Actions
+        id: statuses
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          set -o pipefail
-          github_tree=$(git rev-parse HEAD:.github)
-          # Tree entries: the named paths, or every top-level entry but the named ones.
-          only() { local path hash; for path in "$@"; do hash=$(git rev-parse "HEAD:$path") || return; echo "$path $hash"; done; }
-          except() { git ls-tree HEAD | awk -F'\t' -v skip=" $* " 'index(skip, " " $2 " ") == 0'; }
-          digest() { { echo "$github_tree"; cat; } | sha256sum | cut -c1-40; }
-
-          # Paths no code job reads. Leaving a path out of this list only costs
-          # a re-run; listing one that a job reads lets a change to it skip the job.
-          not_code=".coderabbit.yaml docs mkdocs.yml requirements-docs.txt CHANGELOG.md AGENTS.md benchmarks correctness skills"
-          code=$(except $not_code | digest)
-          tla=$(only correctness | digest)
-          skills=$(only skills | digest)
-          frontend=$(only awa-ui/frontend | digest)
-          # validate-grafana.sh checks the dashboards published under docs/grafana.
-          telemetry=$({ except $not_code && only docs/grafana; } | digest)
-          # documented_roles_runtime_test runs the grants in this guide, and
-          # jobs_view_scaling_test the queries in the Postgres dashboard and alerts.
-          rust_test=$({ except $not_code && only docs/security/database-roles.md docs/grafana; } | digest)
-
-          # A job with no key here never skips.
-          declare -A inputs=([tla-storage]=$tla [agent-skills]=$skills [frontend-lint]=$frontend [telemetry-validation]=$telemetry)
-          for job in rust-lint rust-build rust-test rust-test-queue-storage \
-            rust-test-alloydb-omni rust-bridge-tokio-pg python-build-test \
-            python-shutdown frontend-e2e cli-wheel-build windows-wheel-build \
-            cli-smoke chaos-smoke; do
-            inputs[$job]=$code
-          done
-          inputs[rust-test]=$rust_test
-          keys=$(for job in "${!inputs[@]}"; do echo "$job ci-pass-v1-$job-${inputs[$job]}"; done |
-            jq -cnR '[inputs | split(" ") | {(.[0]): .[1]}] | add')
-          echo "keys=$keys" >> "$GITHUB_OUTPUT"
+          statuses=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/status?per_page=100" \
+            --jq '[.statuses[] | {context, state, description}]') || {
+            echo "::notice::Could not read commit statuses; no outside pass is counted."
+            statuses='[]'
+          }
+          echo "statuses=$(jq -c . <<<"$statuses")" >> "$GITHUB_OUTPUT"
+      - name: Choose the jobs, versions and pass-marker keys
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          CRON: ${{ github.event.schedule }}
+          BEFORE: ${{ github.event.before }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          STATUSES: ${{ steps.statuses.outputs.statuses }}
+        run: |
+          if [ "$EVENT" = push ]; then
+            git fetch --no-tags --depth=1 origin "$BEFORE" || echo "No previous commit; treating the version as changed."
+          fi
+          python3 scripts/ci_plan.py github
       # One lookup per job: actions/cache has no batch lookup. Lookups run on
-      # every event so that `pass-markers` saves only the markers that are new;
-      # only a pull request acts on them.
-      - { id: tla-storage, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.keys.outputs.keys)['tla-storage'] }}" } }
-      - { id: rust-lint, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.keys.outputs.keys)['rust-lint'] }}" } }
-      - { id: agent-skills, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.keys.outputs.keys)['agent-skills'] }}" } }
-      - { id: rust-build, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.keys.outputs.keys)['rust-build'] }}" } }
-      - { id: rust-test, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.keys.outputs.keys)['rust-test'] }}" } }
-      - { id: rust-test-queue-storage, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.keys.outputs.keys)['rust-test-queue-storage'] }}" } }
-      - { id: rust-test-alloydb-omni, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.keys.outputs.keys)['rust-test-alloydb-omni'] }}" } }
-      - { id: rust-bridge-tokio-pg, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.keys.outputs.keys)['rust-bridge-tokio-pg'] }}" } }
-      - { id: python-build-test, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.keys.outputs.keys)['python-build-test'] }}" } }
-      - { id: python-shutdown, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.keys.outputs.keys)['python-shutdown'] }}" } }
-      - { id: frontend-lint, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.keys.outputs.keys)['frontend-lint'] }}" } }
-      - { id: frontend-e2e, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.keys.outputs.keys)['frontend-e2e'] }}" } }
-      - { id: cli-wheel-build, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.keys.outputs.keys)['cli-wheel-build'] }}" } }
-      - { id: windows-wheel-build, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.keys.outputs.keys)['windows-wheel-build'] }}" } }
-      - { id: cli-smoke, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.keys.outputs.keys)['cli-smoke'] }}" } }
-      - { id: chaos-smoke, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.keys.outputs.keys)['chaos-smoke'] }}" } }
-      - { id: telemetry-validation, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.keys.outputs.keys)['telemetry-validation'] }}" } }
+      # every event so that `pass-markers` saves only the markers that are new.
+      - { id: tla-storage, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.plan.outputs.keys)['tla-storage'] }}" } }
+      - { id: rust-lint, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.plan.outputs.keys)['rust-lint'] }}" } }
+      - { id: agent-skills, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.plan.outputs.keys)['agent-skills'] }}" } }
+      - { id: rust-build, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.plan.outputs.keys)['rust-build'] }}" } }
+      - { id: rust-test, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.plan.outputs.keys)['rust-test'] }}" } }
+      - { id: rust-test-queue-storage, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.plan.outputs.keys)['rust-test-queue-storage'] }}" } }
+      - { id: rust-test-alloydb-omni, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.plan.outputs.keys)['rust-test-alloydb-omni'] }}" } }
+      - { id: rust-bridge-tokio-pg, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.plan.outputs.keys)['rust-bridge-tokio-pg'] }}" } }
+      - { id: unique-key-features, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.plan.outputs.keys)['unique-key-features'] }}" } }
+      - { id: otel-range, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.plan.outputs.keys)['otel-range'] }}" } }
+      - { id: python-build-test, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.plan.outputs.keys)['python-build-test'] }}" } }
+      - { id: python-shutdown, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.plan.outputs.keys)['python-shutdown'] }}" } }
+      - { id: frontend-lint, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.plan.outputs.keys)['frontend-lint'] }}" } }
+      - { id: frontend-e2e, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.plan.outputs.keys)['frontend-e2e'] }}" } }
+      - { id: cli-wheel-build, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.plan.outputs.keys)['cli-wheel-build'] }}" } }
+      - { id: windows-wheel-build, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.plan.outputs.keys)['windows-wheel-build'] }}" } }
+      - { id: cli-smoke, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.plan.outputs.keys)['cli-smoke'] }}" } }
+      - { id: chaos-smoke, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.plan.outputs.keys)['chaos-smoke'] }}" } }
+      - { id: telemetry-validation, uses: actions/cache/restore@v5, with: { path: .ci-pass, lookup-only: true, key: "${{ fromJSON(steps.plan.outputs.keys)['telemetry-validation'] }}" } }
       - name: Collect pass markers
         id: passed
         env:
           STEPS: ${{ toJSON(steps) }}
-          SKIP: ${{ github.event_name == 'pull_request' }}
+          REUSE: ${{ steps.plan.outputs.reuse }}
+          EXTERNAL: ${{ steps.plan.outputs.external }}
+          TIER: ${{ steps.plan.outputs.tier }}
         run: |
           found=$(jq -c '[to_entries[] | select(.value.outputs["cache-hit"] == "true") | {(.key): true}] | add // {}' <<<"$STEPS")
-          passed=$([ "$SKIP" = true ] && echo "$found" || echo '{}')
+          passed=$([ "$REUSE" = true ] && jq -c --argjson external "$EXTERNAL" '. + $external' <<<"$found" || echo '{}')
           echo "found=$found" >> "$GITHUB_OUTPUT"
           echo "passed=$passed" >> "$GITHUB_OUTPUT"
-          if [ "$passed" != "{}" ]; then
-            echo "Skipping jobs that already passed on these inputs: $(jq -r 'keys | join(", ")' <<<"$passed")" >> "$GITHUB_STEP_SUMMARY"
-          fi
+          {
+            case "$TIER" in
+              light) echo "Quick jobs only. Add the full-ci label for the test suites, or run the slowest of them elsewhere with scripts/external-ci.py." ;;
+              core) echo "Every test suite on the core versions. The nightly run and releases cover the other versions." ;;
+              complete) echo "Every job on every version." ;;
+            esac
+            if [ "$passed" != "{}" ]; then
+              echo
+              echo "Skipping jobs that already passed on these inputs: $(jq -r 'keys | join(", ")' <<<"$passed")"
+            fi
+            if [ "$EXTERNAL" != "{}" ]; then
+              echo
+              echo "Passed outside Actions, per the commit statuses: $(jq -r 'keys | join(", ")' <<<"$EXTERNAL")"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
-  # The release workflow requires a successful branch-push CI run on the exact
-  # tagged SHA. Keep the storage models here so that gate covers the executable
-  # tests and their formal concurrency model together.
+  # The release workflow requires a complete run on the exact tagged SHA (see
+  # `full-ci-passed`). Keep the storage models here so that gate covers the
+  # executable tests and their formal concurrency model together.
   tla-storage:
     name: TLA+ storage model checking
     needs: [changes]
@@ -213,6 +244,8 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts/tests -p test_check_package_layers.py
           python3 scripts/check-package-layers.py
+      - name: CI plan
+        run: python3 -m unittest discover -s scripts/tests -p test_ci_plan.py
       # awa-python is a separate cargo workspace, so the root `cargo fmt --all`
       # and `cargo clippy --workspace` never reached it and its formatting had
       # drifted unnoticed. Build and test coverage for that crate stays in the
@@ -297,26 +330,10 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      matrix:
-        # The schema, its partitioning, and the planner behaviour the claim
-        # path depends on are all version-sensitive, so the whole sharded
-        # suite runs on each of these majors rather than a smoke subset.
-        postgres: ["17", "18", "19"]
-        shard:
-          - migrations-1
-          - migrations-2
-          - migrations-3
-          - migrations-4
-          - heavy
-          - rest
-          - worker
-          - workspace
-        # PostgreSQL 16 is supported too, and plans some claim queries
-        # differently from 17 and later. The shard that runs the claim path
-        # covers it without a full extra set of runners.
-        include:
-          - postgres: "16"
-            shard: heavy
+      # The schema, its partitioning, and the planner behaviour the claim path
+      # depends on are all version-sensitive, so a complete run covers the whole
+      # sharded suite on each of three majors rather than a smoke subset.
+      matrix: ${{ fromJSON(needs.changes.outputs.rust_test_matrix) }}
     services:
       postgres:
         image: postgres:${{ matrix.postgres }}-alpine
@@ -359,8 +376,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix:
-        postgres: ["17", "18", "19"]
+      matrix: ${{ fromJSON(needs.changes.outputs.queue_storage_matrix) }}
     services:
       postgres:
         image: postgres:${{ matrix.postgres }}-alpine
@@ -468,10 +484,30 @@ jobs:
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/awa_test
 
+  # ─── Unique keys under other serde_json features ────────
+  # Any crate in an application's build can turn these on, and they change
+  # what serde_json prints. Unique keys must not change with them (ADR-002).
+  unique-key-features:
+    name: Unique keys (serde_json features)
+    needs: [changes, rust-lint]
+    if: ${{ !cancelled() && !failure() && (needs.changes.outputs.full == 'true' || needs.changes.outputs.rust == 'true') && !fromJSON(needs.changes.outputs.passed)['unique-key-features'] }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check the shared key vectors
+        run: >-
+          cargo test -p awa-model --test unique_key_vectors_test
+          --features serde_json/preserve_order,serde_json/arbitrary_precision
+
   otel-range:
     name: OpenTelemetry range (${{ matrix.end }})
     needs: [changes, rust-lint]
-    if: ${{ !cancelled() && !failure() && (needs.changes.outputs.full == 'true' || needs.changes.outputs.rust == 'true') }}
+    if: ${{ !cancelled() && !failure() && (needs.changes.outputs.full == 'true' || needs.changes.outputs.rust == 'true') && !fromJSON(needs.changes.outputs.passed)['otel-range'] }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -498,14 +534,7 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix:
-        # The newest two interpreters only. The wheel is abi3-py310 so one
-        # artifact covers the whole 3.10+ support window, and abi3 keeps the
-        # C API stable across it; these legs exercise the SDK's asyncio
-        # integration (pyo3-async-runtimes), which is where version skew
-        # actually lands — and it lands on the newest releases. When a new
-        # CPython ships, add it here and drop the oldest.
-        python: ["3.14", "3.15"]
+      matrix: ${{ fromJSON(needs.changes.outputs.python_matrix) }}
     services:
       postgres:
         image: postgres:17-alpine
@@ -706,7 +735,7 @@ jobs:
   windows-wheel-build:
     name: Windows wheel build
     needs: [changes]
-    if: needs.changes.outputs.full == 'true' && !fromJSON(needs.changes.outputs.passed)['windows-wheel-build']
+    if: needs.changes.outputs.complete == 'true' && !fromJSON(needs.changes.outputs.passed)['windows-wheel-build']
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -787,6 +816,14 @@ jobs:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/awa_test
       - name: Run Rust quickstart example
         run: cargo run -p awa --example quickstart
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/awa_test
+      - name: Check the Node producer against the SQL contract
+        run: |
+          npm ci --prefix examples/node-producer
+          python3 scripts/sql-producer-conformance/check.py --database-url "$DATABASE_URL" -- \
+            node examples/node-producer/conformance.mjs
+          node examples/node-producer/main.mjs
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/awa_test
 
@@ -925,15 +962,12 @@ jobs:
           PROMETHEUS_URL: http://localhost:9090
           GRAFANA_URL: http://localhost:3000
 
-  # ─── Pass markers ─────────────────────────────────────────────
-  # Record a marker for every job that succeeded in this run, so a later
-  # pull-request run on the same inputs can skip it (see `changes`). A matrix
-  # job counts only when every leg passed. A job that skipped on its marker
-  # reports `skipped`, and a job whose marker already exists records nothing.
-  # These run even when a newer push cancels the run: jobs that finished
-  # before the cancel still passed, and a docs-only push should skip them.
-  pass-markers:
-    name: Collect passed jobs
+  # ─── Complete run ─────────────────────────────────────────────
+  # The release workflow looks for this job, by name, on the tagged commit. It
+  # passes only when every job ran and passed in this one run: nothing skipped
+  # on an earlier pass, and nothing taken from outside Actions.
+  full-ci-passed:
+    name: Full CI passed
     needs:
       - changes
       - tla-storage
@@ -944,6 +978,53 @@ jobs:
       - rust-test-queue-storage
       - rust-test-alloydb-omni
       - rust-bridge-tokio-pg
+      - unique-key-features
+      - otel-range
+      - python-build-test
+      - python-shutdown
+      - frontend-lint
+      - frontend-e2e
+      - cli-wheel-build
+      - windows-wheel-build
+      - cli-smoke
+      - chaos-smoke
+      - telemetry-validation
+    if: ${{ always() && needs.changes.outputs.complete == 'true' && needs.changes.outputs.reuse != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          missing=$(jq -r 'to_entries[] | select(.value.result != "success") | "\(.key): \(.value.result)"' <<<"$NEEDS")
+          if [ -n "$missing" ]; then
+            echo "::error::Not a complete pass:"
+            echo "$missing"
+            exit 1
+          fi
+
+  # ─── Pass markers ─────────────────────────────────────────────
+  # Record a marker for every job that succeeded in this run, so a later run on
+  # the same inputs can skip it (see `changes`). A matrix job counts only when
+  # every leg passed, and its key names its legs. A job that skipped on its
+  # marker reports `skipped`, and a job whose marker already exists records
+  # nothing. This runs even when a newer push cancels the run: jobs that
+  # finished before the cancel still passed, and a docs-only push should skip
+  # them.
+  pass-markers:
+    name: Save pass markers
+    needs:
+      - changes
+      - tla-storage
+      - rust-lint
+      - agent-skills
+      - rust-build
+      - rust-test
+      - rust-test-queue-storage
+      - rust-test-alloydb-omni
+      - rust-bridge-tokio-pg
+      - unique-key-features
+      - otel-range
       - python-build-test
       - python-shutdown
       - frontend-lint
@@ -956,8 +1037,6 @@ jobs:
     if: ${{ always() && needs.changes.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    outputs:
-      markers: ${{ steps.passed.outputs.markers }}
     steps:
       - id: passed
         env:
@@ -965,25 +1044,28 @@ jobs:
           KEYS: ${{ needs.changes.outputs.keys }}
           FOUND: ${{ needs.changes.outputs.found }}
         run: |
-          markers=$(jq -c --argjson keys "$KEYS" --argjson found "$FOUND" \
+          save=$(jq -c --argjson keys "$KEYS" --argjson found "$FOUND" \
             '[to_entries[] | select(.value.result == "success" and $keys[.key] != null and $found[.key] == null)
-              | {job: .key, key: $keys[.key]}]' <<<"$NEEDS")
-          echo "markers=$markers" >> "$GITHUB_OUTPUT"
-
-  save-pass-marker:
-    name: Save pass marker (${{ matrix.job }})
-    needs: [pass-markers]
-    if: ${{ always() && needs.pass-markers.result == 'success' && needs.pass-markers.outputs.markers != '[]' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    strategy:
-      matrix:
-        include: ${{ fromJSON(needs.pass-markers.outputs.markers) }}
-    steps:
-      - run: echo "$KEY" > .ci-pass
-        env:
-          KEY: ${{ matrix.key }}
-      - uses: actions/cache/save@v5
-        with:
-          path: .ci-pass
-          key: ${{ matrix.key }}
+              | {(.key): true}] | add // {}' <<<"$NEEDS")
+          echo "save=$save" >> "$GITHUB_OUTPUT"
+          echo pass > .ci-pass
+      # One save per marker, in one job: a job each would be billed a minute each.
+      - { if: "fromJSON(steps.passed.outputs.save)['tla-storage']", uses: actions/cache/save@v5, with: { path: .ci-pass, key: "${{ fromJSON(needs.changes.outputs.keys)['tla-storage'] }}" } }
+      - { if: "fromJSON(steps.passed.outputs.save)['rust-lint']", uses: actions/cache/save@v5, with: { path: .ci-pass, key: "${{ fromJSON(needs.changes.outputs.keys)['rust-lint'] }}" } }
+      - { if: "fromJSON(steps.passed.outputs.save)['agent-skills']", uses: actions/cache/save@v5, with: { path: .ci-pass, key: "${{ fromJSON(needs.changes.outputs.keys)['agent-skills'] }}" } }
+      - { if: "fromJSON(steps.passed.outputs.save)['rust-build']", uses: actions/cache/save@v5, with: { path: .ci-pass, key: "${{ fromJSON(needs.changes.outputs.keys)['rust-build'] }}" } }
+      - { if: "fromJSON(steps.passed.outputs.save)['rust-test']", uses: actions/cache/save@v5, with: { path: .ci-pass, key: "${{ fromJSON(needs.changes.outputs.keys)['rust-test'] }}" } }
+      - { if: "fromJSON(steps.passed.outputs.save)['rust-test-queue-storage']", uses: actions/cache/save@v5, with: { path: .ci-pass, key: "${{ fromJSON(needs.changes.outputs.keys)['rust-test-queue-storage'] }}" } }
+      - { if: "fromJSON(steps.passed.outputs.save)['rust-test-alloydb-omni']", uses: actions/cache/save@v5, with: { path: .ci-pass, key: "${{ fromJSON(needs.changes.outputs.keys)['rust-test-alloydb-omni'] }}" } }
+      - { if: "fromJSON(steps.passed.outputs.save)['rust-bridge-tokio-pg']", uses: actions/cache/save@v5, with: { path: .ci-pass, key: "${{ fromJSON(needs.changes.outputs.keys)['rust-bridge-tokio-pg'] }}" } }
+      - { if: "fromJSON(steps.passed.outputs.save)['unique-key-features']", uses: actions/cache/save@v5, with: { path: .ci-pass, key: "${{ fromJSON(needs.changes.outputs.keys)['unique-key-features'] }}" } }
+      - { if: "fromJSON(steps.passed.outputs.save)['otel-range']", uses: actions/cache/save@v5, with: { path: .ci-pass, key: "${{ fromJSON(needs.changes.outputs.keys)['otel-range'] }}" } }
+      - { if: "fromJSON(steps.passed.outputs.save)['python-build-test']", uses: actions/cache/save@v5, with: { path: .ci-pass, key: "${{ fromJSON(needs.changes.outputs.keys)['python-build-test'] }}" } }
+      - { if: "fromJSON(steps.passed.outputs.save)['python-shutdown']", uses: actions/cache/save@v5, with: { path: .ci-pass, key: "${{ fromJSON(needs.changes.outputs.keys)['python-shutdown'] }}" } }
+      - { if: "fromJSON(steps.passed.outputs.save)['frontend-lint']", uses: actions/cache/save@v5, with: { path: .ci-pass, key: "${{ fromJSON(needs.changes.outputs.keys)['frontend-lint'] }}" } }
+      - { if: "fromJSON(steps.passed.outputs.save)['frontend-e2e']", uses: actions/cache/save@v5, with: { path: .ci-pass, key: "${{ fromJSON(needs.changes.outputs.keys)['frontend-e2e'] }}" } }
+      - { if: "fromJSON(steps.passed.outputs.save)['cli-wheel-build']", uses: actions/cache/save@v5, with: { path: .ci-pass, key: "${{ fromJSON(needs.changes.outputs.keys)['cli-wheel-build'] }}" } }
+      - { if: "fromJSON(steps.passed.outputs.save)['windows-wheel-build']", uses: actions/cache/save@v5, with: { path: .ci-pass, key: "${{ fromJSON(needs.changes.outputs.keys)['windows-wheel-build'] }}" } }
+      - { if: "fromJSON(steps.passed.outputs.save)['cli-smoke']", uses: actions/cache/save@v5, with: { path: .ci-pass, key: "${{ fromJSON(needs.changes.outputs.keys)['cli-smoke'] }}" } }
+      - { if: "fromJSON(steps.passed.outputs.save)['chaos-smoke']", uses: actions/cache/save@v5, with: { path: .ci-pass, key: "${{ fromJSON(needs.changes.outputs.keys)['chaos-smoke'] }}" } }
+      - { if: "fromJSON(steps.passed.outputs.save)['telemetry-validation']", uses: actions/cache/save@v5, with: { path: .ci-pass, key: "${{ fromJSON(needs.changes.outputs.keys)['telemetry-validation'] }}" } }

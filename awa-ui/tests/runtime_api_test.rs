@@ -341,6 +341,73 @@ async fn test_runtime_endpoint_marks_stale_instances_and_excludes_them_from_live
 }
 
 #[tokio::test]
+async fn test_queue_summary_counts_stopped_workers_and_keeps_their_last_config() {
+    let _guard = runtime_api_test_guard().await;
+    let pool = setup_pool().await;
+    let served = "ui_runtime_api_served_with_stale";
+    let stopped = "ui_runtime_api_only_stale";
+    clean_runtime_snapshots_for_queue(&pool, stopped).await;
+    seed_runtime_snapshot(&pool, served, "live-worker").await;
+    // Stopped a second apart. The one seen last has weight 7, the others 9.
+    let entry = |queue: &str, weight| {
+        serde_json::json!(QueueRuntimeSnapshot {
+            queue: queue.to_string(),
+            in_flight: 99,
+            overflow_held: Some(50),
+            config: weighted_config(weight),
+            rate_control: None,
+        })
+    };
+    sqlx::query(
+        "INSERT INTO awa.runtime_instances \
+             (instance_id, pid, version, started_at, last_seen_at, snapshot_interval_ms, healthy, \
+              postgres_connected, poll_loop_alive, heartbeat_alive, shutting_down, leader, queues) \
+         SELECT gen_random_uuid(), age, 'test', now(), now() - make_interval(secs => 60 + age), \
+                1000, true, true, true, true, false, false, \
+                CASE WHEN age = 1 THEN $1::jsonb ELSE $2::jsonb END \
+         FROM generate_series(1, 300) AS age",
+    )
+    .bind(serde_json::json!([entry(served, 7), entry(stopped, 7)]))
+    .bind(serde_json::json!([entry(served, 9), entry(stopped, 9)]))
+    .execute(&pool)
+    .await
+    .expect("failed to seed stopped instances");
+
+    let summaries = admin::queue_runtime_summary(&pool).await;
+    sqlx::query("DELETE FROM awa.runtime_instances WHERE version = 'test'")
+        .execute(&pool)
+        .await
+        .expect("failed to clean up stopped instances");
+    let summaries = summaries.expect("queue summary should read");
+    let summary = |queue: &str| {
+        summaries
+            .iter()
+            .find(|summary| summary.queue == queue)
+            .expect("seeded queue should be present")
+    };
+    let weight = |queue: &str| summary(queue).config.as_ref().and_then(|c| c.weight);
+
+    let mixed = summary(served);
+    assert_eq!(mixed.instance_count, 301);
+    assert_eq!(mixed.live_instances, 1);
+    assert_eq!(mixed.stale_instances, 300);
+    assert_eq!(mixed.total_in_flight, 4);
+    assert_eq!(mixed.overflow_held_total, Some(1));
+    assert_eq!(weight(served), Some(3));
+    assert!(!mixed.config_mismatch);
+
+    let gone = summary(stopped);
+    assert_eq!(gone.instance_count, 300);
+    assert_eq!(gone.live_instances, 0);
+    assert_eq!(gone.stale_instances, 300);
+    assert_eq!(gone.healthy_instances, 0);
+    assert_eq!(gone.total_in_flight, 0);
+    assert_eq!(gone.overflow_held_total, Some(0));
+    assert_eq!(weight(stopped), Some(7));
+    assert!(gone.config_mismatch);
+}
+
+#[tokio::test]
 async fn test_runtime_endpoint_lists_only_the_latest_stale_instances() {
     let _guard = runtime_api_test_guard().await;
     let pool = setup_pool().await;
