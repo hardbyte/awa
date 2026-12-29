@@ -340,14 +340,6 @@ jobs:
             os: ubuntu-latest
             release_asset: true
             docker_asset: true
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            release_asset: true
-            docker_asset: false
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            release_asset: true
-            docker_asset: false
     steps:
       - uses: actions/checkout@v6
 
@@ -413,7 +405,7 @@ jobs:
       # Smoke-test the binary: start `awa serve` against an ephemeral Postgres
       # and verify GET / returns the built frontend, not the placeholder page.
       # Runs only on the x86_64 Linux job — the binary from aarch64-musl cross
-      # cannot execute on the runner, and macOS runners don't have Docker.
+      # cannot execute on the runner.
       - name: Smoke-test embedded frontend
         if: matrix.target == 'x86_64-unknown-linux-musl'
         shell: bash
@@ -512,10 +504,149 @@ jobs:
           name: docker-binary-${{ matrix.target }}
           path: docker-dist/
 
+  # ─── macOS binaries and wheels ───────────────────────────────────────
+  # One machine per target builds all three artifacts. macOS machines are the
+  # scarce ones: an account runs five at a time, and GitHub gives up on a job
+  # after 15 to 30 minutes without one. The Intel label is deliberate. GitHub
+  # has been short of Apple silicon machines, which `macos-latest` asks for,
+  # and either kind builds both targets.
+  macos-builds:
+    name: macOS — ${{ matrix.target }}
+    needs: [version-check]
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64, minimum_macos: "10.12" }
+          - { target: aarch64, minimum_macos: "11.0" }
+    env:
+      TARGET: ${{ matrix.target }}-apple-darwin
+      # What maturin would pick. Setting it for the binary too lets the CLI
+      # wheel reuse that build, which takes 15 minutes here.
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.minimum_macos }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      # Frontend must be built before cargo so rust-embed in awa-ui picks it up.
+      # Without this the binary ships the "Frontend not built" placeholder (#162).
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: awa-ui/frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: awa-ui/frontend
+        run: npm ci
+
+      - name: Build frontend
+        working-directory: awa-ui/frontend
+        run: npm run build
+
+      - name: Verify frontend was embedded
+        run: |
+          set -euo pipefail
+          test -f awa-ui/static/index.html
+          # Vite emits hashed asset references; their absence means the build
+          # produced a degenerate index (or didn't run).
+          if ! grep -q '/assets/' awa-ui/static/index.html; then
+            echo "::error::awa-ui/static/index.html does not reference /assets/* — Vite build produced no frontend bundle"
+            cat awa-ui/static/index.html
+            exit 1
+          fi
+          test -d awa-ui/static/assets
+          compgen -G 'awa-ui/static/assets/*.js' >/dev/null
+          compgen -G 'awa-ui/static/assets/*.css' >/dev/null
+
+      - name: Build binary
+        run: cargo build --release --package awa-cli --target "$TARGET"
+
+      - name: Package binary
+        run: |
+          set -euo pipefail
+          archive="awa-${GITHUB_REF_NAME}-${TARGET}"
+          mkdir -p "${archive}"
+          cp "target/${TARGET}/release/awa" "${archive}/"
+          cp README.md LICENSE* "${archive}/"
+          tar czf "${archive}.tar.gz" "${archive}"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ env.TARGET }}
+          path: awa-${{ github.ref_name }}-${{ env.TARGET }}.tar.gz
+
+      - name: Build CLI wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out cli-dist --manifest-path awa-cli/Cargo.toml
+
+      - name: Upload CLI wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: cli-wheels-macos-${{ matrix.target }}
+          path: cli-dist/*.whl
+          if-no-files-found: error
+
+      - name: Build SDK wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out sdk-dist --manifest-path awa-python/Cargo.toml
+
+      - name: Upload SDK wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheels-macos-${{ matrix.target }}
+          path: sdk-dist/*.whl
+          if-no-files-found: error
+
+  # ─── Everything is built ─────────────────────────────────────────────
+  # Every publishing job waits for this one, so a build that fails or gets no
+  # machine leaves nothing published. crates.io and PyPI never accept the same
+  # version twice, so a half-published release can't be taken back.
+  # "Re-run failed jobs" then picks the release up where it stopped.
+  ready-to-publish:
+    name: Everything built
+    needs: [build-binaries, macos-builds, python-wheels, cli-wheels, prepare-github-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: "{binary-*,wheels-*,cli-wheels-*}"
+          path: artifacts
+      - name: Every platform has its files
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in \
+            binary-{x86_64,aarch64}-unknown-linux-musl \
+            binary-{x86_64,aarch64}-apple-darwin \
+            {wheels,cli-wheels}-{ubuntu-latest-x86_64,ubuntu-24.04-arm-aarch64,macos-x86_64,macos-aarch64}; do
+            if [ -z "$(find "artifacts/${name}" -type f 2>/dev/null)" ]; then
+              echo "::error::${name} is missing"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
   # ─── Multi-arch Docker image ─────────────────────────────────────────
   docker:
     name: Docker — CLI
-    needs: [build-binaries, prepare-github-release]
+    needs: [ready-to-publish]
     runs-on: ubuntu-latest
     env:
       IMAGE_NAME: awa
@@ -662,14 +793,11 @@ jobs:
   github-release:
     name: GitHub Release
     needs:
-      - build-binaries
-      - python-wheels
-      - cli-wheels
+      - ready-to-publish
       - docker
       - publish-pypi-sdk
       - publish-pypi-cli
       - publish-crates
-      - prepare-github-release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -711,10 +839,6 @@ jobs:
             target: aarch64
             manylinux: auto
             maturin-interpreter: python3.10
-          - os: macos-latest
-            target: x86_64
-          - os: macos-latest
-            target: aarch64
     steps:
       - uses: actions/checkout@v6
 
@@ -753,10 +877,6 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64
             manylinux: auto
-          - os: macos-latest
-            target: x86_64
-          - os: macos-latest
-            target: aarch64
     steps:
       - uses: actions/checkout@v6
 
@@ -815,7 +935,7 @@ jobs:
   # ─── Publish Python SDK to PyPI ──────────────────────────────────────
   publish-pypi-sdk:
     name: Publish SDK to PyPI
-    needs: [python-wheels, prepare-github-release]
+    needs: [ready-to-publish]
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -834,7 +954,7 @@ jobs:
   # ─── Publish CLI to PyPI ────────────────────────────────────────────
   publish-pypi-cli:
     name: Publish CLI to PyPI
-    needs: [cli-wheels, prepare-github-release]
+    needs: [ready-to-publish]
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -862,7 +982,7 @@ jobs:
   # first publish.
   publish-crates:
     name: Publish to crates.io
-    needs: [version-check, prepare-github-release]
+    needs: [ready-to-publish]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
