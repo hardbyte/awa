@@ -473,12 +473,16 @@ impl SoakConfig {
             load,
         )?;
 
+        let staleness_seconds =
+            env_parse("AWA_SOAK_STALENESS_SECONDS").unwrap_or(DEFAULT_STALENESS_SECONDS);
+
         Ok(Self {
             database_url,
             personas,
             load,
+            // Claims of a process killed as the load ends are rescued only once they are stale.
             drain_grace: scaled_timeout(Duration::from_secs(
-                env_parse("AWA_SOAK_DRAIN_GRACE_SECONDS").unwrap_or(120),
+                env_parse("AWA_SOAK_DRAIN_GRACE_SECONDS").unwrap_or(120 + staleness_seconds),
             )),
             seed,
             scale: env_parse("AWA_SOAK_SCALE").unwrap_or(1.0),
@@ -530,9 +534,7 @@ impl SoakConfig {
             heartbeat_interval: Duration::from_secs(
                 env_parse("AWA_SOAK_HEARTBEAT_SECONDS").unwrap_or(DEFAULT_HEARTBEAT_SECONDS),
             ),
-            heartbeat_staleness: scaled_staleness(Duration::from_secs(
-                env_parse("AWA_SOAK_STALENESS_SECONDS").unwrap_or(DEFAULT_STALENESS_SECONDS),
-            )),
+            heartbeat_staleness: scaled_staleness(Duration::from_secs(staleness_seconds)),
             memory_sample_every,
             memory_warmup: Duration::from_secs(
                 env_parse("AWA_SOAK_MEMORY_WARMUP_SECONDS").unwrap_or(120),
