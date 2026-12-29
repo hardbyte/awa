@@ -3,7 +3,7 @@ use awa_model::isolation::BeginReadCommitted;
 use awa_model::runtime_control::{self, RuntimeControl};
 use chrono::{DateTime, Utc};
 use sqlx::pool::PoolConnection;
-use sqlx::Postgres;
+use sqlx::{PgConnection, Postgres};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -409,6 +409,11 @@ impl Drop for Admission {
 pub(crate) struct LeaderObserver {
     stop: CancellationToken,
     pub(crate) lost: CancellationToken,
+    /// Set while maintenance can't get a pool connection. The observer then
+    /// gives the lock up as soon as another runtime could take it.
+    pub(crate) starved: Arc<AtomicBool>,
+    /// Whether the term ended that way.
+    pub(crate) handed_over: Arc<AtomicBool>,
     leader: Arc<AtomicBool>,
 }
 impl Drop for LeaderObserver {
@@ -453,9 +458,13 @@ impl LeaderObserver {
         }
         let stop = CancellationToken::new();
         let lost = CancellationToken::new();
+        let starved = Arc::new(AtomicBool::new(false));
+        let handed_over = Arc::new(AtomicBool::new(false));
         let result = Self {
             stop: stop.clone(),
             lost: lost.clone(),
+            starved: starved.clone(),
+            handed_over: handed_over.clone(),
             leader: leader.clone(),
         };
         tokio::spawn(async move {
@@ -513,6 +522,17 @@ impl LeaderObserver {
                     }
                     last_liveness = Instant::now();
                 }
+                if starved.load(Ordering::SeqCst)
+                    && another_runtime_can_lead(&mut conn, instance).await
+                {
+                    tracing::warn!(
+                        "Maintenance can't get a connection from this runtime's pool; handing \
+                         leadership to another runtime. Enlarge the pool, or start this runtime \
+                         with maintenance_leader(false)"
+                    );
+                    handed_over.store(true, Ordering::SeqCst);
+                    break;
+                }
                 if let Some(instance) =
                     instance.filter(|_| control.capability.load(Ordering::SeqCst) == 2)
                 {
@@ -526,6 +546,23 @@ impl LeaderObserver {
             }
         });
         Ok(result)
+    }
+}
+
+/// False when that can't be read: a leader short of connections still does more
+/// than none.
+async fn another_runtime_can_lead(conn: &mut PgConnection, instance: Option<Uuid>) -> bool {
+    let Some(instance) = instance else {
+        return false;
+    };
+    let read = awa_model::admin::another_runtime_can_lead(conn, instance);
+    match tokio::time::timeout(Duration::from_secs(1), read).await {
+        Ok(Ok(can_lead)) => can_lead,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "Could not read which runtimes may take leadership");
+            false
+        }
+        Err(_) => false,
     }
 }
 

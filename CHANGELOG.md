@@ -26,6 +26,11 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   `POST /api/dlq/bulk-retry`, `dlq::bulk_retry_from_dlq_matching` and
   `retry_from_dlq` batch operations, which the web UI, the CLI and Python use.
   No migration.
+- **A maintenance leader without free connections hands over.** Jobs that held
+  every connection of the leader's pool stopped promotion, rescue and ring
+  rotation for every queue in the database, for as long as they held them. After
+  10 seconds the leader now gives the lock up, if another live runtime may lead.
+  No migration.
 - **An idle worker sends fewer transactions.** Each check whether a storage ring
   is idle ran one transaction for every table of the ring. The tables after the
   first now share one. No migration.

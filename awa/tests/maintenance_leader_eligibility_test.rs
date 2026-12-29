@@ -375,6 +375,50 @@ async fn orphan_eligibility_rows_are_swept(pool: PgPool) {
     assert_eq!(left, vec![fresh]);
 }
 
+/// A leader without connections hands over only to a runtime that would take
+/// the lock, so it must not count one whose opt-out it can't read.
+#[sqlx::test(migrations = false)]
+async fn a_peer_counts_as_a_possible_leader_only_if_its_opt_out_can_be_read(pool: PgPool) {
+    migrations::run(&pool).await.unwrap();
+    let (leader, peer) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let mut conn = pool.acquire().await.unwrap();
+    for instance in [leader, peer] {
+        sqlx::query(
+            "INSERT INTO awa.runtime_instances
+                 (instance_id, pid, version, started_at, snapshot_interval_ms, healthy,
+                  postgres_connected, poll_loop_alive, heartbeat_alive, shutting_down, leader)
+             VALUES ($1, 1, 'test', now(), 1000, true, true, true, true, false, false)",
+        )
+        .bind(instance)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+    assert!(admin::another_runtime_can_lead(&mut conn, leader)
+        .await
+        .unwrap());
+
+    sqlx::query(
+        "INSERT INTO awa.runtime_maintenance_eligibility (instance_id, maintenance_leader)
+         VALUES ($1, false)",
+    )
+    .bind(peer)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    assert!(!admin::another_runtime_can_lead(&mut conn, leader)
+        .await
+        .unwrap());
+
+    sqlx::query("DROP TABLE awa.runtime_maintenance_eligibility")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert!(!admin::another_runtime_can_lead(&mut conn, leader)
+        .await
+        .unwrap());
+}
+
 /// An opted-out runtime syncs its periodic jobs outside any leader term. A
 /// sync waiting on a cron row that another session has locked must not hold
 /// shutdown open indefinitely.
