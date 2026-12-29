@@ -88,7 +88,7 @@ The ring loop also holds back long admin reads when they keep prune blocked. Ove
 
 ## Amendment: a leader without connections hands over
 
-All of these loops take connections from the leader's own pool, which its handlers use too. In a three-hour soak, scheduled jobs in 103 queues were promoted up to 45.6 s late while a runtime's whole pool was held for 45 s. That runtime was probably the leader, and a leader kept its lock whatever its pool did. The leader now checks its pool every two seconds. If the pool has no connection for 10 s, the session that holds the lock looks for another live runtime that may lead, and gives the lock up if there is one. It then stays out of the election for two election intervals, so that the other runtime wins.
+All of these loops take connections from the leader's own pool, which its handlers use too. In a three-hour soak, scheduled jobs in 103 queues were promoted up to 45.6 s late while a runtime's whole pool was held for 45 s. That runtime was probably the leader, and a leader kept its lock whatever its pool did. The leader now checks its pool every two seconds. If the pool has no connection for 10 s, the session that holds the lock looks for another live runtime that may lead, and gives the lock up if there is one. It then stays out of the election for two election intervals, and at least 20 s, so that the other runtime wins.
 
 With no other runtime the leader keeps the lock. Giving it up would help nobody, and every new term starts the rescue timers from zero.
 
