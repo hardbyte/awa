@@ -3,12 +3,13 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use awa::{JobArgs, JobState, QueueStorage, QueueStorageConfig, UniqueOpts};
+use awa::{AwaError, JobArgs, JobState, QueueStorage, QueueStorageConfig, UniqueOpts};
 use awa_model::{admin, insert_with, InsertOpts};
 use awa_testing::setup::TestDatabase;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
 use std::time::Duration;
+use tokio::task::JoinHandle;
 
 const QUEUE: &str = "drained";
 
@@ -150,16 +151,13 @@ async fn a_job_whose_callback_times_out_during_a_drain_is_cancelled() {
     assert_eq!(state(pool, waiting).await, JobState::Cancelled);
 }
 
-/// Promotion takes a job's scheduled row and writes its ready row in one
-/// transaction. While that is open, another transaction sees the scheduled
-/// row locked and no ready row.
-#[tokio::test]
-async fn a_job_being_promoted_during_a_drain_is_cancelled() {
-    let db = TestDatabase::queue_storage().await;
-    let pool = db.pool();
-    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
-    // The key is claimed only once the job is available, so its promotion
-    // waits for `holder`, which has claimed the same key.
+/// A job whose promotion is open until `holder` ends. The key is claimed only
+/// once the job is available, so the promotion waits for `holder`, which has
+/// claimed the same key.
+async fn insert_held_promotion(
+    pool: &PgPool,
+    holder: &mut PgConnection,
+) -> (i64, JoinHandle<Result<usize, AwaError>>) {
     let unique = UniqueOpts {
         states: 1 << JobState::Available.bit_position(),
         ..Default::default()
@@ -175,8 +173,7 @@ async fn a_job_being_promoted_during_a_drain_is_cancelled() {
     )
     .await;
     tokio::time::sleep(Duration::from_millis(400)).await;
-    let mut holder = pool.begin().await.unwrap();
-    let holder_pid = backend_pid(&mut holder).await;
+    let holder_pid = backend_pid(holder).await;
     let opts = InsertOpts {
         queue: QUEUE.into(),
         unique: Some(unique),
@@ -187,9 +184,22 @@ async fn a_job_being_promoted_during_a_drain_is_cancelled() {
         .unwrap();
     let promotion = tokio::spawn({
         let pool = pool.clone();
+        let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
         async move { store.promote_due(&pool, JobState::Scheduled, 10).await }
     });
     wait_until_blocked(pool, holder_pid).await;
+    (due, promotion)
+}
+
+/// Promotion takes a job's scheduled row and writes its ready row in one
+/// transaction. While that is open, another transaction sees the scheduled
+/// row locked and no ready row.
+#[tokio::test]
+async fn a_job_being_promoted_during_a_drain_is_cancelled() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool();
+    let mut holder = pool.begin().await.unwrap();
+    let (due, promotion) = insert_held_promotion(pool, &mut holder).await;
 
     let mut drain = tokio::spawn({
         let pool = pool.clone();
@@ -204,6 +214,55 @@ async fn a_job_being_promoted_during_a_drain_is_cancelled() {
     };
     assert_eq!(drained.unwrap().unwrap(), 1);
     assert_eq!(state(pool, due).await, JobState::Cancelled);
+}
+
+/// A worker can claim a job that the drain waited for before the drain gets
+/// to it. The job is then running, and the drain leaves it alone.
+#[tokio::test]
+async fn a_job_claimed_after_its_promotion_during_a_drain_keeps_running() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool();
+    let mut holder = pool.begin().await.unwrap();
+    let (due, promotion) = insert_held_promotion(pool, &mut holder).await;
+    let scheduled = insert(
+        pool,
+        2,
+        InsertOpts {
+            run_at: Some(chrono::Utc::now() + Duration::from_secs(3600)),
+            ..Default::default()
+        },
+    )
+    .await;
+    // Keeps the drain waiting while the other job is promoted and claimed.
+    let mut row_holder = pool.begin().await.unwrap();
+    let row_holder_pid = backend_pid(&mut row_holder).await;
+    sqlx::query("SELECT 1 FROM awa.deferred_jobs WHERE job_id = $1 FOR UPDATE")
+        .bind(scheduled)
+        .execute(&mut *row_holder)
+        .await
+        .unwrap();
+
+    let drain = tokio::spawn({
+        let pool = pool.clone();
+        async move { admin::drain_queue(&pool, QUEUE).await }
+    });
+    // The drain waits for the promotion first, then for the other row.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    holder.rollback().await.unwrap();
+    assert_eq!(promotion.await.unwrap().unwrap(), 1);
+    wait_until_blocked(pool, row_holder_pid).await;
+    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
+    let claimed = store
+        .claim_runtime_batch(pool, QUEUE, 1, Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].job.id, due);
+    row_holder.rollback().await.unwrap();
+
+    assert_eq!(drain.await.unwrap().unwrap(), 1);
+    assert_eq!(state(pool, scheduled).await, JobState::Cancelled);
+    assert_eq!(state(pool, due).await, JobState::Running);
 }
 
 /// A drain that can't get at a scheduled job says so.

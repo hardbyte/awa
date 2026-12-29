@@ -15344,8 +15344,7 @@ impl QueueStorage {
     /// time, each chunk in its own transaction, so a large backlog costs a
     /// few statements per chunk rather than per job and holds row locks for
     /// one chunk at a time. A scheduled or retryable row that another
-    /// transaction has locked is waited for at the end of its pass; a locked
-    /// available row is skipped.
+    /// transaction has locked is waited for; a locked available row is skipped.
     pub(crate) async fn drain_queue(&self, pool: &PgPool, queue: &str) -> Result<u64, AwaError> {
         let schema = self.schema();
         let job_id_bound: i64 = sqlx::query_scalar(audited_sql(format!(
@@ -15378,48 +15377,54 @@ impl QueueStorage {
         .map_err(map_sqlx_error)?;
         drained += self.cancel_jobs_by_ids(pool, &waiting).await?.len() as u64;
 
-        let mut after_job_id = i64::MIN;
         loop {
-            let mut tx = pool
-                .begin_with(DRAIN_TRANSACTION_BEGIN)
-                .await
-                .map_err(map_sqlx_error)?;
-            let (cancelled, last_job_id) = self
-                .cancel_deferred_chunk_tx(&mut tx, queue, after_job_id, job_id_bound)
-                .await?;
-            tx.commit().await.map_err(map_sqlx_error)?;
-            drained += cancelled as u64;
-            if (cancelled as i64) < DRAIN_BATCH_SIZE {
+            let mut after_job_id = i64::MIN;
+            loop {
+                let mut tx = pool
+                    .begin_with(DRAIN_TRANSACTION_BEGIN)
+                    .await
+                    .map_err(map_sqlx_error)?;
+                let (cancelled, last_job_id) = self
+                    .cancel_deferred_chunk_tx(&mut tx, queue, after_job_id, job_id_bound)
+                    .await?;
+                tx.commit().await.map_err(map_sqlx_error)?;
+                drained += cancelled as u64;
+                if (cancelled as i64) < DRAIN_BATCH_SIZE {
+                    break;
+                }
+                after_job_id = last_job_id;
+            }
+
+            // The pass skipped rows that other transactions had locked. Most
+            // are being promoted: until that commits, the job has no ready
+            // row either, so the pass over ready jobs would miss it too. Wait
+            // for each row, then pass again over those still deferred. Don't
+            // cancel the skipped jobs by ID: a worker may have claimed one
+            // since, and that would cancel a running job.
+            // Later jobs are past the ID bound, so a steady flow of them
+            // doesn't keep this going.
+            let skipped: Vec<i64> = sqlx::query_scalar(audited_sql(format!(
+                r#"
+                SELECT job_id
+                FROM {schema}.deferred_jobs
+                WHERE {queues}
+                  AND state IN ('scheduled', 'retryable')
+                  AND job_id < $2
+                ORDER BY job_id
+                "#,
+                queues = queue_and_stripes_sql("queue", "$1"),
+            )))
+            .bind(queue)
+            .bind(job_id_bound)
+            .fetch_all(pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            if skipped.is_empty() {
                 break;
             }
-            after_job_id = last_job_id;
-        }
-
-        // The pass skipped rows that other transactions had locked. Most are
-        // being promoted: until that commits, the job has no ready row either,
-        // so the pass below would miss it too. Wait for each row, then cancel
-        // by ID, which follows the job to its lane.
-        let skipped: Vec<i64> = sqlx::query_scalar(audited_sql(format!(
-            r#"
-            SELECT job_id
-            FROM {schema}.deferred_jobs
-            WHERE {queues}
-              AND state IN ('scheduled', 'retryable')
-              AND job_id < $2
-            ORDER BY job_id
-            "#,
-            queues = queue_and_stripes_sql("queue", "$1"),
-        )))
-        .bind(queue)
-        .bind(job_id_bound)
-        .fetch_all(pool)
-        .await
-        .map_err(map_sqlx_error)?;
-        for job_id in &skipped {
-            self.wait_for_deferred_row(pool, *job_id).await?;
-        }
-        for chunk in skipped.chunks(DRAIN_BATCH_SIZE as usize) {
-            drained += self.cancel_jobs_by_ids(pool, chunk).await?.len() as u64;
+            for job_id in skipped {
+                self.wait_for_deferred_row(pool, job_id).await?;
+            }
         }
 
         // Read after the deferred pass, so jobs promoted while it ran are

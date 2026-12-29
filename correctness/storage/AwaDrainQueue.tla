@@ -16,20 +16,24 @@ EXTENDS Naturals, Sequences
 CONSTANTS
     Order,          \* the order of the passes
     BoundReady,     \* the pass over available jobs applies the ID bound
-    LookAgain       \* rows the deferred pass skipped are cancelled by ID after it
+    Skipped         \* what the drain does about rows its deferred pass skipped:
+                    \* "leave" them, wait and "repeat" the pass, or wait and
+                    \* cancel them by ID ("byid")
+
+ASSUME Skipped \in {"leave", "repeat", "byid"}
 
 Old == "old"
 New == "new"
 Jobs == {Old, New}
-WaitingFirst == <<"waiting", "deferred", "look", "skipped", "lanes", "ready">>
-WaitingLast  == <<"deferred", "look", "skipped", "lanes", "ready", "waiting">>
+WaitingFirst == <<"waiting", "deferred", "look", "lanes", "ready">>
+WaitingLast  == <<"deferred", "look", "lanes", "ready", "waiting">>
 
 VARIABLES
     state,      \* committed: "none", "waiting", "deferred", "ready",
                 \* "running", "cancelled"
     promoting,  \* jobs in an open promotion
     step,       \* passes the drain has done
-    skipped,    \* deferred jobs left after the deferred pass
+    skipped,    \* deferred jobs left after the deferred pass, being waited for
     inRange,    \* jobs whose ready row was within the lane ends it read
     ran         \* jobs a worker claimed
 
@@ -87,17 +91,23 @@ DrainDeferred ==
     /\ UNCHANGED <<promoting, skipped, inRange, ran>>
 
 Look ==
-    /\ Pass("look")
-    /\ skipped' = IF LookAgain THEN {j \in {Old} : state[j] = "deferred"} ELSE {}
+    LET left == {j \in {Old} : state[j] = "deferred"} IN
+    /\ step < Len(Order) /\ Order[step + 1] = "look" /\ skipped = {}
+    /\ IF left = {} \/ Skipped = "leave"
+         THEN step' = step + 1 /\ UNCHANGED skipped
+         ELSE skipped' = left /\ UNCHANGED step
     /\ UNCHANGED <<state, promoting, inRange, ran>>
 
-\* `cancel_jobs_by_ids` waits for a locked row and follows a job that moves, up
-\* to a running attempt.  AwaCancelLanes models how.
-DrainSkipped ==
-    /\ Pass("skipped")
-    /\ skipped \cap promoting = {}
-    /\ Cancel(skipped)
-    /\ UNCHANGED <<promoting, skipped, inRange, ran>>
+DeferredPass == CHOOSE i \in 1..Len(Order) : Order[i] = "deferred"
+
+\* The rows are free again.  A worker can have claimed a promoted job by now.
+Waited ==
+    /\ skipped # {} /\ skipped \cap promoting = {}
+    /\ skipped' = {}
+    /\ IF Skipped = "repeat"
+         THEN step' = DeferredPass - 1 /\ UNCHANGED state
+         ELSE step' = step + 1 /\ Cancel(skipped)
+    /\ UNCHANGED <<promoting, inRange, ran>>
 
 ReadLanes ==
     /\ Pass("lanes")
@@ -113,13 +123,16 @@ Next ==
     \/ Enqueue
     \/ \E j \in Jobs : \/ CallbackTimesOut(j) \/ PromoteOpen(j)
                        \/ PromoteCommit(j) \/ Claim(j)
-    \/ DrainWaiting \/ DrainDeferred \/ Look \/ DrainSkipped \/ ReadLanes \/ DrainReady
+    \/ DrainWaiting \/ DrainDeferred \/ Look \/ Waited \/ ReadLanes \/ DrainReady
 
 Spec == Init /\ [][Next]_vars
 
 ----------------------------------------------------------------------------
 \* A job enqueued after the drain started is left alone.
 NewLeftAlone == state[New] # "cancelled"
+
+\* A running job is left alone.
+RunningLeftAlone == \A j \in ran : state[j] # "cancelled"
 
 \* A job that was there and that no worker took is cancelled.
 OldIsDrained == Ended /\ Old \notin ran => state[Old] = "cancelled"
