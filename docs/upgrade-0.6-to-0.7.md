@@ -2,9 +2,9 @@
 
 This guide takes a running 0.6 fleet to 0.7 without downtime for your application. You migrate the database first, then roll the workers and producers. Jobs keep running throughout, apart from a pause of a few seconds while the migration holds its locks.
 
-**Go to [0.6.23](https://github.com/hardbyte/awa/releases/tag/v0.6.23) first**, every process and `awa migrate`. Before 0.6.23, a job cancelled at the moment it came due could still run. Workers up to 0.6.20 also have the [cron problem](#2-migrate) below.
+**We recommend going to [0.6.23](https://github.com/hardbyte/awa/releases/tag/v0.6.23) first**, every process and `awa migrate`. Before 0.6.23, a job cancelled at the moment it came due could still run. Workers up to 0.6.20 also have the [cron problem](#2-migrate) below.
 
-The steps work from 0.6.20 or later. If you start from a release before 0.6.23, also read the upgrade notes of the 0.6 releases you skip, because 0.7 includes their changes. For an older release, or if queue storage isn't active, start with [Other starting points](#other-starting-points).
+The steps also work straight from 0.6.20 or later. If you start from a release before 0.6.23, also read the upgrade notes of the 0.6 releases you skip, because 0.7 includes their changes. For an older release, or if queue storage isn't active, start with [Other starting points](#other-starting-points).
 
 !!! note "0.7 is in pre-release"
     Rehearse this on a copy of your database first.
