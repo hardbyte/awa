@@ -81,20 +81,33 @@ async fn kill_python(shared: &Arc<Shared>) {
     }
 }
 
-async fn terminate_leader(shared: &Arc<Shared>, pool: &PgPool) {
-    // Maintenance leadership is an advisory lock held by one runtime connection.
-    let holders: Result<Vec<(i32, String)>, _> = sqlx::query_as(
+/// The backend that holds maintenance leadership, an advisory lock, and its application name.
+async fn leader(pool: &PgPool) -> Result<Option<(i32, String)>, sqlx::Error> {
+    sqlx::query_as(
         "SELECT l.pid, COALESCE(a.application_name, '')
          FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
          WHERE l.locktype = 'advisory' AND l.granted AND a.application_name LIKE 'soak\\_%'
            AND ((l.classid::bigint << 32) | l.objid::bigint) = $1
-         ORDER BY l.pid",
+         ORDER BY l.pid LIMIT 1",
     )
     .bind(MAINTENANCE_LEADER_LOCK_KEY)
-    .fetch_all(pool)
-    .await;
-    let Ok(holders) = holders else { return };
-    let Some((pid, application)) = holders.first().cloned() else {
+    .fetch_optional(pool)
+    .await
+}
+
+/// The fleet and replica behind a runtime's application name, `soak_<fleet>_<replica>`, when
+/// chaos may take its pool.
+fn runtime_of(application: &str) -> Option<(&'static str, usize)> {
+    let (name, index) = application.strip_prefix("soak_")?.rsplit_once('_')?;
+    let name = RUNTIME_FLEETS.into_iter().find(|fleet| *fleet == name)?;
+    Some((name, index.parse().ok()?))
+}
+
+async fn terminate_leader(shared: &Arc<Shared>, pool: &PgPool) {
+    let Ok(holder) = leader(pool).await else {
+        return;
+    };
+    let Some((pid, application)) = holder else {
         shared.note("chaos", "no advisory-lock holder found to terminate");
         return;
     };
@@ -135,11 +148,7 @@ async fn terminate_runtime_connections(shared: &Arc<Shared>, pool: &PgPool, rng:
 /// takes to their release. No heartbeat of the runtime's jobs may be written meanwhile.
 pub const POOL_HOLD: Duration = Duration::from_secs(20);
 
-/// Takes every connection of one runtime's pool that it can get and gives them back after
-/// `hold`, starving its heartbeats and claims the way a connection-pool exhaustion bug
-/// would. A maintenance leader keeps the connection of its lock, so the step may never
-/// have them all: `hold` includes the time spent collecting.
-async fn exhaust_pool(shared: &Arc<Shared>, rng: &mut Rng, hold: Duration) {
+async fn exhaust_random_pool(shared: &Arc<Shared>, rng: &mut Rng, hold: Duration) {
     let Some(&name) = rng.pick(&RUNTIME_FLEETS) else {
         return;
     };
@@ -150,8 +159,93 @@ async fn exhaust_pool(shared: &Arc<Shared>, rng: &mut Rng, hold: Duration) {
     let Some(&index) = rng.pick(&live) else {
         return;
     };
+    exhaust_pool(shared, name, index, hold).await;
+}
+
+/// How long after its pool came back a starved leader is watched for leading again.
+const LEADER_RETURN_WATCH: Duration = Duration::from_secs(60);
+
+/// Exhausts the pool of the runtime that leads maintenance, and has [`watch_leadership`]
+/// report who took over. Returns false, having done nothing, while the leader is not a
+/// runtime chaos may starve.
+async fn exhaust_leader_pool(shared: &Arc<Shared>, control: &PgPool, hold: Duration) -> bool {
+    let Ok(Some((_, application))) = leader(control).await else {
+        return false;
+    };
+    let Some((name, index)) = runtime_of(&application) else {
+        return false;
+    };
+    shared
+        .stats(Persona::Chaos)
+        .add("leader_pool_exhaustions", 1);
+    tokio::spawn(watch_leadership(
+        shared.clone(),
+        control.clone(),
+        application,
+        hold,
+    ));
+    exhaust_pool(shared, name, index, hold).await
+}
+
+/// Notes every move of leadership while the pool of `starved` is held and for
+/// [`LEADER_RETURN_WATCH`] after: when it moved, to whom, and whether `starved` led again.
+async fn watch_leadership(shared: Arc<Shared>, control: PgPool, starved: String, hold: Duration) {
+    let started = Instant::now();
+    let stats = shared.stats(Persona::Chaos);
+    let mut current = starved.clone();
+    let mut handed_over = false;
+    let mut led_again = false;
+    while started.elapsed() < hold + LEADER_RETURN_WATCH && !shared.load_stop.is_stopped() {
+        if let Ok(Some((_, now))) = leader(&control).await {
+            if now != current {
+                let after = started.elapsed();
+                shared.note(
+                    "chaos",
+                    format!(
+                        "leadership moved from {current} to {now} {:.1}s after the pool of {starved} was taken",
+                        after.as_secs_f64()
+                    ),
+                );
+                if !handed_over && after <= hold {
+                    stats.add("leader_pool_handovers", 1);
+                    stats.observe("leader_pool_handover_ms", after.as_millis() as i64);
+                }
+                handed_over = true;
+                led_again |= now == starved;
+                current = now;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    if led_again {
+        stats.add("leader_pool_returns", 1);
+    }
+    let watched = format!(
+        "within {}s of getting its pool back",
+        LEADER_RETURN_WATCH.as_secs()
+    );
+    let outcome = if !handed_over {
+        format!("nobody took leadership from {starved} while its pool was held or {watched}")
+    } else if led_again {
+        format!("{starved} led again {watched}")
+    } else if started.elapsed() < hold + LEADER_RETURN_WATCH {
+        format!("{starved} had not led again when the load ended")
+    } else {
+        format!("{starved} did not lead again {watched}")
+    };
+    shared.note("chaos", outcome);
+}
+
+/// Takes every connection of one runtime's pool that it can get and gives them back after
+/// `hold`, starving its heartbeats and claims the way a connection-pool exhaustion bug
+/// would. A maintenance leader keeps the connection of its lock, so the step may never
+/// have them all: `hold` includes the time spent collecting.
+async fn exhaust_pool(shared: &Arc<Shared>, name: &str, index: usize, hold: Duration) -> bool {
+    let Some(fleet) = shared.fleet(name) else {
+        return false;
+    };
     let Some(pool) = fleet.pool_of(index).await else {
-        return;
+        return false;
     };
     let size = pool.options().get_max_connections() as usize;
     shared.note(
@@ -188,6 +282,7 @@ async fn exhaust_pool(shared: &Arc<Shared>, rng: &mut Rng, hold: Duration) {
         ),
     );
     drop(held);
+    true
 }
 
 /// One session that begins a transaction, takes a snapshot and sits idle, pinning the
@@ -233,12 +328,16 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
     let load = shared.config.load.as_secs_f64();
     let pace = (load / 900.0).clamp(0.15, 1.0);
     let second = |seconds: f64| Duration::from_secs_f64(seconds * pace);
+    let aim_at_leader = shared.config.chaos_pool_leader;
+    // Aimed at the leader, the step is what the run is for. It leaves time to see who leads
+    // afterwards.
+    let pool_interval = second(if aim_at_leader { 90.0 } else { 240.0 });
     let mut schedule: Vec<(&str, Duration, Instant)> = vec![
         ("kill", second(120.0), Instant::now() + second(60.0)),
         ("python", second(200.0), Instant::now() + second(110.0)),
         ("leader", second(150.0), Instant::now() + second(90.0)),
         ("terminate", second(75.0), Instant::now() + second(45.0)),
-        ("pool", second(240.0), Instant::now() + second(150.0)),
+        ("pool", pool_interval, Instant::now() + second(150.0)),
         ("idle", second(300.0), Instant::now() + second(30.0)),
     ];
     shared.note("chaos", "armed: runtime kill, leader termination, connection termination, pool exhaustion, idle transaction");
@@ -254,7 +353,13 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
                 "python" => kill_python(&shared).await,
                 "leader" => terminate_leader(&shared, &pool).await,
                 "terminate" => terminate_runtime_connections(&shared, &pool, &mut rng).await,
-                "pool" => exhaust_pool(&shared, &mut rng, POOL_HOLD).await,
+                "pool" if aim_at_leader => {
+                    if !exhaust_leader_pool(&shared, &pool, POOL_HOLD).await {
+                        // Leadership moves every minute or so; look again soon.
+                        *due = Instant::now() + Duration::from_secs(5);
+                    }
+                }
+                "pool" => exhaust_random_pool(&shared, &mut rng, POOL_HOLD).await,
                 "idle" => {
                     tokio::spawn(idle_in_transaction(
                         shared.clone(),
@@ -272,8 +377,18 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::runtime_of;
     use crate::persona_soak::db::connect_pool;
     use std::collections::HashSet;
+
+    #[test]
+    fn the_leader_is_starved_only_when_it_is_a_runtime_fleet() {
+        assert_eq!(runtime_of("soak_mia_0"), Some(("mia", 0)));
+        assert_eq!(runtime_of("soak_sam-stripe_1"), Some(("sam-stripe", 1)));
+        assert_eq!(runtime_of("soak_small-pool-leader_0"), None);
+        assert_eq!(runtime_of("soak_abandon-survivor_0"), None);
+        assert_eq!(runtime_of("soak_mia_producer"), None);
+    }
 
     #[tokio::test]
     async fn runtime_termination_spares_the_harness_sessions() {

@@ -139,6 +139,8 @@ pub struct SoakConfig {
     pub min_free_disk_gb: i64,
     /// Extra tolerance added to the stall and promotion thresholds while chaos is active.
     pub chaos_slack: Duration,
+    /// Aims the pool exhaustion step at the maintenance leader and runs it more often.
+    pub chaos_pool_leader: bool,
     /// Multiplies the shard-ops persona's rates independently of `scale`, which is
     /// usually lowered to keep the other personas light.
     pub shardops_scale: f64,
@@ -512,6 +514,8 @@ impl SoakConfig {
             chaos_slack: scaled_timeout(Duration::from_secs(
                 env_parse("AWA_SOAK_CHAOS_SLACK_SECONDS").unwrap_or(45),
             )),
+            chaos_pool_leader: env_parse::<u8>("AWA_SOAK_CHAOS_POOL_LEADER")
+                .is_some_and(|value| value != 0),
             shardops_scale: env_parse("AWA_SOAK_SHARDOPS_SCALE").unwrap_or(1.0),
             shardops_schema_create: env_parse::<u8>("AWA_SOAK_SHARDOPS_SCHEMA_CREATE")
                 .map(|value| value != 0)

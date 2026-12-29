@@ -39,6 +39,8 @@ pub struct BackendSample {
     pub backend_start: String,
     pub state: String,
     pub rss_anon_kib: Option<i64>,
+    /// Whether the backend's runtime led maintenance when the sample was taken.
+    pub runtime_leads: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -325,6 +327,10 @@ async fn sample_once(
         None => HashMap::new(),
     };
     {
+        let leader = activity
+            .iter()
+            .find(|(_, _, _, _, leads)| *leads)
+            .map(|(_, application, _, _, _)| application.as_str());
         let samples: Vec<BackendSample> = activity
             .iter()
             .map(
@@ -335,6 +341,7 @@ async fn sample_once(
                     backend_start: backend_start.clone(),
                     state: state.clone(),
                     rss_anon_kib: memory.get(pid).copied(),
+                    runtime_leads: leader == Some(application.as_str()),
                 },
             )
             .collect();
@@ -516,9 +523,16 @@ fn median(values: &mut [i64]) -> i64 {
     values[values.len() / 2]
 }
 
-type BackendSeries = (String, Vec<(i64, i64)>);
+/// A backend's application and its samples: time, KiB, and whether its runtime led maintenance.
+type BackendSeries = (String, Vec<(i64, i64, bool)>);
 
 const BACKEND_GROWTH_PER_HOUR_KIB: i64 = 1024;
+
+/// What a backend may grow beyond its limit when its runtime led maintenance while it was
+/// watched. Maintenance reads and locks every partition of the rings, and PostgreSQL keeps
+/// the catalog entries of each relation a session has touched, so a backend grows once by
+/// 20 to 30 MiB whenever leadership first reaches it.
+const LEADER_CACHE_KIB: i64 = 32 * 1024;
 
 /// The total may grow by this share of its baseline when that is more than the configured
 /// limit, because it moves with how many backends each restarted runtime has open.
@@ -540,7 +554,8 @@ fn total_growth(totals: &[i64]) -> (i64, i64) {
 /// both since the load began and since the backend was first seen, so a backend opened by
 /// a restarted runtime gets its own warm-up. Its growth is the median of its last three
 /// judged samples less the median of its first three. A backend keeps meeting tables and
-/// plans it hasn't cached yet, so its limit rises by [`BACKEND_GROWTH_PER_HOUR_KIB`].
+/// plans it hasn't cached yet, so its limit rises by [`BACKEND_GROWTH_PER_HOUR_KIB`], and
+/// by [`LEADER_CACHE_KIB`] if its runtime led maintenance meanwhile.
 ///
 /// The total is what the pooled backends held at the same time, so a backend that closed
 /// no longer counts. See [`total_growth`].
@@ -566,12 +581,12 @@ pub fn judge_backend_memory(
             .entry((sample.pid, sample.backend_start.clone()))
             .or_insert_with(|| (sample.application.clone(), Vec::new()))
             .1
-            .push((sample.at_ms, kib));
+            .push((sample.at_ms, kib, sample.runtime_leads));
     }
     let mut totals: BTreeMap<i64, i64> = BTreeMap::new();
     for (application, points) in series.values() {
         if application != IDLE_CHECK_APPLICATION {
-            for (at_ms, kib) in points {
+            for (at_ms, kib, _) in points {
                 if *at_ms >= load_started_ms + warmup_ms {
                     *totals.entry(*at_ms).or_default() += kib;
                 }
@@ -594,6 +609,11 @@ pub fn judge_backend_memory(
         let mut tail: Vec<i64> = points.iter().rev().take(3).map(|point| point.1).collect();
         let baseline_kib = median(&mut head);
         let end_kib = median(&mut tail);
+        let leader_kib = if points.iter().any(|point| point.2) {
+            LEADER_CACHE_KIB
+        } else {
+            0
+        };
         judgement.judged.push(BackendGrowth {
             pid,
             idle_check: application == IDLE_CHECK_APPLICATION,
@@ -601,12 +621,14 @@ pub fn judge_backend_memory(
             baseline_kib,
             end_kib,
             growth_kib: end_kib - baseline_kib,
-            limit_kib: backend_limit_kib + span * BACKEND_GROWTH_PER_HOUR_KIB / 3_600_000,
+            limit_kib: backend_limit_kib
+                + leader_kib
+                + span * BACKEND_GROWTH_PER_HOUR_KIB / 3_600_000,
             span_seconds: span as f64 / 1000.0,
             baseline_at_ms: points.first().map_or(0, |first| first.0),
             series: points
                 .iter()
-                .map(|(at, kib)| (*at as f64 / 1000.0, *kib))
+                .map(|(at, kib, _)| (*at as f64 / 1000.0, *kib))
                 .collect(),
         });
     }
@@ -1008,11 +1030,12 @@ fn series_row(backend: &BackendGrowth) -> String {
 }
 
 pub fn backends_csv(samples: &[BackendSample]) -> String {
-    let mut out = String::from("at_s,pid,application,backend_start,state,rss_anon_kib\n");
+    let mut out =
+        String::from("at_s,pid,application,backend_start,state,rss_anon_kib,runtime_leads\n");
     for sample in samples {
         let _ = writeln!(
             out,
-            "{:.1},{},{:?},{:?},{},{}",
+            "{:.1},{},{:?},{:?},{},{},{}",
             sample.at_ms as f64 / 1000.0,
             sample.pid,
             sample.application,
@@ -1020,7 +1043,8 @@ pub fn backends_csv(samples: &[BackendSample]) -> String {
             sample.state,
             sample
                 .rss_anon_kib
-                .map_or(String::new(), |kib| kib.to_string())
+                .map_or(String::new(), |kib| kib.to_string()),
+            u8::from(sample.runtime_leads)
         );
     }
     out
@@ -1049,7 +1073,7 @@ pub fn render(out: &mut String, verdict: Option<&ResourceVerdict>, shared: &Shar
                 .collect();
             let _ = writeln!(
                 out,
-                "- private memory per pooled backend (RssAnon, {}): {} backends judged after a {} s warm-up over at least {} s; largest growth {:.1} MiB (limit {:.0} plus {} an hour), all held at the same time {:.1} MiB (limit {:.0}) ([pg-backends.csv](pg-backends.csv))",
+                "- private memory per pooled backend (RssAnon, {}): {} backends judged after a {} s warm-up over at least {} s; largest growth {:.1} MiB (limit {:.0} plus {} an hour, plus {} once its runtime led maintenance), all held at the same time {:.1} MiB (limit {:.0}) ([pg-backends.csv](pg-backends.csv))",
                 verdict.memory_source.as_deref().unwrap_or("?"),
                 pooled.len(),
                 checks.pg_memory_warmup.as_secs(),
@@ -1057,6 +1081,7 @@ pub fn render(out: &mut String, verdict: Option<&ResourceVerdict>, shared: &Shar
                 pooled.first().map_or(0.0, |backend| backend.growth_kib as f64 / 1024.0),
                 checks.pg_memory_backend_growth_mib,
                 BACKEND_GROWTH_PER_HOUR_KIB / 1024,
+                LEADER_CACHE_KIB / 1024,
                 verdict.memory.total_growth_kib as f64 / 1024.0,
                 verdict.memory.total_limit_kib as f64 / 1024.0,
             );
@@ -1172,6 +1197,7 @@ mod tests {
             backend_start: format!("start-{pid}"),
             state: "idle".into(),
             rss_anon_kib: Some((mib * 1024.0) as i64),
+            runtime_leads: false,
         }
     }
 
@@ -1314,6 +1340,34 @@ mod tests {
         assert!(!over(&steady(12, 28.0)));
         assert!(over(&steady(1, 35.0)));
         assert!(over(&steady(12, 40.0)));
+    }
+
+    #[test]
+    fn a_backend_grows_once_when_its_runtime_takes_over_maintenance() {
+        // Flat, 26 MiB more within two minutes of leadership at 15 minutes, then `after`
+        // MiB a minute.
+        let samples = |leads: bool, after: f64| -> Vec<BackendSample> {
+            (0..=60)
+                .map(|minute| {
+                    let jump = 13.0 * (minute - 15).clamp(0, 2) as f64;
+                    let later = after * (minute - 17).max(0) as f64;
+                    let mut sample = backend(minute * 60, 701, "soak_tom_0", 13.0 + jump + later);
+                    sample.runtime_leads = leads && (15..18).contains(&minute);
+                    sample
+                })
+                .collect()
+        };
+        let over = |samples: &[BackendSample]| {
+            !judge_backend_memory(samples, pooled, 0, 300_000, 600_000, 24 * 1024, 64 * 1024)
+                .over_backend_limit
+                .is_empty()
+        };
+        assert!(!over(&samples(true, 0.0)));
+        assert!(
+            over(&samples(false, 0.0)),
+            "no leadership explains the jump"
+        );
+        assert!(over(&samples(true, 1.0)), "it kept growing");
     }
 
     #[test]
