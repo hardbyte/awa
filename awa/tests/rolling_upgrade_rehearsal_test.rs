@@ -3150,6 +3150,8 @@ async fn schema_inventory(pool: &sqlx::PgPool) -> BTreeSet<String> {
         SELECT format('constraint %s.%s %s', conrelid::regclass, conname,
                       pg_get_constraintdef(oid))
         FROM pg_constraint WHERE connamespace = 'awa'::regnamespace
+          -- PostgreSQL 18 lists NOT NULL here too. The column facts have it.
+          AND contype <> 'n'
         UNION ALL
         SELECT format('index %s', indexdef) FROM pg_indexes WHERE schemaname = 'awa'
         UNION ALL
