@@ -3534,11 +3534,15 @@ where
 
 /// Whether a live runtime other than `instance_id` may take maintenance
 /// leadership. Takes one connection, because the leader asks on the session
-/// that holds its lock while its pool has none to give.
+/// that holds its lock while its pool has none to give. False when this role
+/// can't read which runtimes opted out, since each would then count.
 pub async fn another_runtime_can_lead(
     conn: &mut sqlx::PgConnection,
     instance_id: Uuid,
 ) -> Result<bool, AwaError> {
+    if !eligibility_table_usable(conn, &["SELECT"]).await? {
+        return Ok(false);
+    }
     let (instances, _) = read_runtime_instances(conn, None).await?;
     Ok(instances
         .iter()

@@ -44,6 +44,8 @@ const MAINTENANCE_BRANCH_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// the leader looks for another runtime to take over.
 const LEADER_CONNECTION_WAIT: Duration = Duration::from_secs(10);
 const LEADER_CONNECTION_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+/// Twice the default election interval.
+const MIN_HANDOVER_WAIT: Duration = Duration::from_secs(20);
 /// `application_name` of the connection the leader runs ring idle checks on.
 const IDLE_CHECK_APPLICATION_NAME: &str = "awa-maintenance-idle-check";
 
@@ -2816,10 +2818,12 @@ impl MaintenanceService {
             self.release_idle_check_conn().await;
             Self::stop_cron_evaluator(&cron_eval_cancel, &cron_eval_task);
             if handed_over.load(Ordering::SeqCst) {
-                // Every other runtime tries the lock once in this time.
+                // Time for every other runtime to try the lock, unless its
+                // interval is longer than both this one's and the default.
+                let wait = (self.leader_election_interval * 2).max(MIN_HANDOVER_WAIT);
                 tokio::select! {
                     _ = self.cancel.cancelled() => {}
-                    _ = tokio::time::sleep(self.leader_election_interval * 2) => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
             }
             if self.cancel.is_cancelled() {
@@ -6416,11 +6420,11 @@ async fn watch_for_starvation(pool: &PgPool, term: &CancellationToken, starved: 
         let mut timer = leader_loop_interval(LEADER_CONNECTION_CHECK_INTERVAL);
         loop {
             timer.tick().await;
-            // Without this an idle leader would take a connection, and ping
-            // the server on it, at every check.
-            let may_have_one =
-                pool.num_idle() > 0 || pool.size() < pool.options().get_max_connections();
-            let got_one = may_have_one || connection_within(pool, LEADER_CONNECTION_WAIT).await;
+            // An idle leader need not take a connection, and ping the server
+            // on it, at every check. A pool that may still grow proves
+            // nothing: the server can be out of connections.
+            let got_one =
+                pool.num_idle() > 0 || connection_within(pool, LEADER_CONNECTION_WAIT).await;
             starved.store(!got_one, Ordering::SeqCst);
         }
     };

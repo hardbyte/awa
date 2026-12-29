@@ -316,7 +316,7 @@ If no leader appears:
 - confirm the worker process actually called `start()`
 - make sure the pool is not exhausted
 
-If the log shows `Maintenance can't get a connection from this runtime's pool; handing leadership to another runtime`, that runtime's jobs held its whole pool for 10 seconds. Enlarge its pool, or start it with `maintenance_leader(false)`.
+If the log shows `Maintenance can't get a connection from this runtime's pool; handing leadership to another runtime`, that runtime's pool had no free connection for 10 seconds. Look for what holds them: handlers that query the database, producers sharing the pool, or a server that is out of connections. Enlarge the pool, or start the runtime with `maintenance_leader(false)`.
 
 ### No Runtime May Lead
 
