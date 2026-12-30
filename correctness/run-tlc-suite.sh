@@ -219,6 +219,7 @@ AwaDrainQueue.tla              ;; AwaDrainQueueNoBound.cfg               ;; NewL
 AwaDrainQueue.tla              ;; AwaDrainQueueWaitingLast.cfg           ;; OldIsDrained is violated ;; a callback times out before the drain reaches waiting jobs (#1066)
 AwaDrainQueue.tla              ;; AwaDrainQueueOneLook.cfg               ;; OldIsDrained is violated ;; the drain skips a job whose promotion is open
 AwaDrainQueue.tla              ;; AwaDrainQueueById.cfg                  ;; RunningLeftAlone is violated ;; cancelling the skipped jobs by ID reaches one that a worker has claimed
+AwaDrainQueue.tla              ;; AwaDrainQueueWaitingById.cfg           ;; RunningLeftAlone is violated ;; cancelling waiting jobs by ID reaches one that its callback has resumed
 core/AwaHeartbeatTiming.tla    ;; -                                      ;; pass ;; 55 seconds without a connection cost no live attempt
 core/AwaHeartbeatTiming.tla    ;; AwaHeartbeatTimingSlow.cfg             ;; pass ;; nor do 30 seconds without one and 20 of slower waits
 core/AwaHeartbeatTiming.tla    ;; AwaHeartbeatTimingNoRetry.cfg          ;; NoLiveRescue is violated ;; a failed pass is followed by a whole interval of rest (#1073)

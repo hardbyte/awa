@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
 use std::time::Duration;
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 const QUEUE: &str = "drained";
 
@@ -115,25 +116,81 @@ async fn a_job_enqueued_during_a_drain_is_left_alone() {
     assert_eq!(claimed, [during]);
 }
 
+/// A job that waits for the returned callback.
+async fn insert_waiting(pool: &PgPool, n: i64, timeout: Duration) -> (i64, Uuid) {
+    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
+    let id = insert(pool, n, InsertOpts::default()).await;
+    let claimed = store
+        .claim_runtime_batch(pool, QUEUE, 1, Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(claimed[0].job.id, id);
+    let run_lease = claimed[0].job.run_lease;
+    let callback = store
+        .register_callback(pool, id, run_lease, timeout)
+        .await
+        .unwrap();
+    assert!(store
+        .enter_callback_wait(pool, id, run_lease, callback)
+        .await
+        .unwrap());
+    (id, callback)
+}
+
+/// The drain reads which jobs wait for a callback, then cancels them. A
+/// callback can resume one in between, and its handler runs on.
+#[tokio::test]
+async fn a_job_whose_callback_resumes_it_during_a_drain_keeps_running() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool();
+    let (resumed, callback) = insert_waiting(pool, 1, Duration::from_secs(3600)).await;
+    let mut tx = pool.begin().await.unwrap();
+    admin::resume_external_in_tx(&mut tx, callback, None, None)
+        .await
+        .unwrap();
+
+    let drain = tokio::spawn({
+        let pool = pool.clone();
+        async move { admin::drain_queue(&pool, QUEUE).await }
+    });
+    // Until the callback commits, the drain sees the job waiting.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    tx.commit().await.unwrap();
+
+    assert_eq!(drain.await.unwrap().unwrap(), 0);
+    assert_eq!(state(pool, resumed).await, JobState::Running);
+}
+
+/// A callback that is rolled back leaves its job waiting.
+#[tokio::test]
+async fn a_waiting_job_that_is_locked_during_a_drain_is_cancelled() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool();
+    let (first, _) = insert_waiting(pool, 1, Duration::from_secs(3600)).await;
+    let (locked, callback) = insert_waiting(pool, 2, Duration::from_secs(3600)).await;
+    let mut tx = pool.begin().await.unwrap();
+    admin::resume_external_in_tx(&mut tx, callback, None, None)
+        .await
+        .unwrap();
+
+    let drain = tokio::spawn({
+        let pool = pool.clone();
+        async move { admin::drain_queue(&pool, QUEUE).await }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    tx.rollback().await.unwrap();
+
+    assert_eq!(drain.await.unwrap().unwrap(), 2);
+    assert_eq!(state(pool, first).await, JobState::Cancelled);
+    assert_eq!(state(pool, locked).await, JobState::Cancelled);
+}
+
 #[tokio::test]
 async fn a_job_whose_callback_times_out_during_a_drain_is_cancelled() {
     let db = TestDatabase::queue_storage().await;
     let pool = db.pool();
     let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
-    let waiting = insert(pool, 1, InsertOpts::default()).await;
-    let claimed = store
-        .claim_runtime_batch(pool, QUEUE, 1, Duration::from_secs(60))
-        .await
-        .unwrap();
-    let run_lease = claimed[0].job.run_lease;
-    let callback = store
-        .register_callback(pool, waiting, run_lease, Duration::from_millis(1))
-        .await
-        .unwrap();
-    assert!(store
-        .enter_callback_wait(pool, waiting, run_lease, callback)
-        .await
-        .unwrap());
+    let (waiting, _) = insert_waiting(pool, 1, Duration::from_millis(1)).await;
     let mut holder = pool.begin().await.unwrap();
     let holder_pid = backend_pid(&mut holder).await;
     let scheduled = insert_held_scheduled(pool, &mut holder).await;
@@ -263,6 +320,25 @@ async fn a_job_claimed_after_its_promotion_during_a_drain_keeps_running() {
     assert_eq!(drain.await.unwrap().unwrap(), 1);
     assert_eq!(state(pool, scheduled).await, JobState::Cancelled);
     assert_eq!(state(pool, due).await, JobState::Running);
+}
+
+/// A drain that can't get at a waiting job says so.
+#[tokio::test]
+async fn a_drain_fails_when_a_waiting_job_stays_locked() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool();
+    let (waiting, callback) = insert_waiting(pool, 1, Duration::from_secs(3600)).await;
+    let mut tx = pool.begin().await.unwrap();
+    admin::resume_external_in_tx(&mut tx, callback, None, None)
+        .await
+        .unwrap();
+
+    let drained = tokio::time::timeout(Duration::from_secs(30), admin::drain_queue(pool, QUEUE));
+    assert!(drained.await.expect("the wait is bounded").is_err());
+
+    tx.rollback().await.unwrap();
+    assert_eq!(admin::drain_queue(pool, QUEUE).await.unwrap(), 1);
+    assert_eq!(state(pool, waiting).await, JobState::Cancelled);
 }
 
 /// A drain that can't get at a scheduled job says so.

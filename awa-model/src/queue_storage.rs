@@ -80,8 +80,8 @@ pub const RESCUED_TIMED_OUT_DUPLICATE_ERROR: &str =
     "rescued as duplicate: callback timed out and unique claim held by a newer job";
 const DRAIN_BATCH_SIZE: i64 = 1_000;
 
-/// How long a drain waits for a scheduled or retryable row that another
-/// transaction has locked before it fails.
+/// How long a drain waits for a waiting, scheduled or retryable job that
+/// another transaction has locked before it fails.
 const DRAIN_ROW_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 // The planner overestimates the drain statements enough to JIT-compile them,
 // which takes seconds against milliseconds of execution.
@@ -5189,6 +5189,24 @@ impl std::fmt::Debug for CancelPhaseHookSlot {
 /// How long a cancel keeps retrying a job that other transactions keep busy
 /// or keep moving before reporting it as not cancelled.
 const CANCEL_BUSY_BUDGET: Duration = Duration::from_secs(5);
+
+/// Which attempts a cancel takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttemptStates {
+    RunningOrWaiting,
+    /// Only one that waits for a callback.
+    Waiting,
+}
+
+impl AttemptStates {
+    /// SQL condition on the `state` of a lease.
+    fn lease_sql(self) -> &'static str {
+        match self {
+            Self::RunningOrWaiting => "state IN ('running', 'waiting_external')",
+            Self::Waiting => "state = 'waiting_external'",
+        }
+    }
+}
 
 /// What cancelling a job's running attempt did.
 enum RunningAttemptCancel {
@@ -14183,19 +14201,21 @@ impl QueueStorage {
     }
 
     /// Delete and cancel the running lease of `job_id`, or of exactly
-    /// `run_lease` when given.
+    /// `run_lease` when given, if it is in one of `states`.
     async fn cancel_materialized_lease_tx<'a>(
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         job_id: i64,
         run_lease: Option<i64>,
+        states: AttemptStates,
     ) -> Result<Option<CancelJobTxResult>, AwaError> {
         let schema = self.schema();
+        let in_state = states.lease_sql();
         let deleted_lease: Vec<DeletedLeaseRow> = sqlx::query_as(audited_sql(format!(
             r#"
             DELETE FROM {schema}.leases
             WHERE job_id = $1
-              AND state IN ('running', 'waiting_external')
+              AND {in_state}
               AND ($2::bigint IS NULL OR run_lease = $2)
             RETURNING
                 ready_slot,
@@ -14286,7 +14306,11 @@ impl QueueStorage {
         loop {
             let mut attempt = tx.begin().await.map_err(map_sqlx_error)?;
             let step = self
-                .try_cancel_running_attempt_tx(&mut attempt, job_id)
+                .try_cancel_running_attempt_tx(
+                    &mut attempt,
+                    job_id,
+                    AttemptStates::RunningOrWaiting,
+                )
                 .await;
             let busy = match step {
                 Ok(CancelStep::Done(outcome)) => {
@@ -14325,8 +14349,10 @@ impl QueueStorage {
         &self,
         tx: &mut sqlx::Transaction<'a, sqlx::Postgres>,
         job_id: i64,
+        states: AttemptStates,
     ) -> Result<CancelStep, AwaError> {
         let schema = self.schema();
+        let in_state = states.lease_sql();
         let closure_rel = format!("{schema}.lease_claim_closures");
         let closure_batch_rel = format!("{schema}.lease_claim_closure_batches");
         let closed_evidence =
@@ -14450,7 +14476,7 @@ impl QueueStorage {
         // Find the attempt with plain reads; take nothing yet.
         let lease_run_lease: Option<i64> = sqlx::query_scalar(audited_sql(format!(
             "SELECT run_lease FROM {schema}.leases \
-             WHERE job_id = $1 AND state IN ('running', 'waiting_external') \
+             WHERE job_id = $1 AND {in_state} \
              ORDER BY run_lease DESC LIMIT 1"
         )))
         .bind(job_id)
@@ -14458,6 +14484,10 @@ impl QueueStorage {
         .await
         .map_err(map_sqlx_error)?;
         self.cancel_phase("lease_lookup").await;
+        // Only a materialized attempt can wait for a callback.
+        if states == AttemptStates::Waiting && lease_run_lease.is_none() {
+            return Ok(CancelStep::Done(RunningAttemptCancel::NotRunning));
+        }
         let found_receipt: Option<ReceiptCancelRow> = if lease_run_lease.is_none() {
             let find_receipt_sql = open_receipt_sql
                 .replace("FOR UPDATE OF claims NOWAIT", "")
@@ -14477,7 +14507,7 @@ impl QueueStorage {
             // between them hides the receipt from the second. Look again.
             let lease_appeared: bool = sqlx::query_scalar(audited_sql(format!(
                 "SELECT EXISTS (SELECT 1 FROM {schema}.leases \
-                 WHERE job_id = $1 AND state IN ('running', 'waiting_external'))"
+                 WHERE job_id = $1 AND {in_state})"
             )))
             .bind(job_id)
             .fetch_one(tx.as_mut())
@@ -14502,7 +14532,7 @@ impl QueueStorage {
         let lease_now: bool = sqlx::query_scalar(audited_sql(format!(
             "SELECT EXISTS (SELECT 1 FROM {schema}.leases \
              WHERE job_id = $1 AND run_lease = $2 \
-               AND state IN ('running', 'waiting_external'))"
+               AND {in_state})"
         )))
         .bind(job_id)
         .bind(run_lease)
@@ -14516,7 +14546,7 @@ impl QueueStorage {
         if lease_now {
             let lease_lock = sqlx::query_scalar::<_, i32>(audited_sql(format!(
                 "SELECT 1 FROM {schema}.leases \
-                 WHERE job_id = $1 AND run_lease = $2 AND state IN ('running', 'waiting_external') \
+                 WHERE job_id = $1 AND run_lease = $2 AND {in_state} \
                  FOR UPDATE NOWAIT"
             )))
             .bind(job_id)
@@ -14529,7 +14559,7 @@ impl QueueStorage {
                 Ok(None) => Ok(CancelStep::Again),
                 Ok(Some(_)) => Ok(
                     match self
-                        .cancel_materialized_lease_tx(tx, job_id, Some(run_lease))
+                        .cancel_materialized_lease_tx(tx, job_id, Some(run_lease), states)
                         .await?
                     {
                         Some(result) => {
@@ -14539,6 +14569,11 @@ impl QueueStorage {
                     },
                 ),
             };
+        }
+
+        // The callback resumed or ended it since the first read.
+        if states == AttemptStates::Waiting {
+            return Ok(CancelStep::Again);
         }
 
         // Each kind of receipt is locked by its own statement. A lookup that
@@ -14580,7 +14615,7 @@ impl QueueStorage {
                 let materialized: bool = sqlx::query_scalar(audited_sql(format!(
                     "SELECT EXISTS (SELECT 1 FROM {schema}.leases \
                      WHERE job_id = $1 AND run_lease = $2 \
-                       AND state IN ('running', 'waiting_external'))"
+                       AND {in_state})"
                 )))
                 .bind(job_id)
                 .bind(run_lease)
@@ -14721,7 +14756,10 @@ impl QueueStorage {
                 RunningAttemptCancel::Left => return Ok(JobCancel::NotCancelled),
                 RunningAttemptCancel::NotRunning => {}
             }
-        } else if let Some(result) = self.cancel_materialized_lease_tx(tx, job_id, None).await? {
+        } else if let Some(result) = self
+            .cancel_materialized_lease_tx(tx, job_id, None, AttemptStates::RunningOrWaiting)
+            .await?
+        {
             return Ok(JobCancel::Cancelled(Box::new(result)));
         }
 
@@ -15339,12 +15377,12 @@ impl QueueStorage {
     /// `queue` and its stripes (`queue#N`), returning how many were cancelled.
     ///
     /// Jobs enqueued after the drain starts are left alone, and so are running
-    /// jobs. Waiting jobs go through [`Self::cancel_jobs_by_ids`], then
-    /// scheduled, retryable and available jobs are cancelled a chunk at a
-    /// time, each chunk in its own transaction, so a large backlog costs a
-    /// few statements per chunk rather than per job and holds row locks for
-    /// one chunk at a time. A scheduled or retryable row that another
-    /// transaction has locked is waited for; a locked available row is skipped.
+    /// jobs. Waiting jobs, then scheduled and retryable ones, then available
+    /// ones are cancelled a chunk at a time, each chunk in its own
+    /// transaction, so a drain holds row locks for one chunk at a time.
+    /// Waiting jobs cost a few statements each, the others a few per chunk. A
+    /// waiting, scheduled or retryable job that another transaction has locked
+    /// is waited for; a locked available row is skipped.
     pub(crate) async fn drain_queue(&self, pool: &PgPool, queue: &str) -> Result<u64, AwaError> {
         let schema = self.schema();
         let job_id_bound: i64 = sqlx::query_scalar(audited_sql(format!(
@@ -15359,23 +15397,7 @@ impl QueueStorage {
         // between them. A waiting job whose callback times out becomes
         // retryable, and a deferred job is promoted to ready, so a job that
         // moves while the drain runs is still drained.
-        let waiting: Vec<i64> = sqlx::query_scalar(audited_sql(format!(
-            r#"
-            SELECT job_id
-            FROM {schema}.leases
-            WHERE {queues}
-              AND state = 'waiting_external'
-              AND job_id < $2
-            ORDER BY job_id
-            "#,
-            queues = queue_and_stripes_sql("queue", "$1"),
-        )))
-        .bind(queue)
-        .bind(job_id_bound)
-        .fetch_all(pool)
-        .await
-        .map_err(map_sqlx_error)?;
-        drained += self.cancel_jobs_by_ids(pool, &waiting).await?.len() as u64;
+        drained += self.drain_waiting(pool, queue, job_id_bound).await?;
 
         loop {
             let mut after_job_id = i64::MIN;
@@ -15473,6 +15495,102 @@ impl QueueStorage {
         self.skip_spent_claim_prefixes(pool, &drained_lanes).await?;
 
         Ok(drained)
+    }
+
+    /// Cancel the jobs of `queue` below `job_id_bound` that wait for a
+    /// callback, returning how many were cancelled. A callback can resume a
+    /// job after it was listed, so each cancel checks under the job's locks
+    /// that it still waits.
+    ///
+    /// A job that another transaction has locked is tried again for
+    /// [`DRAIN_ROW_LOCK_TIMEOUT`]. The transaction ends between tries rather
+    /// than wait for the lock, which would hold up prune: leases are in ring
+    /// partitions.
+    async fn drain_waiting(
+        &self,
+        pool: &PgPool,
+        queue: &str,
+        job_id_bound: i64,
+    ) -> Result<u64, AwaError> {
+        let schema = self.schema();
+        let mut drained = 0u64;
+        let mut give_up = Instant::now() + DRAIN_ROW_LOCK_TIMEOUT;
+        loop {
+            let waiting: Vec<i64> = sqlx::query_scalar(audited_sql(format!(
+                r#"
+                SELECT job_id
+                FROM {schema}.leases
+                WHERE {queues}
+                  AND state = 'waiting_external'
+                  AND job_id < $2
+                ORDER BY job_id
+                "#,
+                queues = queue_and_stripes_sql("queue", "$1"),
+            )))
+            .bind(queue)
+            .bind(job_id_bound)
+            .fetch_all(pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            if waiting.is_empty() {
+                return Ok(drained);
+            }
+            let mut cancelled = 0;
+            for chunk in waiting.chunks(DRAIN_BATCH_SIZE as usize) {
+                cancelled += self.cancel_waiting_chunk(pool, chunk).await? as u64;
+            }
+            drained += cancelled;
+            if cancelled > 0 {
+                give_up = Instant::now() + DRAIN_ROW_LOCK_TIMEOUT;
+            } else if Instant::now() >= give_up {
+                // Fails if a row is still locked. Otherwise the job can't be
+                // cancelled at all, and the rest of the queue still can.
+                sqlx::query(audited_sql(format!(
+                    "SELECT 1 FROM {schema}.leases \
+                     WHERE job_id = ANY($1) AND state = 'waiting_external' \
+                     FOR UPDATE NOWAIT"
+                )))
+                .bind(&waiting)
+                .execute(pool)
+                .await
+                .map_err(map_sqlx_error)?;
+                tracing::warn!(
+                    queue,
+                    jobs = waiting.len(),
+                    first_job_id = waiting[0],
+                    "drain left waiting jobs it could not cancel"
+                );
+                return Ok(drained);
+            } else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+
+    /// Cancel those of `ids` that wait for a callback and that no other
+    /// transaction has locked, returning how many were cancelled.
+    async fn cancel_waiting_chunk(&self, pool: &PgPool, ids: &[i64]) -> Result<usize, AwaError> {
+        let mut tx = pool
+            .begin_with(DRAIN_TRANSACTION_BEGIN)
+            .await
+            .map_err(map_sqlx_error)?;
+        let mut results = Vec::new();
+        for job_id in ids {
+            let mut attempt = tx.begin().await.map_err(map_sqlx_error)?;
+            let step = self
+                .try_cancel_running_attempt_tx(&mut attempt, *job_id, AttemptStates::Waiting)
+                .await?;
+            if let CancelStep::Done(RunningAttemptCancel::Cancelled(result)) = step {
+                attempt.commit().await.map_err(map_sqlx_error)?;
+                results.push(*result);
+            } else {
+                attempt.rollback().await.map_err(map_sqlx_error)?;
+            }
+        }
+        self.apply_cancel_claim_changes_tx(&mut tx, &results)
+            .await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(results.len())
     }
 
     /// Wait until no other transaction holds the deferred row of `job_id`,

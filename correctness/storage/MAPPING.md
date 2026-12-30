@@ -488,10 +488,11 @@ ADR-054 states the obligations these leave on a mover, and `AwaParkedSlots` chec
 | `Order` | the passes in the order the function makes them |
 | `Old`, `New`, `BoundReady` | jobs with an ID below and past `job_id_bound`, and that bound in `cancel_available_chunk_tx` |
 | `PromoteOpen`, `PromoteCommit` | `promote_lane_tx`, whose deleted deferred row stays visible but locked until it commits |
+| `ListWaiting`, `DrainWaiting`, `CheckWaiting` | `drain_waiting`, and the state check of `try_cancel_running_attempt_tx` under the locks |
 | `DrainDeferred` | `cancel_deferred_chunk_tx`, with `SKIP LOCKED` |
 | `Look`, `Waited` | the read of deferred rows that are left, then `wait_for_deferred_row` for each, before the pass runs again |
 
-Not modelled: batches, a waiting job whose callback resumes it during the drain, a drain that fails because a row stays locked, and a change of queue or priority during the drain. A job moved to another lane after the lane ends were read, or whose ready row is locked, is left behind.
+Not modelled: batches, a job that goes back to waiting after it was resumed, a drain that fails because a row stays locked, and a change of queue or priority during the drain. A job moved to another lane after the lane ends were read, or whose ready row is locked, is left behind.
 
 `AwaHeartbeatTiming`, in `core/`, models `run_on_grid` and one pass of `HeartbeatService`. `Rest` is the pause after a pass and `failed_pass_retry_delay`; `StopAtTimeout` is `PassWrites::no_connection`. `Slow` stands for any wait that ends in time, including the retries of claims another transaction holds. Rescue is the `Staleness` bound alone.
 

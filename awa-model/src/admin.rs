@@ -2099,9 +2099,9 @@ where
 /// On queue storage this also drains the queue's stripes: queues named
 /// `<queue>#<digits>`. Jobs enqueued after the drain starts are left alone.
 ///
-/// A scheduled or retryable job that another transaction has locked is waited
-/// for, usually because it is being promoted. If it stays locked for 10
-/// seconds, the drain fails.
+/// A scheduled, retryable or waiting job that another transaction has locked
+/// is waited for, usually because it is being promoted or its callback has
+/// come in. If it stays locked for 10 seconds, the drain fails.
 ///
 /// Queue storage commits the drain in chunks. If it fails, the jobs of the
 /// chunks before that stay cancelled, and the error does not say how many
