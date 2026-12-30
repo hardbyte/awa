@@ -2665,6 +2665,13 @@ where
 ///
 /// On queue storage this also drains the queue's stripes: queues named
 /// `<queue>#<digits>`. Jobs enqueued after the drain starts are left alone.
+///
+/// On queue storage, a scheduled, retryable or waiting job that another
+/// transaction has locked is waited for, usually because it is being promoted
+/// or its callback has come in. If it stays locked for 10 seconds, the drain
+/// fails. The jobs cancelled before that stay cancelled, and draining again
+/// finishes the rest.
+///
 /// Queue storage drains in transactions of [`bulk::DEFAULT_BATCH_SIZE`]
 /// jobs; canonical storage drains in one transaction. Operator tooling
 /// should use [`drain_queue_batch`]; in 0.7 this function runs in batches on

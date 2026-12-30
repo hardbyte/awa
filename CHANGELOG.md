@@ -7,6 +7,8 @@ Notable changes between releases. Detailed migration notes for storage transitio
 ### Fixed
 
 - **A maintenance leader without free connections hands over.** Jobs that held every connection of the leader's pool stopped promotion, rescue and ring rotation for every queue. After 10 seconds without a connection, the leader now lets another live runtime take over. This needs the table that `awa migrate` adds since 0.6.17; without it the leader stays, as before.
+- **Draining a queue no longer cancels a job that its callback has just resumed.** Such a job is running, and the drain now leaves it alone. This covers `awa queue drain`, `awa serve`, Python and Rust, on queue storage. No migration.
+- **`admin::drain_queue` in Rust no longer leaves behind a job that is coming due at that moment.** It skipped a scheduled or retryable job while it was being promoted, and the job ran later. It now waits for a job that another transaction has locked, and fails after 10 seconds. It also stops waiting after 10 seconds for a job whose callback is being handled, where it used to wait without a limit. The batched drain behind the CLI, `awa serve` and Python already waited for scheduled jobs. No migration.
 
 ## [0.6.23] — 2026-12-29
 
