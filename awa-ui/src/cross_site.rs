@@ -40,9 +40,12 @@ fn from_same_site_or_not_a_browser(headers: &HeaderMap, uri: &Uri) -> bool {
         return true;
     };
     // `Origin: null` (a sandboxed frame, for one) has no authority to compare.
-    let Some((_, origin)) = origin.to_str().ok().and_then(|o| o.split_once("://")) else {
+    let Some((scheme, origin)) = origin.to_str().ok().and_then(|o| o.split_once("://")) else {
         return false;
     };
+    // Browsers leave the default port out of `Origin`; some proxies add it to
+    // the host.
+    let default_port = if scheme == "https" { ":443" } else { ":80" };
     // A page can't set `X-Forwarded-Host` without a preflight, which fails, so
     // it is safe to accept from a proxy that rewrites `Host`.
     let hosts = [header::HOST.as_str(), "x-forwarded-host"];
@@ -50,7 +53,11 @@ fn from_same_site_or_not_a_browser(headers: &HeaderMap, uri: &Uri) -> bool {
         .iter()
         .filter_map(|name| headers.get(*name)?.to_str().ok())
         .chain(uri.authority().map(|authority| authority.as_str()))
-        .any(|host| host.eq_ignore_ascii_case(origin))
+        .any(|host| {
+            host.strip_suffix(default_port)
+                .unwrap_or(host)
+                .eq_ignore_ascii_case(origin)
+        })
 }
 
 #[cfg(test)]
@@ -99,5 +106,12 @@ mod tests {
             ("x-forwarded-host", "awa.example.com"),
             ("origin", "https://awa.example.com"),
         ]));
+        let forwarded = |origin: &str, host_header: &str| {
+            allowed(&[host, ("x-forwarded-host", host_header), ("origin", origin)])
+        };
+        assert!(forwarded("http://awa.example.com", "awa.example.com:80"));
+        assert!(forwarded("https://awa.example.com", "awa.example.com:443"));
+        assert!(!forwarded("http://awa.example.com", "awa.example.com:443"));
+        assert!(!forwarded("http://awa.example.com", "awa.example.com:8080"));
     }
 }

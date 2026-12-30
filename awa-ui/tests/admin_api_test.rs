@@ -1947,6 +1947,7 @@ async fn test_cron_and_reason_filters_and_dlq_reasons() {
 /// the browser of someone who can reach it.
 #[tokio::test]
 async fn test_other_websites_cannot_use_the_admin_api() {
+    let _guard = test_lock().lock().await;
     let pool = setup_pool().await;
     let app = awa_ui::router(pool.clone(), std::time::Duration::ZERO)
         .await
