@@ -334,7 +334,7 @@ When not to bother: if every queue is claimed continuously, queues that mix prio
 awa --database-url "$DATABASE_URL" serve --host 0.0.0.0 --port 3000
 ```
 
-The UI is read/write admin surface. Put it behind your normal authentication, network policy, and ingress controls.
+The UI has no login of its own, and it can retry, cancel and purge jobs. Never expose it directly: put it behind your normal authentication, network policy, and ingress controls. [Put a login in front of the UI](#put-a-login-in-front-of-the-ui) is a worked example.
 
 For a UI pinned to a less-trusted network or shared with stakeholders who shouldn't trigger retries, cancels, or pauses, run with `--read-only` (or set `AWA_READ_ONLY=1`):
 
@@ -343,6 +343,77 @@ awa --database-url "$DATABASE_URL" serve --read-only
 ```
 
 This forces read-only even when the Postgres connection is fully writable — the UI disables admin actions and says why, and every mutation endpoint returns 503. See [Read-only mode](configuration.md#read-only-mode) for the tradeoff versus pointing at a read replica.
+
+### Put a login in front of the UI
+
+If your ingress can't sign people in, run a login proxy such as [oauth2-proxy](https://oauth2-proxy.github.io/oauth2-proxy/) in the same pod. `awa serve` keeps its default address, `127.0.0.1:3000`, so nothing outside the pod can reach it except through the proxy:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: awa-ui
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: awa-ui }
+  template:
+    metadata:
+      labels: { app: awa-ui }
+    spec:
+      containers:
+        - name: awa
+          image: ghcr.io/hardbyte/awa:<version>
+          args: ["serve"] # no --host: it must stay on loopback
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: { name: awa-ui, key: database-url }
+        - name: login
+          image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6
+          args:
+            - --http-address=0.0.0.0:4180
+            - --upstream=http://127.0.0.1:3000
+            - --provider=oidc
+            - --oidc-issuer-url=https://idp.example.com
+            - --redirect-url=https://awa.example.com/oauth2/callback
+            - --code-challenge-method=S256
+            - --client-id=awa-ui
+            - --client-secret-file=/etc/login/client-secret
+            - --cookie-secret-file=/etc/login/cookie-secret
+            - --cookie-samesite=lax
+            - --email-domain=example.com
+            - --allowed-group=awa-operators
+            - --api-route=^/api/
+          ports:
+            - { name: http, containerPort: 4180 }
+          readinessProbe:
+            httpGet: { path: /ping, port: http }
+          volumeMounts:
+            - { name: login, mountPath: /etc/login, readOnly: true }
+      volumes:
+        - name: login
+          secret: { secretName: awa-ui-login }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: awa-ui
+spec:
+  selector: { app: awa-ui }
+  ports:
+    - { name: http, port: 80, targetPort: http }
+```
+
+Point an ingress that terminates TLS at the Service. The parts that matter:
+
+- **Who gets in.** `--email-domain` and `--allowed-group` decide it. Everyone let in can use every action, unless you add `--read-only`. For viewers and operators, run two deployments, one of them read-only.
+- **The cookie secret** is 32 random bytes: `openssl rand -base64 32 | tr -d '\n' | tr '+/' '-_'`.
+- **`--cookie-samesite=lax`** keeps browsers from sending the login cookie with another site's `POST` requests. For the same reason, leave `--skip-auth-preflight` off.
+- **`--api-route`** answers an expired login on `/api/` with a 401. Without it the page's requests are redirected to the identity provider and fail.
+- **Callbacks don't pass.** The proxy asks external systems for a login too. Run `awa callbacks serve` as its own deployment for them, and don't exempt `/api/callbacks` here. See [Deployable surfaces](security/deployable-surfaces.md).
+
+After you deploy it, check from outside the cluster that `curl -i https://awa.example.com/api/stats` returns 401.
 
 If you expose the callback receiver endpoints for `HttpWorker`, also configure `AWA_CALLBACK_HMAC_SECRET` (or `--callback-hmac-secret`) so `awa-ui` verifies `X-Awa-Signature` on callback requests. See [HTTP workers and callback signatures](http-callbacks.md) for the worker, function, and receiver contract.
 
