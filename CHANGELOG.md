@@ -4,6 +4,16 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ## [Unreleased]
 
+### Security
+
+- **Other websites can no longer use the admin API through your browser.**
+  `awa serve` and the `awa-ui` router allowed requests from every origin. A page
+  you opened could read jobs and retry, cancel or purge them if your browser
+  could reach the UI, on `localhost` too. The router now sends no CORS headers,
+  and answers 403 to a change that a browser requests for another website.
+  Scripts and other clients work as before. If you serve the UI's files from
+  another origin than its API, put both behind one address.
+
 ### Fixed
 
 - **Draining a queue no longer leaves behind a job that is coming due at that

@@ -514,7 +514,6 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "tower",
- "tower-http",
  "tracing",
  "url",
  "uuid",

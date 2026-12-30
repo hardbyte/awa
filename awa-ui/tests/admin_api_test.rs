@@ -1942,3 +1942,52 @@ async fn test_cron_and_reason_filters_and_dlq_reasons() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
+
+/// Another website must neither read the admin API nor change anything through
+/// the browser of someone who can reach it.
+#[tokio::test]
+async fn test_other_websites_cannot_use_the_admin_api() {
+    let _guard = test_lock().lock().await;
+    let pool = setup_pool().await;
+    let app = awa_ui::router(pool.clone(), std::time::Duration::ZERO)
+        .await
+        .expect("router should initialize");
+    let queue = format!("cross_site_{}", uuid::Uuid::new_v4().simple());
+    let send = |method: &str, path: String, headers: &[(&str, &str)]| {
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "awa.internal");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let request = request
+            .body(axum::body::Body::empty())
+            .expect("build request");
+        let app = app.clone();
+        async move { app.oneshot(request).await.expect("router responds") }
+    };
+    let other = ("origin", "https://other.example");
+
+    let read = send("GET", "/api/stats".into(), &[other]).await;
+    assert!(read.headers().get("access-control-allow-origin").is_none());
+
+    let preflight = send(
+        "OPTIONS",
+        format!("/api/queues/{queue}/pause"),
+        &[other, ("access-control-request-method", "POST")],
+    )
+    .await;
+    assert!(preflight
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
+
+    let resume = format!("/api/queues/{queue}/resume");
+    let refused = send("POST", resume.clone(), &[other]).await;
+    assert_eq!(refused.status(), axum::http::StatusCode::FORBIDDEN);
+    let own_page = send("POST", resume.clone(), &[("sec-fetch-site", "same-origin")]).await;
+    assert_eq!(own_page.status(), axum::http::StatusCode::OK);
+    let script = send("POST", resume, &[]).await;
+    assert_eq!(script.status(), axum::http::StatusCode::OK);
+}

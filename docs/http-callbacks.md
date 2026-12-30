@@ -179,7 +179,7 @@ curl -X POST "$CALLBACK_URL" \
 
 ## Deploying callback ingress separately
 
-`awa serve` bundles the admin UI, admin REST API, static fallback, and the callback receiver behind a single router with permissive CORS. That is convenient for development but undesirable when callbacks must be externally reachable while the admin surface must stay private.
+`awa serve` bundles the admin UI, admin REST API, static fallback, and the callback receiver behind a single router. That is convenient for development but undesirable when callbacks must be externally reachable while the admin surface must stay private.
 
 For that case Awa ships a callback-only receiver as a deployable role (see [ADR-027](./adr/027-callback-ingress-surface.md)):
 
@@ -194,7 +194,7 @@ The router:
 
 - Mounts only `POST {prefix}/{callback_id}/{complete,fail,heartbeat}`.
 - Does not serve static UI assets or admin REST routes.
-- Does not apply permissive CORS.
+- Doesn't check for requests from other websites, because it has no admin routes.
 - Refuses to build against a read-only database (all three routes mutate job state).
 - Requires a callback signing secret by default. Pass `--allow-unsigned` only when the receiver lives on a trusted network (mTLS at the load balancer, IP allow-list, private VPC, etc.).
 - Reads `AWA_CALLBACK_PATH_PREFIX` and `AWA_CALLBACK_ALLOW_UNSIGNED` in place of `--path-prefix` and `--allow-unsigned`.

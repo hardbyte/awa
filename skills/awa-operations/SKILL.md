@@ -561,6 +561,12 @@ access with ingress policy, firewall, or private networking. It binds
 default when a login proxy runs in the same pod. `docs/deployment.md` has a worked
 `oauth2-proxy` example.
 
+Serve the UI and its API from one address. The API sends no CORS headers and
+answers 403 to a change that a browser requests from another origin. Scripts
+and other clients that send neither `Origin` nor `Sec-Fetch-Site` are unaffected.
+If a proxy rewrites `Host` and the page is on plain HTTP, have the proxy send
+`X-Forwarded-Host`.
+
 Run one `awa serve` per database (single-backend by design; `--peer` links are
 navigation only, no shared data plane). Use `--read-only` / `AWA_READ_ONLY=1`
 for incident read-outs or against a replica — mutation endpoints return 503 and
