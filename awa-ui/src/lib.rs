@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod callback_router;
+mod cross_site;
 pub mod error;
 mod frontend;
 pub mod handlers;
@@ -18,7 +19,6 @@ use std::time::Duration;
 use axum::routing::{any, delete, get, patch, post};
 use axum::Router;
 use sqlx::PgPool;
-use tower_http::cors::CorsLayer;
 
 use crate::state::{AppState, InstanceIdentity, ReadOnlyMode};
 
@@ -54,6 +54,9 @@ pub async fn router_with_callback_secret(
 ///
 /// The router can be mounted with [`Router::nest`] at any path. The UI's
 /// assets, API requests and navigation automatically use that mount path.
+///
+/// The router sends no CORS headers, and answers 403 to a state-changing
+/// request that a browser makes for another website.
 pub async fn router_with(
     pool: PgPool,
     cache_ttl: Duration,
@@ -197,6 +200,8 @@ pub async fn router_with_identity(
         .route("/", any(frontend::static_handler))
         .route("/{*path}", any(frontend::static_handler))
         .fallback(frontend::static_handler)
-        .layer(CorsLayer::permissive())
+        .layer(axum::middleware::from_fn(
+            cross_site::refuse_cross_site_writes,
+        ))
         .with_state(state))
 }

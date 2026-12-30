@@ -95,7 +95,6 @@ reqwest = { version = "0.12", features = ["json"] }
 
 # Web
 axum = "0.8"
-tower-http = { version = "0.6", features = ["cors"] }
 rust-embed = { version = "8", features = ["interpolate-folder-path"] }
 
 # Proc macro
