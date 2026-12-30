@@ -24,6 +24,13 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 - **Draining a queue no longer cancels a job that its callback has just
   resumed.** Such a job is running, and the drain leaves it alone.
 
+### Changed
+
+- **The Blood client preview moves to Blood 0.0.28.** Your program now chooses
+  its cryptography: add `crypto.Unaudited` and `tls.Unaudited` to its `provide`,
+  as [the guide](docs/getting-started-blood.md) shows. Blood 0.0.23 no longer
+  works.
+
 ## [0.7.0-rc.3] — 2026-12-30
 
 The third candidate for 0.7.0. It fixes what longer testing of rc.2 found. The
