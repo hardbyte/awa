@@ -2768,7 +2768,7 @@
 <h2 id="production-baseline">Production baseline<a class="headerlink" href="#production-baseline" title="Permanent link">&para;</a></h2>
 <ol>
 <li>Use a non-login schema owner, a migration login, and a separate runtime login.</li>
-<li>Keep <code>awa serve</code> on an authenticated operator network. It is a database administration surface, not a public application endpoint.</li>
+<li>Keep <code>awa serve</code> on an authenticated operator network. It is a database administration surface, not a public application endpoint. It has no login of its own, so never expose it directly: see <a href="../deployment/#put-a-login-in-front-of-the-ui">Put a login in front of the UI</a>.</li>
 <li>Put externally reachable callbacks on a callback-only listener or in your own application router; do not expose the admin router with them.</li>
 <li>Configure callback signatures unless an authenticating proxy or trusted network already provides the boundary.</li>
 <li>Use TLS, rotate secrets per environment, and avoid logging callback signatures.</li>

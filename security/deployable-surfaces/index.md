@@ -14,7 +14,7 @@ Awa ships one binary, but its runtime surfaces have different trust boundaries. 
 
 ## Admin UI
 
-`awa serve` is an operator surface. It includes the dashboard and mutating administration routes and currently can also include callback routes. Put it behind normal authentication and authorization, restrict it with ingress or firewall policy, and prefer a private address.
+`awa serve` is an operator surface. It includes the dashboard and mutating administration routes and currently can also include callback routes. It has no login of its own, so never expose it directly. Put it behind normal authentication and authorization, restrict it with ingress or firewall policy, and prefer a private address. [Put a login in front of the UI](../../deployment/index.md#put-a-login-in-front-of-the-ui) has an example.
 
 Do not publish the all-in-one development router to the internet. When callbacks must be reachable externally, run `awa callbacks serve` on a separate listener or mount the callback contract in an existing application. The callback-only router omits the admin API, UI assets, and permissive admin CORS behavior.
 
