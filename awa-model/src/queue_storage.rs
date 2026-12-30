@@ -11188,22 +11188,15 @@ impl QueueStorage {
             if cancelled > 0 {
                 give_up = Instant::now() + DRAIN_ROW_LOCK_TIMEOUT;
             } else if Instant::now() >= give_up {
-                // Fails if a row is still locked. Otherwise the job can't be
-                // cancelled at all, and the rest of the queue still can.
-                let job_ids: Vec<i64> = waiting.iter().map(|(job_id, _)| *job_id).collect();
-                sqlx::query(&format!(
-                    "SELECT 1 FROM {schema}.leases \
-                     WHERE job_id = ANY($1) AND state = 'waiting_external' \
-                     FOR UPDATE NOWAIT"
-                ))
-                .bind(&job_ids)
-                .execute(pool)
-                .await
-                .map_err(map_sqlx_error)?;
+                // Otherwise the jobs can't be cancelled at all, and the rest
+                // of the queue still can.
+                for chunk in waiting.chunks(batch_size as usize) {
+                    self.fail_if_waiting_locked(pool, chunk).await?;
+                }
                 tracing::warn!(
                     queue,
-                    jobs = job_ids.len(),
-                    first_job_id = job_ids[0],
+                    jobs = waiting.len(),
+                    first_job_id = waiting[0].0,
                     "drain left waiting jobs it could not cancel"
                 );
                 return Ok(drained);
@@ -11211,6 +11204,34 @@ impl QueueStorage {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
+    }
+
+    /// Fail if another transaction holds one of the locks that
+    /// [`Self::cancel_waiting_chunk`] takes for `attempts`. Either can be held
+    /// without the other: storing progress takes only the attempt's key.
+    async fn fail_if_waiting_locked(
+        &self,
+        pool: &PgPool,
+        attempts: &[(i64, i64)],
+    ) -> Result<(), AwaError> {
+        let mut tx = pool
+            .begin_with(DRAIN_TRANSACTION_BEGIN)
+            .await
+            .map_err(map_sqlx_error)?;
+        set_lock_timeout_tx(&mut tx, Duration::from_millis(1)).await?;
+        self.lock_receipt_attempt_keys_tx(&mut tx, attempts).await?;
+        let job_ids: Vec<i64> = attempts.iter().map(|(job_id, _)| *job_id).collect();
+        sqlx::query(&format!(
+            "SELECT 1 FROM {}.leases \
+             WHERE job_id = ANY($1) AND state = 'waiting_external' \
+             FOR UPDATE NOWAIT",
+            self.schema()
+        ))
+        .bind(&job_ids)
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        tx.rollback().await.map_err(map_sqlx_error)
     }
 
     /// Cancel those of `attempts`, as `(job_id, run_lease)`, that wait for a
