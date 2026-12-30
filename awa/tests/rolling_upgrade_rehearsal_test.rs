@@ -1976,7 +1976,12 @@ async fn test_rollback_to_released_fleet() {
     let mut before = spawn_released_worker_with(&queue, 5, None, false, None).await;
     assert_eq!(schema_version(&pool).await, 40);
     let producer = start_producer(pool.clone(), queue.clone());
-    wait_for_accepted(&producer, 25, Duration::from_secs(20)).await;
+    wait_for_accepted(
+        &producer,
+        25,
+        ci_timing::scaled_timeout(Duration::from_secs(20)),
+    )
+    .await;
     migrations::run(&pool).await.expect("migrate to current");
 
     let current_completed = Arc::new(Mutex::new(Vec::new()));
@@ -2002,7 +2007,7 @@ async fn test_rollback_to_released_fleet() {
     });
     let start = Instant::now();
     while current_completed.lock().unwrap().is_empty() {
-        assert!(start.elapsed() < Duration::from_secs(30));
+        assert!(start.elapsed() < ci_timing::scaled_timeout(Duration::from_secs(30)));
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     before.shutdown().await;
@@ -2029,7 +2034,10 @@ async fn test_rollback_to_released_fleet() {
     for (seq, state) in designed {
         let start = Instant::now();
         while admin::get_job(&pool, ids[&seq]).await.unwrap().state != state {
-            assert!(start.elapsed() < Duration::from_secs(20), "{seq}: {state}");
+            assert!(
+                start.elapsed() < ci_timing::scaled_timeout(Duration::from_secs(20)),
+                "{seq}: {state}"
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -2050,7 +2058,7 @@ async fn test_rollback_to_released_fleet() {
         let start = Instant::now();
         while !rolled_back.completed().contains(&seq) {
             assert!(
-                start.elapsed() < Duration::from_secs(90),
+                start.elapsed() < ci_timing::scaled_timeout(Duration::from_secs(90)),
                 "the released worker never completed {seq}"
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2070,7 +2078,7 @@ async fn test_rollback_to_released_fleet() {
             break;
         }
         assert!(
-            start.elapsed() < Duration::from_secs(90),
+            start.elapsed() < ci_timing::scaled_timeout(Duration::from_secs(90)),
             "the queue ring stopped at generation {reached}, from {generation}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2080,7 +2088,7 @@ async fn test_rollback_to_released_fleet() {
     let mut accepted = producer.stop().await;
     accepted.extend([LEFT_SCHEDULED, LEFT_RETRYABLE, LEFT_RUNNING, LEFT_WAITING]);
     let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
-    let timeout = Duration::from_secs(60);
+    let timeout = ci_timing::scaled_timeout(Duration::from_secs(60));
     wait_for_drain(&store, &pool, &queue, accepted.len(), timeout).await;
     rolled_back.shutdown().await;
     report.phase("drained_after_rollback");
