@@ -29,6 +29,12 @@ use uuid::Uuid;
 /// Detached lifecycle hook tasks maintenance may have outstanding at once.
 const MAINTENANCE_LIFECYCLE_EVENT_CAPACITY: usize = 1024;
 const MAINTENANCE_BRANCH_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// How long the leader's pool may have no connection for maintenance before
+/// the leader looks for another runtime to take over.
+const LEADER_CONNECTION_WAIT: Duration = Duration::from_secs(10);
+const LEADER_CONNECTION_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+/// Twice the default election interval.
+const MIN_HANDOVER_WAIT: Duration = Duration::from_secs(20);
 /// `application_name` of the connection the leader runs ring idle checks on.
 const IDLE_CHECK_APPLICATION_NAME: &str = "awa-maintenance-idle-check";
 
@@ -1972,6 +1978,8 @@ impl MaintenanceService {
                 }
             };
             let leadership_lost = observer.lost.clone();
+            let starved = observer.starved.clone();
+            let handed_over = observer.handed_over.clone();
             let work = async {
                 if leadership_lost.is_cancelled() || self.cancel.is_cancelled() {
                     return;
@@ -2398,15 +2406,27 @@ impl MaintenanceService {
             // relinquishes leadership, not after the branch in flight
             // drains. The due gauges are cleared again below, in case the
             // draining branch recorded them once more.
-            run_leader_term(observer, &self.cancel, work, || {
+            let term_work = run_leader_term(observer, &self.cancel, work, || {
                 self.record_leader_metric(false);
                 self.clear_due_work();
-            })
-            .await;
+            });
+            tokio::select! {
+                () = term_work => {}
+                () = watch_for_starvation(&self.pool, &leadership_lost, &starved) => {}
+            }
             self.record_leader_metric(false);
             self.clear_due_work();
             self.clear_queue_ring_pin(Instant::now());
             self.release_idle_check_conn().await;
+            if handed_over.load(Ordering::SeqCst) {
+                // Time for every other runtime to try the lock, unless its
+                // interval is longer than both this one's and the default.
+                let wait = (self.leader_election_interval * 2).max(MIN_HANDOVER_WAIT);
+                tokio::select! {
+                    _ = self.cancel.cancelled() => {}
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
             if self.cancel.is_cancelled() {
                 return;
             }
@@ -5274,6 +5294,41 @@ impl MaintenanceService {
     }
 }
 
+/// Keeps `starved` true while the leader's pool has had no connection to give
+/// for [`LEADER_CONNECTION_WAIT`]. Maintenance shares the pool with the
+/// runtime's jobs, and handlers that hold all of it stop promotion, rescue and
+/// ring rotation for every queue in the database. Never returns.
+async fn watch_for_starvation(pool: &PgPool, term: &CancellationToken, starved: &AtomicBool) {
+    let watch = async {
+        let mut timer = leader_loop_interval(LEADER_CONNECTION_CHECK_INTERVAL);
+        loop {
+            timer.tick().await;
+            // An idle leader need not take a connection, and ping the server
+            // on it, at every check. A pool that may still grow proves
+            // nothing: the server can be out of connections.
+            let got_one =
+                pool.num_idle() > 0 || connection_within(pool, LEADER_CONNECTION_WAIT).await;
+            starved.store(!got_one, Ordering::SeqCst);
+        }
+    };
+    tokio::select! {
+        () = watch => {}
+        () = term.cancelled() => {}
+    }
+    std::future::pending().await
+}
+
+/// Whether `pool` gives a connection within `wait`, however short the pool's
+/// own acquire timeout is.
+async fn connection_within(pool: &PgPool, wait: Duration) -> bool {
+    let acquire = async {
+        while pool.acquire().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(wait, acquire).await.is_ok()
+}
+
 struct MaintenanceAliveGuard(Arc<AtomicBool>);
 
 /// Run `work` for one leader term. When the leader session is lost or the
@@ -5288,7 +5343,7 @@ async fn run_leader_term(
     tokio::pin!(work);
     tokio::select! {
         _ = observer.lost.cancelled() => {
-            warn!("Leader session lost; draining current maintenance branch");
+            warn!("Leadership ended; draining current maintenance branch");
         }
         _ = shutdown.cancelled() => observer.lost.cancel(),
         _ = &mut work => return,

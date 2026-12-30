@@ -4,6 +4,10 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ## [Unreleased]
 
+### Fixed
+
+- **A maintenance leader without free connections hands over.** Jobs that held every connection of the leader's pool stopped promotion, rescue and ring rotation for every queue. After 10 seconds without a connection, the leader now lets another live runtime take over. This needs the table that `awa migrate` adds since 0.6.17; without it the leader stays, as before.
+
 ## [0.6.23] — 2026-12-29
 
 Recommended for everyone on 0.6, and most of all if you cancel or move scheduled jobs, or if your jobs collect long error histories. A cancelled job could still run, and `awa serve` could grow past 1 GB while it listed or retried jobs that had failed many times.

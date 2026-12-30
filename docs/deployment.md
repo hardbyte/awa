@@ -62,6 +62,8 @@ Then add headroom for:
 - producer traffic sharing the same pool
 - health checks and admin queries
 
+A small pool also puts other queues at risk when its runtime is the maintenance leader, because promotion, rescue and ring rotation for the whole database use that pool. The leader hands over to another runtime after 10 seconds without a connection, if one may lead. Start runtimes whose handlers can hold the whole pool with [`maintenance_leader(false)`](configuration.md#leader-election).
+
 Examples:
 
 - one queue, light worker-only process: `10` is a reasonable start

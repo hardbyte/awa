@@ -96,6 +96,7 @@ const UNGATED: &[(&str, &[&str])] = &[
         &[
             "maintenance_eligibility_reportable",
             "list_runtime_instances",
+            "another_runtime_can_lead",
             "runtime_overview",
             "queue_runtime_summary",
             "queue_descriptors_for_names",

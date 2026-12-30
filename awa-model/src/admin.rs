@@ -3673,7 +3673,33 @@ where
     A: Acquire<'a, Database = Postgres>,
 {
     let mut conn = conn.acquire().await?;
-    let maintenance_leader = maintenance_leader_sql(&mut conn).await?;
+    read_runtime_instances(&mut conn).await
+}
+
+/// Whether a live runtime other than `instance_id` may take maintenance
+/// leadership. Takes one connection, because the leader asks on the session
+/// that holds its lock while its pool has none to give. False when this role
+/// can't read which runtimes opted out, or the schema patch that records it is
+/// missing, since each would then count.
+pub async fn another_runtime_can_lead(
+    conn: &mut sqlx::PgConnection,
+    instance_id: Uuid,
+) -> Result<bool, AwaError> {
+    if !eligibility_table_usable(conn, &["SELECT"]).await? {
+        return Ok(false);
+    }
+    let instances = read_runtime_instances(conn).await?;
+    Ok(instances
+        .iter()
+        .any(|instance| instance.instance_id != instance_id && instance.can_take_leadership()))
+}
+
+/// [`list_runtime_instances`] on one connection. Reborrowing a connection
+/// through a generic `Acquire` makes the caller's future not `Send`.
+async fn read_runtime_instances(
+    conn: &mut sqlx::PgConnection,
+) -> Result<Vec<RuntimeInstance>, AwaError> {
+    let maintenance_leader = maintenance_leader_sql(&mut *conn).await?;
     let rows = sqlx::query_as::<_, RuntimeInstanceRow>(&format!(
         r#"
         SELECT
