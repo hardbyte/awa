@@ -557,7 +557,9 @@ over from 18; migrations across many queue-storage schemas need the room.
 `awa serve` is a read/write admin console, not the worker runtime. It has **no
 built-in authentication** — treat it like a database admin console and restrict
 access with ingress policy, firewall, or private networking. It binds
-`127.0.0.1:3000` by default; set `--host 0.0.0.0` in containers.
+`127.0.0.1:3000` by default; set `--host 0.0.0.0` in containers, but keep the
+default when a login proxy runs in the same pod. `docs/deployment.md` has a worked
+`oauth2-proxy` example.
 
 Run one `awa serve` per database (single-backend by design; `--peer` links are
 navigation only, no shared data plane). Use `--read-only` / `AWA_READ_ONLY=1`
