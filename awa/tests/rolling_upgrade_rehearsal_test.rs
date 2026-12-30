@@ -18,7 +18,7 @@ use awa::{Client, ClientBuilder, JobArgs, JobContext, JobError, JobResult, Queue
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -1915,6 +1915,225 @@ async fn test_binary_first_current_refuses_v040_then_rolls_after_migration() {
         observed, all_accepted,
         "accepted and observed job sets differ"
     );
+    report.phase("reconciled_exact");
+    report.finish();
+}
+
+// Sequence numbers of the jobs that the current version leaves to the released
+// one in `test_rollback_to_released_fleet`. The producer's start at zero.
+const LEFT_SCHEDULED: i64 = 1_000_000;
+const LEFT_RETRYABLE: i64 = 1_000_001;
+const LEFT_RUNNING: i64 = 1_000_002;
+const LEFT_WAITING: i64 = 1_000_003;
+
+/// Completes a job, except those that a rollback has to find unfinished.
+struct LeavesWorkBehind {
+    completed: Arc<Mutex<Vec<i64>>>,
+}
+
+#[async_trait]
+impl Worker for LeavesWorkBehind {
+    fn kind(&self) -> &'static str {
+        "simple_chaos_job"
+    }
+
+    async fn perform(&self, ctx: &JobContext) -> Result<JobResult, JobError> {
+        let args: SimpleChaosJob = serde_json::from_value(ctx.job.args.clone()).unwrap();
+        match args.seq {
+            LEFT_RETRYABLE => Ok(JobResult::RetryAfter(Duration::from_secs(8))),
+            LEFT_RUNNING => std::future::pending().await,
+            LEFT_WAITING => {
+                let callback = ctx
+                    .register_callback(Duration::from_secs(8))
+                    .await
+                    .map_err(JobError::retryable)?;
+                Ok(JobResult::WaitForCallback(callback))
+            }
+            seq => {
+                self.completed.lock().unwrap().push(seq);
+                Ok(JobResult::Completed)
+            }
+        }
+    }
+}
+
+/// The rollback that the upgrade guide offers while `authority=columns`: only
+/// current workers are left, they die, and the released version takes over on
+/// the migrated schema. It finds jobs that the current version scheduled, set
+/// to retry, left running and left waiting for a callback, and finishes each
+/// one. It also leads maintenance until the queue ring has gone round. The
+/// upgrade is then repeated and carried through the flip.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires a released awa-pg environment"]
+async fn test_rollback_to_released_fleet() {
+    let _rehearsal_guard = REHEARSAL_LOCK.lock().await;
+    let mut report = RehearsalReport::new("rollback_to_released_fleet");
+    report.phase("start");
+    let pool = pool().await;
+    reset_database(&pool).await;
+    let queue = format!("rollback_{}", Uuid::new_v4().simple());
+
+    let mut before = spawn_released_worker_with(&queue, 5, None, false, None).await;
+    assert_eq!(schema_version(&pool).await, 40);
+    let producer = start_producer(pool.clone(), queue.clone());
+    wait_for_accepted(
+        &producer,
+        25,
+        ci_timing::scaled_timeout(Duration::from_secs(20)),
+    )
+    .await;
+    migrations::run(&pool).await.expect("migrate to current");
+
+    let current_completed = Arc::new(Mutex::new(Vec::new()));
+    // A runtime of its own, so that shutting it down stops the workers where
+    // they stand, as a killed process does.
+    let process = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    process.spawn({
+        let queue = queue.clone();
+        let completed = current_completed.clone();
+        async move {
+            let client = current_builder(self::pool().await, &queue, Duration::from_millis(100))
+                .ring_authority_auto_flip(false)
+                .register_worker(LeavesWorkBehind { completed })
+                .build()
+                .unwrap();
+            client.start().await.expect("start the current worker");
+            std::future::pending::<()>().await;
+        }
+    });
+    let start = Instant::now();
+    while current_completed.lock().unwrap().is_empty() {
+        assert!(start.elapsed() < ci_timing::scaled_timeout(Duration::from_secs(30)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    before.shutdown().await;
+    report.phase("only_current_workers_left");
+
+    let mut ids = HashMap::new();
+    for seq in [LEFT_SCHEDULED, LEFT_RETRYABLE, LEFT_RUNNING, LEFT_WAITING] {
+        let opts = InsertOpts {
+            queue: queue.clone(),
+            run_at: (seq == LEFT_SCHEDULED).then(|| Utc::now() + chrono::Duration::seconds(8)),
+            ..Default::default()
+        };
+        let job = insert_with(&pool, &SimpleChaosJob { seq }, opts)
+            .await
+            .unwrap();
+        ids.insert(seq, job.id);
+    }
+    let designed = [
+        (LEFT_SCHEDULED, JobState::Scheduled),
+        (LEFT_RETRYABLE, JobState::Retryable),
+        (LEFT_RUNNING, JobState::Running),
+        (LEFT_WAITING, JobState::WaitingExternal),
+    ];
+    for (seq, state) in designed {
+        let start = Instant::now();
+        while admin::get_job(&pool, ids[&seq]).await.unwrap().state != state {
+            assert!(
+                start.elapsed() < ci_timing::scaled_timeout(Duration::from_secs(20)),
+                "{seq}: {state}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let completed_before_kill = current_completed.lock().unwrap().len();
+    process.shutdown_background();
+    report.phase("current_workers_killed");
+
+    // A deployment that runs its migrations first can't start on the newer
+    // schema. One that skips them can.
+    assert_released_worker_cannot_migrate(&queue).await;
+    assert_eq!(schema_version(&pool).await, migrations::CURRENT_VERSION);
+    let status = storage::ring_authority_status(&pool, "awa").await.unwrap();
+    assert_eq!(status.authority, "columns");
+    let generation = ring_cursor_pair(&pool, "queue").await.0 .1;
+    let mut rolled_back =
+        spawn_released_worker_with(&queue, 5, None, true, Some(Duration::from_millis(200))).await;
+    for (seq, _) in designed {
+        let start = Instant::now();
+        while !rolled_back.completed().contains(&seq) {
+            assert!(
+                start.elapsed() < ci_timing::scaled_timeout(Duration::from_secs(90)),
+                "the released worker never completed {seq}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    report.phase("released_fleet_finished_jobs_of_the_current_one");
+
+    // The ring reaches a slot again only after its leader has pruned it.
+    let slots: i32 = sqlx::query_scalar("SELECT slot_count FROM awa.queue_ring_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        let reached = ring_cursor_pair(&pool, "queue").await.0 .1;
+        if reached > generation + i64::from(slots) + 1 {
+            break;
+        }
+        assert!(
+            start.elapsed() < ci_timing::scaled_timeout(Duration::from_secs(90)),
+            "the queue ring stopped at generation {reached}, from {generation}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    report.phase("queue_ring_wrapped_under_the_released_leader");
+
+    let mut accepted = producer.stop().await;
+    accepted.extend([LEFT_SCHEDULED, LEFT_RETRYABLE, LEFT_RUNNING, LEFT_WAITING]);
+    let store = QueueStorage::new(QueueStorageConfig::default()).unwrap();
+    let timeout = ci_timing::scaled_timeout(Duration::from_secs(60));
+    wait_for_drain(&store, &pool, &queue, accepted.len(), timeout).await;
+    rolled_back.shutdown().await;
+    report.phase("drained_after_rollback");
+
+    let again_completed = Arc::new(Mutex::new(HashSet::new()));
+    let again = current_client(pool.clone(), &queue, again_completed.clone());
+    again.start().await.expect("upgrade again");
+    flip_after_released_heartbeats_stale(&pool).await;
+    let after: HashSet<i64> = (1..=20).map(|n| 2_000_000 + n).collect();
+    for &seq in &after {
+        let opts = InsertOpts {
+            queue: queue.clone(),
+            ..Default::default()
+        };
+        insert_with(&pool, &SimpleChaosJob { seq }, opts)
+            .await
+            .unwrap();
+    }
+    let total = accepted.len() + after.len();
+    wait_for_drain(&store, &pool, &queue, total, timeout).await;
+    again.shutdown(Duration::from_secs(5)).await;
+    assert_eq!(*again_completed.lock().unwrap(), after);
+    report.phase("upgraded_again_and_flipped");
+
+    // A worker killed between a job's end and its completion leaves that job
+    // to run once more. Nothing else may run twice. The first released worker
+    // has one job at a time, the current one two.
+    let current_runs = current_completed.lock().unwrap().clone();
+    let by_current: HashSet<i64> = current_runs.iter().copied().collect();
+    let by_before = before.completed();
+    let by_rolled_back = rolled_back.completed();
+    assert_eq!(before.completions(), by_before.len());
+    assert_eq!(current_runs.len(), by_current.len());
+    assert_eq!(rolled_back.completions(), by_rolled_back.len());
+    let runs = by_before.len() + by_current.len() + by_rolled_back.len();
+    let all: HashSet<i64> = by_before
+        .iter()
+        .chain(&by_current)
+        .chain(&by_rolled_back)
+        .copied()
+        .collect();
+    assert_eq!(all, accepted);
+    assert!(runs - all.len() <= 3, "{} second runs", runs - all.len());
+    report.fact("completed_by_current", completed_before_kill);
+    report.fact("completed_after_rollback", by_rolled_back.len());
     report.phase("reconciled_exact");
     report.finish();
 }
