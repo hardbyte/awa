@@ -108,6 +108,16 @@ impl Released {
             .collect();
         migrations::patches_to_apply(&missing)
     }
+
+    /// The pending patches that a re-run of `awa migrate` applies after
+    /// `replica_identity` could not lock a table: that patch and every pending
+    /// one after it. Each patch commits on its own, so the ones before it stay.
+    fn patches_left_by_replica_identity_timeout(&self) -> Vec<&'static str> {
+        self.pending_patches()
+            .into_iter()
+            .skip_while(|name| *name != "replica_identity")
+            .collect()
+    }
 }
 
 const RELEASED: &[Released] = &[
@@ -1296,13 +1306,13 @@ async fn released_patch_upgrade_and_rollback() {
     );
     let unexpected_lock_count = unexpected_locks.len();
     let mut expected_lines = vec!["Schema: v40 (unchanged)".to_string()];
-    // A retry after a replica_identity timeout re-applies that patch and the
-    // installer rewrites that follow it; everything else is already present.
-    let applied_on_retry = migrations::patches_to_apply(&["replica_identity"]);
+    let expected_applied = if migrate_attempts == 1 {
+        expected_pending.clone()
+    } else {
+        released().patches_left_by_replica_identity_timeout()
+    };
     for patch in migrations::SCHEMA_PATCHES {
-        let outcome = if expected_pending.contains(&patch.name)
-            && (migrate_attempts == 1 || applied_on_retry.contains(&patch.name))
-        {
+        let outcome = if expected_applied.contains(&patch.name) {
             "applied"
         } else {
             "already present"
