@@ -62,6 +62,10 @@ pub const RESCUED_TIMED_OUT_DUPLICATE_ERROR: &str =
     "rescued as duplicate: callback timed out and unique claim held by a newer job";
 const DRAIN_BATCH_SIZE: i64 = crate::bulk::DEFAULT_BATCH_SIZE;
 
+/// How long [`QueueStorage::drain_queue`] waits for a waiting, scheduled or
+/// retryable job that another transaction has locked before it fails.
+const DRAIN_ROW_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Most jobs [`QueueStorage::cancel_jobs_in_batches`] cancels per
 /// transaction. Cancelling by ID costs several milliseconds a job, most of
 /// it planning the job's statements against the partitioned ring tables,
@@ -11021,11 +11025,12 @@ impl QueueStorage {
     /// `queue` and its stripes (`queue#N`), returning how many were cancelled.
     ///
     /// Jobs enqueued after the drain starts are left alone, and so are running
-    /// jobs. Waiting jobs go through [`Self::cancel_jobs_by_ids`], then
-    /// scheduled, retryable and available jobs are cancelled a chunk at a
-    /// time, each chunk in its own transaction, so a large backlog costs a
-    /// few statements per chunk rather than per job and holds row locks for
-    /// one chunk at a time. Rows another transaction has locked are skipped.
+    /// jobs. Waiting jobs, then scheduled and retryable ones, then available
+    /// ones are cancelled a chunk at a time, each chunk in its own
+    /// transaction, so a drain holds row locks for one chunk at a time.
+    /// Waiting jobs cost a few statements each, the others a few per chunk. A
+    /// waiting, scheduled or retryable job that another transaction has locked
+    /// is waited for; a locked available row is skipped.
     pub(crate) async fn drain_queue(&self, pool: &PgPool, queue: &str) -> Result<u64, AwaError> {
         self.drain_queue_in_batches(pool, queue, DRAIN_BATCH_SIZE)
             .await
@@ -11056,41 +11061,57 @@ impl QueueStorage {
         // between them. A waiting job whose callback times out becomes
         // retryable, and a deferred job is promoted to ready, so a job that
         // moves while the drain runs is still drained.
-        let waiting: Vec<i64> = sqlx::query_scalar(&format!(
-            r#"
-            SELECT job_id
-            FROM {schema}.leases
-            WHERE {queues}
-              AND state = 'waiting_external'
-              AND job_id < $2
-            ORDER BY job_id
-            "#,
-            queues = queue_and_stripes_sql("queue", "$1"),
-        ))
-        .bind(queue)
-        .bind(job_id_bound)
-        .fetch_all(pool)
-        .await
-        .map_err(map_sqlx_error)?;
-        for chunk in waiting.chunks(batch_size as usize) {
-            drained += self.cancel_jobs_by_ids(pool, chunk).await?.len() as u64;
-        }
+        drained += self
+            .drain_waiting(pool, queue, job_id_bound, batch_size)
+            .await?;
 
-        let mut after_job_id = i64::MIN;
         loop {
-            let mut tx = pool
-                .begin_with(DRAIN_TRANSACTION_BEGIN)
-                .await
-                .map_err(map_sqlx_error)?;
-            let (cancelled, last_job_id) = self
-                .cancel_deferred_chunk_tx(&mut tx, queue, after_job_id, scope, batch_size)
-                .await?;
-            tx.commit().await.map_err(map_sqlx_error)?;
-            drained += cancelled as u64;
-            if (cancelled as i64) < batch_size {
+            let mut after_job_id = i64::MIN;
+            loop {
+                let mut tx = pool
+                    .begin_with(DRAIN_TRANSACTION_BEGIN)
+                    .await
+                    .map_err(map_sqlx_error)?;
+                let (cancelled, last_job_id) = self
+                    .cancel_deferred_chunk_tx(&mut tx, queue, after_job_id, scope, batch_size)
+                    .await?;
+                tx.commit().await.map_err(map_sqlx_error)?;
+                drained += cancelled as u64;
+                if (cancelled as i64) < batch_size {
+                    break;
+                }
+                after_job_id = last_job_id;
+            }
+
+            // The pass skipped rows that other transactions had locked. Most
+            // are being promoted: until that commits, the job has no ready
+            // row either, so the pass over ready jobs would miss it too. Wait
+            // for each row, then pass again over those still deferred. Don't
+            // cancel the skipped jobs by ID: a worker may have claimed one
+            // since, and that would cancel a running job. Later jobs are past
+            // the ID bound, so a steady flow of them doesn't keep this going.
+            let skipped: Vec<i64> = sqlx::query_scalar(&format!(
+                r#"
+                SELECT job_id
+                FROM {schema}.deferred_jobs
+                WHERE {queues}
+                  AND state IN ('scheduled', 'retryable')
+                  AND job_id < $2
+                ORDER BY job_id
+                "#,
+                queues = queue_and_stripes_sql("queue", "$1"),
+            ))
+            .bind(queue)
+            .bind(job_id_bound)
+            .fetch_all(pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            if skipped.is_empty() {
                 break;
             }
-            after_job_id = last_job_id;
+            for job_id in skipped {
+                self.wait_for_deferred_row(pool, job_id).await?;
+            }
         }
 
         // Read after the deferred pass, so jobs promoted while it ran are
@@ -11120,6 +11141,147 @@ impl QueueStorage {
             .await;
 
         Ok(drained)
+    }
+
+    /// Cancel the jobs of `queue` below `job_id_bound` that wait for a
+    /// callback, returning how many were cancelled.
+    ///
+    /// A job that another transaction has locked is tried again for
+    /// [`DRAIN_ROW_LOCK_TIMEOUT`]. The transaction ends between tries rather
+    /// than wait for the lock, which would hold up prune: leases are in ring
+    /// partitions.
+    async fn drain_waiting(
+        &self,
+        pool: &PgPool,
+        queue: &str,
+        job_id_bound: i64,
+        batch_size: i64,
+    ) -> Result<u64, AwaError> {
+        let schema = self.schema();
+        let mut drained = 0u64;
+        let mut give_up = Instant::now() + DRAIN_ROW_LOCK_TIMEOUT;
+        loop {
+            let waiting: Vec<(i64, i64)> = sqlx::query_as(&format!(
+                r#"
+                SELECT job_id, run_lease
+                FROM {schema}.leases
+                WHERE {queues}
+                  AND state = 'waiting_external'
+                  AND job_id < $2
+                ORDER BY job_id
+                "#,
+                queues = queue_and_stripes_sql("queue", "$1"),
+            ))
+            .bind(queue)
+            .bind(job_id_bound)
+            .fetch_all(pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            if waiting.is_empty() {
+                return Ok(drained);
+            }
+            let mut cancelled = 0;
+            for chunk in waiting.chunks(batch_size as usize) {
+                cancelled += self.cancel_waiting_chunk(pool, chunk).await? as u64;
+            }
+            drained += cancelled;
+            if cancelled > 0 {
+                give_up = Instant::now() + DRAIN_ROW_LOCK_TIMEOUT;
+            } else if Instant::now() >= give_up {
+                // Fails if a row is still locked. Otherwise the job can't be
+                // cancelled at all, and the rest of the queue still can.
+                let job_ids: Vec<i64> = waiting.iter().map(|(job_id, _)| *job_id).collect();
+                sqlx::query(&format!(
+                    "SELECT 1 FROM {schema}.leases \
+                     WHERE job_id = ANY($1) AND state = 'waiting_external' \
+                     FOR UPDATE NOWAIT"
+                ))
+                .bind(&job_ids)
+                .execute(pool)
+                .await
+                .map_err(map_sqlx_error)?;
+                tracing::warn!(
+                    queue,
+                    jobs = job_ids.len(),
+                    first_job_id = job_ids[0],
+                    "drain left waiting jobs it could not cancel"
+                );
+                return Ok(drained);
+            } else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+
+    /// Cancel those of `attempts`, as `(job_id, run_lease)`, that wait for a
+    /// callback and that no other transaction has locked, returning how many
+    /// were cancelled. A callback can resume a job after it was listed, so
+    /// its state is checked again under its locks.
+    async fn cancel_waiting_chunk(
+        &self,
+        pool: &PgPool,
+        attempts: &[(i64, i64)],
+    ) -> Result<usize, AwaError> {
+        let schema = self.schema();
+        let mut tx = pool
+            .begin_with(DRAIN_TRANSACTION_BEGIN)
+            .await
+            .map_err(map_sqlx_error)?;
+        // Neither lock waits, so their order against closers doesn't matter.
+        let attempts = self
+            .try_lock_receipt_attempt_keys_tx(&mut tx, attempts)
+            .await?;
+        let (job_ids, run_leases): (Vec<i64>, Vec<i64>) = attempts.into_iter().unzip();
+        let waiting: Vec<i64> = sqlx::query_scalar(&format!(
+            r#"
+            SELECT lease.job_id
+            FROM {schema}.leases AS lease
+            WHERE lease.job_id = ANY($1)
+              AND (lease.job_id, lease.run_lease) IN (
+                  SELECT * FROM unnest($1::bigint[], $2::bigint[])
+              )
+              AND lease.state = 'waiting_external'
+            ORDER BY lease.job_id
+            FOR UPDATE OF lease SKIP LOCKED
+            "#
+        ))
+        .bind(&job_ids)
+        .bind(&run_leases)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        let mut results = Vec::with_capacity(waiting.len());
+        for job_id in waiting {
+            results.extend(
+                self.cancel_materialized_job_lease_tx(&mut tx, job_id)
+                    .await?,
+            );
+        }
+        self.apply_cancel_claim_changes_tx(&mut tx, &results)
+            .await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(results.len())
+    }
+
+    /// Wait until no other transaction holds the deferred row of `job_id`,
+    /// for at most [`DRAIN_ROW_LOCK_TIMEOUT`]. The transaction holds nothing
+    /// else while it waits: no other row, so it can't be part of a deadlock,
+    /// and no ring partition, so it can't hold up prune.
+    async fn wait_for_deferred_row(&self, pool: &PgPool, job_id: i64) -> Result<(), AwaError> {
+        let mut tx = pool
+            .begin_with(DRAIN_TRANSACTION_BEGIN)
+            .await
+            .map_err(map_sqlx_error)?;
+        set_lock_timeout_tx(&mut tx, DRAIN_ROW_LOCK_TIMEOUT).await?;
+        sqlx::query(&format!(
+            "SELECT 1 FROM {}.deferred_jobs WHERE job_id = $1 FOR UPDATE",
+            self.schema()
+        ))
+        .bind(job_id)
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)
     }
 
     /// The lanes of `queue` and its stripes that hold ready rows past their
@@ -11160,7 +11322,7 @@ impl QueueStorage {
     /// callback times out becomes retryable, and a deferred job is promoted
     /// to ready), so a job that moves during the run is still drained. Jobs
     /// enqueued after the run started are left alone. The run never passes
-    /// a scheduled, retryable or available job another transaction holds:
+    /// a job another transaction holds:
     /// when every remaining one is held, the batch reports `busy`.
     pub async fn drain_queue_batch(
         &self,
@@ -11185,9 +11347,9 @@ impl QueueStorage {
             batch.left_above_sequence = left_above_sequence;
             match cursor.stage {
                 0 => {
-                    let waiting: Vec<i64> = sqlx::query_scalar(&format!(
+                    let waiting: Vec<(i64, i64)> = sqlx::query_as(&format!(
                         r#"
-                        SELECT lease.job_id
+                        SELECT lease.job_id, lease.run_lease
                         FROM {schema}.leases AS lease
                         WHERE {queues}
                           AND lease.state = 'waiting_external'
@@ -11207,14 +11369,44 @@ impl QueueStorage {
                     .fetch_all(pool)
                     .await
                     .map_err(map_sqlx_error)?;
-                    let Some(last) = waiting.last().copied() else {
+                    let Some((last, _)) = waiting.last().copied() else {
                         cursor = next_pass(cursor, 1);
                         continue;
                     };
-                    batch.count = self.cancel_jobs_by_ids(pool, &waiting).await?.len() as u64;
+                    batch.count = self.cancel_waiting_chunk(pool, &waiting).await? as u64;
+                    // One of the chunk that still waits is held by another
+                    // transaction. The others were cancelled, or their
+                    // callback came in.
+                    let first_held: Option<i64> = sqlx::query_scalar(&format!(
+                        r#"
+                        SELECT min(lease.job_id)
+                        FROM {schema}.leases AS lease
+                        WHERE {queues}
+                          AND lease.state = 'waiting_external'
+                          AND lease.job_id > $2
+                          AND lease.job_id <= $3
+                        "#,
+                        queues = queue_and_stripes_sql("lease.queue", "$1"),
+                    ))
+                    .bind(queue)
+                    .bind(cursor.after_job_id)
+                    .bind(last)
+                    .fetch_one(pool)
+                    .await
+                    .map_err(map_sqlx_error)?;
+                    if let Some(first_held) = first_held {
+                        // Never move past a held row.
+                        batch.cursor.after_job_id = first_held - 1;
+                        batch.busy = batch.count == 0;
+                        return Ok(batch);
+                    }
                     batch.cursor.after_job_id = last;
                     if (waiting.len() as i64) < batch_size {
                         batch.cursor = next_pass(cursor, 1);
+                    }
+                    if batch.count == 0 {
+                        cursor = batch.cursor;
+                        continue;
                     }
                     return Ok(batch);
                 }
