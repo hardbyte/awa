@@ -166,6 +166,10 @@ Retry delays spread over a wider range: between half and one and a half times `2
 | `dlq retry-bulk` and `dlq purge` finish the work and print a count | They submit a batch operation and print its id. Add `--wait` to wait for it. |
 | A batch operation could filter by state alone | It also needs a kind, queue, tag, ids or created bound, or `allow_all`. |
 
+### Admin UI
+
+The admin API answers only the UI's own pages and clients that aren't browsers. If you serve the UI's files from another origin than `awa serve`, or call its API from a page of your own, put both behind one address. A proxy in front of it that rewrites `Host` must send `X-Forwarded-Host` if the UI is on plain HTTP.
+
 ### Python
 
 - `batch_size=` is gone from `retry_failed`, `discard_failed`, `drain_queue`, `bulk_retry_from_dlq`, `bulk_move_failed_to_dlq` and `purge_dlq`. Passing it raises `TypeError`.

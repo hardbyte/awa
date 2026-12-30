@@ -1950,6 +1950,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#admin-ui" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Admin UI
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#python" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2985,6 +2996,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#admin-ui" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Admin UI
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#python" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3255,6 +3277,8 @@
 </tr>
 </tbody>
 </table>
+<h3 id="admin-ui">Admin UI<a class="headerlink" href="#admin-ui" title="Permanent link">&para;</a></h3>
+<p>The admin API answers only the UI's own pages and clients that aren't browsers. If you serve the UI's files from another origin than <code>awa serve</code>, or call its API from a page of your own, put both behind one address. A proxy in front of it that rewrites <code>Host</code> must send <code>X-Forwarded-Host</code> if the UI is on plain HTTP.</p>
 <h3 id="python">Python<a class="headerlink" href="#python" title="Permanent link">&para;</a></h3>
 <ul>
 <li><code>batch_size=</code> is gone from <code>retry_failed</code>, <code>discard_failed</code>, <code>drain_queue</code>, <code>bulk_retry_from_dlq</code>, <code>bulk_move_failed_to_dlq</code> and <code>purge_dlq</code>. Passing it raises <code>TypeError</code>.</li>
