@@ -113,6 +113,8 @@ You are done. We recommend one more step once every worker runs 0.7.0 or later: 
 | After the migration, `authority=columns` | Deploy your 0.6 release again. It runs on the migrated schema. Leave the schema as it is. |
 | After the switch, `authority=ledger` | Go back only to another 0.7 build. |
 
+**Start the 0.6 release without its migration step.** 0.6 can't migrate a database that is newer than it knows, so a deployment that runs `awa migrate`, `migrations::run` or `client.migrate()` first fails there. The workers themselves don't check the schema. They finish the jobs that 0.7 scheduled, set to retry, left waiting for a callback or was running when it stopped. You can upgrade again later in the same way.
+
 Don't run a 0.6 worker after the switch. Releases up to 0.6.18 fail with an error when they write to the rings. **0.6.19 and later start and process jobs without an error, but they don't rotate the storage rings.** If one of them leads maintenance, storage grows until a 0.7 worker takes over.
 
 ## What changes for your code
