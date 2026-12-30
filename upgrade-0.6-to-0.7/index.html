@@ -3201,6 +3201,7 @@
 </tr>
 </tbody>
 </table>
+<p><strong>Start the 0.6 release without its migration step.</strong> 0.6 can't migrate a database that is newer than it knows, so a deployment that runs <code>awa migrate</code>, <code>migrations::run</code> or <code>client.migrate()</code> first fails there. The workers themselves don't check the schema. They finish the jobs that 0.7 scheduled, set to retry, left waiting for a callback or was running when it stopped. You can upgrade again later in the same way.</p>
 <p>Don't run a 0.6 worker after the switch. Releases up to 0.6.18 fail with an error when they write to the rings. <strong>0.6.19 and later start and process jobs without an error, but they don't rotate the storage rings.</strong> If one of them leads maintenance, storage grows until a 0.7 worker takes over.</p>
 <h2 id="what-changes-for-your-code">What changes for your code<a class="headerlink" href="#what-changes-for-your-code" title="Permanent link">&para;</a></h2>
 <h3 id="unique-jobs">Unique jobs<a class="headerlink" href="#unique-jobs" title="Permanent link">&para;</a></h3>
