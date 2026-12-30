@@ -341,6 +341,31 @@ async fn a_drain_fails_when_a_waiting_job_stays_locked() {
     assert_eq!(state(pool, waiting).await, JobState::Cancelled);
 }
 
+/// Storing a job's progress holds the attempt's key but not its lease row.
+#[tokio::test]
+async fn a_drain_fails_when_a_waiting_jobs_attempt_key_stays_locked() {
+    let db = TestDatabase::queue_storage().await;
+    let pool = db.pool();
+    let (waiting, _) = insert_waiting(pool, 1, Duration::from_secs(3600)).await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended(
+             format('awa.receipt.complete:%s:%s', job_id, run_lease), 0))
+         FROM awa.leases WHERE job_id = $1",
+    )
+    .bind(waiting)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    let drained = tokio::time::timeout(Duration::from_secs(30), admin::drain_queue(pool, QUEUE));
+    assert!(drained.await.expect("the wait is bounded").is_err());
+
+    tx.rollback().await.unwrap();
+    assert_eq!(admin::drain_queue(pool, QUEUE).await.unwrap(), 1);
+    assert_eq!(state(pool, waiting).await, JobState::Cancelled);
+}
+
 /// A drain that can't get at a scheduled job says so.
 #[tokio::test]
 async fn a_drain_fails_when_a_scheduled_job_stays_locked() {
