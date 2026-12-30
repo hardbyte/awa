@@ -13,7 +13,7 @@ Each file holds the model, then tests that cover every `.cfg` file of the TLA+ v
 
 ## Run
 
-Needs Blood 0.0.23, which `workspace.blood` pins, and Clang 16 or newer.
+Needs Blood 0.0.28, which `workspace.blood` pins, and Clang 16 or newer.
 
 ```sh
 cd correctness/blood

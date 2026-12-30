@@ -10,7 +10,7 @@ impl awa.Job for SendEmail { fn kind() -> str { "send_email" } }
 priv fn email(to: str) -> SendEmail { SendEmail { to: to.clone(), template: "welcome" } }
 
 pub fn main() fails { awa.Error, pg.Error, std.NotFound } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
         let queue = std.os.args().get(0)?
         let conn = pg.connect(pg.Config.from_url(std.os.env("DATABASE_URL")?)?)?
         defer pg.Conn.close(move conn)
