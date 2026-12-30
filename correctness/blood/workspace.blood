@@ -1,0 +1,6 @@
+/// `toolchain` is the one release these models are checked with, the same as awa-blood's. Blood is
+/// pre-alpha, so others may not compile them.
+Workspace {
+    members: ["."]
+    toolchain: "0.0.23"
+}

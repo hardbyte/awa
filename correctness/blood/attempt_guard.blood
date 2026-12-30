@@ -1,0 +1,616 @@
+/// The attempt guard of ADR-042, `<schema>.assert_attempt`, beside every kind of transaction that
+/// ends, moves or materializes an attempt.
+///
+/// The application calls the guard in its own transaction and decides when that commits, possibly
+/// never, so nothing here assumes that it does.
+///
+/// A closer's writes show only at its commit, so each is a lock step, then a commit that changes the
+/// attempt's place and lets go of its locks. Row locks taken by a closer are exclusive; the guard's is
+/// FOR KEY SHARE.
+///
+/// The Blood version of `../storage/AwaAttemptGuard.tla`, action for action.
+namespace awa_models.attempt_guard
+
+/// Where a job's latest attempt is, or where a guard saw it.
+@derive(Eq, Hash, Copy)
+priv enum Place { Unseen, Receipt, Ring(u8), Parked, Closed }
+
+/// Who holds the key of a job's latest attempt, or its lease row exclusively.
+@derive(Eq, Hash, Copy)
+priv enum Holder { Nobody, Guard(u8), Closer, Rescue }
+
+/// One closer of each job, and what it has locked so far. It can commit from `Key`.
+@derive(Eq, Hash, Copy)
+priv enum Closer { No, Row, Key }
+
+@derive(Eq, Hash, Copy)
+priv enum Phase { Idle, Key, Looking, Row, Held, NotCurrent, LockNotAvailable }
+
+@derive(Eq, Hash, Copy)
+priv struct Guard { priv phase: Phase, priv job: u8, priv attempt: u8, priv saw: Place }
+
+@derive(Eq, Hash, Copy)
+priv struct State {
+    priv attempt: [u8; 2],
+    priv place: [Place; 2],
+    priv key: [Holder; 2],
+    priv row: [Holder; 2],
+    priv closer: [Closer; 2],
+    /// The leases one rescue has deleted and not yet committed.
+    priv batch: [bool; 2],
+    priv guards: [Guard; 2],
+    /// The lease ring's open slot, and slots waiting for prune.
+    priv current: u8,
+    priv dirty: [bool; 2],
+    /// A parking pass wants the leases parent.
+    priv parking: bool,
+}
+
+@derive(Eq, Hash, Copy)
+priv enum Act {
+    Call { guard: u8, job: u8, attempt: u8 }, TakeKey(u8), Look(u8), TakeRow(u8), Finish(u8),
+    CompleteKey(u8), CompleteRow(u8), CompleteRowKey(u8), CompleteCommit(u8),
+    RescueRows, RescueCommit,
+    Claim(u8), Materialize(u8),
+    ParkStart,
+    Park { first: bool, second: bool },
+    Rotate, Prune(u8),
+    /// Nothing happens. A run may stop anywhere that no fair action is due, which TLA+ assumes of every
+    /// specification and `verify` only of a state with no action.
+    Stutter,
+}
+
+/// Which table locks the guard keeps until the commit.
+@derive(Eq, Copy)
+priv enum Keeps {
+    /// Its row's partition.
+    Own,
+    /// ACCESS SHARE on every partition.
+    All,
+    /// ROW SHARE on the leases parent as well.
+    Parent,
+}
+
+/// Who makes progress. The application never has to.
+@derive(Eq, Copy)
+priv enum Fair { Closers, Ring }
+
+@derive(Copy)
+priv struct Model {
+    priv guards: u64 = 1,
+    priv max_attempt: u8 = 1,
+    /// Attempts start as receipts, and closers take the key.
+    priv receipts: bool = true,
+    /// The guard takes the attempt's advisory key, and then its lease row, asking for it with NOWAIT.
+    priv guard_key: bool = true,
+    priv guard_row: bool = true,
+    priv row_nowait: bool = true,
+    priv keeps: Keeps = .Own,
+    /// Rescue selects leases with SKIP LOCKED.
+    priv rescue_skips: bool = true,
+    /// Materializing a receipt, and parking, take the key.
+    priv materialize_key: bool = true,
+    priv park_key: bool = true,
+    /// The lease ring turns and attempts are parked.
+    priv ring_turns: bool = true,
+    priv fair: Fair = .Closers,
+}
+
+priv const JOBS: u64 = 2
+priv const GUARDS: u64 = 2
+priv const IDLE: Guard = Guard { phase: .Idle, job: 0, attempt: 0, saw: .Unseen }
+
+priv fn leased(p: Place) -> bool { p is .Ring(_) | .Parked }
+
+/// The guard's attempt is the job's newest, and open.
+priv fn is_current(s: State, g: Guard) -> bool {
+    let j = g.job.to_u64()
+    g.attempt == s.attempt[j] && !(s.place[j] is .Closed)
+}
+
+priv fn guarded(s: State, job: u64) -> bool {
+    for g in 0..GUARDS { if s.guards[g].phase is .Held && s.guards[g].job.to_u64() == job { return true } }
+    false
+}
+
+/// Whether a guard shares the lease row. Guards share it with each other and with nobody else.
+priv fn shared(m: Model, s: State, job: u64) -> bool {
+    for i in 0..GUARDS {
+        let g = s.guards[i]
+        if m.guard_row && g.phase is .Held && g.job.to_u64() == job && leased(g.saw) { return true }
+    }
+    false
+}
+
+priv fn row_free(m: Model, s: State, job: u64) -> bool { s.row[job] is .Nobody && !shared(m, s, job) }
+
+priv fn drop_key(mut s: State, guard: u8) {
+    for j in 0..JOBS { if s.key[j] == .Guard(guard) { s.key[j] = .Nobody } }
+}
+
+/// The guard's token can name an old attempt of the job.
+priv fn call(s: State, guard: u8, job: u8, attempt: u8) -> Option<State> {
+    let g = guard.to_u64()
+    if !(s.guards[g].phase is .Idle) || attempt < 1 || attempt > s.attempt[job.to_u64()] { return .None }
+    let n = s
+    n.guards[g] = Guard { phase: .Key, job, attempt, saw: .Unseen }
+    .Some(n)
+}
+
+/// The key of an attempt that has ended is free: whoever closed it committed.
+priv fn take_key(m: Model, s: State, guard: u8) -> Option<State> {
+    let g = guard.to_u64()
+    let j = s.guards[g].job.to_u64()
+    if !(s.guards[g].phase is .Key) { return .None }
+    let n = s
+    if m.guard_key && s.guards[g].attempt == s.attempt[j] {
+        if !(s.key[j] is .Nobody) { return .None }
+        n.key[j] = .Guard(guard)
+    }
+    n.guards[g].phase = .Looking
+    .Some(n)
+}
+
+priv fn look(m: Model, s: State, guard: u8) -> Option<State> {
+    let g = guard.to_u64()
+    if !(s.guards[g].phase is .Looking) { return .None }
+    let n = s
+    if is_current(s, s.guards[g]) {
+        let place = s.place[s.guards[g].job.to_u64()]
+        n.guards[g].saw = place
+        n.guards[g].phase = if leased(place) && m.guard_row { .Row } else { .Held }
+    } else {
+        n.guards[g].phase = .NotCurrent
+        drop_key(mut n, guard)
+    }
+    .Some(n)
+}
+
+priv fn take_row(m: Model, s: State, guard: u8) -> Option<State> {
+    let g = guard.to_u64()
+    let j = s.guards[g].job.to_u64()
+    if !(s.guards[g].phase is .Row) { return .None }
+    let there = is_current(s, s.guards[g]) && s.place[j] == s.guards[g].saw
+    let taken = !(s.row[j] is .Nobody)
+    if there && taken && !m.row_nowait { return .None }
+    let n = s
+    n.guards[g].phase = if !there { .NotCurrent } else if taken { .LockNotAvailable } else { .Held }
+    if !there || taken { drop_key(mut n, guard) }
+    .Some(n)
+}
+
+/// The application commits, or an error is over: the token can be used again.
+priv fn finish(s: State, guard: u8) -> Option<State> {
+    let g = guard.to_u64()
+    if !(s.guards[g].phase is .Held | .NotCurrent | .LockNotAvailable) { return .None }
+    let n = s
+    n.guards[g] = IDLE
+    drop_key(mut n, guard)
+    .Some(n)
+}
+
+/// The key a closer takes. Without receipts the row is all there is.
+priv fn closer_key(m: Model, mut n: State, job: u64) -> bool {
+    if m.receipts {
+        if !(n.key[job] is .Nobody) { return false }
+        n.key[job] = .Closer
+    }
+    n.closer[job] = .Key
+    true
+}
+
+/// Completion, cancel, callback and receipt rescue: the key, then the row.
+priv fn complete_key(m: Model, s: State, j: u64) -> Option<State> {
+    if !(s.closer[j] is .No) || s.place[j] is .Closed { return .None }
+    let n = s
+    if closer_key(m, mut n, j) { .Some(n) } else { .None }
+}
+
+/// `complete_job_batch_by_id` and `complete_claimed_batch` delete the lease first and take the key
+/// after it.
+priv fn complete_row(m: Model, s: State, j: u64) -> Option<State> {
+    if !(s.closer[j] is .No) || !leased(s.place[j]) || !row_free(m, s, j) { return .None }
+    let n = s
+    n.row[j] = .Closer
+    n.closer[j] = .Row
+    .Some(n)
+}
+
+priv fn complete_row_key(m: Model, s: State, j: u64) -> Option<State> {
+    if !(s.closer[j] is .Row) { return .None }
+    let n = s
+    if closer_key(m, mut n, j) { .Some(n) } else { .None }
+}
+
+priv fn complete_commit(m: Model, s: State, j: u64) -> Option<State> {
+    if !(s.closer[j] is .Key) { return .None }
+    if leased(s.place[j]) && !row_free(m, s, j) && !(s.row[j] is .Closer) { return .None }
+    let n = s
+    n.place[j] = .Closed
+    if s.key[j] is .Closer { n.key[j] = .Nobody }
+    if s.row[j] is .Closer { n.row[j] = .Nobody }
+    n.closer[j] = .No
+    .Some(n)
+}
+
+/// Rescue of leases deletes a batch of rows and never takes a key.
+priv fn rescue_rows(m: Model, s: State) -> Option<State> {
+    let n = s
+    let any = false
+    for j in 0..JOBS {
+        if s.batch[j] { return .None }
+        if leased(s.place[j]) && (!m.rescue_skips || row_free(m, s, j)) {
+            if !(s.row[j] is .Nobody) { return .None }
+            n.batch[j] = true
+            n.row[j] = .Rescue
+            any = true
+        }
+    }
+    if any { .Some(n) } else { .None }
+}
+
+priv fn rescue_commit(m: Model, s: State) -> Option<State> {
+    let n = s
+    let any = false
+    for j in 0..JOBS {
+        if s.batch[j] {
+            if shared(m, s, j) { return .None }
+            n.place[j] = .Closed
+            n.batch[j] = false
+            any = true
+        }
+        if s.row[j] is .Rescue { n.row[j] = .Nobody }
+    }
+    if any { .Some(n) } else { .None }
+}
+
+/// A new attempt starts only from what a closer committed.
+priv fn claim(m: Model, s: State, j: u64) -> Option<State> {
+    if !(s.place[j] is .Closed) || s.attempt[j] >= m.max_attempt { return .None }
+    let n = s
+    n.attempt[j] += 1
+    n.place[j] = if m.receipts { .Receipt } else { .Ring(s.current) }
+    .Some(n)
+}
+
+/// A progress write, a callback registration: a receipt becomes a lease.
+priv fn materialize(m: Model, s: State, j: u64) -> Option<State> {
+    if !(s.place[j] is .Receipt) || m.materialize_key && !(s.key[j] is .Nobody) { return .None }
+    let n = s
+    n.place[j] = .Ring(s.current)
+    .Some(n)
+}
+
+/// A parking pass takes EXCLUSIVE on the leases parent, then moves those of its attempts whose key was
+/// free.
+priv fn park_start(m: Model, s: State) -> Option<State> {
+    if !m.ring_turns || s.parking || !(s.place[0] is .Ring(_)) && !(s.place[1] is .Ring(_)) { return .None }
+    let n = s
+    n.parking = true
+    .Some(n)
+}
+
+priv fn park(m: Model, s: State, moved: [bool; 2]) -> Option<State> {
+    if !s.parking { return .None }
+    if m.keeps is .Parent { for g in 0..GUARDS { if s.guards[g].phase is .Held { return .None } } }
+    let n = s
+    n.parking = false
+    for j in 0..JOBS {
+        if moved[j] {
+            if !(s.place[j] is .Ring(_)) || !row_free(m, s, j) { return .None }
+            if m.park_key && !(s.key[j] is .Nobody) { return .None }
+            n.place[j] = .Parked
+        }
+    }
+    .Some(n)
+}
+
+priv fn rotate(m: Model, s: State) -> Option<State> {
+    let other = 1 - s.current
+    if !m.ring_turns || s.dirty[other.to_u64()] { return .None }
+    let n = s
+    n.dirty[s.current.to_u64()] = true
+    n.current = other
+    .Some(n)
+}
+
+priv fn holds_no_lease(s: State, slot: u8) -> bool {
+    s.place[0] != .Ring(slot) && s.place[1] != .Ring(slot)
+}
+
+/// ACCESS EXCLUSIVE on one partition, which must hold no lease.
+priv fn prune(m: Model, s: State, slot: u8) -> Option<State> {
+    if !s.dirty[slot.to_u64()] || slot == s.current || !holds_no_lease(s, slot) { return .None }
+    // What the guard's subtransaction, or the lock it keeps, denies to others.
+    for i in 0..GUARDS {
+        let g = s.guards[i]
+        if g.phase is .Looking { return .None }
+        if g.phase is .Held && (!(m.keeps is .Own) || g.saw == .Ring(slot)) { return .None }
+    }
+    let n = s
+    n.dirty[slot.to_u64()] = false
+    .Some(n)
+}
+
+priv fn next(m: Model, s: State, a: Act) -> Option<State> {
+    match a {
+        .Call { guard, job, attempt } => call(s, guard, job, attempt),
+        .TakeKey(g) => take_key(m, s, g),
+        .Look(g) => look(m, s, g),
+        .TakeRow(g) => take_row(m, s, g),
+        .Finish(g) => finish(s, g),
+        .CompleteKey(j) => complete_key(m, s, j.to_u64()),
+        .CompleteRow(j) => complete_row(m, s, j.to_u64()),
+        .CompleteRowKey(j) => complete_row_key(m, s, j.to_u64()),
+        .CompleteCommit(j) => complete_commit(m, s, j.to_u64()),
+        .RescueRows => rescue_rows(m, s),
+        .RescueCommit => rescue_commit(m, s),
+        .Claim(j) => claim(m, s, j.to_u64()),
+        .Materialize(j) => materialize(m, s, j.to_u64()),
+        .ParkStart => park_start(m, s),
+        .Park { first, second } => park(m, s, [first, second]),
+        .Rotate => rotate(m, s),
+        .Prune(slot) => prune(m, s, slot),
+        .Stutter => .Some(s),
+    }
+}
+
+priv fn offer(m: Model, s: State, mut out: Vec<Act>, a: Act) {
+    if next(m, s, a) is .Some(_) { out.push(a) }
+}
+
+priv fn broken_law(name: str) -> verify.FailureId { verify.FailureId.invariant(name, .Custom("violated")) }
+
+impl verify.Model<State, Act> for Model {
+    fn init(m: Self, mut out: Vec<State>) {
+        let start: Place = if m.receipts { .Receipt } else { .Ring(0) }
+        out.push(State {
+            attempt: [1, 1], place: [start, start], key: [.Nobody, .Nobody], row: [.Nobody, .Nobody],
+            closer: [.No, .No], batch: [false, false], guards: [IDLE, IDLE],
+            current: 0, dirty: [false, false], parking: false,
+        })
+    }
+    fn actions(m: Self, s: State, mut out: Vec<Act>) {
+        for i in 0..m.guards {
+            let guard = i.to_u8()
+            for job in 0u8..2 {
+                for attempt in 1..=m.max_attempt { offer(m, s, mut out, .Call { guard, job, attempt }) }
+            }
+            offer(m, s, mut out, .TakeKey(guard))
+            offer(m, s, mut out, .Look(guard))
+            offer(m, s, mut out, .TakeRow(guard))
+            offer(m, s, mut out, .Finish(guard))
+        }
+        for i in 0u8..2 {
+            offer(m, s, mut out, .CompleteKey(i))
+            offer(m, s, mut out, .CompleteRow(i))
+            offer(m, s, mut out, .CompleteRowKey(i))
+            offer(m, s, mut out, .CompleteCommit(i))
+            offer(m, s, mut out, .Claim(i))
+            offer(m, s, mut out, .Materialize(i))
+            offer(m, s, mut out, .Prune(i))
+        }
+        offer(m, s, mut out, .RescueRows)
+        offer(m, s, mut out, .RescueCommit)
+        offer(m, s, mut out, .ParkStart)
+        for moved in 0u8..4 {
+            offer(m, s, mut out, .Park { first: (moved & 1) != 0, second: (moved & 2) != 0 })
+        }
+        offer(m, s, mut out, .Rotate)
+        out.push(.Stutter)
+    }
+    fn step(m: Self, s: State, a: Act) -> Option<State> { next(m, s, a) }
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        for i in 0..m.guards {
+            let g = s.guards[i]
+            if !is_current(s, g) {
+                // While a guard is held its attempt is open and the newest, so whenever the application
+                // commits, no newer attempt has started.
+                if g.phase is .Held { broken.push(broken_law("HeldIsCurrent")) }
+            } else if refuses(look(m, s, i.to_u8()), i) || refuses(take_row(m, s, i.to_u8()), i) {
+                // The guard says "not current" only of an attempt that is not. This is a law about steps,
+                // so it is checked in the state before the refusal.
+                broken.push(broken_law("RefusalIsTrue"))
+            }
+        }
+    }
+}
+
+priv fn refuses(after: Option<State>, guard: u64) -> bool {
+    if after is .Some(n) { n.guards[guard].phase is .NotCurrent } else { false }
+}
+
+@derive(Eq, Copy)
+priv enum Fact { Open(u8), ClosedOrGuarded(u8), CanPrune(u8), Pruned(u8), Parking, NotParking, Asking, Answered }
+
+@derive(Eq, Copy)
+priv enum Law {
+    TakeKey, Look, TakeRow, CompleteKey(u8), CompleteRowKey(u8), CompleteCommit(u8), RescueCommit, Park, Prune(u8),
+}
+
+/// The liveness laws are checked with one guard, so its actions need no number and `GuardAnswers`
+/// never has to wait for another guard.
+impl verify.Temporal<State, Act, Fact, Law> for Model {
+    fn holds(_m: Self, fact: Fact, s: State) -> bool {
+        match fact {
+            .Open(j) => !(s.place[j.to_u64()] is .Closed),
+            .ClosedOrGuarded(j) => s.place[j.to_u64()] is .Closed || guarded(s, j.to_u64()),
+            .CanPrune(slot) => s.dirty[slot.to_u64()] && holds_no_lease(s, slot),
+            .Pruned(slot) => !s.dirty[slot.to_u64()],
+            .Parking => s.parking,
+            .NotParking => !s.parking,
+            .Asking => s.guards[0].phase is .Key | .Looking | .Row,
+            .Answered => !(s.guards[0].phase is .Key | .Looking | .Row),
+        }
+    }
+    fn law(_m: Self, a: Act) -> Option<Law> {
+        match a {
+            .TakeKey(_) => .Some(.TakeKey),
+            .Look(_) => .Some(.Look),
+            .TakeRow(_) => .Some(.TakeRow),
+            .CompleteKey(j) => .Some(.CompleteKey(j)),
+            .CompleteRowKey(j) => .Some(.CompleteRowKey(j)),
+            .CompleteCommit(j) => .Some(.CompleteCommit(j)),
+            .RescueCommit => .Some(.RescueCommit),
+            .Park { .. } => .Some(.Park),
+            .Prune(slot) => .Some(.Prune(slot)),
+            .Call { .. } | .Finish(_) | .CompleteRow(_) | .RescueRows | .Claim(_) | .Materialize(_)
+                | .ParkStart | .Rotate | .Stutter => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: Law) -> u8 {
+        match law {
+            .TakeKey => 0, .Look => 1, .TakeRow => 2, .RescueCommit => 3, .Park => 4,
+            .CompleteKey(j) => 5 + j, .CompleteRowKey(j) => 7 + j, .CompleteCommit(j) => 9 + j,
+            .Prune(slot) => 11 + slot,
+        }
+    }
+    /// Everybody but the application makes progress. A step that others can keep taking away from is
+    /// retried, so it needs strong fairness.
+    fn properties(m: Self, mut props: Vec<verify.Property<Fact>>, mut fair: Vec<verify.Fairness<Law>>) {
+        fair.push(.Weak { law: .Look })
+        match m.fair {
+            .Closers => {
+                fair.push(.Strong { law: .TakeKey })
+                fair.push(.Weak { law: .TakeRow })
+                fair.push(.Strong { law: .RescueCommit })
+                for j in 0u8..2 {
+                    fair.push(.Strong { law: .CompleteKey(j) })
+                    fair.push(.Strong { law: .CompleteRowKey(j) })
+                    fair.push(.Strong { law: .CompleteCommit(j) })
+                    props.push(others_end(j))
+                }
+                props.push(guard_answers())
+            },
+            .Ring => {
+                fair.push(.Strong { law: .Park })
+                for slot in 0u8..2 {
+                    fair.push(.Strong { law: .Prune(slot) })
+                    props.push(others_prune(slot))
+                }
+                props.push(parking_runs())
+            },
+        }
+    }
+}
+
+/// A guard holds up only its own attempt, however long the application takes.
+priv fn others_end(j: u8) -> verify.Property<Fact> {
+    .LeadsTo { trigger: .Open(j), response: .ClosedOrGuarded(j) }
+}
+
+/// The guard answers.
+priv fn guard_answers() -> verify.Property<Fact> { .LeadsTo { trigger: .Asking, response: .Answered } }
+
+/// No guard keeps prune from a partition without leases, so a held guard holds back the partition of its
+/// own attempt and no other.
+priv fn others_prune(slot: u8) -> verify.Property<Fact> {
+    .LeadsTo { trigger: .CanPrune(slot), response: .Pruned(slot) }
+}
+
+priv fn parking_runs() -> verify.Property<Fact> { .LeadsTo { trigger: .Parking, response: .NotParking } }
+
+priv fn spec(m: Model) -> verify.Spec<Model, State, Act, verify.Exact<Model, State>> {
+    verify.spec<Model, State, Act>(m)
+}
+
+priv fn explored(m: Model) -> verify.Explored<State, Act, verify.Exact<Model, State>> {
+    spec(m).try_explore(.{ name: "attempt-guard" })
+}
+
+// The counts are TLC's for the same configuration, so a change to this version alone fails here.
+
+test "a held guard's attempt is current, and a refused one is not" {
+    let found = explored(Model { guards: 2, max_attempt: 2 })
+    found.verdict.assert_proved()
+    assert found.space.states_len() == 3232584
+}
+
+test "the same where attempts start as leases and closers take no key" {
+    let found = explored(Model { max_attempt: 2, receipts: false })
+    found.verdict.assert_proved()
+    assert found.space.states_len() == 126032
+}
+
+priv fn assert_live(m: Model, states: u64) needs { std.test.Asserts } {
+    let found = explored(m)
+    found.verdict.assert_proved()
+    assert found.space.states_len() == states
+    spec(m).try_liveness(found.space, .{ name: "attempt-guard" }).assert_proved()
+}
+
+test "a guard answers, and held for ever holds up no other attempt" {
+    assert_live(Model { ring_turns: false }, 680)
+    assert_live(Model { ring_turns: false, receipts: false }, 640)
+}
+
+test "prune and parking get through beside a held guard" {
+    assert_live(Model { fair: .Ring }, 20512)
+    assert_live(Model { fair: .Ring, receipts: false }, 9536)
+}
+
+priv fn breaks(name: str, m: Model, law: str) -> verify.BreakVerdict {
+    verify.breaks(name, explored(m).verdict, op: .Some(law.clone()), kind: .None)
+}
+
+/// Whether `m` breaks one of `props` under its own fairness.
+priv fn starves(name: str, m: Model, props: Vec<verify.Property<Fact>>) -> verify.BreakVerdict {
+    let every: Vec<verify.Property<Fact>> = []
+    let fair: Vec<verify.Fairness<Law>> = []
+    verify.Temporal.properties(m, mut every, mut fair)
+    let proof = spec(m).try_liveness_of(explored(m).space, props, fair, .{ name: "attempt-guard" })
+    verify.breaks(name, proof, op: .None, kind: .Some(.Liveness))
+}
+
+test "each lock is needed" {
+    let two = Model { max_attempt: 2 }
+    verify.assert_all_break([
+        breaks(
+            "without the key a receipt closes under the guard",
+            Model { guard_key: false, ..two },
+            "HeldIsCurrent",
+        ),
+        breaks(
+            "without the row lock a rescue ends a guarded lease",
+            Model { guard_row: false, ..two },
+            "HeldIsCurrent",
+        ),
+        breaks(
+            "a receipt materialized without the key is rescued under the guard",
+            Model { materialize_key: false, ..two },
+            "HeldIsCurrent",
+        ),
+        breaks(
+            "the guard refuses a current attempt that parking moved",
+            Model { park_key: false, ..two },
+            "RefusalIsTrue",
+        ),
+    ])
+}
+
+test "no lock is held for too long" {
+    let closers = Model { ring_turns: false }
+    let ring = Model { fair: .Ring }
+    verify.assert_all_break([
+        starves(
+            "waiting for the row deadlocks with a closer that deletes the lease first",
+            Model { row_nowait: false, ..closers },
+            [guard_answers()],
+        ),
+        starves(
+            "a rescue that waits for guarded rows holds up its batch",
+            Model { rescue_skips: false, ..closers },
+            [others_end(0), others_end(1)],
+        ),
+        starves(
+            "the lookup keeps its table locks and prune stops",
+            Model { keeps: .All, ..ring },
+            [others_prune(0), others_prune(1)],
+        ),
+        starves(
+            "a row lock taken through the leases parent stops parking",
+            Model { keeps: .Parent, ..ring },
+            [parking_runs()],
+        ),
+    ])
+}

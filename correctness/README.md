@@ -168,6 +168,10 @@ docker run --rm -v "$PWD/correctness:/work" awa-tlaplus \
   -config /work/protocol/AwaExtended.cfg /work/protocol/AwaExtended.tla
 ```
 
+## Blood versions
+
+[`blood/`](blood/README.md) has Blood versions of two models, `AwaUniqueClaimLifetime` and `AwaAttemptGuard`. They are an experiment: the TLA+ models stay the reference, and CI checks the Blood ones in a workflow of their own.
+
 ## Model Notes
 
 `AwaCore` is the smallest useful model. It now encodes a minimal lease-guarded finalization protocol:
