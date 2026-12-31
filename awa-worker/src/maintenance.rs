@@ -1468,6 +1468,10 @@ const PRUNE_BRANCH_CLAIM: &str = "claim";
 const PRUNE_BRANCH_QUEUE: &str = "queue";
 const PRUNE_BRANCH_PARKED: &str = "parked";
 
+/// How long one tick goes on running chunks of batch operations. The branches
+/// that share its loop wait meanwhile.
+const BATCH_OPERATION_BUDGET: Duration = Duration::from_millis(500);
+
 /// Claims checked per statement of the stale unique claim cleanup, how long
 /// one cleanup tick may spend on it, and the rest between whole passes.
 const UNIQUE_CLAIM_CLEANUP_BATCH: i64 = 1000;
@@ -2664,7 +2668,7 @@ impl MaintenanceService {
                         _ = batch_operations_timer.tick() => {
                             if term_over() { return; }
                             if let Some(timer) = branch_tracker.try_begin(MaintenanceBranch::Batch.classification().0, self.batch_operations_interval, &self.metrics) {
-                                self.admitted(MaintenanceBranch::Batch, timer, self.process_batch_operation()).await;
+                                self.admitted(MaintenanceBranch::Batch, timer, self.process_batch_operation(&term)).await;
                             }
                         }
                         _ = terminal_count_rollup_timer.tick() => {
@@ -2998,24 +3002,48 @@ impl MaintenanceService {
         );
     }
 
-    async fn process_batch_operation(&self) {
+    /// Runs batch operations for [`BATCH_OPERATION_BUDGET`], or half the
+    /// interval between ticks when that is shorter. Stops between chunks when
+    /// `term`, this runtime's time as leader, has ended.
+    async fn process_batch_operation(&self, term: &CancellationToken) {
+        let budget = BATCH_OPERATION_BUDGET.min(self.batch_operations_interval / 2);
+        self.run_batch_operation_chunks(term, budget).await;
+    }
+
+    /// Runs at least one chunk, and more until `budget` is spent, no operation
+    /// is left, or a chunk gets nothing done. Each chunk commits on its own.
+    async fn run_batch_operation_chunks(&self, term: &CancellationToken, budget: Duration) {
+        let started = Instant::now();
         let runner_instance = Uuid::new_v4();
-        match awa_model::batch_operations::run_one_default_chunk(&self.pool, runner_instance).await
-        {
-            Ok(outcome) if outcome.claimed => {
-                debug!(
-                    processed = outcome.processed,
-                    skipped = outcome.skipped,
-                    errored = outcome.errored,
-                    finalized = outcome.finalized,
-                    "processed batch operation chunk"
-                );
-                self.record_batch_operation_metrics(&outcome);
+        loop {
+            match awa_model::batch_operations::run_one_default_chunk(&self.pool, runner_instance)
+                .await
+            {
+                Ok(outcome) if outcome.claimed => {
+                    debug!(
+                        processed = outcome.processed,
+                        skipped = outcome.skipped,
+                        errored = outcome.errored,
+                        finalized = outcome.finalized,
+                        "processed batch operation chunk"
+                    );
+                    self.record_batch_operation_metrics(&outcome);
+                    // Jobs that another transaction holds stay pending. Trying
+                    // them again at once would only spin until it ends.
+                    let progress = outcome.processed + outcome.skipped + outcome.errored;
+                    if progress == 0 && !outcome.finalized {
+                        return;
+                    }
+                }
+                Ok(_) => return,
+                Err(err) => {
+                    branch_failed(&err);
+                    warn!(error = %err, "failed to process batch operation chunk");
+                    return;
+                }
             }
-            Ok(_) => {}
-            Err(err) => {
-                branch_failed(&err);
-                warn!(error = %err, "failed to process batch operation chunk");
+            if started.elapsed() >= budget || term.is_cancelled() || self.cancel.is_cancelled() {
+                return;
             }
         }
     }
@@ -7324,6 +7352,128 @@ mod tests {
         service.unique_claim_pass.lock().await.rest_until = None;
         service.cleanup_unique_claims().await;
         assert_eq!(owners().await, [live]);
+    }
+
+    /// One tick runs chunks until its budget is spent, its runtime no longer
+    /// leads, or only jobs that another transaction holds are left.
+    #[tokio::test]
+    async fn a_batch_operation_tick_runs_chunks_until_its_budget_is_spent() {
+        use awa_model::batch_operations::{
+            submit_batch_operation, BatchOperationSpec, SubmitBatchOperation,
+        };
+        const PLENTY: Duration = Duration::from_secs(600);
+
+        let _guard = db_test_mutex().lock().await;
+        let pool = setup_pool(6).await;
+        reset_schema(&pool).await;
+        migrations::run(&pool).await.expect("migrations");
+        let runtime = crate::storage::QueueStorageRuntime::new(
+            QueueStorageConfig::default(),
+            Duration::from_millis(1000),
+            Duration::from_millis(250),
+        )
+        .expect("queue storage runtime");
+        runtime.store.install(&pool).await.expect("install");
+        let service = MaintenanceService::new(
+            pool.clone(),
+            metrics_for_test(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            CancellationToken::new(),
+            Arc::new(Vec::new()),
+            InFlightMap::default(),
+            RuntimeStorage::QueueStorage(runtime),
+            Arc::new(HashMap::new()),
+            Arc::new(HashMap::new()),
+        );
+        sqlx::query(
+            "INSERT INTO awa.dlq_entries
+                 (job_id, kind, queue, args, priority, run_lease, dlq_reason, original_run_lease)
+             SELECT nextval('awa.job_id_seq'), 'dead', 'dead', '{}'::jsonb, 2, 1, 'seeded', 1
+             FROM generate_series(1, 550)",
+        )
+        .execute(&pool)
+        .await
+        .expect("dead letters");
+        let submit = |spec, queue: &'static str| {
+            let filter = awa_model::JobFilter::new().queue(queue);
+            submit_batch_operation(
+                &pool,
+                SubmitBatchOperation {
+                    spec,
+                    filter,
+                    submitted_by: None,
+                    allow_all: false,
+                },
+            )
+        };
+        submit(BatchOperationSpec::RetryFromDlq, "dead")
+            .await
+            .expect("submit");
+        let left = || async {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM awa.dlq_entries")
+                .fetch_one(&pool)
+                .await
+                .expect("dead letters left")
+        };
+        let leading = CancellationToken::new();
+        let over = CancellationToken::new();
+        over.cancel();
+
+        service
+            .run_batch_operation_chunks(&leading, Duration::ZERO)
+            .await;
+        assert_eq!(left().await, 450, "a spent budget allows one chunk");
+        service.run_batch_operation_chunks(&over, PLENTY).await;
+        assert_eq!(left().await, 350, "a runtime that stopped leading stops");
+
+        service.run_batch_operation_chunks(&leading, PLENTY).await;
+        assert_eq!(left().await, 0);
+
+        // A retry passes over a failed job that another transaction holds.
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "INSERT INTO awa.done_entries
+                 (ready_slot, ready_generation, job_id, kind, queue, args, state, priority,
+                  attempt, run_lease, max_attempts, lane_seq, enqueue_shard, run_at,
+                  finalized_at, created_at)
+             SELECT 0, 0, nextval('awa.job_id_seq'), 'failed', 'failed', '{}'::jsonb, 'failed', 2,
+                    1, 1, 25, n, 0, now(), now(), now()
+             FROM generate_series(1, 150) AS n
+             RETURNING job_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("failed jobs");
+        let mut holder = pool.begin_read_committed().await.expect("holder");
+        sqlx::query("SELECT 1 FROM awa.done_entries WHERE job_id = $1 FOR UPDATE")
+            .bind(ids[0])
+            .execute(holder.as_mut())
+            .await
+            .expect("hold a failed job");
+        submit(BatchOperationSpec::Retry, "failed")
+            .await
+            .expect("submit");
+        let operations = || async {
+            sqlx::query_as::<_, (String, i64)>(
+                "SELECT state, processed FROM awa.batch_operations ORDER BY submitted_at",
+            )
+            .fetch_all(&pool)
+            .await
+            .expect("operations")
+        };
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            service.run_batch_operation_chunks(&leading, PLENTY),
+        )
+        .await
+        .expect("a tick ends when only held jobs are left");
+        assert_eq!(
+            operations().await,
+            [("completed".to_owned(), 550), ("running".to_owned(), 149)]
+        );
+        holder.rollback().await.expect("release the failed job");
+        service.run_batch_operation_chunks(&leading, PLENTY).await;
+        assert_eq!(operations().await[1], ("completed".to_owned(), 150));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

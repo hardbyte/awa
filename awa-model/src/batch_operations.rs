@@ -645,11 +645,13 @@ async fn run_one_batch_operation_chunk_locked(
         apply_items(pool, operation.id, &operation.spec.0, &job_ids).await
     };
 
-    let pending_count: i64 = sqlx::query_scalar(
+    let pending: bool = sqlx::query_scalar(
         r#"
-        SELECT count(*)::bigint
-        FROM awa.batch_operation_items
-        WHERE operation_id = $1 AND state = 'pending'
+        SELECT EXISTS (
+            SELECT 1
+            FROM awa.batch_operation_items
+            WHERE operation_id = $1 AND state = 'pending'
+        )
         "#,
     )
     .bind(operation.id)
@@ -664,7 +666,7 @@ async fn run_one_batch_operation_chunk_locked(
             .await
             .map_err(map_sqlx_error)?;
 
-    let finalized = if pending_count == 0 {
+    let finalized = if !pending {
         let final_state = if state_after_chunk == BatchOperationState::Cancelling.as_str() {
             skip_pending_items(pool, operation.id).await?;
             BatchOperationState::Cancelled
