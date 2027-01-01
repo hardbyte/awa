@@ -8306,10 +8306,32 @@ async fn test_ring_pin_aging_escalation_keeps_order_when_the_higher_head_is_olde
 /// the leader's and the refresher's cadences.
 const ESCALATION_HOLD: Duration = Duration::from_secs(25);
 
+/// Put back the claim functions of schema v080, whose aged priority overflows
+/// on a job older than 32,767 aging intervals (#1026). A worker can run on such
+/// a schema until `awa migrate` has run.
+async fn restore_v080_claim_functions(pool: &sqlx::PgPool, store: &QueueStorage) {
+    let functions: Vec<String> = sqlx::query_scalar(
+        "SELECT replace(replace(pg_get_functiondef(p.oid),
+                    'LEAST(GREATEST(FLOOR(', 'FLOOR('), '), 0), 4)::smallint', ')::smallint')
+         FROM pg_proc p
+         WHERE p.pronamespace = to_regnamespace($1) AND p.proname LIKE 'claim\\_ready\\_%'",
+    )
+    .bind(store.schema())
+    .fetch_all(pool)
+    .await
+    .expect("read the claim functions");
+    for function in functions {
+        sqlx::raw_sql(audited_sql(function))
+            .execute(pool)
+            .await
+            .expect("restore a claim function of v080");
+    }
+}
+
 /// #779: a row far older than the escalated interval allows, behind younger
 /// rows of its lane where no reading of the lane's head sees it, fails the
-/// claim that reaches it. The claim is made again with the configured
-/// interval, so the queue keeps being claimed.
+/// claim that reaches it on a schema before v081. The claim is made again with
+/// the configured interval, so the queue keeps being claimed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_ring_pin_aging_escalation_falls_back_when_a_claim_overflows_on_an_old_row() {
     let _metrics_guard = GLOBAL_METRICS_TEST_LOCK.lock().await;
@@ -8318,6 +8340,7 @@ async fn test_ring_pin_aging_escalation_falls_back_when_a_claim_overflows_on_an_
     let queue = "qs_ring_pin_escalation_fallback";
     let store_config = ring_pin_store_config("awa_qs_ring_pin_escalation_fallback");
     let store = create_store_with_config(&pool, store_config.clone()).await;
+    restore_v080_claim_functions(&pool, &store).await;
 
     // Eight priority-1 jobs occupy every worker while the lane below is read
     // as starved.
@@ -8360,6 +8383,63 @@ async fn test_ring_pin_aging_escalation_falls_back_when_a_claim_overflows_on_an_
     assert!(
         escalated_claim_fallbacks_for(queue) > 0,
         "the old row overflowed an escalated claim, which was made again"
+    );
+
+    client.shutdown(Duration::from_secs(5)).await;
+}
+
+/// #1026: before migration v081 a claim that reaches a job older than 32,767
+/// aging intervals fails. A worker on such a schema claims again with a longer
+/// interval, so it runs the old job and the ones behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_a_worker_gets_past_a_very_old_job_before_migration_v081() {
+    let _metrics_guard = GLOBAL_METRICS_TEST_LOCK.lock().await;
+    ring_pin_events();
+    let (_db_guard, pool) = setup_pool(12).await;
+    let queue = "qs_very_old_job";
+    let store_config = ring_pin_store_config("awa_qs_very_old_job");
+    let store = create_store_with_config(&pool, store_config.clone()).await;
+    restore_v080_claim_functions(&pool, &store).await;
+
+    let mut jobs = enqueue_lane(&pool, &store, queue, 1, 3).await;
+    jobs.extend(enqueue_lane(&pool, &store, queue, 2, 4).await);
+    jobs.extend(enqueue_lane(&pool, &store, queue, 4, 3).await);
+    backdate_ready_row(&pool, &store, jobs[3], Duration::from_secs(23 * 86_400)).await;
+    let error = store
+        .claim_runtime_batch_with_aging(
+            &pool,
+            queue,
+            1,
+            Duration::from_secs(30),
+            QueueConfig::default().priority_aging_interval,
+        )
+        .await
+        .expect_err("v080 can't claim the old job with the default interval");
+    assert!(
+        error.to_string().contains("smallint out of range"),
+        "{error}"
+    );
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let client = strict_priority_client_with(
+        &pool,
+        queue,
+        QueueConfig {
+            max_workers: 1,
+            claim_batch_size: 1,
+            ..QueueConfig::default()
+        },
+        store_config,
+        SlowRecordingWorker { seen: seen.clone() },
+        true,
+    );
+    client.start().await.expect("start client");
+    wait_for_jobs_seen(&seen, &jobs, "every job of the queue runs").await;
+    assert_eq!(seen.lock().unwrap()[0], jobs[3], "the old job runs first");
+    let failures = claim_failures_for(queue);
+    assert!(
+        failures.is_empty(),
+        "no claim of the queue fails: {failures:?}"
     );
 
     client.shutdown(Duration::from_secs(5)).await;
@@ -8517,6 +8597,7 @@ async fn assert_escalation_claims_survive_an_old_lane(
     let (_db_guard, pool) = setup_pool(10).await;
     let store_config = ring_pin_store_config(schema);
     let store = create_store_with_config(&pool, store_config.clone()).await;
+    restore_v080_claim_functions(&pool, &store).await;
 
     let old = enqueue_lane(&pool, &store, queue, 1, 3).await;
     backdate_ready_lane(&pool, &store, queue, 1, old_lane_age).await;

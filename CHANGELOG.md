@@ -25,6 +25,12 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ### Fixed
 
+- **A claim no longer fails on a job that has waited more than 22 days**
+  (migration v081, [#1026](https://github.com/hardbyte/awa/issues/1026)).
+  Workers already got past such a job by claiming again, at the cost of a failed
+  statement each time. A direct call to the claim function, or to
+  `QueueStorage::claim_runtime_batch_with_aging`, returned
+  `smallint out of range`.
 - **Draining a queue no longer leaves behind a job that is coming due at that
   moment.** The drain skipped a scheduled or retryable job while it was being
   promoted, and the job ran later. The drain now waits for it, and fails after
