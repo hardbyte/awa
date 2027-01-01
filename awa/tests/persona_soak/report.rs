@@ -210,6 +210,16 @@ pub fn render(shared: &Shared, outcome: &Outcome) -> String {
         "parked slots: {}  compact claim routing: {}",
         config.ring_parking, config.claim_routes
     );
+    if let Some(binary) = &config.upgrade_from {
+        let _ = writeln!(
+            out,
+            "schema upgraded from: {}  ring switch after: {}",
+            binary.display(),
+            config
+                .ring_switch_after
+                .map_or("never".to_string(), |after| format!("{}s", after.as_secs()))
+        );
+    }
     let _ = writeln!(
         out,
         "seed: {}  personas: {}  load: {}s  scale: {}  elapsed: {:.0}s  quiesced: {}",
@@ -405,6 +415,8 @@ pub fn write(shared: &Shared, outcome: &Outcome) -> std::io::Result<()> {
         "engine": shared.info.engine,
         "ring_parking": shared.config.ring_parking,
         "claim_routes": shared.config.claim_routes,
+        "upgraded_from": shared.config.upgrade_from,
+        "ring_switch_after_seconds": shared.config.ring_switch_after.map(|after| after.as_secs()),
         "server_version": shared.info.version,
         "max_connections": shared.info.max_connections,
         "awa_version": shared.info.awa_version,
@@ -440,6 +452,18 @@ pub fn write(shared: &Shared, outcome: &Outcome) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The environment that repeats an upgraded run, empty for a new database.
+fn upgrade_settings(config: &SoakConfig) -> String {
+    let mut out = String::new();
+    if let Some(binary) = &config.upgrade_from {
+        let _ = write!(out, " AWA_SOAK_UPGRADE_FROM_BIN={}", binary.display());
+    }
+    if let Some(after) = config.ring_switch_after {
+        let _ = write!(out, " AWA_SOAK_RING_SWITCH_SECONDS={}", after.as_secs());
+    }
+    out
+}
+
 fn write_reproducer(
     dir: &Path,
     config: &SoakConfig,
@@ -453,13 +477,14 @@ fn write_reproducer(
     let _ = writeln!(out, "Re-run with the same seed, personas and duration:\n");
     let _ = writeln!(
         out,
-        "```\nAWA_SOAK_DATABASE_URL=<url of an awa_soak* database> AWA_SOAK_SEED={} AWA_SOAK_PERSONAS={} AWA_SOAK_SECONDS={} AWA_SOAK_SCALE={} AWA_SOAK_RING_PARKING={} AWA_SOAK_CLAIM_ROUTES={} \\\n  cargo test --release -p awa --test persona_soak_test -- --ignored --nocapture\n```\n",
+        "```\nAWA_SOAK_DATABASE_URL=<url of an awa_soak* database> AWA_SOAK_SEED={} AWA_SOAK_PERSONAS={} AWA_SOAK_SECONDS={} AWA_SOAK_SCALE={} AWA_SOAK_RING_PARKING={} AWA_SOAK_CLAIM_ROUTES={}{} \\\n  cargo test --release -p awa --test persona_soak_test -- --ignored --nocapture\n```\n",
         config.seed,
         config.personas.iter().map(|persona| persona.name()).collect::<Vec<_>>().join(","),
         config.load.as_secs(),
         config.scale,
         u8::from(config.ring_parking),
-        u8::from(config.claim_routes)
+        u8::from(config.claim_routes),
+        upgrade_settings(config)
     );
     let _ = writeln!(out, "Seed fixes the workload mix and the chaos schedule; timing of races still varies between runs.\n");
     let _ = writeln!(

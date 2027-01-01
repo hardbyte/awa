@@ -153,8 +153,13 @@ pub struct SoakConfig {
     /// operator provisions every lane before the shard count is raised, as the
     /// restricted-runtime procedure in `docs/security/database-roles.md` requires.
     pub shardops_schema_create: bool,
+    /// The `awa` binary of an earlier release that creates the schema, which this build then
+    /// migrates. Unset, this build creates it.
+    pub upgrade_from: Option<PathBuf>,
+    /// How far into the load the rings of that upgraded database move to the ledger.
+    pub ring_switch_after: Option<Duration>,
     /// Whether to turn on parked slots and compact claim routing before the first
-    /// runtime starts. Both are off by default in the library.
+    /// runtime starts. A new database has both on and an upgraded one has both off.
     pub ring_parking: bool,
     pub claim_routes: bool,
     /// Claim-and-abandon persona: claims held by each killed process, seconds between
@@ -407,6 +412,23 @@ fn server_memory_limit_mib(value: Option<&str>) -> Result<f64, String> {
     }
 }
 
+/// The rings of a new database start on the ledger, so only an upgraded one can switch.
+fn check_ring_switch(
+    upgraded: bool,
+    switch_after: Option<Duration>,
+    load: Duration,
+) -> Result<(), String> {
+    match switch_after {
+        Some(_) if !upgraded => {
+            Err("AWA_SOAK_RING_SWITCH_SECONDS needs AWA_SOAK_UPGRADE_FROM_BIN".to_string())
+        }
+        Some(after) if after >= load => {
+            Err("AWA_SOAK_RING_SWITCH_SECONDS must be less than AWA_SOAK_SECONDS".to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The completion stall starts halfway through the load and ends early when the load
 /// does, so a stall must be shorter than half of the load to hold for its whole length.
 fn completion_stall(stall: Duration, load: Duration) -> Result<Duration, String> {
@@ -484,6 +506,14 @@ impl SoakConfig {
             load,
         )?;
 
+        let upgrade_from = env_string("AWA_SOAK_UPGRADE_FROM_BIN").map(PathBuf::from);
+        let ring_switch_after = env_parse("AWA_SOAK_RING_SWITCH_SECONDS").map(Duration::from_secs);
+        check_ring_switch(upgrade_from.is_some(), ring_switch_after, load)?;
+        let on_unless_upgraded =
+            |name: &str| env_parse::<u8>(name).map_or(upgrade_from.is_none(), |value| value != 0);
+        let ring_parking = on_unless_upgraded("AWA_SOAK_RING_PARKING");
+        let claim_routes = on_unless_upgraded("AWA_SOAK_CLAIM_ROUTES");
+
         let staleness_seconds =
             env_parse("AWA_SOAK_STALENESS_SECONDS").unwrap_or(DEFAULT_STALENESS_SECONDS);
 
@@ -529,8 +559,10 @@ impl SoakConfig {
             shardops_schema_create: env_parse::<u8>("AWA_SOAK_SHARDOPS_SCHEMA_CREATE")
                 .map(|value| value != 0)
                 .unwrap_or(true),
-            ring_parking: env_parse::<u8>("AWA_SOAK_RING_PARKING").is_none_or(|value| value != 0),
-            claim_routes: env_parse::<u8>("AWA_SOAK_CLAIM_ROUTES").is_none_or(|value| value != 0),
+            upgrade_from,
+            ring_switch_after,
+            ring_parking,
+            claim_routes,
             abandon_claims: env_parse("AWA_SOAK_ABANDON_CLAIMS").unwrap_or(4_000),
             abandon_kill_every: Duration::from_secs(
                 env_parse("AWA_SOAK_ABANDON_KILL_SECONDS").unwrap_or(180),
@@ -643,7 +675,9 @@ pub fn replace_credentials(url: &str, user: &str, password: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{completion_stall, memory_sample_interval, server_memory_limit_mib};
+    use super::{
+        check_ring_switch, completion_stall, memory_sample_interval, server_memory_limit_mib,
+    };
     use std::time::Duration;
 
     #[test]
@@ -673,5 +707,16 @@ mod tests {
             Ok(Duration::from_secs(449))
         );
         assert!(completion_stall(Duration::from_secs(450), load).is_err());
+    }
+
+    #[test]
+    fn a_ring_switch_needs_an_upgraded_database_and_time_left() {
+        let load = Duration::from_secs(900);
+        let at = |seconds| Some(Duration::from_secs(seconds));
+        assert!(check_ring_switch(false, None, load).is_ok());
+        assert!(check_ring_switch(true, None, load).is_ok());
+        assert!(check_ring_switch(true, at(450), load).is_ok());
+        assert!(check_ring_switch(true, at(900), load).is_err());
+        assert!(check_ring_switch(false, at(450), load).is_err());
     }
 }
