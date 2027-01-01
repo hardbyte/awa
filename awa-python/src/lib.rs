@@ -48,16 +48,11 @@ fn migrate<'py>(py: Python<'py>, database_url: String) -> PyResult<Bound<'py, Py
             .await
             .map_err(errors::map_connect_error)?;
 
-        awa_model::migrations::run(&pool)
+        client::run_migrations(&pool)
             .await
-            .map_err(errors::map_awa_error)?;
-
-        Ok::<(), PyErr>(())
+            .map_err(errors::map_awa_error)
     });
-    crate::async_bridge::future_into_py(py, async move {
-        result?;
-        Ok(())
-    })
+    crate::async_bridge::future_into_py(py, async move { result })
 }
 
 /// Get the raw migration SQL as a list of (version, description, sql) tuples.

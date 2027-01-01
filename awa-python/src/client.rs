@@ -63,9 +63,17 @@ const CLOSE_WAKEUP_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 /// `Send`/`Executor is not general enough` inference error on some rustc
 /// versions (observed on 1.97); routing through this helper keeps the outer
 /// future unambiguously `Send` across toolchains.
-async fn run_migrations_offthread(pool: PgPool) -> PyResult<()> {
+/// Run the migrations and return the schema version before and after.
+pub(crate) async fn run_migrations(pool: &PgPool) -> Result<(i32, i32), awa_model::AwaError> {
+    let before = awa_model::migrations::current_version_readonly(pool).await?;
+    awa_model::migrations::run(pool).await?;
+    let after = awa_model::migrations::current_version_readonly(pool).await?;
+    Ok((before, after))
+}
+
+async fn run_migrations_offthread(pool: PgPool) -> PyResult<(i32, i32)> {
     let runtime = pyo3_async_runtimes::tokio::get_runtime().handle().clone();
-    tokio::task::spawn_blocking(move || runtime.block_on(awa_model::migrations::run(&pool)))
+    tokio::task::spawn_blocking(move || runtime.block_on(run_migrations(&pool)))
         .await
         .map_err(|e| state_error(format!("migration task failed: {e}")))?
         .map_err(map_awa_error)
@@ -839,10 +847,7 @@ impl PyClient {
 
     fn migrate<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let pool = self.pool.clone();
-        crate::async_bridge::future_into_py(py, async move {
-            run_migrations_offthread(pool).await?;
-            Ok(())
-        })
+        crate::async_bridge::future_into_py(py, async move { run_migrations_offthread(pool).await })
     }
 
     /// Materialize the queue-storage schema's tables / indexes /
@@ -3206,15 +3211,12 @@ impl PyClient {
         })
     }
 
-    fn migrate_sync(&self, py: Python<'_>) -> PyResult<()> {
+    fn migrate_sync(&self, py: Python<'_>) -> PyResult<(i32, i32)> {
         let pool = self.pool.clone();
         py.detach(|| {
-            pyo3_async_runtimes::tokio::get_runtime().block_on(async {
-                awa_model::migrations::run(&pool)
-                    .await
-                    .map_err(map_awa_error)?;
-                Ok(())
-            })
+            pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(run_migrations(&pool))
+                .map_err(map_awa_error)
         })
     }
 

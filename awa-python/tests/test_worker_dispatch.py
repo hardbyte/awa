@@ -246,17 +246,16 @@ async def test_worker_dispatch_validates_registered_queue(client):
 
 
 @pytest.mark.asyncio
-async def test_logging_bridge():
-    """Verify that pyo3-log bridge is initialized (Rust logs → Python logging)."""
-    import logging
-
-    # Configure Python logging to capture
-    logger = logging.getLogger("awa_model")
-    logger.setLevel(logging.DEBUG)
-    # If the bridge is working, Rust tracing events will show up
-    # in Python's logging. We just verify no crash occurs.
+async def test_migrate_logs_the_versions(caplog):
+    version = awa.current_migration_version()
     c = awa.AsyncClient(DATABASE_URL)
-    try:
-        await c.migrate()  # This triggers Rust tracing logs
-    finally:
-        await c.close()
+    with caplog.at_level("INFO", logger="awa.migrations"):
+        try:
+            assert await c.migrate() is None
+        finally:
+            await c.close()
+        assert await awa.migrate(DATABASE_URL) is None
+    assert [r.getMessage() for r in caplog.records if r.name == "awa.migrations"] == [
+        "running awa migrations",
+        f"awa schema is at version {version}; nothing to migrate",
+    ] * 2

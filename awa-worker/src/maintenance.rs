@@ -1635,10 +1635,10 @@ pub struct MaintenanceService {
     /// before the maintenance leader deletes it. Zero disables cleanup.
     /// Default: 30 days.
     descriptor_retention: Duration,
-    /// #371 staged upgrade: when true, the maintenance leader auto-flips the
-    /// ring-cursor authority `columns -> ledger` once the whole fresh fleet
-    /// has reported flip-aware (0.7+) continuously for
-    /// `ring_authority_auto_flip_stable_period`. Default: true.
+    /// When true, the maintenance leader flips the ring-cursor authority
+    /// `columns -> ledger` once the whole fresh fleet has reported flip-aware
+    /// (0.7+) continuously for `ring_authority_auto_flip_stable_period`.
+    /// Default: false, because the flip ends the way back to 0.6.
     ring_authority_auto_flip: bool,
     /// How long the fleet must be continuously flip-aware (no fresh
     /// NULL-version runtimes) before the leader auto-flips. Default: 10min.
@@ -1648,6 +1648,9 @@ pub struct MaintenanceService {
     /// whenever a blocking runtime reappears. The auto-flip fires once
     /// `now - since >= stable_period`.
     ring_authority_flip_aware_since: std::sync::Mutex<Option<Instant>>,
+    /// Whether the last logged state of the fleet was ready for the flip, so
+    /// that only a change is logged.
+    ring_authority_ready_reported: std::sync::Mutex<Option<bool>>,
 }
 
 const PROMOTE_BATCH_SIZE: i64 = 4_096;
@@ -2089,9 +2092,10 @@ impl MaintenanceService {
             batch_operations_interval: Duration::from_secs(1),
             terminal_count_rollup_interval: Duration::from_secs(30),
             descriptor_retention: Duration::from_secs(30 * 86400), // 30d
-            ring_authority_auto_flip: true,
+            ring_authority_auto_flip: false,
             ring_authority_auto_flip_stable_period: Duration::from_secs(600), // 10min
             ring_authority_flip_aware_since: std::sync::Mutex::new(None),
+            ring_authority_ready_reported: std::sync::Mutex::new(None),
         }
     }
 
@@ -2111,9 +2115,8 @@ impl MaintenanceService {
     }
 
     /// #371 staged upgrade: enable/disable the maintenance auto-flip of the
-    /// ring-cursor authority `columns -> ledger` (default: enabled). Disable
-    /// if you want to drive the flip manually with
-    /// `awa storage flip-ring-authority`.
+    /// ring-cursor authority `columns -> ledger` (default: disabled, so that
+    /// `awa storage flip-ring-authority` decides when rolling back to 0.6 ends).
     pub fn ring_authority_auto_flip(mut self, enabled: bool) -> Self {
         self.ring_authority_auto_flip = enabled;
         self
@@ -3217,78 +3220,104 @@ impl MaintenanceService {
             }
         }
 
-        // #371 staged upgrade: piggyback the leader's rollup tick to
-        // consider auto-flipping the ring-cursor authority once the fleet
-        // has fully rolled to 0.7.
-        self.maybe_auto_flip_ring_authority(runtime.store.schema())
-            .await;
+        self.check_ring_authority(runtime.store.schema()).await;
     }
 
-    /// #371 staged rolling upgrade. On the maintenance leader, flip the
-    /// ring-cursor authority `columns -> ledger` once every fresh-heartbeat
-    /// runtime has reported flip-aware (a non-NULL `binary_version` >= the
-    /// min flip version) continuously for the configured stable period.
+    /// Report which representation holds the ring cursors, and with
+    /// `ring_authority_auto_flip` move them from the columns to the ledger once
+    /// every live runtime has been able to read it for the stable period.
     ///
-    /// The stable window is tracked in-process: the first tick that sees a
-    /// clean fleet stamps `ring_authority_flip_aware_since`; any tick that
-    /// sees a blocking (fresh, not-flip-aware) runtime resets it. This
-    /// absorbs a slow rolling deploy where an old binary briefly disappears
-    /// and reappears without prematurely flipping out from under it. The
-    /// flip itself re-checks the gate transactionally in
-    /// `awa.flip_ring_authority` (without `--force`), so a race between the
-    /// window expiring here and a fresh old binary registering cannot flip
-    /// unsafely.
-    async fn maybe_auto_flip_ring_authority(&self, schema: &str) {
-        if !self.ring_authority_auto_flip {
-            return;
-        }
-
+    /// The period is tracked in this process: a tick that sees a runtime that
+    /// can't read the ledger starts it again, so a slow rolling deploy in which
+    /// an old binary disappears for a moment doesn't trigger the flip. The flip
+    /// repeats the check in its own transaction and refuses if an old binary
+    /// has registered since.
+    async fn check_ring_authority(&self, schema: &str) {
         let status = match awa_model::storage::ring_authority_status(&self.pool, schema).await {
             Ok(status) => status,
             Err(err) => {
-                debug!(error = %err, schema, "ring authority status unavailable; skipping auto-flip");
+                debug!(error = %err, schema, "ring authority status unavailable");
                 return;
             }
         };
 
-        if status.authority == "ledger" {
-            return; // already flipped (one-way); nothing to do
+        let on_ledger = status.authority == "ledger";
+        self.metrics.record_storage_ring_ledger(on_ledger);
+        if on_ledger {
+            return;
         }
 
-        // Track the continuously-clean window in-process.
+        // An empty fleet may be one that can't be seen, so it isn't ready.
+        let ready = status.blocking_instances == 0 && status.live_instances > 0;
+        let was_ready = self
+            .ring_authority_ready_reported
+            .lock_unpoisoned()
+            .replace(ready);
+        if was_ready != Some(ready) {
+            self.log_ring_authority(schema, &status, ready);
+        }
+
+        if !self.ring_authority_auto_flip {
+            return;
+        }
+
         let ready_since = {
             let mut since = self.ring_authority_flip_aware_since.lock_unpoisoned();
-            if status.blocking_instances > 0 || status.live_instances == 0 {
-                // A pre-flip binary is live (or the fleet is momentarily
-                // empty — never flip a fleet we cannot see). Reset the
-                // window.
+            if !ready {
                 *since = None;
                 return;
             }
             *since.get_or_insert_with(Instant::now)
         };
-
         if ready_since.elapsed() < self.ring_authority_auto_flip_stable_period {
-            return; // fleet clean, but not yet for long enough
+            return;
         }
 
         match awa_model::storage::flip_ring_authority(&self.pool, schema, false).await {
-            Ok(result) => {
+            Ok(authority) => {
+                self.metrics
+                    .record_storage_ring_ledger(authority == "ledger");
                 warn!(
                     schema,
-                    authority = %result,
-                    flip_aware_instances = status.flip_aware_instances,
-                    stable_period_secs = self.ring_authority_auto_flip_stable_period.as_secs(),
-                    "#371 auto-flipped ring-cursor authority columns -> ledger: fleet fully \
-                     flip-aware for the stable period; dead-tuple-free rotation now active"
+                    authority = %authority,
+                    runtimes = status.flip_aware_instances,
+                    "moved the storage rings to their ledger; rolling back to 0.6 is no longer \
+                     possible"
                 );
             }
             Err(err) => {
-                // A blocking binary re-registered between the window check
-                // and the transactional gate: reset and wait again.
-                warn!(error = %err, schema, "auto-flip refused by the transactional gate; will retry");
+                warn!(error = %err, schema, "could not move the storage rings to their ledger; will retry");
                 *self.ring_authority_flip_aware_since.lock_unpoisoned() = None;
             }
+        }
+    }
+
+    fn log_ring_authority(
+        &self,
+        schema: &str,
+        status: &awa_model::storage::RingAuthorityStatus,
+        ready: bool,
+    ) {
+        if !ready {
+            info!(
+                schema,
+                blocking_runtimes = status.blocking_instances,
+                "the storage rings still use the cursors that 0.6 workers share, and a live \
+                 worker needs them"
+            );
+        } else if self.ring_authority_auto_flip {
+            warn!(
+                schema,
+                stable_period_secs = self.ring_authority_auto_flip_stable_period.as_secs(),
+                "every live worker runs 0.7; if that stays so for the stable period, the storage \
+                 rings move to their ledger and rolling back to 0.6 is no longer possible"
+            );
+        } else {
+            info!(
+                schema,
+                "every live worker runs 0.7, and rolling back to 0.6 is still possible; when you \
+                 no longer need that, run `awa storage flip-ring-authority`"
+            );
         }
     }
 
@@ -9136,6 +9165,95 @@ mod tests {
             );
         }
         assert!(service.rescue_sweeps.lock().expect("sweeps").is_empty());
+        pool.close().await;
+    }
+
+    /// An upgraded database stays on the cursors it shares with 0.6 until an
+    /// operator flips it, unless the runtime opts in to doing that itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_leader_flips_the_ring_authority_only_when_told_to() {
+        let _guard = db_test_mutex().lock().await;
+        let pool = setup_pool(4).await;
+        reset_schema(&pool).await;
+        migrations::run(&pool).await.expect("migrations");
+        sqlx::query(
+            "UPDATE awa.ring_cursor_authority SET authority = 'columns', flipped_at = NULL",
+        )
+        .execute(&pool)
+        .await
+        .expect("return to the columns");
+        for ring in ["queue", "lease", "claim"] {
+            sqlx::query(awa_model::audited_sql(format!(
+                "UPDATE awa.{ring}_ring_state AS state \
+                 SET current_slot = cursor.slot, generation = cursor.generation \
+                 FROM (SELECT slot, generation FROM awa.{ring}_ring_rotations \
+                       ORDER BY generation DESC LIMIT 1) AS cursor"
+            )))
+            .execute(&pool)
+            .await
+            .expect("restore the columns");
+        }
+        let authority = || async {
+            sqlx::query_scalar::<_, String>("SELECT authority FROM awa.ring_cursor_authority")
+                .fetch_one(&pool)
+                .await
+                .expect("authority")
+        };
+        let runtime = QueueStorageRuntime::new(
+            QueueStorageConfig::default(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .expect("runtime");
+        let service = MaintenanceService::new(
+            pool.clone(),
+            metrics_for_test(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            CancellationToken::new(),
+            Arc::new(Vec::new()),
+            InFlightMap::default(),
+            RuntimeStorage::QueueStorage(runtime),
+            Arc::new(HashMap::new()),
+            Arc::new(HashMap::new()),
+        )
+        .ring_authority_auto_flip_stable_period(Duration::ZERO);
+        let reported = |service: &MaintenanceService| {
+            *service
+                .ring_authority_ready_reported
+                .lock()
+                .expect("reported")
+        };
+
+        service.check_ring_authority("awa").await;
+        assert_eq!(
+            reported(&service),
+            Some(false),
+            "no live runtime is visible"
+        );
+
+        sqlx::query(
+            "INSERT INTO awa.runtime_instances ( \
+                instance_id, hostname, pid, version, binary_version, storage_capability, \
+                transition_role, started_at, last_seen_at, snapshot_interval_ms, healthy, \
+                postgres_connected, poll_loop_alive, heartbeat_alive, maintenance_alive, \
+                shutting_down, leader, global_max_workers, queues \
+             ) VALUES ( \
+                gen_random_uuid(), 'flip-test', 1, '0.7.0', '0.7.0', 'queue_storage', \
+                'queue_storage_target', now(), now(), 1000, TRUE, TRUE, TRUE, TRUE, TRUE, \
+                FALSE, TRUE, NULL, '[]'::jsonb \
+             )",
+        )
+        .execute(&pool)
+        .await
+        .expect("a live 0.7 runtime");
+        service.check_ring_authority("awa").await;
+        assert_eq!(reported(&service), Some(true));
+        assert_eq!(authority().await, "columns", "off by default");
+
+        let service = service.ring_authority_auto_flip(true);
+        service.check_ring_authority("awa").await;
+        assert_eq!(authority().await, "ledger");
         pool.close().await;
     }
 

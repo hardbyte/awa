@@ -1,6 +1,6 @@
 # Upgrading from 0.6 to 0.7
 
-This guide takes a running 0.6 fleet to 0.7 without downtime for your application. You migrate the database first, then roll the workers and producers. Jobs keep running throughout, apart from a pause of a few seconds while the migration holds its locks.
+This guide takes a running 0.6 fleet to 0.7 without downtime for your application. You migrate the database first, then roll the workers and producers. Jobs keep running throughout, apart from a pause while the migration holds its locks: a few seconds on a small, quiet database, and 19 seconds on one production database.
 
 **We recommend going to [0.6.23](https://github.com/hardbyte/awa/releases/tag/v0.6.23) first**, every process and `awa migrate`. Before 0.6.23, a job cancelled at the moment it came due could still run. Workers up to 0.6.20 also have the [cron problem](#2-migrate) below.
 
@@ -89,19 +89,22 @@ Deploy 0.7 as you would any release. 0.6 and 0.7 processes work side by side on 
 
 Migrating first matters: a 0.7 worker refuses to start on a 0.6 schema.
 
-**Decide when to give up the way back.** About 10 minutes after the last 0.6 worker is gone, the maintenance leader switches the storage rings to their 0.7 bookkeeping. That is the point of no return: see [Roll back](#roll-back). To be able to go back for longer, start every 0.7 worker with `ring_authority_auto_flip(false)` on the client builder (Python: `client.start(ring_authority_auto_flip=False)`). The switch also never happens while a 0.6 worker is live. Check the state at any time:
+**You can go back to 0.6 until you switch the storage rings to their 0.7 bookkeeping.** That switch is the point of no return (see [Roll back](#roll-back)), and it waits for you: [Finish](#4-finish) has the command. Check the state at any time:
 
 ```bash
 awa --database-url "$DATABASE_URL" storage flip-ring-authority --check
 ```
 
-`authority=columns` means you can still roll back. `authority=ledger` means the switch has happened. Only workers count in this check, so roll your producers before you stop the last 0.6 worker.
+`authority=columns` means you can still roll back. `authority=ledger` means the switch has happened. The maintenance leader reports the same as the metric `awa.storage.ring_ledger`: 0 before the switch and 1 after it. Use its maximum, because a former leader repeats its last value.
+
+Release candidates up to rc.3 switch by themselves 10 minutes after the last 0.6 worker is gone. If one may still lead maintenance, start it with `ring_authority_auto_flip(false)` (Python: `client.start(ring_authority_auto_flip=False)`).
 
 ## 4. Finish
 
-1. Stop the last 0.6 worker. The switch follows by itself, unless you turned that off. To run it at once, use `awa storage flip-ring-authority` as the schema owner.
-2. Build the indexes that make finding jobs by tag fast, as the migrator: `awa storage build-tag-index --wait`. See [Building the tag indexes](finding-jobs.md#building-the-tag-indexes).
-3. Import the 0.7 [Grafana dashboards and alert rules](grafana/README.md).
+1. Stop the last 0.6 worker. Roll your producers before the next step too, because its check counts only workers.
+2. When you no longer need to go back to 0.6, run `awa storage flip-ring-authority` as the schema owner. It refuses while a 0.6 worker is live. Until you run it, each turn of the storage rings updates the same few rows, as in 0.6. Run it before you upgrade to 0.8. To have the maintenance leader do it, once every worker has run 0.7 for 10 minutes, start the workers with `ring_authority_auto_flip(true)` (Python: `client.start(ring_authority_auto_flip=True)`).
+3. Build the indexes that make finding jobs by tag fast, as the migrator: `awa storage build-tag-index --wait`. See [Building the tag indexes](finding-jobs.md#building-the-tag-indexes).
+4. Import the 0.7 [Grafana dashboards and alert rules](grafana/README.md).
 
 You are done. We recommend one more step once every worker runs 0.7.0 or later: turn on [parked slots and compact claim routing](parked-slots-and-claim-routing.md), which new databases have on from the start. They keep [one stalled queue or a long job from holding up storage cleanup](troubleshooting.md#queue-ring-stops-wrapping-behind-an-unclaimed-lane) for the others, and make claims cheaper. An upgrade leaves both off, because a worker from before 0.7 can't clean up parked jobs.
 

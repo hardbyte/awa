@@ -355,6 +355,7 @@ Published by the maintenance leader every `queue_stats_interval`.
 | `awa.ring.current_slot` | Gauge | ring | Slot that each ring writes to |
 | `awa.ring.generation` | Gauge | ring | Goes up by one with each rotation. Alert when it stands still while rows pile up |
 | `awa.storage.state` | Gauge | `awa.storage.state`, `awa.storage.current_engine`, `awa.storage.active_engine`, `awa.storage.prepared_engine` | Always `1`; the labels carry the state |
+| `awa.storage.ring_ledger` | Gauge | none | From the maintenance leader: `0` while an upgraded database can still go back to 0.6, `1` after the switch. Take the maximum |
 | `awa.storage.transition_ready` | Gauge | `awa.storage.action` | `1` when that step of the 0.5 to 0.6 storage transition can run, `0` when something blocks it |
 | `awa.storage.live_runtime_capability` | Gauge | `awa.storage.capability` | Live runtimes, by the storage they support |
 | `awa.storage.canonical_live_backlog` | Gauge | | Unfinished jobs left on the old engine |

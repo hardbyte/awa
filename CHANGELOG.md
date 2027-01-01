@@ -16,6 +16,18 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ### Changed
 
+- **An upgraded database keeps its way back to 0.6 until you give it up.** The
+  maintenance leader used to move the storage rings to their 0.7 bookkeeping 10
+  minutes after the last 0.6 worker was gone, and a 0.6 worker can't maintain the
+  storage after that. Now you run `awa storage flip-ring-authority` when you no
+  longer need to go back. `ring_authority_auto_flip` is off by default; set it to
+  `true` for the old behaviour. Release candidates up to rc.3 still switch by
+  themselves while one of them leads. New databases start switched.
+- **Workers say where that switch stands.** The maintenance leader logs whether a
+  worker still holds it back, and the new metric `awa.storage.ring_ledger` is 1
+  once it has happened.
+- **Python logs what a migration did.** `migrate()` writes the schema versions and
+  the time it took to the logger `awa.migrations`, at `INFO`.
 - **Batch operations handle more than 100 jobs a second.** The maintenance
   leader ran one chunk of 100 jobs a second, however quickly it finished. It now
   goes on for up to half a second at a time. This speeds up `awa dlq retry-bulk`,

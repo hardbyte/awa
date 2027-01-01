@@ -108,8 +108,9 @@ function and the Rust rotate/prune seams branch on it.
   interleaved 0.6.2 rotator advanced the columns past. Cursor reads come from the
   columns. So a mixed fleet is correct and the ledger is a faithful, ready-to-
   promote copy.
-- **Flip (one-way `columns → ledger`).** `awa storage flip-ring-authority`, or
-  the maintenance leader's auto-flip once the whole fresh fleet has reported a
+- **Flip (one-way `columns → ledger`).** `awa storage flip-ring-authority`, or,
+  when the workers opt in with `ring_authority_auto_flip(true)`, the maintenance
+  leader once the whole fresh fleet has reported a
   0.7+ `binary_version` (an additive `awa.runtime_instances` column; 0.6 rows
   leave it NULL) continuously for a stable period. The flip is transactional
   across all three rings: it takes the three singletons `FOR UPDATE` (serializing
@@ -159,7 +160,8 @@ function and the Rust rotate/prune seams branch on it.
 **Negative / limits**
 
 - The upgrade is now **two operator-visible phases** (roll the fleet, then flip)
-  rather than one. The flip can be automated (the maintenance auto-flip), but
+  rather than one. The flip can be automated, but that is off by
+  default: it ends the way back to 0.6, so the operator picks the moment. And
   reaching the dead-tuple-free ledger regime is not instantaneous on upgrade — a
   cluster left in compat authority keeps the pre-#371 singleton churn (bounded by
   rotation cadence, reclaimable when the horizon is clear) until it flips. This

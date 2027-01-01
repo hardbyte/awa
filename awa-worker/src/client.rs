@@ -297,7 +297,7 @@ impl ClientBuilder {
             callback_rescue_interval: None,
             rescue_pass_budget: None,
             rescue_pass_max_rows: None,
-            ring_authority_auto_flip: true,
+            ring_authority_auto_flip: false,
             periodic_jobs: Vec::new(),
             periodic_reconciliation: None,
             global_max_workers: None,
@@ -889,14 +889,14 @@ impl ClientBuilder {
     }
 
     /// Whether this runtime, as maintenance leader, may finish an upgrade from
-    /// 0.6 on its own (default: true).
+    /// 0.6 on its own (default: false).
     ///
-    /// Once every live runtime has been on 0.7 for 10 minutes, the leader moves
-    /// the ring cursors to their append-only ledger. After that a 0.6 worker
-    /// can no longer turn the storage rings, so rolling back to 0.6 is not
-    /// possible. Pass `false` to keep that option open, on every runtime that
-    /// may lead, and run `awa storage flip-ring-authority` when you no longer
-    /// need it.
+    /// Finishing moves the ring cursors to their append-only ledger. After that
+    /// a 0.6 worker can no longer turn the storage rings, so rolling back to
+    /// 0.6 is not possible. By default that waits for you to run
+    /// `awa storage flip-ring-authority`. With `true`, the leader does it once
+    /// every live runtime has been on 0.7 for 10 minutes. A database created by
+    /// 0.7 starts on the ledger, so this has no effect there.
     pub fn ring_authority_auto_flip(mut self, enabled: bool) -> Self {
         self.ring_authority_auto_flip = enabled;
         self
@@ -3717,11 +3717,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ring_authority_auto_flip_is_on_unless_turned_off() {
+    async fn ring_authority_auto_flip_is_off_unless_turned_on() {
         let builder = || Client::builder(lazy_pool()).queue("q", QueueConfig::default());
-        assert!(builder().build().unwrap().ring_authority_auto_flip);
-        let off = builder().ring_authority_auto_flip(false).build().unwrap();
-        assert!(!off.ring_authority_auto_flip);
+        assert!(!builder().build().unwrap().ring_authority_auto_flip);
+        let on = builder().ring_authority_auto_flip(true).build().unwrap();
+        assert!(on.ring_authority_auto_flip);
     }
 
     #[tokio::test]

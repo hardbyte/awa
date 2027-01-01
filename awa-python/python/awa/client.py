@@ -31,6 +31,7 @@ from awa._awa import (
 )
 
 from . import _trace
+from ._migrate import log_migration
 
 T = TypeVar("T")
 
@@ -338,8 +339,13 @@ class AsyncClient:
         )
 
     async def migrate(self) -> None:
-        """Run database migrations."""
-        return await self._raw.migrate()
+        """Run database migrations.
+
+        Logs the schema versions and the time taken to the ``awa.migrations``
+        logger at ``INFO``.
+        """
+        with log_migration() as done:
+            done(await self._raw.migrate())
 
     async def install_queue_storage(
         self,
@@ -1128,7 +1134,7 @@ class AsyncClient:
         rescue_pass_budget_ms: int | None = None,
         rescue_pass_max_rows: int | None = None,
         terminal_count_rollup_interval_ms: int | None = None,
-        ring_authority_auto_flip: bool = True,
+        ring_authority_auto_flip: bool = False,
         queue_storage_schema: str | None = None,
         queue_storage_queue_slot_count: int = DEFAULT_QUEUE_STORAGE_QUEUE_SLOT_COUNT,
         queue_storage_lease_slot_count: int = DEFAULT_QUEUE_STORAGE_LEASE_SLOT_COUNT,
@@ -1198,12 +1204,11 @@ class AsyncClient:
         ``deadlock_timeout`` or the statement's lock waits can reach
         ``statement_timeout``. Neither limit bounds the entire prune.
 
-        ``ring_authority_auto_flip=False`` keeps a rollback to 0.6 possible.
-        By default, once every live runtime has been on 0.7 for 10 minutes, the
-        maintenance leader moves the ring cursors to a form that 0.6 workers
-        cannot advance. Set it on every runtime that may lead, and run
-        ``awa storage flip-ring-authority`` when you no longer need to roll
-        back.
+        An upgraded database can go back to 0.6 until the ring cursors move to
+        a form that 0.6 workers cannot advance. Run
+        ``awa storage flip-ring-authority`` for that when you no longer need to
+        roll back. With ``ring_authority_auto_flip=True`` the maintenance leader
+        does it once every live runtime has been on 0.7 for 10 minutes.
 
         ``maintenance_leader=False`` keeps this runtime from ever contending
         for maintenance leadership. It still claims and runs jobs, heartbeats,
@@ -1426,8 +1431,13 @@ class Client:
         )
 
     def migrate(self) -> None:
-        """Run database migrations."""
-        return self._raw.migrate_sync()
+        """Run database migrations.
+
+        Logs the schema versions and the time taken to the ``awa.migrations``
+        logger at ``INFO``.
+        """
+        with log_migration() as done:
+            done(self._raw.migrate_sync())
 
     def install_queue_storage(
         self,

@@ -1054,8 +1054,8 @@ enum StorageCommands {
     /// flipping to `ledger` mode enables the dead-tuple-free rotation of
     /// #371. Refuses if any fresh-heartbeat runtime is not known to be
     /// flip-aware (an old or pre-flip binary may still be reading the compat
-    /// columns) unless `--force` is given. The maintenance loop also
-    /// auto-flips once the fleet has been fully 0.7 for a stable period.
+    /// columns) unless `--force` is given. Rolling back to 0.6 is not
+    /// possible afterwards.
     FlipRingAuthority {
         /// Queue-storage schema to flip.
         #[arg(long, default_value = "awa")]

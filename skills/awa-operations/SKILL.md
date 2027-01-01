@@ -131,12 +131,13 @@ current worked example and its shape generalizes:
    A 0.7 worker refuses to start on the old schema. A 0.6 process that calls
    `migrate()` at startup fails on the new one, so move that call to a deploy
    step first.
-5. **Promote ring authority only after the fleet is fully 0.7.** Use
-   `awa storage flip-ring-authority`, or let maintenance auto-flip once every
-   worker has been 0.7 for 10 minutes. A live 0.6 worker holds the auto-flip
-   back. To keep a rollback to 0.6 possible for longer, build every 0.7 worker
-   with `ring_authority_auto_flip(false)` (Python:
-   `client.start(ring_authority_auto_flip=False)`) and flip by hand later.
+5. **Promote ring authority only after the fleet is fully 0.7** and nobody needs
+   to go back to 0.6: `awa storage flip-ring-authority`. It does not happen by
+   itself, unless the workers start with `ring_authority_auto_flip(true)`
+   (Python: `client.start(ring_authority_auto_flip=True)`), which flips once
+   every worker has been 0.7 for 10 minutes. The metric
+   `awa.storage.ring_ledger` is 1 after the flip. Release candidates up to rc.3
+   flip by themselves.
 
 Crash-safety facts to respect:
 

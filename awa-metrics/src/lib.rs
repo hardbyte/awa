@@ -105,6 +105,7 @@ pub mod names {
     pub const STORAGE_CANONICAL_LIVE_BACKLOG: &str = "awa.storage.canonical_live_backlog";
     pub const STORAGE_LIVE_RUNTIME_CAPABILITY: &str = "awa.storage.live_runtime_capability";
     pub const STORAGE_STATE: &str = "awa.storage.state";
+    pub const STORAGE_RING_LEDGER: &str = "awa.storage.ring_ledger";
     pub const RING_CURRENT_SLOT: &str = "awa.ring.current_slot";
     pub const RING_GENERATION: &str = "awa.ring.generation";
 }
@@ -321,6 +322,11 @@ pub struct AwaMetrics {
     pub storage_live_runtime_capability: Gauge<i64>,
     /// One-hot info gauge for the current storage transition state and engines.
     pub storage_state: Gauge<i64>,
+    /// Whether the storage rings keep their cursors in the ledger (1), so that
+    /// 0.6 workers can't turn them, or still in the columns 0.6 uses (0). Only
+    /// the maintenance leader reports it and a former leader repeats its last
+    /// value, so take the maximum.
+    pub storage_ring_ledger: Gauge<i64>,
     /// Maintenance ring rotation attempts, attributed to (ring, outcome,
     /// blocker). For Rotated outcomes the `awa.ring.blocker` attribute is
     /// "none"; for SkippedBusy it carries the per-ring blocker label
@@ -762,6 +768,11 @@ impl AwaMetrics {
             storage_transition_ready: meter
                 .i64_gauge(names::STORAGE_TRANSITION_READY)
                 .with_description("Storage transition readiness by action (1 = ready, 0 = blocked)")
+                .with_unit("{state}")
+                .build(),
+            storage_ring_ledger: meter
+                .i64_gauge(names::STORAGE_RING_LEDGER)
+                .with_description("Whether the storage rings use the ledger (1) or the columns that 0.6 workers share (0)")
                 .with_unit("{state}")
                 .build(),
             storage_canonical_live_backlog: meter
@@ -1475,6 +1486,11 @@ impl AwaMetrics {
         )];
         self.storage_transition_ready
             .record(if ready { 1 } else { 0 }, &attrs);
+    }
+
+    /// Record whether the storage rings keep their cursors in the ledger.
+    pub fn record_storage_ring_ledger(&self, ledger: bool) {
+        self.storage_ring_ledger.record(i64::from(ledger), &[]);
     }
 
     /// Record canonical live backlog for the storage transition.

@@ -102,7 +102,7 @@ v043 ([ADR-040](adr/040-append-only-ring-rotation-ledger.md)) moves the position
 2. **The switch** to `ledger` happens once every worker is on 0.7. It is one-way. Under the ring locks it checks the ledgers against the columns, overwrites the old columns with invalid values, and installs a trigger that rejects a rotation in the old style.
 3. **0.8** removes the old columns.
 
-**When the switch happens.** The maintenance leader switches after every worker with a heartbeat in the last 90 seconds has reported 0.7 for 10 minutes without a break. A 0.6 worker that shows up restarts the 10 minutes. The time is not configurable. `awa storage flip-ring-authority` switches at once, and refuses while a live worker is not known to be on 0.7. `--force` overrides that; use it only if you are sure that no older binary is running. `--check` changes nothing, and exits 2 while a worker blocks the switch. Add `--schema` for a custom storage schema.
+**When the switch happens.** You run `awa storage flip-ring-authority`. It refuses while a live worker is not known to be on 0.7. `--force` overrides that; use it only if you are sure that no older binary is running. `--check` changes nothing, and exits 2 while a worker blocks the switch. Add `--schema` for a custom storage schema.
 
 **Older binaries after the switch.**
 

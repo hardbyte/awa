@@ -28,7 +28,6 @@ from awa._awa import (
     # Functions
     derive_kind,
     cron_next_fire_times,
-    migrate,
     migrations,
     migrations_range,
     current_migration_version,
@@ -58,6 +57,7 @@ from awa._awa import (
     MAX_OUTPUT_BYTES,
 )
 
+from awa._migrate import migrate
 from awa.client import (
     AsyncClient,
     BatchOperation,
