@@ -484,16 +484,11 @@ impl Context {
                 }
             }
             _ => {
-                super::mia::mark_exhausted_in_queue(
-                    &self.shared,
-                    super::mia::TRAIN_QUEUE,
-                    flag::DLQ_PURGED,
-                );
-                let bulk = JobFilter::new().queue(super::mia::TRAIN_QUEUE);
+                let shared = self.shared.clone();
                 if let Some(count) = self
                     .timed(
                         "dlq_bulk_purge",
-                        dlq::purge_dlq_matching(&pool, &bulk, false),
+                        super::mia::purge_training_dead_letters(&shared, &pool),
                     )
                     .await
                 {

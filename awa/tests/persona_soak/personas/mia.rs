@@ -10,9 +10,11 @@ use super::super::ledger::{expect, flag};
 use super::super::rng::Rng;
 use super::super::shared::Shared;
 use super::{attach_events, backoff, queue, register_rows, tune};
-use awa::model::{insert, insert_many};
+use awa::model::filter::MAX_PAGE_LIMIT;
+use awa::model::{dlq, insert, insert_many, AwaError, DlqPage, JobFilter};
 use awa::{Client, InsertOpts, JobArgs, JobContext, JobError, JobResult, QueueConfig, Worker};
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -265,6 +267,35 @@ pub async fn run(shared: Arc<Shared>) -> Result<(), String> {
     fleet.shutdown_all(Duration::from_secs(30), &shared).await;
     producer_pool.close().await;
     Ok(())
+}
+
+/// Purges every dead letter of the training queue, flagging each in the ledger first.
+///
+/// The ids come from the DLQ. Training jobs are expected to complete, so those that end
+/// there lost their last attempt to a killed process. The rescue that moved them reports
+/// `Rescued`, not `Exhausted`, and only to a leader with a handler for their kind.
+pub async fn purge_training_dead_letters(shared: &Shared, pool: &PgPool) -> Result<u64, AwaError> {
+    let filter = JobFilter::new().queue(TRAIN_QUEUE);
+    let page = DlqPage {
+        limit: MAX_PAGE_LIMIT,
+        ..Default::default()
+    };
+    let rows = dlq::find_dlq(pool, &filter, page).await?;
+    let ids: Vec<i64> = rows.iter().map(|row| row.job.id).collect();
+    if !mark_training_purge(shared, &ids) {
+        return Ok(0);
+    }
+    dlq::purge_dlq_matching(pool, &filter, false).await
+}
+
+/// Flags the training queue's dead letters, listed up to [`MAX_PAGE_LIMIT`], as purged.
+/// Returns whether to purge them: not when there are none, or when the list may be cut.
+pub fn mark_training_purge(shared: &Shared, ids: &[i64]) -> bool {
+    if ids.is_empty() || ids.len() as i64 >= MAX_PAGE_LIMIT {
+        return false;
+    }
+    shared.ledger.mark_many(ids, flag::DLQ_PURGED);
+    true
 }
 
 /// Flags Mia's exhausted jobs on `queue`: the rows a DLQ operation filtered to that

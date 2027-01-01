@@ -13,6 +13,7 @@ use super::super::ledger::flag;
 use super::super::rng::{percentile, Rng};
 use super::super::shared::Shared;
 use super::{alex, mia};
+use awa::model::filter::MAX_PAGE_LIMIT;
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -620,7 +621,17 @@ pub async fn run_ui_operator(shared: Arc<Shared>) -> Result<(), String> {
                     )
                     .await;
                 } else {
-                    mia::mark_exhausted_in_queue(&shared, mia::TRAIN_QUEUE, flag::DLQ_PURGED);
+                    let listed = http
+                        .get(
+                            "/api/dlq",
+                            &format!("/api/dlq?queue={}&limit={MAX_PAGE_LIMIT}", mia::TRAIN_QUEUE),
+                        )
+                        .await
+                        .json()
+                        .unwrap_or(Value::Null);
+                    if !mia::mark_training_purge(&shared, &ids_of(&listed)) {
+                        continue;
+                    }
                     http.post(
                         "/api/dlq/bulk-purge",
                         "/api/dlq/bulk-purge",
