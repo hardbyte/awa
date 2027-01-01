@@ -24,6 +24,8 @@ To enqueue in the same transaction as a business write, use an API that takes yo
 
 Memory runs out sooner than that. While the batch runs, the PostgreSQL backend needs 10 to 20 times the payload (1 to 2 GB for a 100 MB batch), and the client about four times. A PostgreSQL server that runs out of memory can restart, which breaks every connection. Keep one batch to tens of megabytes. For more, use `insert_many_copy`: with 10,000 or 100,000 rows and the same 100 MB, the backend needed under 150 MB.
 
+On Linux with glibc, a Python client returns the memory that a batch of 500 jobs or more used to the system soon after the batch ends: after one second, or after 100 times as long as it took the last time if that is longer. Between batches that follow each other closely, some of it stays in the process. Returning memory can pause the whole program, for longer the more memory it holds itself: 56 ms with 1 GB and 167 ms with 3 GB in one test. After a pass that takes more than 100 ms of CPU time, awa stops doing this for the life of the process. Rust programs choose their own allocator, and awa leaves it alone.
+
 Direct producers must use the same queue-storage settings as the workers; see [Producer path choice](../configuration.md#producer-path-choice).
 
 ## Claim: one round trip per batch

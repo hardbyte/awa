@@ -13,13 +13,14 @@
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 use pyo3_async_runtimes::generic::{self, ContextExt, Runtime};
 use pyo3_async_runtimes::TaskLocals;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::Write;
 use std::pin::Pin;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, TryLockError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -55,7 +56,8 @@ impl Completion {
 impl Drop for Completion {
     fn drop(&mut self) {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        state.callbacks -= 1;
+        // A child forked inside a callback has already forgotten it.
+        state.callbacks = state.callbacks.saturating_sub(1);
         if state.callbacks == 0 {
             IDLE.notify_all();
         }
@@ -162,6 +164,11 @@ where
     generic::future_into_py_with_locals::<BridgeRuntime, _, _>(py, locals, future)
 }
 
+/// Run `future` in the background. Interpreter shutdown cancels and joins it.
+pub(crate) fn spawn_tracked(future: impl Future<Output = ()> + Send + 'static) {
+    drop(BridgeRuntime::spawn(future));
+}
+
 pub(crate) fn get_current_locals(py: Python<'_>) -> PyResult<TaskLocals> {
     match BridgeRuntime::get_task_locals() {
         Some(locals) => Ok(locals),
@@ -211,7 +218,28 @@ pub(crate) fn _shutdown_async_bridge(py: Python<'_>) {
     });
 }
 
+/// Forget the work of the parent process. A forked child has no threads to
+/// finish it, so its exit would wait forever.
+#[pyfunction]
+fn _forget_parent_tasks() {
+    // The thread that held a locked `STATE` is gone, so waiting for it would hang.
+    let mut state = match STATE.try_lock() {
+        Ok(state) => state,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => return,
+    };
+    state.tasks.clear();
+    state.callbacks = 0;
+}
+
 pub(crate) fn register_shutdown(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let os = m.py().import("os")?;
+    // Missing on Windows, which can't fork.
+    if let Ok(register_at_fork) = os.getattr("register_at_fork") {
+        let hook = PyDict::new(m.py());
+        hook.set_item("after_in_child", wrap_pyfunction!(_forget_parent_tasks, m)?)?;
+        register_at_fork.call((), Some(&hook))?;
+    }
     let shutdown = wrap_pyfunction!(_shutdown_async_bridge, m)?;
     m.py()
         .import("atexit")?
