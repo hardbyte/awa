@@ -37,10 +37,13 @@ pub enum Persona {
     Txn,
     /// A runtime with few connections, all of them taken away now and then.
     SmallPool,
+    /// An outage that dead-letters a whole batch of jobs, which an operator then retries or
+    /// purges in one bulk operation.
+    DeadLetters,
 }
 
 impl Persona {
-    pub const ALL: [Persona; 16] = [
+    pub const ALL: [Persona; 17] = [
         Persona::Mia,
         Persona::Tom,
         Persona::Priya,
@@ -57,6 +60,7 @@ impl Persona {
         Persona::ClaimAbandon,
         Persona::Txn,
         Persona::SmallPool,
+        Persona::DeadLetters,
     ];
 
     pub fn name(self) -> &'static str {
@@ -77,6 +81,7 @@ impl Persona {
             Persona::ClaimAbandon => "abandon",
             Persona::Txn => "txn",
             Persona::SmallPool => "smallpool",
+            Persona::DeadLetters => "deadletters",
         }
     }
 
@@ -97,7 +102,7 @@ impl FromStr for Persona {
             .into_iter()
             .find(|persona| persona.name() == value.trim().to_ascii_lowercase())
             .ok_or_else(|| {
-                format!("unknown persona {value:?}; expected one of mia,tom,priya,sam,alex,chaos,watchers,support,uiops,impatient,python,fanout,shardops,abandon,txn,smallpool")
+                format!("unknown persona {value:?}; expected one of mia,tom,priya,sam,alex,chaos,watchers,support,uiops,impatient,python,fanout,shardops,abandon,txn,smallpool,deadletters")
             })
     }
 }
@@ -185,6 +190,10 @@ pub struct SoakConfig {
     /// How long the stall may wait to connect and take its table locks before it is
     /// reported as not started.
     pub completion_stall_acquire_timeout: Duration,
+    /// Dead-letter persona: jobs in each bulk retry or purge, and the time between rounds.
+    /// Independent of `scale`.
+    pub dead_letters: usize,
+    pub dead_letters_every: Duration,
     /// Queue and claim ring rotation intervals and the prune lock timeout of every
     /// in-process runtime. Unset keeps the library defaults.
     pub queue_rotate_interval: Option<Duration>,
@@ -551,6 +560,10 @@ impl SoakConfig {
             completion_stall_memory_limit_mib: env_parse("AWA_SOAK_COMPLETION_STALL_MEMORY_MIB")
                 .unwrap_or(128.0),
             completion_stall_acquire_timeout: scaled_timeout(Duration::from_secs(30)),
+            dead_letters: env_parse("AWA_SOAK_DEAD_LETTERS").unwrap_or(10_000),
+            dead_letters_every: Duration::from_secs(
+                env_parse("AWA_SOAK_DEAD_LETTERS_EVERY_SECONDS").unwrap_or(300),
+            ),
             queue_rotate_interval: env_parse::<u64>("AWA_SOAK_QUEUE_ROTATE_MS")
                 .map(Duration::from_millis),
             claim_rotate_interval: env_parse::<u64>("AWA_SOAK_CLAIM_ROTATE_MS")
