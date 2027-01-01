@@ -1152,10 +1152,10 @@ impl Dispatcher {
                     aging_escalated = false;
                     claimed = claim_with(self.config.priority_aging_interval).await;
                 }
-                // A job that has waited longer than 32,767 intervals, 22 days
-                // at the default, overflows the same way without escalation.
-                // Age the lane in longer steps, and at last not at all, so
-                // that it can be claimed.
+                // Before migration v081, a job that has waited longer than
+                // 32,767 intervals, 22 days at the default, overflows the same
+                // way without escalation. Age the lane in longer steps, and at
+                // last not at all, so that it can be claimed.
                 for longer in [100, 100_000, 0] {
                     if !claimed.as_ref().is_err_and(is_numeric_overflow) {
                         break;
