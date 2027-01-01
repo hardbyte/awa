@@ -382,6 +382,7 @@ dependencies = [
  "chrono",
  "opentelemetry",
  "opentelemetry-otlp",
+ "opentelemetry-proto",
  "opentelemetry_sdk",
  "proptest",
  "reqwest 0.12.28",

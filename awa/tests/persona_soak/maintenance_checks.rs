@@ -2,18 +2,19 @@
 //! (`maintenance-metrics.jsonl`) against the declared intents:
 //!
 //! - every ring's `awa.ring.generation` keeps advancing, unless rotation reports the ring
-//!   idle or filling, or the ready lanes pinning it are explained. A leader in this process
+//!   idle or filling, or the ready lanes pinning it are explained. A captured leader
 //!   that records no rotation outcome at all is stuck, not idle;
 //! - prune `blocked` does not rise while `pruned` stays flat (#721);
 //! - a ready lane pinning the queue ring for longer than a bound is explained by declared
 //!   intent on its queue or by claims still moving through that lane;
 //! - after an operator operation on a pinning lane, the pin clears within a bound.
 //!
-//! The capture covers the runtimes in this process. While a runtime in another process
-//! leads, its metrics are missing, and the in-process gauges repeat their last values, so
-//! a lane is judged only at exports where this process's leader was pruning. A leader also
-//! zeroes the pinned-age gauge as it steps down, so whether a pin cleared is read from
-//! storage ([`sample`]), as is which session leads.
+//! The capture covers the runtimes in this process and the python persona's. Each process
+//! repeats its last gauge values after it stops leading, so a lane is judged only at
+//! exports where the process reporting it was pruning, and a ring's generation is the
+//! highest any process has reported. A leader also zeroes the pinned-age gauge as it steps
+//! down, so whether a pin cleared is read from storage ([`sample`]), as is which session
+//! leads.
 
 use super::intent::{logical, Intent, IntentSpan};
 use super::shared::Shared;
@@ -67,8 +68,8 @@ pub struct PinSample {
 /// Which kind of session held the maintenance lock at a sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Leader {
-    /// A runtime of this process, whose metrics the capture covers.
-    InProcess,
+    /// A runtime whose metrics the capture covers.
+    Captured,
     Elsewhere,
     None,
 }
@@ -151,9 +152,11 @@ pub async fn sample(shared: Arc<Shared>, pool: PgPool, stop: Stop) {
                 let leader = match application {
                     None => Leader::None,
                     Some(application)
-                        if super::resources::runtime_host_of(&application, &fleets).is_some() =>
+                        if application == super::personas::python::APPLICATION
+                            || super::resources::runtime_host_of(&application, &fleets)
+                                .is_some() =>
                     {
-                        Leader::InProcess
+                        Leader::Captured
                     }
                     Some(_) => Leader::Elsewhere,
                 };
@@ -176,8 +179,8 @@ const RING_GENERATION: &str = "awa.ring.generation";
 const PRUNE_ATTEMPTS: &str = "awa.maintenance.prune.attempts";
 const ROTATE_ATTEMPTS: &str = "awa.maintenance.rotate.attempts";
 const PINNED_READY_AGE: &str = "awa.maintenance.prune.pinned_ready_age";
-/// The in-process leader counts as pruning at an export when it recorded a queue-ring
-/// prune attempt within this long before it.
+/// A process counts as leading at an export when it recorded a queue-ring prune attempt
+/// within this long before it.
 const LEADING_WITHIN_MS: i64 = 30_000;
 /// A leader records a rotation outcome for every ring far more often than this, idle rings
 /// included, so none in this long means its rotation is not running.
@@ -206,12 +209,38 @@ type CounterKey = (String, String, String);
 /// The captured series, in run time.
 #[derive(Default, Debug)]
 pub struct Series {
-    /// ring -> (at_ms, generation)
+    /// ring -> (at_ms, highest generation any process had reported)
     generation: BTreeMap<String, Vec<(i64, i64)>>,
-    /// (metric, ring, outcome) -> attribute set -> (at_ms, cumulative)
-    counters: BTreeMap<CounterKey, BTreeMap<String, Vec<(i64, f64)>>>,
-    /// lane -> (at_ms, age seconds)
-    pins: BTreeMap<Lane, Vec<(i64, f64)>>,
+    /// (metric, ring, outcome) -> (at_ms, cumulative over every process and attribute set)
+    counters: BTreeMap<CounterKey, Vec<(i64, f64)>>,
+    /// process -> (at_ms, its cumulative queue-ring prune attempts)
+    pruning: BTreeMap<String, Vec<(i64, f64)>>,
+    /// lane -> process -> (at_ms, age seconds)
+    pins: BTreeMap<Lane, BTreeMap<String, Vec<(i64, f64)>>>,
+}
+
+/// The sum of several cumulative series, each in any order, as one in time order.
+fn summed(series: impl IntoIterator<Item = Vec<(i64, f64)>>) -> Vec<(i64, f64)> {
+    let mut steps: Vec<(i64, f64)> = Vec::new();
+    for mut points in series {
+        points.sort_by_key(|point| point.0);
+        let mut last = 0.0;
+        for (at_ms, value) in points {
+            steps.push((at_ms, value - last));
+            last = value;
+        }
+    }
+    steps.sort_by_key(|step| step.0);
+    let mut total = 0.0;
+    let mut sums: Vec<(i64, f64)> = Vec::new();
+    for (at_ms, step) in steps {
+        total += step;
+        match sums.last_mut() {
+            Some(last) if last.0 == at_ms => last.1 = total,
+            _ => sums.push((at_ms, total)),
+        }
+    }
+    sums
 }
 
 fn attribute(row: &Value, key: &str) -> String {
@@ -235,8 +264,12 @@ impl Series {
         epoch_offset_ms: i64,
     ) -> Result<Self, String> {
         let mut series = Series::default();
+        // (process, attribute set) -> points, by counter.
+        type Sets = BTreeMap<(String, String), Vec<(i64, f64)>>;
+        let mut counters: BTreeMap<CounterKey, Sets> = BTreeMap::new();
         for row in rows {
             let row = &row?;
+            let process = row["process"].as_str().unwrap_or_default().to_string();
             let at_ms = row["at_ms"].as_i64().unwrap_or_default() - epoch_offset_ms;
             let name = row["name"].as_str().unwrap_or_default();
             let value = row["value"].as_f64().unwrap_or_default();
@@ -246,15 +279,14 @@ impl Series {
                     .entry(attribute(row, "awa.ring"))
                     .or_default()
                     .push((at_ms, value as i64)),
-                PRUNE_ATTEMPTS | ROTATE_ATTEMPTS => series
-                    .counters
+                PRUNE_ATTEMPTS | ROTATE_ATTEMPTS => counters
                     .entry((
                         name.to_string(),
                         attribute(row, "awa.ring"),
                         attribute(row, "awa.ring.outcome"),
                     ))
                     .or_default()
-                    .entry(row["attributes"].to_string())
+                    .entry((process, row["attributes"].to_string()))
                     .or_default()
                     .push((at_ms, value)),
                 PINNED_READY_AGE => series
@@ -265,21 +297,46 @@ impl Series {
                         shard: attribute(row, "awa.queue.enqueue_shard"),
                     })
                     .or_default()
+                    .entry(process)
+                    .or_default()
                     .push((at_ms, value)),
                 _ => {}
             }
         }
         for points in series.generation.values_mut() {
             points.sort_unstable();
-        }
-        for points in series.pins.values_mut() {
-            points.sort_by_key(|point| point.0);
-        }
-        for sets in series.counters.values_mut() {
-            for points in sets.values_mut() {
-                points.sort_by_key(|point| point.0);
+            let mut highest = i64::MIN;
+            for (_, generation) in points {
+                highest = highest.max(*generation);
+                *generation = highest;
             }
         }
+        for points in series
+            .pins
+            .values_mut()
+            .flat_map(|processes| processes.values_mut())
+        {
+            points.sort_by_key(|point| point.0);
+        }
+        let mut pruning: BTreeMap<String, Vec<Vec<(i64, f64)>>> = BTreeMap::new();
+        for ((metric, ring, _), sets) in &counters {
+            if metric == PRUNE_ATTEMPTS && ring == "queue" {
+                for ((process, _), points) in sets {
+                    pruning
+                        .entry(process.clone())
+                        .or_default()
+                        .push(points.clone());
+                }
+            }
+        }
+        series.pruning = pruning
+            .into_iter()
+            .map(|(process, sets)| (process, summed(sets)))
+            .collect();
+        series.counters = counters
+            .into_iter()
+            .map(|(key, sets)| (key, summed(sets.into_values())))
+            .collect();
         Ok(series)
     }
 
@@ -287,11 +344,8 @@ impl Series {
     fn count(&self, metric: &str, ring: &str, outcome: &str, at_ms: i64) -> f64 {
         self.counters
             .get(&(metric.to_string(), ring.to_string(), outcome.to_string()))
-            .map_or(0.0, |sets| {
-                sets.values()
-                    .filter_map(|points| latest(points, at_ms).map(|point| point.1))
-                    .sum()
-            })
+            .and_then(|points| latest(points, at_ms))
+            .map_or(0.0, |point| point.1)
     }
 
     /// The cumulative `metric` count for `ring` over all outcomes as of `at_ms`.
@@ -303,30 +357,35 @@ impl Series {
             .sum()
     }
 
-    /// Whether this process's leader was pruning the queue ring shortly before `at_ms`.
-    fn leading(&self, at_ms: i64) -> bool {
-        self.total(PRUNE_ATTEMPTS, "queue", at_ms)
-            > self.total(PRUNE_ATTEMPTS, "queue", at_ms - LEADING_WITHIN_MS)
+    /// Whether `process` was pruning the queue ring shortly before `at_ms`.
+    fn leading(&self, process: &str, at_ms: i64) -> bool {
+        self.pruning.get(process).is_some_and(|points| {
+            let count = |at_ms| latest(points, at_ms).map_or(0.0, |point| point.1);
+            count(at_ms) > count(at_ms - LEADING_WITHIN_MS)
+        })
     }
 
     /// Lanes reported pinning at the export nearest before `at_ms`.
     fn pins_at(&self, at_ms: i64) -> Vec<(&Lane, f64)> {
         self.pins
             .iter()
-            .filter_map(|(lane, points)| {
-                let point = latest(points, at_ms)?;
-                (point.1 > 0.0 && at_ms - point.0 <= LEADING_WITHIN_MS).then_some((lane, point.1))
+            .filter_map(|(lane, processes)| {
+                processes
+                    .values()
+                    .filter_map(|points| latest(points, at_ms))
+                    .filter(|point| point.1 > 0.0 && at_ms - point.0 <= LEADING_WITHIN_MS)
+                    .map(|point| point.1)
+                    .max_by(f64::total_cmp)
+                    .map(|age| (lane, age))
             })
             .collect()
     }
 
     fn export_times(&self, ring: &str) -> Vec<i64> {
         let mut times: BTreeSet<i64> = BTreeSet::new();
-        for ((_, counter_ring, _), sets) in &self.counters {
+        for ((_, counter_ring, _), points) in &self.counters {
             if counter_ring == ring {
-                for points in sets.values() {
-                    times.extend(points.iter().map(|point| point.0));
-                }
+                times.extend(points.iter().map(|point| point.0));
             }
         }
         times.into_iter().collect()
@@ -360,15 +419,15 @@ impl Context<'_> {
             })
     }
 
-    /// Whether a runtime of this process held the maintenance lock at every sample of the
+    /// Whether a captured runtime held the maintenance lock at every sample of the
     /// `window_ms` before `at_ms`.
-    fn led_in_process(&self, at_ms: i64, window_ms: i64) -> bool {
+    fn captured_leader(&self, at_ms: i64, window_ms: i64) -> bool {
         let mut samples = self
             .leaders
             .iter()
             .filter(|(sampled, _)| *sampled <= at_ms && *sampled > at_ms - window_ms)
             .peekable();
-        samples.peek().is_some() && samples.all(|(_, leader)| *leader == Leader::InProcess)
+        samples.peek().is_some() && samples.all(|(_, leader)| *leader == Leader::Captured)
     }
 
     /// Why `lane` may hold a pinning ready row at `at_ms`, if anything explains it: an
@@ -420,7 +479,7 @@ pub struct RingStall {
 
 /// Stretches of at least `window_ms` in which a ring's generation stood still while its
 /// rotation was skipped busy with nothing to explain the ring being held, or recorded no
-/// outcome while a runtime of this process led.
+/// outcome while a captured runtime led.
 pub fn ring_stalls(series: &Series, context: &Context, window_ms: i64) -> Vec<RingStall> {
     let mut stalls = Vec::new();
     for (ring, points) in &series.generation {
@@ -445,7 +504,7 @@ pub fn ring_stalls(series: &Series, context: &Context, window_ms: i64) -> Vec<Ri
                 let pins = series.pins_at(at_ms);
                 let silent = series.total(ROTATE_ATTEMPTS, ring, at_ms)
                     == series.total(ROTATE_ATTEMPTS, ring, at_ms - ROTATION_SILENT_MS)
-                    && context.led_in_process(at_ms, ROTATION_SILENT_MS);
+                    && context.captured_leader(at_ms, ROTATION_SILENT_MS);
                 let explained = context.holds_locks(at_ms).is_some()
                     || !silent
                         && (!busy
@@ -581,12 +640,21 @@ pub fn unexplained_pins(
     max_age_ms: i64,
 ) -> Vec<UnexplainedPin> {
     let mut found = Vec::new();
-    for (lane, points) in &series.pins {
-        if let Some(&(at_ms, age)) = points.iter().find(|(at_ms, age)| {
-            *age * 1000.0 > max_age_ms as f64
-                && series.leading(*at_ms)
-                && context.explain_pin(lane, *at_ms).is_none()
-        }) {
+    for (lane, processes) in &series.pins {
+        let first = processes
+            .iter()
+            .filter_map(|(process, points)| {
+                points
+                    .iter()
+                    .find(|(at_ms, age)| {
+                        *age * 1000.0 > max_age_ms as f64
+                            && series.leading(process, *at_ms)
+                            && context.explain_pin(lane, *at_ms).is_none()
+                    })
+                    .map(|&(at_ms, age)| (at_ms, age, points))
+            })
+            .min_by_key(|(at_ms, _, _)| *at_ms);
+        if let Some((at_ms, age, points)) = first {
             found.push(UnexplainedPin {
                 lane: lane.clone(),
                 at_ms,
@@ -1079,13 +1147,79 @@ mod tests {
             };
             ring_stalls(&series, &context, 180_000)
         };
-        let stalls = judge(Leader::InProcess);
+        let stalls = judge(Leader::Captured);
         assert_eq!(stalls.len(), 1);
         assert_eq!(stalls[0].rotate_outcomes, 0.0);
         assert!(stalls[0].from_ms >= 100_000, "{stalls:?}");
-        // While another process leads its outcomes are not captured, so silence here is a
-        // missing observation.
+        // A leader outside the capture leaves no outcomes, so silence is a missing
+        // observation.
         assert!(judge(Leader::Elsewhere).is_empty());
+    }
+
+    /// `rows` as another process exports them.
+    fn from_process(process: &str, rows: Vec<Value>) -> Vec<Value> {
+        rows.into_iter()
+            .map(|mut row| {
+                row["process"] = json!(process);
+                row
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_stall_under_another_process_is_seen_past_the_old_leaders_stale_gauges() {
+        // This process led until 90 s and repeats its last export from then on, while the
+        // python process leads a ring that is stuck.
+        let mut rows: Vec<Value> = (0..=40)
+            .flat_map(|step| {
+                let done = step.min(9) as f64;
+                [
+                    generation(step * 10, "queue", 20.0 + done),
+                    rotate(step * 10, "queue", "rotated", done),
+                    prune(step * 10, "queue", "pruned", done),
+                    pin(step * 10, "tom_7", 0.0),
+                ]
+            })
+            .collect();
+        let mut stuck = stuck_ring(300, Some("tom_7"));
+        for row in &mut stuck {
+            row["at_ms"] = json!(row["at_ms"].as_i64().expect("time") + 103_000);
+        }
+        rows.extend(from_process("python-1", stuck));
+        let series = series_of(rows);
+        let progress = HashMap::new();
+        let stalls = ring_stalls(&series, &context(&[], &progress), 180_000);
+        assert_eq!(stalls.len(), 1, "{stalls:?}");
+        assert_eq!(stalls[0].generation, 40);
+        assert_eq!(stalls[0].pins.len(), 1);
+        assert_eq!(
+            unexplained_pins(&series, &context(&[], &progress), 120_000).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn counts_add_up_over_processes_that_come_and_go() {
+        let mut rows = vec![prune(0, "queue", "pruned", 5.0)];
+        rows.extend(from_process(
+            "python-1",
+            vec![
+                prune(10, "queue", "pruned", 2.0),
+                prune(20, "queue", "pruned", 4.0),
+            ],
+        ));
+        rows.extend(from_process(
+            "python-2",
+            vec![prune(30, "queue", "pruned", 1.0)],
+        ));
+        let series = series_of(rows);
+        let pruned = |at_ms| series.count(PRUNE_ATTEMPTS, "queue", "pruned", at_ms);
+        assert_eq!(
+            [0, 10_000, 25_000, 30_000].map(pruned),
+            [5.0, 7.0, 9.0, 10.0]
+        );
+        assert!(series.leading("python-2", 30_000));
+        assert!(!series.leading("python-1", 60_000));
     }
 
     #[test]
@@ -1103,7 +1237,7 @@ mod tests {
     }
 
     #[test]
-    fn pins_are_not_judged_while_another_process_leads() {
+    fn pins_are_not_judged_while_the_reporting_process_does_not_lead() {
         let mut rows = stuck_ring(300, Some("tom_7"));
         rows.retain(|row| row["name"] != PRUNE_ATTEMPTS);
         let series = series_of(rows);
