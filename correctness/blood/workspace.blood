@@ -2,5 +2,5 @@
 /// pre-alpha, so others may not compile them.
 Workspace {
     members: ["."]
-    toolchain: "0.0.23"
+    toolchain: "0.0.28"
 }

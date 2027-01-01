@@ -20,11 +20,11 @@ pub struct Inserted {
 }
 
 /// Inserts one job. Fails `Duplicate` when its unique key is taken.
-pub fn insert<T: Job + std.Json>(mut conn: pg.Conn, args: T, move options: Options) -> Inserted needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+pub fn insert<T: Job + std.Json>(mut conn: pg.Conn, args: T, move options: Options) -> Inserted needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     insert_prepared(mut conn, prepare(args, move options)?)?
 }
 
-pub fn insert_prepared(mut conn: pg.Conn, job: Prepared) -> Inserted needs { std.sys.Net, std.sys.Poll } fails { Error } {
+pub fn insert_prepared(mut conn: pg.Conn, job: Prepared) -> Inserted needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     let result = try { conn.query(INSERT_SQL, params(job), INSERT_STMT, .Auto)? } catch { e => fail from_pg(e) }
     try { decode(result)? } catch { e => fail .Postgres(e) }
 }
@@ -34,7 +34,7 @@ pub fn insert_prepared(mut conn: pg.Conn, job: Prepared) -> Inserted needs { std
 /// Awa takes every unique key before it locks a queue, and gives way when another transaction holds
 /// one of them, so a batch can share keys with other inserts. Postgres can still abort it with `40P01`
 /// when its own transaction already added a job or took other locks.
-pub fn insert_all(mut conn: pg.Conn, jobs: [Prepared]) -> Vec<Inserted> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+pub fn insert_all(mut conn: pg.Conn, jobs: [Prepared]) -> Vec<Inserted> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     let result = try { conn.query(INSERT_ALL_SQL, batch_params(jobs), INSERT_ALL_STMT, .Auto)? } catch { e => fail from_pg(e) }
     let rows: Vec<Inserted> = []
     for row in result.rows { rows.push(try { decode_row(row)? } catch { e => fail .Postgres(e) }) }

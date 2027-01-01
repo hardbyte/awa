@@ -6,5 +6,9 @@ Package {
     name: "awa"
     caps: [.Clock, .Fs, .Net, .Random]
     test_caps: [.Env, .Stdio]
-    deps: [Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }]
+    deps: [
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+    test_deps: [Dep { name: "crypto", source: .Blood, caps: [] }]
 }
