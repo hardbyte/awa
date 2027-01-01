@@ -2837,7 +2837,7 @@
 <h2 id="prerequisites">Prerequisites<a class="headerlink" href="#prerequisites" title="Permanent link">&para;</a></h2>
 <ul>
 <li>PostgreSQL 15 or newer, and a database URL exported as <code>DATABASE_URL</code></li>
-<li>Blood 0.0.23, the one release the client is tested with, and Clang 16 or newer</li>
+<li>Blood 0.0.28, the one release the client is tested with, and Clang 16 or newer</li>
 <li>The AWA schema, from <a href="../start/cli/"><code>awa migrate</code></a> or a Rust or Python application</li>
 <li>A <a href="../getting-started-rust/">Rust</a> or <a href="../getting-started-python/">Python</a> worker to run the jobs</li>
 </ul>
@@ -2855,15 +2855,16 @@
 </span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>            source: .Git { url: "https://github.com/hardbyte/awa.git", tag: "v0.7.0", path: "awa-blood" }
 </span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>            caps: [.Clock, .Fs, .Net, .Random]
 </span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>        }
-</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
-</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>    ]
-</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>    grants: [
-</span><span id="__span-1-13"><a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>        Grant { via: ["pg", "tls"], caps: [.Fs] }
-</span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a>        Grant { via: ["pg", "tls.io"], caps: [.Fs, .Net] }
-</span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a>    ]
-</span><span id="__span-1-16"><a id="__codelineno-1-16" name="__codelineno-1-16" href="#__codelineno-1-16"></a>}
+</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>        Dep { name: "crypto", source: .Blood, caps: [] }
+</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+</span><span id="__span-1-13"><a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>    ]
+</span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a>    grants: [
+</span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a>        Grant { via: ["pg", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+</span><span id="__span-1-16"><a id="__codelineno-1-16" name="__codelineno-1-16" href="#__codelineno-1-16"></a>    ]
+</span><span id="__span-1-17"><a id="__codelineno-1-17" name="__codelineno-1-17" href="#__codelineno-1-17"></a>}
 </span></code></pre></div>
-<p>Blood packages must be granted the host access they use. <code>pg</code> is Blood's own PostgreSQL driver, and it needs the file system to read root certificates for TLS.</p>
+<p>Blood packages must be granted the host access they use. <code>pg</code> is Blood's own PostgreSQL driver. It signs in with <code>crypto</code> and connects with <code>tls</code>, which needs the file system to read root certificates.</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>blood<span class="w"> </span>pkg<span class="w"> </span>lock
 </span></code></pre></div>
 <h2 id="2-add-a-job">2. Add a job<a class="headerlink" href="#2-add-a-job" title="Permanent link">&para;</a></h2>
@@ -2877,19 +2878,20 @@
 </span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a>impl awa.Job for SendEmail { fn kind() -&gt; str { "send_email" } }
 </span><span id="__span-3-8"><a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a>
 </span><span id="__span-3-9"><a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a>pub fn main() fails { awa.Error, pg.Error, std.NotFound } {
-</span><span id="__span-3-10"><a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a>    provide { std.sys.Host } {
-</span><span id="__span-3-11"><a id="__codelineno-3-11" name="__codelineno-3-11" href="#__codelineno-3-11"></a>        let conn = pg.connect(pg.Config.from_url(std.os.env("DATABASE_URL")?)?)?
-</span><span id="__span-3-12"><a id="__codelineno-3-12" name="__codelineno-3-12" href="#__codelineno-3-12"></a>        defer pg.Conn.close(move conn)
-</span><span id="__span-3-13"><a id="__codelineno-3-13" name="__codelineno-3-13" href="#__codelineno-3-13"></a>        let _ = conn.simple_query("CREATE TABLE IF NOT EXISTS orders (id bigint PRIMARY KEY)")?
-</span><span id="__span-3-14"><a id="__codelineno-3-14" name="__codelineno-3-14" href="#__codelineno-3-14"></a>
-</span><span id="__span-3-15"><a id="__codelineno-3-15" name="__codelineno-3-15" href="#__codelineno-3-15"></a>        // The order and its job commit together, or neither does.
-</span><span id="__span-3-16"><a id="__codelineno-3-16" name="__codelineno-3-16" href="#__codelineno-3-16"></a>        conn.tx { mut c =&gt;
-</span><span id="__span-3-17"><a id="__codelineno-3-17" name="__codelineno-3-17" href="#__codelineno-3-17"></a>            let _ = c.simple_query("INSERT INTO orders VALUES (42)")?
-</span><span id="__span-3-18"><a id="__codelineno-3-18" name="__codelineno-3-18" href="#__codelineno-3-18"></a>            let job = awa.insert(mut c, SendEmail { to: "ada@example.com", subject: "Your receipt" }, awa.Options { queue: "email" })?
-</span><span id="__span-3-19"><a id="__codelineno-3-19" name="__codelineno-3-19" href="#__codelineno-3-19"></a>            std.sys.Stdio.write_out("job ${job.id} is ${job.state}\n") ?? ()
-</span><span id="__span-3-20"><a id="__codelineno-3-20" name="__codelineno-3-20" href="#__codelineno-3-20"></a>        }?
-</span><span id="__span-3-21"><a id="__codelineno-3-21" name="__codelineno-3-21" href="#__codelineno-3-21"></a>    }
-</span><span id="__span-3-22"><a id="__codelineno-3-22" name="__codelineno-3-22" href="#__codelineno-3-22"></a>}
+</span><span id="__span-3-10"><a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a>    // Blood's own cryptography, which nobody has audited.
+</span><span id="__span-3-11"><a id="__codelineno-3-11" name="__codelineno-3-11" href="#__codelineno-3-11"></a>    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+</span><span id="__span-3-12"><a id="__codelineno-3-12" name="__codelineno-3-12" href="#__codelineno-3-12"></a>        let conn = pg.connect(pg.Config.from_url(std.os.env("DATABASE_URL")?)?)?
+</span><span id="__span-3-13"><a id="__codelineno-3-13" name="__codelineno-3-13" href="#__codelineno-3-13"></a>        defer pg.Conn.close(move conn)
+</span><span id="__span-3-14"><a id="__codelineno-3-14" name="__codelineno-3-14" href="#__codelineno-3-14"></a>        let _ = conn.simple_query("CREATE TABLE IF NOT EXISTS orders (id bigint PRIMARY KEY)")?
+</span><span id="__span-3-15"><a id="__codelineno-3-15" name="__codelineno-3-15" href="#__codelineno-3-15"></a>
+</span><span id="__span-3-16"><a id="__codelineno-3-16" name="__codelineno-3-16" href="#__codelineno-3-16"></a>        // The order and its job commit together, or neither does.
+</span><span id="__span-3-17"><a id="__codelineno-3-17" name="__codelineno-3-17" href="#__codelineno-3-17"></a>        conn.tx { mut c =&gt;
+</span><span id="__span-3-18"><a id="__codelineno-3-18" name="__codelineno-3-18" href="#__codelineno-3-18"></a>            let _ = c.simple_query("INSERT INTO orders VALUES (42)")?
+</span><span id="__span-3-19"><a id="__codelineno-3-19" name="__codelineno-3-19" href="#__codelineno-3-19"></a>            let job = awa.insert(mut c, SendEmail { to: "ada@example.com", subject: "Your receipt" }, awa.Options { queue: "email" })?
+</span><span id="__span-3-20"><a id="__codelineno-3-20" name="__codelineno-3-20" href="#__codelineno-3-20"></a>            std.sys.Stdio.write_out("job ${job.id} is ${job.state}\n") ?? ()
+</span><span id="__span-3-21"><a id="__codelineno-3-21" name="__codelineno-3-21" href="#__codelineno-3-21"></a>        }?
+</span><span id="__span-3-22"><a id="__codelineno-3-22" name="__codelineno-3-22" href="#__codelineno-3-22"></a>    }
+</span><span id="__span-3-23"><a id="__codelineno-3-23" name="__codelineno-3-23" href="#__codelineno-3-23"></a>}
 </span></code></pre></div>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>blood<span class="w"> </span>run
 </span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="c1"># job 1 is available</span>

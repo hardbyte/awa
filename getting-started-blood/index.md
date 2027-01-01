@@ -11,7 +11,7 @@ This guide adds a job to an AWA queue from [Blood](https://github.com/anomalyco/
 ## Prerequisites
 
 - PostgreSQL 15 or newer, and a database URL exported as `DATABASE_URL`
-- Blood 0.0.23, the one release the client is tested with, and Clang 16 or newer
+- Blood 0.0.28, the one release the client is tested with, and Clang 16 or newer
 - The AWA schema, from [`awa migrate`](../start/cli/index.md) or a Rust or Python application
 - A [Rust](../getting-started-rust/index.md) or [Python](../getting-started-python/index.md) worker to run the jobs
 
@@ -34,16 +34,17 @@ Package {
             source: .Git { url: "https://github.com/hardbyte/awa.git", tag: "v0.7.0", path: "awa-blood" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
+        Dep { name: "crypto", source: .Blood, caps: [] }
         Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     grants: [
-        Grant { via: ["pg", "tls"], caps: [.Fs] }
-        Grant { via: ["pg", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["pg", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 ```
 
-Blood packages must be granted the host access they use. `pg` is Blood's own PostgreSQL driver, and it needs the file system to read root certificates for TLS.
+Blood packages must be granted the host access they use. `pg` is Blood's own PostgreSQL driver. It signs in with `crypto` and connects with `tls`, which needs the file system to read root certificates.
 
 ```bash
 blood pkg lock
@@ -63,7 +64,8 @@ struct SendEmail { to: str, subject: str }
 impl awa.Job for SendEmail { fn kind() -> str { "send_email" } }
 
 pub fn main() fails { awa.Error, pg.Error, std.NotFound } {
-    provide { std.sys.Host } {
+    // Blood's own cryptography, which nobody has audited.
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
         let conn = pg.connect(pg.Config.from_url(std.os.env("DATABASE_URL")?)?)?
         defer pg.Conn.close(move conn)
         let _ = conn.simple_query("CREATE TABLE IF NOT EXISTS orders (id bigint PRIMARY KEY)")?
