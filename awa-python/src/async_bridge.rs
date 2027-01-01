@@ -162,6 +162,11 @@ where
     generic::future_into_py_with_locals::<BridgeRuntime, _, _>(py, locals, future)
 }
 
+/// Run `future` in the background. Interpreter shutdown cancels and joins it.
+pub(crate) fn spawn_tracked(future: impl Future<Output = ()> + Send + 'static) {
+    drop(BridgeRuntime::spawn(future));
+}
+
 pub(crate) fn get_current_locals(py: Python<'_>) -> PyResult<TaskLocals> {
     match BridgeRuntime::get_task_locals() {
         Some(locals) => Ok(locals),
