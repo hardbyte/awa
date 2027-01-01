@@ -14,6 +14,15 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   Scripts and other clients work as before. If you serve the UI's files from
   another origin than its API, put both behind one address.
 
+### Changed
+
+- **Batch operations handle more than 100 jobs a second.** The maintenance
+  leader ran one chunk of 100 jobs a second, however quickly it finished. It now
+  goes on for up to half a second at a time. This speeds up `awa dlq retry-bulk`,
+  `awa dlq purge`, the admin UI's Retry and Purge on dead letters, and Python's
+  `bulk_retry_from_dlq` and `purge_dlq`. Changing the queue or priority of many
+  waiting jobs gains little, because those go one job at a time.
+
 ### Fixed
 
 - **Draining a queue no longer leaves behind a job that is coming due at that

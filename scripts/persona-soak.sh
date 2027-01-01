@@ -12,7 +12,7 @@
 #   AWA_SOAK_SECONDS          load phase length per engine (default 900)
 #   AWA_SOAK_PERSONAS         comma list, default all of mia,tom,priya,sam,alex,chaos,
 #                             watchers,support,uiops,impatient,python,fanout,shardops,abandon,txn,
-#                             smallpool
+#                             smallpool,deadletters
 #   AWA_SOAK_SEED             fixes the workload mix and chaos schedule
 #   AWA_SOAK_SCALE            multiplies rates and queue counts (default 1)
 #   AWA_SOAK_SHARDOPS_SCALE   multiplies the shardops persona's rates on its own (default 1)
@@ -36,6 +36,10 @@
 #                             transactions that are SERIALIZABLE rather than REPEATABLE READ
 #                             (default 50) and the longest pause between a transaction's first
 #                             read and its enqueue (default 40)
+#   AWA_SOAK_DEAD_LETTERS, AWA_SOAK_DEAD_LETTERS_EVERY_SECONDS
+#                             jobs the deadletters persona sends to the DLQ each round and then
+#                             retries or purges in one bulk operation (default 10000), and the
+#                             seconds between rounds (default 300)
 #   AWA_SOAK_RESCUE_INTERVAL_SECONDS
 #                             heartbeat and deadline rescue interval of every runtime (default: the
 #                             harness's 3 s and 2 s; the library default for heartbeat rescue is 30 s)
