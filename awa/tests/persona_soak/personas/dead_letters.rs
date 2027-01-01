@@ -154,8 +154,8 @@ where
     }
 }
 
-/// Runs one operation over the whole queue's dead letters. `None` if it did not end, or
-/// the load ended first.
+/// Runs one operation over the whole queue's dead letters. `None` if it was not accepted,
+/// did not end, or the load ended first.
 async fn run_operation(
     shared: &Shared,
     pool: &PgPool,
@@ -171,8 +171,13 @@ async fn run_operation(
     let operation = match submit_batch_operation(pool, request).await {
         Ok(operation) => operation,
         Err(error) => {
-            shared.stats(Persona::DeadLetters).add("submit_errors", 1);
-            shared.note("dead", format!("{label} was not accepted: {error}"));
+            if !shared.load_stop.is_stopped() {
+                shared.violation(
+                    "dead_letters_operation",
+                    format!("the {label} operation was not accepted: {error}"),
+                    vec![],
+                );
+            }
             return None;
         }
     };
