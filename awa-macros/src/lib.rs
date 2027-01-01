@@ -38,6 +38,15 @@ use syn::{parse_macro_input, DeriveInput, Ident, LitStr, Type};
 /// struct SyncInventory {
 ///     pub feed: String,
 /// }
+///
+/// // Generic parameters and lifetimes carry over to the implementation.
+/// // A generic struct is a job wherever it serialises, so one kind string
+/// // covers every `T`.
+/// #[derive(Debug, Serialize, JobArgs)]
+/// #[awa(kind = "send_email")]
+/// struct SendEmailRef<'a> {
+///     pub to: &'a str,
+/// }
 /// ```
 #[proc_macro_derive(JobArgs, attributes(awa))]
 pub fn derive_job_args(input: TokenStream) -> TokenStream {
@@ -93,9 +102,25 @@ pub fn derive_job_args(input: TokenStream) -> TokenStream {
         quote!(::awa_model)
     };
 
+    // Carry the struct's generics over. `JobArgs` requires `Serialize`, and
+    // only serde knows which bounds its derive put on the parameters (they
+    // can be rewritten with `#[serde(bound = ...)]`), so a generic struct is
+    // a job exactly where it serialises.
+    let (impl_generics, ty_generics, declared_where) = input.generics.split_for_impl();
+    let where_clause = if input.generics.params.is_empty() {
+        quote!(#declared_where)
+    } else {
+        let serializes = quote!(Self: #model_path::__private::serde::Serialize);
+        match declared_where {
+            Some(clause) if clause.predicates.trailing_punct() => quote!(#clause #serializes),
+            Some(clause) if !clause.predicates.is_empty() => quote!(#clause, #serializes),
+            _ => quote!(where #serializes),
+        }
+    };
+
     let expanded = match output_type {
         None => quote! {
-            impl #model_path::JobArgs for #name {
+            impl #impl_generics #model_path::JobArgs for #name #ty_generics #where_clause {
                 fn kind() -> &'static str {
                     #kind_str
                 }
@@ -104,7 +129,7 @@ pub fn derive_job_args(input: TokenStream) -> TokenStream {
         Some(output_type) => {
             let output_name = type_display_name(&output_type);
             quote! {
-                impl #model_path::JobArgs for #name {
+                impl #impl_generics #model_path::JobArgs for #name #ty_generics #where_clause {
                     fn kind() -> &'static str {
                         #kind_str
                     }
@@ -114,7 +139,7 @@ pub fn derive_job_args(input: TokenStream) -> TokenStream {
                     }
                 }
 
-                impl #model_path::JobOutput for #name {
+                impl #impl_generics #model_path::JobOutput for #name #ty_generics #where_clause {
                     type Output = #output_type;
                 }
             }

@@ -25,6 +25,11 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ### Fixed
 
+- **`#[derive(JobArgs)]` works on a struct with lifetimes or type parameters.**
+  The derive left the parameters off the implementation, so
+  `struct SendEmail<'a> { to: &'a str }` did not compile. One kind string covers
+  every type argument.
+
 - **Draining a queue no longer leaves behind a job that is coming due at that
   moment.** The drain skipped a scheduled or retryable job while it was being
   promoted, and the job ran later. The drain now waits for it, and fails after

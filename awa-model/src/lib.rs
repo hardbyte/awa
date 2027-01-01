@@ -91,6 +91,12 @@ pub use storage::StorageStatus;
 // Re-export the derive macro
 pub use awa_macros::JobArgs;
 
+/// What `#[derive(JobArgs)]` expands to refers to these. Not part of the API.
+#[doc(hidden)]
+pub mod __private {
+    pub use serde;
+}
+
 /// Trait for typed job arguments.
 ///
 /// Implement this trait (or use `#[derive(JobArgs)]`) to define a job type.
