@@ -54,9 +54,7 @@ impl Drop for InsertBatch {
         if PENDING.swap(true, Ordering::AcqRel) {
             return;
         }
-        // Only the pass is tracked. A child forked during the delay inherits the
-        // tracked tasks but not the threads that run them, so its exit would wait
-        // for this one forever.
+        // Only the pass touches Python, so only the pass is tracked.
         pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
             tokio::time::sleep(delay).await;
             // Cleared first, so a batch that ends during the pass schedules another.
