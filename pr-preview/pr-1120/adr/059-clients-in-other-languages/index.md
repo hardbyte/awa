@@ -29,7 +29,12 @@ A language community that wants a client needs to know what it must do, users ne
 
 Rust and Python are supported. The [client table](../../start/index.md) lists the previews. Users decide whether a preview suits them, and Awa's part is to say plainly what it is.
 
-**A client adds jobs. A client that works them runs Awa's Rust runtime.** Python does this through PyO3, and another language can do it through a C interface. Nobody reimplements claiming, completion or rescue, because a mistake there puts every client's jobs at risk. This can be reconsidered when SQL has a covered worker surface, of which [ADR-042](../042-caller-owned-finalization-transactions/index.md)'s `complete_job` would be a part.
+**Awa's Rust code claims and finishes every job.** Nobody reimplements claiming, completion or rescue, because a mistake there puts every client's jobs at risk. A handler in another language has two ways to run:
+
+- **Over HTTP, without a client.** A Rust process claims each job, and [`HttpWorker`](../018-http-worker/index.md) posts it to a URL. The handler can be in any language and needs no database access. It can succeed, fail or be retried, but it can't snooze or report progress, and it isn't told when its job is cancelled. Awa ships nothing for the language, so the levels above don't apply.
+- **In a client that runs the Rust runtime.** Python does this through PyO3, and another language can do it through a C interface. It can offer everything the runtime does, and needs a compiled library for each platform. Any other client only adds jobs.
+
+A worker written against SQL can be reconsidered when SQL has a covered surface for the whole life of an attempt, from claim to rescue, and shared tests that hold every worker to it. [ADR-042](../042-caller-owned-finalization-transactions/index.md)'s `complete_job` would be a part of that.
 
 **What a preview needs before it is merged:**
 
@@ -66,6 +71,7 @@ Rust and Python are supported. The [client table](../../start/index.md) lists th
 ## Consequences
 
 - A new language has a known path in, and its users can tell what they are getting.
+- A language can have handlers before it has a client, but somebody has to run a small Rust program beside them.
 - Each native client is another implementation of whatever the contract leaves to the caller. The vectors and the worker test show when one falls behind.
 - Previews add workflows and pull request noise. The rule that Awa's change goes first keeps that from becoming a veto.
 - Users may lean on a preview despite the label, and removing one will cost them. Naming the removal conditions in advance is the mitigation.
