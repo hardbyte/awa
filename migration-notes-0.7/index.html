@@ -2290,6 +2290,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#v081-claim-jobs-of-any-age" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v081: claim jobs of any age
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -3511,6 +3522,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#v081-claim-jobs-of-any-age" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v081: claim jobs of any age
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -3540,7 +3562,7 @@
 
 
 <h1 id="07-migration-notes">0.7 migration notes<a class="headerlink" href="#07-migration-notes" title="Permanent link">&para;</a></h1>
-<p>What each schema version from v041 to v080 changes, which locks it takes, and how it behaves beside older binaries. You don't need this page for a normal upgrade: <a href="../upgrade-0.6-to-0.7/">Upgrading from 0.6 to 0.7</a> has the steps. Use it to plan a migration window, to run the SQL with your own tool, or to look up an error.</p>
+<p>What each schema version from v041 to v081 changes, which locks it takes, and how it behaves beside older binaries. You don't need this page for a normal upgrade: <a href="../upgrade-0.6-to-0.7/">Upgrading from 0.6 to 0.7</a> has the steps. Use it to plan a migration window, to run the SQL with your own tool, or to look up an error.</p>
 <p><code>awa migrate</code> applies every pending version in one transaction. A lock that one version takes is held until the last one commits, so treat the whole range as a single short pause of enqueues, claims and completions.</p>
 <h2 id="summary">Summary<a class="headerlink" href="#summary" title="Permanent link">&para;</a></h2>
 <p>Workers and producers on 0.6.20 or later keep working beside every version. The locks that make them wait come from v042, which reinstalls storage, and stay until the end. v045 holds the cron and runtime tables in the same way.</p>
@@ -3701,6 +3723,11 @@
 <tr>
 <td><a href="#v080-add-jobs-from-sql">v080</a></td>
 <td><code>awa.insert_job</code></td>
+<td></td>
+</tr>
+<tr>
+<td><a href="#v081-claim-jobs-of-any-age">v081</a></td>
+<td>Claims of very old jobs</td>
 <td></td>
 </tr>
 </tbody>
@@ -3879,6 +3906,9 @@
 <p>Turning on claim routing now also grants the runtime roles what they need.</p>
 <h2 id="v080-add-jobs-from-sql">v080: add jobs from SQL<a class="headerlink" href="#v080-add-jobs-from-sql" title="Permanent link">&para;</a></h2>
 <p>v080 adds <a href="../add-jobs-from-sql/"><code>awa.insert_job</code></a> and five functions it uses: <code>awa.compute_unique_key</code>, <code>awa.unique_key_json</code>, <code>awa.blake3</code>, <code>awa.blake3_node</code> and <code>awa.check_storable_json</code>. It changes no table and takes no lock on one, and older binaries never call them. <code>awa.insert_job</code> runs with its caller's privileges, so a producer role needs what it needs for <code>awa.insert_job_compat</code>. If you revoke <code>EXECUTE</code> on Awa's functions from <code>PUBLIC</code> and set no default privileges, grant it on these six.</p>
+<h2 id="v081-claim-jobs-of-any-age">v081: claim jobs of any age<a class="headerlink" href="#v081-claim-jobs-of-any-age" title="Permanent link">&para;</a></h2>
+<p>Before v081, <code>claim_ready_runtime</code> fails with <code>smallint out of range</code> (<code>22003</code>) when it reaches a job that has waited more than 32,767 priority aging intervals: 22.75 days at the default of 60 seconds. Workers from 0.6.22 and 0.7.0 get past such a job by claiming again with a longer interval, and older ones stop claiming its queue. v081 fixes the claim functions in every queue-storage schema, so workers of any version can claim the job.</p>
+<p>v081 replaces functions only. It takes no lock on a table, and older binaries run the same beside it. If someone edited a claim function, the migration leaves it alone and warns <code>does not match the released claim text</code>.</p>
 
 
 
