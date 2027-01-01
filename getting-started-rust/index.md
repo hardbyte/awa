@@ -38,7 +38,7 @@ cargo new awa-rust-quickstart
 cd awa-rust-quickstart
 
 cargo add awa
-cargo add sqlx --features runtime-tokio-rustls,postgres
+cargo add sqlx@0.9 --features runtime-tokio,tls-rustls-ring,postgres
 cargo add tokio --features macros,rt-multi-thread,time
 cargo add serde --features derive
 ```
