@@ -37,6 +37,7 @@ tracing-subscriber = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 opentelemetry = { workspace = true, features = ["testing"] }
 opentelemetry-otlp = { version = "0.33", features = ["grpc-tonic"] }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "metrics"] }
 tonic = "0.14"
 tracing-opentelemetry.workspace = true
 reqwest.workspace = true

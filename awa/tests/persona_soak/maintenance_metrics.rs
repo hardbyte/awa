@@ -1,24 +1,34 @@
 //! Captures the maintenance leader's OpenTelemetry metrics, the due-work gauges it
-//! publishes and the ring generation gauge of every in-process runtime, and writes them to `maintenance-metrics.jsonl`, one
-//! cumulative data point per line. Runtimes in their own process (the python and
-//! claim-and-abandon personas) are not covered; when one of those leads, its maintenance
-//! activity is missing from the file.
+//! publishes and the ring generation gauge of every runtime that may lead, and writes them to
+//! `maintenance-metrics.jsonl`, one cumulative data point per line. The python persona runs
+//! in its own process: it exports over OTLP to a receiver in this one, and its rows carry
+//! that process's name as `process`. The claim-and-abandon process never leads and is not
+//! covered.
 //!
 //! This process is also the one whose resident memory the soak gates, so the exporter
 //! keeps no history: each export's selected data points are appended to the file as they
 //! arrive, and only the latest point of each series is held for the summary.
 
 use awa::model::{QueueStorage, QueueStorageConfig};
+use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_server::{
+    MetricsService, MetricsServiceServer,
+};
+use opentelemetry_proto::tonic::collector::metrics::v1::{
+    ExportMetricsServiceRequest, ExportMetricsServiceResponse,
+};
+use opentelemetry_proto::tonic::common::v1::{any_value, KeyValue as ProtoKeyValue};
+use opentelemetry_proto::tonic::metrics::v1::{metric, number_data_point, NumberDataPoint};
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
 use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PREFIXES: [&str; 2] = ["awa.maintenance.", "awa.queue.due."];
@@ -29,6 +39,17 @@ const PINNED_READY_AGE: &str = "awa.maintenance.prune.pinned_ready_age";
 const CLAIM_CURSOR_ADVANCES: &str = "awa.maintenance.prune.claim_cursor_advances";
 const EXPORT_EVERY: Duration = Duration::from_secs(10);
 const FILE_NAME: &str = "maintenance-metrics.jsonl";
+/// Where a runtime in another process sends its metrics; passed to that process.
+pub const ENV_CHILD_ENDPOINT: &str = "SOAK_MAINTENANCE_METRICS_ENDPOINT";
+/// A leader of hundreds of queues exports more than tonic's default of 4 MiB.
+const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
+
+static CHILD_ENDPOINT: OnceLock<String> = OnceLock::new();
+
+/// The receiver's endpoint, once [`install`] has started it.
+pub fn child_endpoint() -> Option<&'static str> {
+    CHILD_ENDPOINT.get().map(String::as_str)
+}
 
 struct Sink {
     file: BufWriter<std::fs::File>,
@@ -40,6 +61,21 @@ struct Sink {
     summary: Accumulator,
 }
 
+impl Sink {
+    fn append(&mut self, rows: &[Value]) {
+        if self.finished || self.error.is_some() {
+            return;
+        }
+        for row in rows {
+            if let Err(error) = writeln!(self.file, "{row}") {
+                self.error = Some(error.to_string());
+                return;
+            }
+            self.summary.add(row);
+        }
+    }
+}
+
 /// Appends each export's selected data points to the file and folds them into the
 /// summary, then drops them.
 #[derive(Clone)]
@@ -47,21 +83,10 @@ struct StreamingExporter(Arc<Mutex<Sink>>);
 
 impl PushMetricExporter for StreamingExporter {
     async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
-        let rows = selected_rows(metrics);
-        let mut sink = self
-            .0
+        self.0
             .lock()
-            .map_err(|_| OTelSdkError::InternalFailure("metrics sink poisoned".into()))?;
-        if sink.finished || sink.error.is_some() {
-            return Ok(());
-        }
-        for row in &rows {
-            if let Err(error) = writeln!(sink.file, "{row}") {
-                sink.error = Some(error.to_string());
-                return Ok(());
-            }
-            sink.summary.add(row);
-        }
+            .map_err(|_| OTelSdkError::InternalFailure("metrics sink poisoned".into()))?
+            .append(&selected_rows(metrics));
         Ok(())
     }
 
@@ -84,6 +109,42 @@ impl PushMetricExporter for StreamingExporter {
     }
 }
 
+/// Takes the OTLP exports of runtimes in other processes.
+struct Receiver(Arc<Mutex<Sink>>);
+
+#[tonic::async_trait]
+impl MetricsService for Receiver {
+    async fn export(
+        &self,
+        request: tonic::Request<ExportMetricsServiceRequest>,
+    ) -> Result<tonic::Response<ExportMetricsServiceResponse>, tonic::Status> {
+        let rows = received_rows(&request.into_inner());
+        self.0
+            .lock()
+            .map_err(|_| tonic::Status::internal("metrics sink poisoned"))?
+            .append(&rows);
+        Ok(tonic::Response::new(ExportMetricsServiceResponse::default()))
+    }
+}
+
+/// Serves [`Receiver`] on a free local port and returns its endpoint.
+fn receive(sink: Arc<Mutex<Sink>>) -> std::io::Result<String> {
+    let incoming = tonic::transport::server::TcpIncoming::bind(([127, 0, 0, 1], 0).into())?;
+    let endpoint = format!("http://{}", incoming.local_addr()?);
+    let service =
+        MetricsServiceServer::new(Receiver(sink)).max_decoding_message_size(MAX_EXPORT_BYTES);
+    tokio::spawn(async move {
+        if let Err(error) = tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming(incoming)
+            .await
+        {
+            eprintln!("maintenance metrics receiver stopped: {error}");
+        }
+    });
+    Ok(endpoint)
+}
+
 pub struct Capture {
     dir: PathBuf,
     sink: Arc<Mutex<Sink>>,
@@ -91,9 +152,12 @@ pub struct Capture {
 }
 
 /// Creates `maintenance-metrics.jsonl` in `dir` and installs the global meter provider
-/// that streams into it. Call before any runtime is built.
+/// that streams into it, and the receiver for runtimes in other processes. Call inside a
+/// tokio runtime, before any awa runtime is built.
 pub fn install(dir: &Path) -> std::io::Result<Capture> {
     let capture = capture(dir)?;
+    let endpoint = receive(capture.sink.clone())?;
+    let _ = CHILD_ENDPOINT.set(endpoint);
     opentelemetry::global::set_meter_provider(capture.provider.clone());
     Ok(capture)
 }
@@ -181,13 +245,96 @@ fn selected_rows(metrics: &ResourceMetrics) -> Vec<Value> {
     for scope in metrics.scope_metrics() {
         for metric in scope.metrics() {
             let name = metric.name();
-            if !PREFIXES.iter().any(|prefix| name.starts_with(prefix)) && name != RING_GENERATION {
+            if !selected(name) {
                 continue;
             }
             match metric.data() {
                 AggregatedMetrics::F64(data) => rows!(name, data, rows),
                 AggregatedMetrics::U64(data) => rows!(name, data, rows),
                 AggregatedMetrics::I64(data) => rows!(name, data, rows),
+            }
+        }
+    }
+    rows
+}
+
+fn selected(name: &str) -> bool {
+    name == RING_GENERATION || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+fn proto_text(value: &any_value::Value) -> String {
+    match value {
+        any_value::Value::StringValue(text) => text.clone(),
+        any_value::Value::BoolValue(value) => value.to_string(),
+        any_value::Value::IntValue(value) => value.to_string(),
+        any_value::Value::DoubleValue(value) => value.to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// `attributes` in the shape and key order the in-process rows have.
+fn proto_attributes(attributes: &[ProtoKeyValue]) -> Value {
+    let mut map = Map::new();
+    for attribute in attributes {
+        if let Some(value) = attribute.value.as_ref().and_then(|any| any.value.as_ref()) {
+            map.insert(attribute.key.clone(), Value::String(proto_text(value)));
+        }
+    }
+    Value::Object(map)
+}
+
+fn proto_number(point: &NumberDataPoint) -> Value {
+    match point.value {
+        Some(number_data_point::Value::AsInt(value)) => json!(value),
+        Some(number_data_point::Value::AsDouble(value)) => json!(value),
+        None => Value::Null,
+    }
+}
+
+/// The selected data points of one OTLP export, in the shape of [`selected_rows`] plus the
+/// exporting process's `service.name`.
+fn received_rows(request: &ExportMetricsServiceRequest) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for resource in &request.resource_metrics {
+        let process = resource
+            .resource
+            .iter()
+            .flat_map(|resource| &resource.attributes)
+            .find(|attribute| attribute.key == "service.name")
+            .and_then(|attribute| attribute.value.as_ref()?.value.as_ref())
+            .map_or_else(|| "unnamed".to_string(), proto_text);
+        for metric in resource
+            .scope_metrics
+            .iter()
+            .flat_map(|scope| &scope.metrics)
+            .filter(|metric| selected(&metric.name))
+        {
+            let mut numbers = |kind: &str, points: &[NumberDataPoint]| {
+                rows.extend(points.iter().map(|point| {
+                    json!({
+                        "at_ms": point.time_unix_nano / 1_000_000, "process": process,
+                        "name": metric.name, "kind": kind,
+                        "attributes": proto_attributes(&point.attributes),
+                        "value": proto_number(point),
+                    })
+                }));
+            };
+            match &metric.data {
+                Some(metric::Data::Sum(sum)) => numbers("sum", &sum.data_points),
+                Some(metric::Data::Gauge(gauge)) => numbers("gauge", &gauge.data_points),
+                Some(metric::Data::Histogram(histogram)) => {
+                    rows.extend(histogram.data_points.iter().map(|point| {
+                        json!({
+                            "at_ms": point.time_unix_nano / 1_000_000, "process": process,
+                            "name": metric.name, "kind": "histogram",
+                            "attributes": proto_attributes(&point.attributes),
+                            "count": point.count, "sum": point.sum, "max": point.max,
+                            "bounds": point.explicit_bounds,
+                            "bucket_counts": point.bucket_counts,
+                        })
+                    }));
+                }
+                _ => {}
             }
         }
     }
@@ -247,7 +394,8 @@ pub struct Summary {
     /// `awa.maintenance.rotate.attempts` by `ring/outcome`, summed over blockers, so a
     /// busy skip counts once per kind of row that blocked it.
     pub rotate_attempts: BTreeMap<String, u64>,
-    /// `awa.ring.generation` by ring: the first and the last value recorded.
+    /// `awa.ring.generation` by ring: the lowest and the highest value recorded. A runtime
+    /// that no longer leads repeats its last value, so the latest row is not the newest.
     pub ring_generation: BTreeMap<String, (i64, i64)>,
     /// `awa.maintenance.prune.claim_cursor_advances` by `awa.ring.outcome`, summed over
     /// lanes; `None` when no runtime recorded it.
@@ -274,16 +422,19 @@ fn ring_and_outcome(row: &Value) -> String {
     )
 }
 
-/// Folds rows into a [`Summary`] one at a time. It holds the latest row of each series,
-/// so its size follows the number of series, not the length of the run.
+/// Folds rows into a [`Summary`] one at a time. It holds a hash and the latest count of each
+/// series, so its size follows the number of series, not the length of the run. Every
+/// restart of the python process adds its series once more.
 #[derive(Default)]
 struct Accumulator {
     ring_generation: BTreeMap<String, (i64, i64)>,
     pinning_lanes: BTreeSet<String>,
     oldest_pinned_ready_age_seconds: Option<f64>,
-    // Each export repeats every series cumulatively, in export order, so the last point
-    // of a series is its value for the whole run.
-    last: BTreeMap<(String, String), Value>,
+    /// (metric, ring and outcome) -> count over all processes.
+    totals: BTreeMap<(String, String), u64>,
+    /// Each export repeats every series cumulatively, in export order, so a row adds to its
+    /// total what the series grew by since its last one.
+    last: HashMap<u64, u64>,
 }
 
 impl Accumulator {
@@ -295,7 +446,10 @@ impl Accumulator {
                 let generation = row["value"].as_i64().unwrap_or_default();
                 self.ring_generation
                     .entry(attribute(row, "awa.ring").to_string())
-                    .and_modify(|(_, latest)| *latest = generation)
+                    .and_modify(|(lowest, highest)| {
+                        *lowest = generation.min(*lowest);
+                        *highest = generation.max(*highest);
+                    })
                     .or_insert((generation, generation));
             }
             PINNED_READY_AGE => {
@@ -315,7 +469,17 @@ impl Accumulator {
             name,
             PRUNE_ATTEMPTS | ROTATE_ATTEMPTS | CLAIM_CURSOR_ADVANCES
         ) {
-            self.last.insert((name.to_string(), series), row.clone());
+            let group = if name == CLAIM_CURSOR_ADVANCES {
+                attribute(row, "awa.ring.outcome").to_string()
+            } else {
+                ring_and_outcome(row)
+            };
+            let value = row["value"].as_u64().unwrap_or_default();
+            let mut hasher = DefaultHasher::new();
+            (row["process"].as_str(), name, &series).hash(&mut hasher);
+            let last = self.last.insert(hasher.finish(), value).unwrap_or_default();
+            *self.totals.entry((name.to_string(), group)).or_default() +=
+                value.saturating_sub(last);
         }
     }
 
@@ -326,22 +490,15 @@ impl Accumulator {
             oldest_pinned_ready_age_seconds: self.oldest_pinned_ready_age_seconds,
             ..Summary::default()
         };
-        for ((name, _), row) in &self.last {
-            let total = row["value"].as_u64().unwrap_or_default();
+        for ((name, group), total) in &self.totals {
             let counts = match name.as_str() {
                 PRUNE_ATTEMPTS => &mut summary.prune_attempts,
                 ROTATE_ATTEMPTS => &mut summary.rotate_attempts,
-                CLAIM_CURSOR_ADVANCES => {
-                    *summary
-                        .claim_cursor_advances
-                        .get_or_insert_with(BTreeMap::new)
-                        .entry(attribute(row, "awa.ring.outcome").to_string())
-                        .or_default() += total;
-                    continue;
-                }
-                _ => continue,
+                _ => summary
+                    .claim_cursor_advances
+                    .get_or_insert_with(BTreeMap::new),
             };
-            *counts.entry(ring_and_outcome(row)).or_default() += total;
+            counts.insert(group.clone(), *total);
         }
         summary
     }
@@ -447,6 +604,84 @@ mod tests {
             "one series, however many exports"
         );
         drop(sink);
+        let _ = capture.provider.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_process_reaches_the_file_over_otlp() {
+        use opentelemetry::metrics::MeterProvider;
+        use opentelemetry_otlp::WithExportConfig;
+        let dir = std::env::temp_dir().join(format!(
+            "awa-soak-maintenance-receiver-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let capture = capture(&dir).expect("create the capture");
+        let endpoint = receive(capture.sink.clone()).expect("start the receiver");
+        let export_from = |process: &'static str, attempts: u64| {
+            let exporter = opentelemetry_otlp::MetricExporter::builder()
+                .with_tonic()
+                .with_endpoint(&endpoint)
+                .build()
+                .expect("build the exporter");
+            let provider = SdkMeterProvider::builder()
+                .with_reader(PeriodicReader::builder(exporter).build())
+                .with_resource(
+                    opentelemetry_sdk::Resource::builder()
+                        .with_service_name(process)
+                        .build(),
+                )
+                .build();
+            let meter = provider.meter("soak-test");
+            let pruned = [
+                opentelemetry::KeyValue::new("awa.ring", "queue"),
+                opentelemetry::KeyValue::new("awa.ring.outcome", "pruned"),
+            ];
+            meter
+                .u64_counter(PRUNE_ATTEMPTS)
+                .build()
+                .add(attempts, &pruned);
+            meter
+                .f64_gauge(PINNED_READY_AGE)
+                .build()
+                .record(12.5, &pruned);
+            meter
+                .f64_histogram("awa.maintenance.duration")
+                .build()
+                .record(0.25, &[]);
+            meter.u64_counter("awa.job.completed").build().add(1, &[]);
+            tokio::task::spawn_blocking(move || {
+                provider.force_flush().expect("first export");
+                provider.force_flush().expect("second export");
+                let _ = provider.shutdown();
+            })
+        };
+        export_from("python-1", 2).await.expect("first process");
+        export_from("python-2", 3).await.expect("second process");
+        let summary = capture.finish().expect("finish the capture");
+        assert_eq!(
+            summary.prune_attempts,
+            BTreeMap::from([("queue/pruned".to_string(), 5)]),
+            "repeated exports count once, and each process adds its own"
+        );
+        assert_eq!(summary.oldest_pinned_ready_age_seconds, Some(12.5));
+        let rows: Vec<Value> = capture
+            .rows()
+            .expect("open the file")
+            .collect::<Result<_, _>>()
+            .expect("read the file");
+        assert!(rows.iter().all(|row| row["name"] != "awa.job.completed"));
+        assert!(rows
+            .iter()
+            .all(|row| row["at_ms"].as_u64().is_some_and(|at| at > 0)));
+        let processes: BTreeSet<&str> = rows
+            .iter()
+            .filter_map(|row| row["process"].as_str())
+            .collect();
+        assert_eq!(processes, BTreeSet::from(["python-1", "python-2"]));
+        assert!(rows
+            .iter()
+            .any(|row| row["kind"] == "histogram" && row["count"] == 1));
         let _ = capture.provider.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

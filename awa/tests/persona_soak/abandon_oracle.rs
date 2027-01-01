@@ -535,7 +535,9 @@ impl AbandonState {
         }
     }
 
-    /// Stall time and resume time of the ring in each kill's window.
+    /// How long the ring stood still for each kill, and when it resumed: the episodes that
+    /// began before the kill's claims had cleared, up to the next kill. Later episodes
+    /// have other causes.
     fn ring_by_kill(&self) -> Vec<(f64, Option<f64>)> {
         let kills = self.kills();
         let episodes = self.episodes();
@@ -545,11 +547,14 @@ impl AbandonState {
             .map(|(index, kill)| {
                 let from = kill.at_run_ms;
                 let until = kills.get(index + 1).map_or(i64::MAX, |next| next.at_run_ms);
+                let cleared = kill
+                    .cleared_after_s
+                    .map_or(until, |seconds| from + (seconds * 1000.0) as i64);
                 let mut stalled = 0i64;
                 let mut resumed: Option<i64> = None;
                 for episode in &episodes {
                     let end = episode.end_ms.unwrap_or(i64::MAX);
-                    if end <= from || episode.start_ms >= until {
+                    if end <= from || episode.start_ms >= until.min(cleared) {
                         continue;
                     }
                     stalled += end.min(until) - episode.start_ms.max(from);
