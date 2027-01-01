@@ -1642,6 +1642,85 @@ mod tests {
         run.drop().await;
     }
 
+    /// Mia's training job loses its last attempt to a killed process, so a rescue moves it
+    /// to the DLQ and only a `Rescued` event says so. An operator then purges the DLQ.
+    #[tokio::test]
+    async fn a_purged_dead_letter_is_reported_only_without_the_operators_mark() {
+        use crate::persona_soak::personas::mia::{self, MiaJob, TRAIN_QUEUE};
+
+        for through_the_persona in [true, false] {
+            let mut run = TestRun::create_with(false, true).await;
+            let queue = run.shared.queues.register(TRAIN_QUEUE, Persona::Mia, false);
+            let args = MiaJob {
+                seq: 1,
+                behavior: "train".to_string(),
+                work_ms: 1,
+            };
+            let job = awa::model::insert_with(
+                &run.pool,
+                &args,
+                awa::InsertOpts {
+                    queue: TRAIN_QUEUE.to_string(),
+                    max_attempts: 1,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("enqueue the training job");
+            run.shared.ledger.register(
+                job.id,
+                JobRecord::new(Persona::Mia, queue.index, 0, expect::COMPLETED, 0),
+            );
+            let claimed = run
+                .store
+                .claim_runtime_batch(&run.pool, TRAIN_QUEUE, 1, Duration::ZERO)
+                .await
+                .expect("claim the only attempt");
+            drop(
+                run.shared
+                    .begin_execution(Persona::Mia, &claimed[0].job, false),
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let rescued = run
+                .store
+                .rescue_stale_heartbeats_with_dlq(&run.pool, Duration::from_millis(1), &|_| true)
+                .await
+                .expect("rescue the dead process's claims");
+            let rescued = rescued
+                .into_iter()
+                .find(|rescued| rescued.id == job.id)
+                .expect("the training job is rescued");
+            run.shared.on_event(&awa::UntypedJobEvent::Rescued {
+                job: rescued,
+                reason: awa::RescueReason::StaleHeartbeat,
+            });
+
+            let purged = if through_the_persona {
+                mia::purge_training_dead_letters(&run.shared, &run.pool).await
+            } else {
+                let filter = awa::model::JobFilter::new().queue(TRAIN_QUEUE);
+                awa::model::dlq::purge_dlq_matching(&run.pool, &filter, false).await
+            };
+            assert_eq!(purged.expect("purge"), 1);
+            run.oracle.final_check(true).await;
+            // Stuck while its ready row awaits the next queue prune, lost after that.
+            let reported = run
+                .shared
+                .violations
+                .lock()
+                .expect("violations")
+                .iter()
+                .any(|violation| {
+                    violation
+                        .rows
+                        .iter()
+                        .any(|row| row.contains(&format!("\"job_id\":{},", job.id)))
+                });
+            assert_eq!(reported, !through_the_persona);
+            run.drop().await;
+        }
+    }
+
     #[tokio::test]
     async fn returned_handler_without_finalization_cannot_pass_the_oracle() {
         let mut run = TestRun::create().await;
