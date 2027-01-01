@@ -534,10 +534,14 @@ async fn v064_bounds_the_released_claim_functions_in_place(pool: PgPool) -> Test
         warnings.is_empty(),
         "v064 warned on released text: {warnings}"
     );
+    // The installer also has the change that v081 makes to these functions.
+    for (_, _, sql) in migrations::migration_sql_range(80, 81) {
+        sqlx::raw_sql(audited_sql(sql)).execute(&pool).await?;
+    }
     assert_eq!(
         claim_functions(&pool, schema).await?,
         installed,
-        "v064 rewrites each function in place to the installer's text"
+        "v064 and v081 rewrite each function in place to the installer's text"
     );
     run_v064(&pool).await?;
     assert_eq!(
