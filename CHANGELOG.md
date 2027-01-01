@@ -27,7 +27,11 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   C library keeps freed memory separately for each thread, so a program that
   inserted large batches grew with its number of CPUs and stayed there: about 250
   MB with 24 threads and four batches of 6,500 jobs at a time. Awa now returns
-  freed memory about a second after a batch of 500 jobs or more.
+  freed memory soon after a batch of 500 jobs or more. This needs glibc, so it
+  does nothing on Alpine, and it stops in a process where it is slow. See
+  [batching](docs/concepts/batching.md).
+- **A forked Python process no longer hangs when it exits** because its parent
+  had an awa call in progress at the moment of the fork.
 
 ## [0.7.0-rc.3] — 2026-12-30
 

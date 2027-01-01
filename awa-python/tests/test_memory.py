@@ -115,12 +115,15 @@ print(len(passes))
 
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
-def test_child_forked_after_a_large_insert_exits():
+@pytest.mark.parametrize("during_pass", ["", "during_pass"])
+def test_child_forked_after_a_large_insert_exits(during_pass):
     program = """
-import os, sys, time
+import os, sys, threading, time
+from datetime import timedelta
 from dataclasses import dataclass
 
 import awa
+from awa import _memory
 
 
 @dataclass
@@ -128,11 +131,23 @@ class MemoryProbe:
     n: int
 
 
+started = threading.Event()
+
+
+def slow():
+    started.set()
+    time.sleep(1)
+    return timedelta(0)
+
+
+_memory.release_freed_memory = slow
 client = awa.Client(os.environ["DATABASE_URL"])
 client.migrate()
 with client.transaction() as tx:
     tx.insert_many([MemoryProbe(n) for n in range(600)], queue="memory_probe")
     tx.rollback()
+if sys.argv[1]:
+    assert started.wait(10)
 child = os.fork()
 if child == 0:
     sys.exit(0)
@@ -147,4 +162,4 @@ else:
     os.waitpid(child, 0)
     print("child hung")
 """
-    assert run_program(program).stdout.strip() == "child exited"
+    assert run_program(program, during_pass).stdout.strip() == "child exited"

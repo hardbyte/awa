@@ -61,7 +61,10 @@ impl Drop for InsertBatch {
             tokio::time::sleep(delay).await;
             // Cleared first, so a batch that ends during the pass schedules another.
             PENDING.store(false, Ordering::Release);
-            crate::async_bridge::spawn_tracked(async { release_freed_memory() });
+            // A pass that was running when this one was scheduled may have been slow.
+            if last_pass() <= LONGEST_PASS {
+                crate::async_bridge::spawn_tracked(async { release_freed_memory() });
+            }
         });
     }
 }
