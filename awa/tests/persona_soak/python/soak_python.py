@@ -349,8 +349,20 @@ def init_gate_metrics():
     }, separators=(",", ":")), flush=True)
 
 
+def init_maintenance_metrics():
+    """Send this process's metrics to the harness, which has no other view of its maintenance."""
+    endpoint = os.environ.get("SOAK_MAINTENANCE_METRICS_ENDPOINT")
+    if endpoint is None or ROLE == "migrate_probe":
+        return
+    # A name of its own for each start: a restart begins every counter again from zero.
+    service = f"python-{os.getpid()}-{time.time_ns()}"
+    if not awa.init_telemetry(endpoint, service, export_interval_ms=10_000, traces=False):
+        raise RuntimeError("telemetry provider already installed")
+
+
 async def main():
     init_gate_metrics()
+    init_maintenance_metrics()
     asyncio.create_task(exit_with_parent())
     if ROLE == "migrate_probe":
         await migrate_probe_main()

@@ -29,6 +29,8 @@ use tokio::process::{Child, Command};
 pub const QUEUE_WORK: &str = "awa_soak_py_work";
 pub const QUEUE_DEADLINE: &str = "awa_soak_py_deadline";
 pub const QUEUE_SHARED: &str = "awa_soak_py_shared";
+/// The `application_name` of the process that runs the workers.
+pub const APPLICATION: &str = "soak_python";
 const SCRIPT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/persona_soak/python/soak_python.py"
@@ -107,7 +109,7 @@ fn spawn(
     ledger_path: &PathBuf,
     role: &str,
 ) -> Result<Child, String> {
-    spawn_process(shared, python, ledger_path, role, "soak_python", None)
+    spawn_process(shared, python, ledger_path, role, APPLICATION, None)
 }
 
 fn spawn_process(
@@ -163,6 +165,14 @@ fn spawn_process(
             } else {
                 "0"
             },
+        )
+        .envs(
+            super::super::maintenance_metrics::child_endpoint().map(|endpoint| {
+                (
+                    super::super::maintenance_metrics::ENV_CHILD_ENDPOINT,
+                    endpoint,
+                )
+            }),
         )
         .env("SOAK_QUEUE_WORK", QUEUE_WORK)
         .env("SOAK_QUEUE_DEADLINE", QUEUE_DEADLINE)
