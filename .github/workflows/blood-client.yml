@@ -32,9 +32,9 @@ env:
   DATABASE_URL: postgres://postgres:postgres@localhost:5432/awa_test
   # The same release as `toolchain` in awa-blood/workspace.blood. The commit is the tag's, and the
   # installer checks the download against the release's checksums.
-  BLOOD_VERSION: 0.0.23
-  BLOOD_COMMIT: f3fc22cb0beab5bef698feaf274a7d472deb61af
-  BLOOD_INSTALLER_SHA256: efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
+  BLOOD_VERSION: 0.0.28
+  BLOOD_COMMIT: c3b7430d145ebedb7248e0b92a86780d14c8c211
+  BLOOD_INSTALLER_SHA256: 29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251
 
 jobs:
   test:

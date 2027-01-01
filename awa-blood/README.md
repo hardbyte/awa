@@ -15,7 +15,7 @@ Adds jobs to an [Awa](https://github.com/hardbyte/awa) queue from [Blood](https:
 
 ## Develop
 
-Needs Blood 0.0.23, which `workspace.blood` pins, and Clang 16 or newer. The database must be a throwaway one that Awa has migrated, because the tests leave their jobs in it.
+Needs Blood 0.0.28, which `workspace.blood` pins, and Clang 16 or newer. The database must be a throwaway one that Awa has migrated, because the tests leave their jobs in it.
 
 ```sh
 cd awa-blood

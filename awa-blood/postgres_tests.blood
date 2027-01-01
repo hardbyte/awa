@@ -8,14 +8,14 @@ impl Job for SendEmail { fn kind() -> str { "send_email" } }
 
 priv fn email(to: str) -> SendEmail { SendEmail { to: to.clone(), attempts: [1, 2], ratio: 0.5 } }
 
-priv fn open() -> pg.Conn needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error, std.NotFound } {
+priv fn open() -> pg.Conn needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { pg.Error, std.NotFound } {
     pg.connect(pg.Config.from_url(std.os.env("DATABASE_URL")?)?)?
 }
 
 /// A queue no other test or run uses.
 priv fn fresh_queue() -> str needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } { "blood_${std.Uuid.v7()?.text()}" }
 
-priv fn one(mut conn: pg.Conn, sql: str, arg: str) -> str needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+priv fn one(mut conn: pg.Conn, sql: str, arg: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let q = conn.query(sql, [pg.Param.text(arg)], 0, .None)?
     match q.rows[0][0] { .Some(b) => std.bytes.to_str(b) ?? "", .None => "NULL" }
 }
@@ -24,7 +24,7 @@ priv const COUNT: str = "SELECT count(*) FROM awa.jobs WHERE queue = $1"
 
 @tag("postgres")
 test "every option reaches the stored job" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
         let conn = open()?
         defer pg.Conn.close(move conn)
         let queue = fresh_queue()?
@@ -42,7 +42,7 @@ test "every option reaches the stored job" {
 
 @tag("postgres")
 test "a run_at makes the job scheduled" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
         let conn = open()?
         defer pg.Conn.close(move conn)
         let at = std.time.parse_rfc3339("2100-01-02T03:04:05.123456789Z")?
@@ -54,7 +54,7 @@ test "a run_at makes the job scheduled" {
 
 @tag("postgres")
 test "a job commits or rolls back with the caller's own rows" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
         let conn = open()?
         defer pg.Conn.close(move conn)
         let queue = fresh_queue()?
@@ -80,7 +80,7 @@ test "a job commits or rolls back with the caller's own rows" {
 
 @tag("postgres")
 test "a duplicate is refused, and a savepoint keeps the transaction usable" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
         let conn = open()?
         defer pg.Conn.close(move conn)
         let queue = fresh_queue()?
@@ -101,7 +101,7 @@ test "a duplicate is refused, and a savepoint keeps the transaction usable" {
 
 @tag("postgres")
 test "a batch is all or none, and answers in the order asked" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
         let conn = open()?
         defer pg.Conn.close(move conn)
         let queue = fresh_queue()?
@@ -124,7 +124,7 @@ test "a batch is all or none, and answers in the order asked" {
 
 @tag("postgres")
 test "a batch stores what single inserts store" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
         let conn = open()?
         defer pg.Conn.close(move conn)
         let queue = fresh_queue()?
@@ -155,7 +155,7 @@ test "a batch stores what single inserts store" {
 
 @tag("postgres")
 test "an ordering key keeps its shard, alone or in a batch" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
         let conn = open()?
         defer pg.Conn.close(move conn)
         let queue = fresh_queue()?

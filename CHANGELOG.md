@@ -22,6 +22,10 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   `awa dlq purge`, the admin UI's Retry and Purge on dead letters, and Python's
   `bulk_retry_from_dlq` and `purge_dlq`. Changing the queue or priority of many
   waiting jobs gains little, because those go one job at a time.
+- **The Blood client preview moves to Blood 0.0.28.** Your program now chooses
+  its cryptography: add `crypto.Unaudited` and `tls.Unaudited` to its `provide`,
+  as [the guide](docs/getting-started-blood.md) shows. Blood 0.0.23 no longer
+  works.
 
 ### Fixed
 

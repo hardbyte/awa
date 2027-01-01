@@ -5,6 +5,8 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
     deps: [
         Dep { name: "awa", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "crypto", source: .Blood, caps: [] }
         Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }
