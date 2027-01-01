@@ -6,6 +6,7 @@ mod dlq;
 mod errors;
 mod filter;
 mod job;
+mod memory;
 mod partitioned_queue;
 mod sync;
 mod telemetry;

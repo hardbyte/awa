@@ -3,6 +3,7 @@ use crate::errors::{
     map_awa_error, map_connect_error, map_sqlx_error, state_error, validation_error,
 };
 use crate::job::{py_to_json, PyJob};
+use crate::memory::InsertBatch;
 use crate::transaction::{
     insert_raw_job, parse_ordering_key, parse_run_at, parse_unique_opts, PySyncTransaction,
     PyTransaction,
@@ -4018,7 +4019,7 @@ fn prepare_insert_many_params(
     unique_opts: Option<&Py<PyAny>>,
     ordering_key: Option<&Py<PyAny>>,
     opts: Option<&[Py<PyAny>]>,
-) -> PyResult<Vec<InsertParams>> {
+) -> PyResult<InsertBatch> {
     let mut metadata_json = metadata
         .map(|value| py_to_json(py, value.bind(py)))
         .transpose()?
@@ -4071,7 +4072,8 @@ fn prepare_insert_many_params(
                 },
             })
         })
-        .collect()
+        .collect::<PyResult<Vec<_>>>()
+        .map(InsertBatch::new)
 }
 
 fn parse_per_job_insert_opts(

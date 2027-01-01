@@ -2,6 +2,7 @@ use crate::args::{derive_kind, get_type_class_name, serialize_args};
 use crate::client::{build_periodic_job, schedule_kind, PeriodicJobSpec};
 use crate::errors::{map_awa_error, map_sqlx_error, state_error, validation_error};
 use crate::job::{json_to_py, py_to_json, PyJob};
+use crate::memory::InsertBatch;
 use awa_model::unique::compute_unique_key;
 use awa_model::{InsertOpts, InsertParams, JobRow, JobState, UniqueOpts};
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -384,7 +385,7 @@ fn prepare_insert_many(
     run_at: Option<&Py<PyAny>>,
     ordering_key: Option<&Py<PyAny>>,
     opts: InsertOpts,
-) -> PyResult<Vec<InsertParams>> {
+) -> PyResult<InsertBatch> {
     let ordering_key = ordering_key
         .map(|value| parse_ordering_key(py, value.bind(py)))
         .transpose()?;
@@ -402,7 +403,8 @@ fn prepare_insert_many(
                 },
             })
         })
-        .collect()
+        .collect::<PyResult<Vec<_>>>()
+        .map(InsertBatch::new)
 }
 
 fn prepare_insert(

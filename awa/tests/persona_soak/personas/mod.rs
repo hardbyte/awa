@@ -4,6 +4,7 @@
 pub mod abandon;
 pub mod alex;
 pub mod chaos;
+pub mod dead_letters;
 pub mod fanout;
 pub mod mia;
 pub mod priya;

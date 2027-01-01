@@ -14,8 +14,23 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   Scripts and other clients work as before. If you serve the UI's files from
   another origin than its API, put both behind one address.
 
+### Changed
+
+- **Batch operations handle more than 100 jobs a second.** The maintenance
+  leader ran one chunk of 100 jobs a second, however quickly it finished. It now
+  goes on for up to half a second at a time. This speeds up `awa dlq retry-bulk`,
+  `awa dlq purge`, the admin UI's Retry and Purge on dead letters, and Python's
+  `bulk_retry_from_dlq` and `purge_dlq`. Changing the queue or priority of many
+  waiting jobs gains little, because those go one job at a time.
+
 ### Fixed
 
+- **A claim no longer fails on a job that has waited more than 22 days**
+  (migration v081, [#1026](https://github.com/hardbyte/awa/issues/1026)).
+  Workers already got past such a job by claiming again, at the cost of a failed
+  statement each time. A direct call to the claim function, or to
+  `QueueStorage::claim_runtime_batch_with_aging`, returned
+  `smallint out of range`.
 - **Draining a queue no longer leaves behind a job that is coming due at that
   moment.** The drain skipped a scheduled or retryable job while it was being
   promoted, and the job ran later. The drain now waits for it, and fails after
@@ -23,6 +38,15 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   job that waits for a callback.
 - **Draining a queue no longer cancels a job that its callback has just
   resumed.** Such a job is running, and the drain leaves it alone.
+- **Python programs give back the memory that large inserts used.** On Linux, the
+  C library keeps freed memory separately for each thread, so a program that
+  inserted large batches grew with its number of CPUs and stayed there: about 250
+  MB with 24 threads and four batches of 6,500 jobs at a time. Awa now returns
+  freed memory soon after a batch of 500 jobs or more. This needs glibc, so it
+  does nothing on Alpine, and it stops in a process where it is slow. See
+  [batching](docs/concepts/batching.md).
+- **A forked Python process no longer hangs when it exits** because its parent
+  had an awa call in progress at the moment of the fork.
 
 ### Changed
 

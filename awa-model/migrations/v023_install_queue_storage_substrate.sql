@@ -5446,9 +5446,9 @@ $routes$ ELSE $standard$
                     WHEN candidate.run_at IS NULL THEN NULL::smallint
                     WHEN p_aging_secs > 0 THEN GREATEST(
                         1,
-                        claims.priority - FLOOR(
+                        claims.priority - LEAST(GREATEST(FLOOR(
                             EXTRACT(EPOCH FROM (clock_timestamp() - candidate.run_at)) / p_aging_secs
-                        )::smallint
+                        ), 0), 4)::smallint
                     )::smallint
                     ELSE claims.priority
                 END ASC NULLS LAST,
@@ -6161,9 +6161,9 @@ $standard$ END || $create_runtime$
                     CASE
                         WHEN p_aging_secs > 0 THEN GREATEST(
                             1,
-                            ready.priority - FLOOR(
+                            ready.priority - LEAST(GREATEST(FLOOR(
                                 EXTRACT(EPOCH FROM (clock_timestamp() - ready.run_at)) / p_aging_secs
-                            )::smallint
+                            ), 0), 4)::smallint
                         )::smallint
                         ELSE ready.priority
                     END AS effective_priority,

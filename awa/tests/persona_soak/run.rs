@@ -133,6 +133,7 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
         Persona::ClaimAbandon,
         Persona::Txn,
         Persona::SmallPool,
+        Persona::DeadLetters,
     ] {
         if shared.config.has(persona) {
             tasks.push((persona, spawn_persona(persona, shared.clone())));
@@ -443,6 +444,7 @@ fn spawn_persona(
             Persona::ClaimAbandon => personas::abandon::run(shared).await,
             Persona::Txn => personas::txn::run(shared).await,
             Persona::SmallPool => personas::small_pool::run(shared).await,
+            Persona::DeadLetters => personas::dead_letters::run(shared).await,
         }
     };
     // Migrating the bulk producer can leave a batch's worth of free pages
