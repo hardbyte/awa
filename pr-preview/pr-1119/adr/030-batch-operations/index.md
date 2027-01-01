@@ -104,6 +104,8 @@ The maintenance leader owns scheduling and execution. This keeps batch operation
 
 The initial runner is a new maintenance lane with bounded concurrency. The default for `0.6` may be one running operation for simplicity, but the table and handler contract allow a higher limit later. Each operation is owned by at most one runner instance at a time through the existing maintenance leadership pattern and the `runner_instance` field. If concurrency is raised, row-level and lane-level storage locks preserve safety; overlapping operations may interleave and individual rows may be skipped if they are no longer eligible when reached.
 
+The leader looks for work once a second (`batch_operations_interval`). It then runs chunks of 100 jobs, each committed on its own, for up to 500 ms or half that interval, whichever is shorter. It stops earlier when no work is left, when another transaction holds the remaining rows, or when it stops leading.
+
 Batch operations should not run inside the claim hot path. A target throughput around hundreds or low thousands of rows per second is enough for operator workflows and keeps pressure well below dispatch throughput.
 
 ### Filter language

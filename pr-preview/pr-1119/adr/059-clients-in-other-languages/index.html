@@ -2713,7 +2713,12 @@
 </tbody>
 </table>
 <p>Rust and Python are supported. The <a href="../../start/">client table</a> lists the previews. Users decide whether a preview suits them, and Awa's part is to say plainly what it is.</p>
-<p><strong>A client adds jobs. A client that works them runs Awa's Rust runtime.</strong> Python does this through PyO3, and another language can do it through a C interface. Nobody reimplements claiming, completion or rescue, because a mistake there puts every client's jobs at risk. This can be reconsidered when SQL has a covered worker surface, of which <a href="../042-caller-owned-finalization-transactions/">ADR-042</a>'s <code>complete_job</code> would be a part.</p>
+<p><strong>Awa's Rust code claims and finishes every job.</strong> Nobody reimplements claiming, completion or rescue, because a mistake there puts every client's jobs at risk. A handler in another language has two ways to run:</p>
+<ul>
+<li><strong>Over HTTP, without a client.</strong> A Rust process claims each job, and <a href="../018-http-worker/"><code>HttpWorker</code></a> posts it to a URL. The handler can be in any language and needs no database access. It can succeed, fail or be retried, but it can't snooze or report progress, and it isn't told when its job is cancelled. Awa ships nothing for the language, so the levels above don't apply.</li>
+<li><strong>In a client that runs the Rust runtime.</strong> Python does this through PyO3, and another language can do it through a C interface. It can offer everything the runtime does, and needs a compiled library for each platform. Any other client only adds jobs.</li>
+</ul>
+<p>A worker written against SQL can be reconsidered when SQL has a covered surface for the whole life of an attempt, from claim to rescue, and shared tests that hold every worker to it. <a href="../042-caller-owned-finalization-transactions/">ADR-042</a>'s <code>complete_job</code> would be a part of that.</p>
 <p><strong>What a preview needs before it is merged:</strong></p>
 <ol>
 <li>It uses only the covered SQL producer contract, or Awa's Rust crates. It never touches storage tables.</li>
@@ -2738,6 +2743,7 @@
 <h2 id="consequences">Consequences<a class="headerlink" href="#consequences" title="Permanent link">&para;</a></h2>
 <ul>
 <li>A new language has a known path in, and its users can tell what they are getting.</li>
+<li>A language can have handlers before it has a client, but somebody has to run a small Rust program beside them.</li>
 <li>Each native client is another implementation of whatever the contract leaves to the caller. The vectors and the worker test show when one falls behind.</li>
 <li>Previews add workflows and pull request noise. The rule that Awa's change goes first keeps that from becoming a veto.</li>
 <li>Users may lean on a preview despite the label, and removing one will cost them. Naming the removal conditions in advance is the mitigation.</li>
