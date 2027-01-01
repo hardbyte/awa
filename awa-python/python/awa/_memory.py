@@ -8,6 +8,8 @@ it has held, so without this a program's memory grows with its number of CPUs.
 from __future__ import annotations
 
 import sys
+import time
+from datetime import timedelta
 from typing import Callable
 
 
@@ -29,7 +31,13 @@ def _find_malloc_trim() -> Callable[[int], int] | None:
 _malloc_trim = _find_malloc_trim()
 
 
-def release_freed_memory() -> None:
-    """Runs without the GIL, because ctypes releases it for the call."""
+def release_freed_memory() -> timedelta:
+    """Return free pages to the system, and the CPU time that took.
+
+    ctypes releases the GIL for the call. CPU time leaves out the wait to get it
+    back, which says nothing about the heap.
+    """
+    started = time.thread_time()
     if _malloc_trim is not None:
         _malloc_trim(0)
+    return timedelta(seconds=time.thread_time() - started)

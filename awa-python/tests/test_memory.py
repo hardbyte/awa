@@ -56,17 +56,95 @@ PROGRAM = textwrap.dedent(
 )
 
 
-def memory_after_inserts(release: str) -> float:
+def run_program(program: str, *args: str) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(
-        [sys.executable, "-c", PROGRAM, release],
+        [sys.executable, "-c", program, *args],
         capture_output=True,
         text=True,
         timeout=120,
     )
     assert result.returncode == 0, result.stderr
-    return float(result.stdout.split()[-1])
+    return result
+
+
+def memory_after_inserts(release: str) -> float:
+    return float(run_program(PROGRAM, release).stdout.split()[-1])
 
 
 def test_large_inserts_return_freed_memory():
     kept, released = memory_after_inserts("off"), memory_after_inserts("on")
     assert released < kept / 2, f"{released:.0f} MiB held, {kept:.0f} without releasing"
+
+
+def test_slow_pass_is_the_last_one():
+    program = """
+import os, sys, time
+from datetime import timedelta
+from dataclasses import dataclass
+
+import awa
+from awa import _memory
+
+
+@dataclass
+class MemoryProbe:
+    n: int
+
+
+passes = []
+
+
+def slow():
+    passes.append(1)
+    return timedelta(milliseconds=int(sys.argv[1]))
+
+
+_memory.release_freed_memory = slow
+client = awa.Client(os.environ["DATABASE_URL"])
+client.migrate()
+for _ in range(2):
+    with client.transaction() as tx:
+        tx.insert_many([MemoryProbe(n) for n in range(600)], queue="memory_probe")
+        tx.rollback()
+    time.sleep(2)
+print(len(passes))
+"""
+    for milliseconds, expected in ("1", 2), ("101", 1):
+        result = run_program(program, milliseconds)
+        assert int(result.stdout) == expected
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_child_forked_after_a_large_insert_exits():
+    program = """
+import os, sys, time
+from dataclasses import dataclass
+
+import awa
+
+
+@dataclass
+class MemoryProbe:
+    n: int
+
+
+client = awa.Client(os.environ["DATABASE_URL"])
+client.migrate()
+with client.transaction() as tx:
+    tx.insert_many([MemoryProbe(n) for n in range(600)], queue="memory_probe")
+    tx.rollback()
+child = os.fork()
+if child == 0:
+    sys.exit(0)
+deadline = time.monotonic() + 15
+while time.monotonic() < deadline:
+    if os.waitpid(child, os.WNOHANG)[0]:
+        print("child exited")
+        break
+    time.sleep(0.05)
+else:
+    os.kill(child, 9)
+    os.waitpid(child, 0)
+    print("child hung")
+"""
+    assert run_program(program).stdout.strip() == "child exited"
