@@ -197,6 +197,7 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
         shared.drain_stop.clone(),
     ));
     let completion_stall = tokio::spawn(super::memory::stall_completions(shared.clone()));
+    let upgrade = tokio::spawn(super::upgrade::run(shared.clone()));
 
     let load_deadline = Instant::now() + shared.config.load;
     let mut next_progress = Instant::now() + Duration::from_secs(30);
@@ -293,6 +294,9 @@ pub async fn run_soak(config: SoakConfig) -> Result<Arc<Shared>, String> {
     completion_stall
         .await
         .map_err(|error| format!("completion stall task: {error}"))?;
+    upgrade
+        .await
+        .map_err(|error| format!("upgrade task: {error}"))?;
     let mut server_memory = memory_sampler
         .await
         .map_err(|error| format!("memory sampler task: {error}"))?;

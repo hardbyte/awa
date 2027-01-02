@@ -534,6 +534,15 @@ const BACKEND_GROWTH_PER_HOUR_KIB: i64 = 1024;
 /// 20 to 30 MiB whenever leadership first reaches it.
 const LEADER_CACHE_KIB: i64 = 32 * 1024;
 
+/// The fleet of the `deadletters` persona. Its jobs come in rounds of thousands, and it is
+/// idle in between, so a backend can be past its warm-up before it first does their work.
+const BURST_APPLICATION: &str = "soak_dead-letters_";
+
+/// What one of those backends may grow beyond its limit: the catalog entries and plans it
+/// caches in its first round. In a 12-hour soak some grew by up to 26 MiB, to between 36 and
+/// 39 MiB, and then stayed flat.
+const BURST_CACHE_KIB: i64 = 12 * 1024;
+
 /// The total may grow by this share of its baseline when that is more than the configured
 /// limit, because it moves with how many backends each restarted runtime has open.
 const TOTAL_GROWTH_SHARE: i64 = 10;
@@ -554,8 +563,9 @@ fn total_growth(totals: &[i64]) -> (i64, i64) {
 /// both since the load began and since the backend was first seen, so a backend opened by
 /// a restarted runtime gets its own warm-up. Its growth is the median of its last three
 /// judged samples less the median of its first three. A backend keeps meeting tables and
-/// plans it hasn't cached yet, so its limit rises by [`BACKEND_GROWTH_PER_HOUR_KIB`], and
-/// by [`LEADER_CACHE_KIB`] if its runtime led maintenance meanwhile.
+/// plans it hasn't cached yet, so its limit rises by [`BACKEND_GROWTH_PER_HOUR_KIB`], by
+/// [`LEADER_CACHE_KIB`] if its runtime led maintenance meanwhile, and by
+/// [`BURST_CACHE_KIB`] for [`BURST_APPLICATION`].
 ///
 /// The total is what the pooled backends held at the same time, so a backend that closed
 /// no longer counts. See [`total_growth`].
@@ -614,6 +624,11 @@ pub fn judge_backend_memory(
         } else {
             0
         };
+        let burst_kib = if application.starts_with(BURST_APPLICATION) {
+            BURST_CACHE_KIB
+        } else {
+            0
+        };
         judgement.judged.push(BackendGrowth {
             pid,
             idle_check: application == IDLE_CHECK_APPLICATION,
@@ -623,6 +638,7 @@ pub fn judge_backend_memory(
             growth_kib: end_kib - baseline_kib,
             limit_kib: backend_limit_kib
                 + leader_kib
+                + burst_kib
                 + span * BACKEND_GROWTH_PER_HOUR_KIB / 3_600_000,
             span_seconds: span as f64 / 1000.0,
             baseline_at_ms: points.first().map_or(0, |first| first.0),
@@ -1262,6 +1278,37 @@ mod tests {
         assert_eq!(judgement.over_backend_limit[0].pid, 101);
         assert!(judgement.judged.iter().any(|backend| backend.idle_check));
         assert!(!judgement.over_total_limit);
+    }
+
+    #[test]
+    fn a_first_round_of_dead_letters_may_fill_the_caches_once() {
+        let round = |pid, application: &str, after_mib| -> Vec<BackendSample> {
+            (0..=25)
+                .map(|minute| {
+                    let mib = if minute < 15 { 12.0 } else { after_mib };
+                    backend(minute * 60, pid, application, mib)
+                })
+                .collect()
+        };
+        let mut samples = round(401, "soak_dead-letters_0", 39.0);
+        samples.extend(round(402, "soak_dead-letters_1", 52.0));
+        samples.extend(round(403, "soak_tom_0", 39.0));
+        let judgement = judge_backend_memory(
+            &samples,
+            |_| true,
+            0,
+            300_000,
+            600_000,
+            24 * 1024,
+            64 * 1024,
+        );
+        let mut over: Vec<i32> = judgement
+            .over_backend_limit
+            .iter()
+            .map(|backend| backend.pid)
+            .collect();
+        over.sort_unstable();
+        assert_eq!(over, [402, 403]);
     }
 
     #[test]

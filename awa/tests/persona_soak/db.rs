@@ -108,6 +108,17 @@ async fn connect_pool_with_timeouts(
         .await
 }
 
+/// The connection of the schema's owner. With the shard-ops persona that is a role without
+/// superuser rights, as in a production install, and the application roles get the
+/// documented grants.
+pub fn setup_url(config: &SoakConfig) -> String {
+    if config.has(Persona::ShardOps) {
+        roles::url_for_role(config, roles::OWNER)
+    } else {
+        config.database_url.clone()
+    }
+}
+
 /// Drops and recreates the soak database, applies migrations and activates queue
 /// storage, the production engine.
 pub async fn recreate_database(config: &SoakConfig) -> Result<(), String> {
@@ -140,14 +151,10 @@ pub async fn recreate_database(config: &SoakConfig) -> Result<(), String> {
     }
     admin.close().await;
 
-    // With the shard-ops persona the schema belongs to a non-superuser owner role, as in
-    // a production install, and the application roles get the documented grants.
-    let setup_url = if restricted_roles {
-        roles::url_for_role(config, roles::OWNER)
-    } else {
-        config.database_url.clone()
-    };
-    let pool = connect_pool(&setup_url, "awa_soak_setup", 2)
+    if let Some(binary) = &config.upgrade_from {
+        super::upgrade::create_old_schema(config, binary).await?;
+    }
+    let pool = connect_pool(&setup_url(config), "awa_soak_setup", 2)
         .await
         .map_err(|error| format!("connect to soak database: {error}"))?;
     awa::model::migrations::run(&pool)
