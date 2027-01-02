@@ -21,7 +21,7 @@ struct Cli {
     ///
     /// Resolution order: --database-url > --context/AWA_CONTEXT >
     /// DATABASE_URL env > default_context from ~/.config/awa/config.toml.
-    #[arg(long)]
+    #[arg(long, global = true)]
     database_url: Option<String>,
 
     /// Named context from ~/.config/awa/config.toml (see `awa context list`)
@@ -2634,6 +2634,51 @@ mod tests {
             ])
             .is_err(),
             "retry-failed must reject ambiguous filters"
+        );
+    }
+
+    #[test]
+    fn database_url_is_taken_before_and_after_the_subcommand() {
+        for args in [
+            vec!["awa", "--database-url", "postgres://h/db", "job", "list"],
+            vec!["awa", "job", "--database-url", "postgres://h/db", "list"],
+            vec!["awa", "job", "list", "--database-url", "postgres://h/db"],
+            vec!["awa", "job", "list", "--database-url=postgres://h/db"],
+            vec!["awa", "queue", "stats", "--database-url", "postgres://h/db"],
+        ] {
+            let cli = Cli::try_parse_from(&args).unwrap_or_else(|err| panic!("{args:?}: {err}"));
+            assert_eq!(
+                cli.database_url.as_deref(),
+                Some("postgres://h/db"),
+                "{args:?}"
+            );
+        }
+        let cli = Cli::try_parse_from(["awa", "job", "list"]).expect("no flag");
+        assert_eq!(cli.database_url, None);
+        // Given at two levels, the one nearest the subcommand is used.
+        let cli = Cli::try_parse_from([
+            "awa",
+            "--database-url",
+            "postgres://a/db",
+            "job",
+            "list",
+            "--database-url",
+            "postgres://b/db",
+        ])
+        .expect("two levels");
+        assert_eq!(cli.database_url.as_deref(), Some("postgres://b/db"));
+        assert!(
+            Cli::try_parse_from([
+                "awa",
+                "job",
+                "list",
+                "--database-url",
+                "postgres://a/db",
+                "--database-url",
+                "postgres://b/db",
+            ])
+            .is_err(),
+            "twice at one level must be refused"
         );
     }
 
