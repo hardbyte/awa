@@ -69,3 +69,31 @@ test "a key does not depend on field order" {
         assert std.enc.hex_str(job.unique_key ?? []) == "580451decc8b6bd2860e2b8dba02a3ca"
     }
 }
+
+test "a number no 64-bit float can hold is refused" {
+    provide { std.sys.Clock.Fixed } {
+        assert refusal("k", "[1e400]", Options {})?
+            == "job args must not contain a number outside the range of a 64-bit float, got 1e400"
+        assert refusal("k", "[-1e400]", Options {})?
+            == "job args must not contain a number outside the range of a 64-bit float, got -1e400"
+        assert refusal("k", r#"{"a":{"b":[0,1e999]}}"#, Options {})?
+            == "job args must not contain a number outside the range of a 64-bit float, got 1e999"
+        assert refusal("k", "{}", Options { metadata: .Some(value(r#"{"n":1e400}"#)?) })?
+            == "job metadata must not contain a number outside the range of a 64-bit float, got 1e400"
+        // The largest and smallest magnitudes still go through, as in serde_json.
+        assert prepare_raw("k", value("[1e308,1e-400,18446744073709551616]")?, Options {})?.args
+            == "[1e+308,0.0,1.8446744073709552e+19]"
+    }
+}
+
+test "run_at is cut to the microsecond, towards the past" {
+    let cases: Vec<(str, str)> = [
+        ("2100-01-02T03:04:05.123456789Z", "2100-01-02T03:04:05.123456Z"),
+        ("1969-12-31T23:59:59.999999999Z", "1969-12-31T23:59:59.999999Z"),
+        ("1969-12-31T23:59:59.000000001Z", "1969-12-31T23:59:59Z"),
+        ("1700-01-01T00:00:00.5Z", "1700-01-01T00:00:00.5Z"),
+    ]
+    for c in cases {
+        assert pg.Timestamptz.from_timestamp(std.time.parse_rfc3339(c.0)?).to_text() == c.1
+    }
+}
