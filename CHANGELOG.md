@@ -16,6 +16,10 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ### Changed
 
+- **`--database-url` can follow the subcommand.** `awa job list --database-url
+  ...` was refused as an unexpected argument; the flag had to come before `job`.
+  It is now accepted in either place, like `--context`.
+
 - **Batch operations handle more than 100 jobs a second.** The maintenance
   leader ran one chunk of 100 jobs a second, however quickly it finished. It now
   goes on for up to half a second at a time. This speeds up `awa dlq retry-bulk`,
