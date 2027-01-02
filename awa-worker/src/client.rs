@@ -30,11 +30,21 @@ use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 /// How long [`Client::shutdown`] waits for pending queue wake-ups to be sent.
 const SHUTDOWN_WAKEUP_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Why a 0.6 worker can't run on a schema whose ring cursors 0.7 has moved.
+fn ring_ledger_message(schema: &str) -> String {
+    format!(
+        "awa {} can't run on this database: awa 0.7 has moved the storage rings of schema \
+         '{schema}' to its own bookkeeping, which 0.6 can't rotate or clean up. \
+         Use awa 0.7 or later. The move can't be undone",
+        env!("CARGO_PKG_VERSION")
+    )
+}
 
 /// Errors returned when building a worker client.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -1250,6 +1260,7 @@ impl ClientBuilder {
         );
         let dlq_policy = DlqPolicy::new(self.dlq_enabled_by_default, self.dlq_overrides);
 
+        let service_cancel = CancellationToken::new();
         Ok(Client {
             pool: self.pool,
             queues: self.queues,
@@ -1271,7 +1282,9 @@ impl ClientBuilder {
             ring_pin_aging_escalation_overrides: self.ring_pin_aging_escalation_overrides,
             ring_pin_watch: Arc::new(crate::ring_pin::RingPinWatch::default()),
             dispatch_cancel: CancellationToken::new(),
-            service_cancel: CancellationToken::new(),
+            maintenance_cancel: service_cancel.child_token(),
+            service_cancel,
+            ring_ledger_found: CancellationToken::new(),
             dispatcher_handles: RwLock::new(Vec::new()),
             service_handles: RwLock::new(Vec::new()),
             job_set: Arc::new(Mutex::new(JoinSet::new())),
@@ -1380,6 +1393,11 @@ pub struct Client {
     dispatch_cancel: CancellationToken,
     /// Cancellation token for heartbeat + maintenance — kept alive during drain.
     service_cancel: CancellationToken,
+    /// Child of `service_cancel` that stops maintenance alone.
+    maintenance_cancel: CancellationToken,
+    /// Cancelled when this running worker finds that 0.7 moved the ring
+    /// cursors, just before it stops claiming and maintaining.
+    ring_ledger_found: CancellationToken,
     /// Handles for dispatcher tasks.
     dispatcher_handles: RwLock<Vec<tokio::task::JoinHandle<()>>>,
     /// Handles for service tasks (heartbeat + maintenance).
@@ -1441,6 +1459,9 @@ struct RuntimeReporterState {
     maintenance_alive: Arc<AtomicBool>,
     leader: Arc<AtomicBool>,
     dispatch_cancel: CancellationToken,
+    maintenance_cancel: CancellationToken,
+    ring_ledger_found: CancellationToken,
+    queue_storage_schema: Option<String>,
     overflow_pool: Option<Arc<OverflowPool>>,
     global_max_workers: Option<u32>,
     dlq_policy: DlqPolicy,
@@ -1657,6 +1678,9 @@ impl Client {
             maintenance_alive: self.maintenance_alive.clone(),
             leader: self.leader.clone(),
             dispatch_cancel: self.dispatch_cancel.clone(),
+            maintenance_cancel: self.maintenance_cancel.clone(),
+            ring_ledger_found: self.ring_ledger_found.clone(),
+            queue_storage_schema: self.queue_storage_schema(),
             overflow_pool: self.overflow_pool.clone(),
             global_max_workers: self.global_max_workers,
             dlq_policy: self.dlq_policy.clone(),
@@ -1809,13 +1833,53 @@ impl Client {
         Ok(())
     }
 
+    fn queue_storage_schema(&self) -> Option<String> {
+        self.storage
+            .queue_storage()
+            .map(|runtime| runtime.store.schema().to_string())
+    }
+
+    /// Resolves when this worker stops: with the reason if it stopped by itself
+    /// because awa 0.7 has moved the storage rings, or with `None` on a
+    /// shutdown. For bindings, whose users may not see this crate's log.
+    #[doc(hidden)]
+    pub fn stopped_by_ring_ledger(
+        &self,
+    ) -> impl std::future::Future<Output = Option<String>> + Send + 'static {
+        let found = self.ring_ledger_found.clone();
+        let stopped = self.dispatch_cancel.clone();
+        let schema = self.queue_storage_schema().unwrap_or_default();
+        async move {
+            tokio::select! {
+                biased;
+                _ = found.cancelled() => Some(ring_ledger_message(&schema)),
+                _ = stopped.cancelled() => None,
+            }
+        }
+    }
+
     /// Start the worker runtime. Spawns dispatchers, heartbeat, and maintenance.
+    ///
+    /// Fails if awa 0.7 has moved the storage rings to its own bookkeeping. If
+    /// that happens while this worker runs, it logs an error, stops claiming
+    /// jobs and running maintenance, and reports itself unhealthy. Jobs already
+    /// running see the same cancellation signal as in [`Self::shutdown`].
     pub async fn start(&self) -> Result<(), awa_model::AwaError> {
         info!(
             queues = self.queues.len(),
             workers = self.workers.len(),
             "Starting Awa worker runtime"
         );
+
+        // Before anything that writes: resolving the storage can prepare a
+        // schema or finalize a transition.
+        if let Some(schema) = self.queue_storage_schema() {
+            if transition::ring_cursors_moved_to_ledger(&self.pool, &schema).await? {
+                return Err(awa_model::AwaError::Validation(ring_ledger_message(
+                    &schema,
+                )));
+            }
+        }
 
         if let Err(err) = self.runtime_control.observe_pool(&self.pool).await {
             warn!(error = %err, "Initial prune control read unavailable; reclamation stays closed");
@@ -1927,7 +1991,7 @@ impl Client {
             self.metrics.clone(),
             self.leader.clone(),
             self.maintenance_alive.clone(),
-            self.service_cancel.clone(),
+            self.maintenance_cancel.clone(),
             self.periodic_jobs.clone(),
             self.in_flight.clone(),
             effective_storage.clone(),
@@ -2917,6 +2981,33 @@ impl RuntimeReporterState {
         }
     }
 
+    /// Stop this worker if 0.7 has moved the ring cursors. 0.7 waits for live
+    /// 0.6 workers, but one that was suspended, or cut off from the database,
+    /// doesn't count as live, and an operator can force the move. Maintenance
+    /// has to stop as well: a 0.6 leader keeps every 0.7 worker from rotating
+    /// the rings.
+    async fn stop_on_ring_ledger(&self) {
+        let Some(schema) = &self.queue_storage_schema else {
+            return;
+        };
+        match transition::ring_cursors_moved_to_ledger(&self.pool, schema).await {
+            Ok(false) => {}
+            Ok(true) => {
+                error!(
+                    schema,
+                    "This worker has stopped taking jobs and running maintenance: {}",
+                    ring_ledger_message(schema)
+                );
+                self.ring_ledger_found.cancel();
+                self.maintenance_cancel.cancel();
+                self.dispatch_cancel.cancel();
+            }
+            Err(err) => {
+                warn!(error = %err, "Could not check whether awa 0.7 has moved the storage rings")
+            }
+        }
+    }
+
     async fn run(self) {
         let mut interval = tokio::time::interval(self.snapshot_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2928,7 +3019,10 @@ impl RuntimeReporterState {
                     break;
                 }
                 _ = interval.tick() => {
-                    self.publish_snapshot().await;
+                    self.stop_on_ring_ledger().await;
+                    if !self.dispatch_cancel.is_cancelled() {
+                        self.publish_snapshot().await;
+                    }
                 }
             }
         }
