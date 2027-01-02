@@ -43,7 +43,6 @@ After changing a `#[pyfunction]`, a `#[pymethods]` block or `python/awa/_awa.pyi
 cd awa-python && uv run --with mypy python scripts/check_stubs.py
 ```
 
-
 Run the core correctness models with the repository wrapper:
 
 ```bash

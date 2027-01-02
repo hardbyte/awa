@@ -42,8 +42,9 @@ DATABASE = "awa_test"
 PYTHON_COMMANDS = [
     'uv venv .venv --python "{python}"',
     "uv pip install maturin pytest pytest-asyncio asyncpg django greenlet"
-    ' "psycopg[binary]" sqlalchemy',
+    ' "psycopg[binary]" sqlalchemy mypy==2.5.0',
     ".venv/bin/maturin develop",
+    ".venv/bin/python scripts/check_stubs.py",
     '.venv/bin/pytest tests/ -v -m "not chaos" --durations=25',
     ".venv/bin/pytest tests/test_chaos_recovery.py -v -m chaos",
     ".venv/bin/python examples/quickstart.py",
