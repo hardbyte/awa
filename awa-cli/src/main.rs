@@ -7,6 +7,7 @@ use clap::{Args, Parser, Subcommand};
 use sqlx::postgres::PgPoolOptions;
 
 mod context;
+mod drain_wait;
 mod health;
 mod storage_wait;
 
@@ -344,6 +345,7 @@ fn access_for(command: &Commands) -> context::Access {
         },
         Commands::Queue { command } => match command {
             QueueCommands::Stats => ReadOnly,
+            QueueCommands::AwaitDrain { .. } => ReadOnly,
             QueueCommands::Overrides {
                 command: OverrideCommands::Show { .. },
             } => ReadOnly,
@@ -1083,6 +1085,26 @@ enum QueueCommands {
     Drain { queue: String },
     /// Show queue statistics
     Stats,
+    /// Wait until no job is running, then exit 0. For deploys and upgrade
+    /// windows: pause the queues or stop the producers first, then wait
+    /// here. Exits 2 if --timeout passes first.
+    AwaitDrain {
+        /// Watch only this queue (repeatable). Default: every queue.
+        #[arg(long = "queue", value_name = "QUEUE")]
+        queues: Vec<String>,
+        /// Give up after this many seconds. Default: wait without limit.
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Also wait until no job is ready to run or waiting for a retry.
+        #[arg(long)]
+        ready: bool,
+        /// Also wait until no job is waiting for an external callback.
+        #[arg(long)]
+        waiting_external: bool,
+        /// Seconds between two readings.
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..))]
+        poll_interval: u64,
+    },
     /// Manage live runtime overrides for a queue (applied without restarts)
     Overrides {
         #[command(subcommand)]
@@ -2497,6 +2519,41 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     },
+                    QueueCommands::AwaitDrain {
+                        queues,
+                        timeout,
+                        ready,
+                        waiting_external,
+                        poll_interval,
+                    } => {
+                        let target = drain_wait::DrainTarget {
+                            queues,
+                            ready,
+                            waiting_external,
+                        };
+                        let timeout = timeout.map(Duration::from_secs);
+                        match drain_wait::await_drain(
+                            &pool,
+                            &target,
+                            timeout,
+                            Duration::from_secs(poll_interval),
+                        )
+                        .await?
+                        {
+                            drain_wait::DrainOutcome::Drained => println!("drained"),
+                            drain_wait::DrainOutcome::TimedOut(left) => {
+                                eprintln!(
+                                    "{}",
+                                    drain_wait::timed_out_message(
+                                        left,
+                                        &target,
+                                        timeout.unwrap_or_default()
+                                    )
+                                );
+                                std::process::exit(2);
+                            }
+                        }
+                    }
                     QueueCommands::Stats => {
                         let stats = awa_model::admin::queue_overviews(&pool).await?;
                         if stats.is_empty() {

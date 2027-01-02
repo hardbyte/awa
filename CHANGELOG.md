@@ -14,6 +14,13 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
   Scripts and other clients work as before. If you serve the UI's files from
   another origin than its API, put both behind one address.
 
+### Added
+
+- **`awa queue await-drain` waits until no job is running.** For deploys and
+  upgrade windows: it exits 0 once the watched queues have nothing running, and
+  2 if `--timeout` passes first. `--queue` narrows it, and `--ready` and
+  `--waiting-external` make it wait for those jobs too.
+
 ### Changed
 
 - **Batch operations handle more than 100 jobs a second.** The maintenance
