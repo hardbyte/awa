@@ -40,6 +40,16 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ### Fixed
 
+- **Python type stubs match the compiled module again.** `awa/_awa.pyi` had
+  drifted from the extension: the raw client's `queue_descriptor` and
+  `job_kind_descriptor` and `periodic`'s `missed_fire_policy` were missing,
+  `start` showed 250 ms where the lease ring rotates every 1000 ms by default,
+  and `Job.enqueue_on_completion` typed its options as required values where
+  they default to `None`. `install_queue_storage` and
+  `heartbeat_callback_sync` on the raw client were typed with defaults they do
+  not have; `awa.Client` and `awa.AsyncClient` are unchanged. CI now runs
+  `awa-python/scripts/check_stubs.py`, which fails when the two disagree.
+
 - **A claim no longer fails on a job that has waited more than 22 days**
   (migration v081, [#1026](https://github.com/hardbyte/awa/issues/1026)).
   Workers already got past such a job by claiming again, at the cost of a failed

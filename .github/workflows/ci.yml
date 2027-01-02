@@ -568,9 +568,12 @@ jobs:
       - name: Create venv and install deps
         run: |
           uv venv .venv --python "${{ matrix.python }}"
-          uv pip install maturin pytest pytest-asyncio asyncpg django greenlet "psycopg[binary]" sqlalchemy
+          uv pip install maturin pytest pytest-asyncio asyncpg django greenlet "psycopg[binary]" sqlalchemy mypy==2.5.0
       - name: Build extension (maturin develop)
         run: .venv/bin/maturin develop
+      # #378: awa/_awa.pyi must describe the module that was just built.
+      - name: Check the type stubs against the built extension
+        run: .venv/bin/python scripts/check_stubs.py
       - name: Wait for Postgres
         run: until pg_isready -h localhost -p 5432; do sleep 1; done
       - name: Run Python tests

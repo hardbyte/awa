@@ -1,0 +1,6 @@
+# Names that differ between awa/_awa.pyi and the compiled module on purpose.
+# Type variables exist only for the type checker.
+awa._awa.T
+awa._awa.O
+# The stub does not restate the export list.
+awa._awa.__all__

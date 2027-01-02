@@ -6,6 +6,8 @@ import datetime
 from enum import IntEnum
 from typing import Any, Awaitable, Callable, Generic, Sequence, TypeVar
 
+from typing_extensions import Self
+
 T = TypeVar("T")
 O = TypeVar("O")
 
@@ -23,7 +25,7 @@ class JobState(IntEnum):
 class PartitionedQueue:
     """Deterministic physical queue partitions for one hot logical queue."""
 
-    def __init__(self, logical_queue: str, partitions: int) -> None: ...
+    def __new__(cls, logical_queue: str, partitions: int) -> Self: ...
     @classmethod
     def from_physical_queues(
         cls, logical_queue: str, physical_queues: Sequence[str]
@@ -148,10 +150,10 @@ class Job(Generic[T]):
         args: Any,
         *,
         kind: str | None = None,
-        queue: str = "default",
-        priority: int = 2,
-        max_attempts: int = 25,
-        tags: list[str] = [],
+        queue: str | None = None,
+        priority: int | None = None,
+        max_attempts: int | None = None,
+        tags: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
         run_at: datetime.datetime | None = None,
         unique_opts: dict[str, Any] | None = None,
@@ -164,7 +166,7 @@ class Job(Generic[T]):
     def flush_progress_sync(self) -> None: ...
     async def register_callback(
         self,
-        timeout_seconds: float = 3600,
+        timeout_seconds: float = 3600.0,
         filter: str | None = None,
         on_complete: str | None = None,
         on_fail: str | None = None,
@@ -237,21 +239,21 @@ class RetryAfter:
     """
 
     seconds: float
-    def __init__(self, seconds: float) -> None: ...
+    def __new__(cls, seconds: float) -> Self: ...
 
 class Snooze:
     """Reschedule without counting a failed attempt (``attempt`` unchanged)."""
 
     seconds: float
-    def __init__(self, seconds: float) -> None: ...
+    def __new__(cls, seconds: float) -> Self: ...
 
 class Cancel:
     reason: str
-    def __init__(self, reason: str = "cancelled by handler") -> None: ...
+    def __new__(cls, reason: str = "cancelled by handler") -> Self: ...
 
 class WaitForCallback:
     callback_id: str
-    def __init__(self, token: CallbackToken) -> None: ...
+    def __new__(cls, token: CallbackToken) -> Self: ...
 
 class Transaction:
     async def execute(self, query: str, *args: Any) -> int: ...
@@ -373,13 +375,13 @@ class Client:
     def cron_reconciliation_plan_sync(self, owner: str) -> str: ...
     async def cron_owner_action(self, action_json: str, *, actor: str = "python", apply: bool = False) -> str: ...
     def cron_owner_action_sync(self, action_json: str, *, actor: str = "python", apply: bool = False) -> str: ...
-    def __init__(
-        self,
+    def __new__(
+        cls,
         database_url: str,
         max_connections: int = 10,
         *,
         max_lifetime_seconds: float | None = 1800.0,
-    ) -> None: ...
+    ) -> Self: ...
     # Async methods
     async def insert(
         self,
@@ -396,20 +398,20 @@ class Client:
         ordering_key: bytes | str | None = None,
     ) -> Job[dict[str, Any]]: ...
     async def migrate(self) -> None: ...
+    # The raw client takes every argument; `awa.AsyncClient` and `awa.Client`
+    # supply the defaults.
     async def install_queue_storage(
         self,
-        *,
-        schema: str = "awa_exp",
-        queue_slot_count: int = 16,
-        lease_slot_count: int = 8,
-        reset: bool = False,
+        schema: str,
+        queue_slot_count: int,
+        lease_slot_count: int,
+        reset: bool,
     ) -> None: ...
     async def prepare_queue_storage_schema(
         self,
-        *,
-        schema: str = "awa_exp",
-        queue_slot_count: int = 16,
-        lease_slot_count: int = 8,
+        schema: str,
+        queue_slot_count: int,
+        lease_slot_count: int,
     ) -> None: ...
     async def transaction(self) -> Transaction: ...
     def worker(
@@ -681,6 +683,29 @@ class Client:
         max_attempts: int = 25,
         tags: list[str] = [],
         metadata: dict[str, Any] | None = None,
+        missed_fire_policy: str = "coalesce",
+    ) -> None: ...
+    def queue_descriptor(
+        self,
+        queue: str,
+        *,
+        display_name: str | None = None,
+        description: str | None = None,
+        owner: str | None = None,
+        docs_url: str | None = None,
+        tags: list[str] | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> None: ...
+    def job_kind_descriptor(
+        self,
+        kind: str,
+        *,
+        display_name: str | None = None,
+        description: str | None = None,
+        owner: str | None = None,
+        docs_url: str | None = None,
+        tags: list[str] | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> None: ...
     async def start(
         self,
@@ -711,7 +736,7 @@ class Client:
         queue_storage_claim_slot_count: int = 8,
         queue_storage_queue_stripe_count: int = 1,
         queue_storage_queue_rotate_interval_ms: int = 1000,
-        queue_storage_lease_rotate_interval_ms: int = 250,
+        queue_storage_lease_rotate_interval_ms: int = 1000,
         queue_storage_claim_rotate_interval_ms: int | None = None,
         queue_storage_prune_lock_timeout_ms: int | None = None,
         queue_storage_rotate_min_slot_age_ms: int | None = None,
@@ -771,11 +796,10 @@ class Client:
     def migrate_sync(self) -> None: ...
     def install_queue_storage_sync(
         self,
-        *,
-        schema: str = "awa_exp",
-        queue_slot_count: int = 16,
-        lease_slot_count: int = 8,
-        reset: bool = False,
+        schema: str,
+        queue_slot_count: int,
+        lease_slot_count: int,
+        reset: bool,
     ) -> None: ...
     def transaction_sync(self) -> SyncTransaction: ...
     def retry_sync(self, job_id: int) -> Job[dict[str, Any]] | None: ...
@@ -925,7 +949,7 @@ class Client:
     def heartbeat_callback_sync(
         self,
         callback_id: str,
-        timeout_seconds: float = 3600.0,
+        timeout_seconds: float | None,
     ) -> Job[dict[str, Any]]: ...
     def resolve_callback_sync(
         self,
@@ -935,6 +959,7 @@ class Client:
     ) -> ResolveResult: ...
 
 # Functions
+def _shutdown_async_bridge() -> None: ...
 def derive_kind(name: str) -> str: ...
 CRON_UPSERT_SQL: str
 CRON_DELETE_SQL: str
