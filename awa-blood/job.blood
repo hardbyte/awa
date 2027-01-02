@@ -165,9 +165,25 @@ priv fn check_name(what: str, name: str) fails { Error } {
 }
 
 /// Refuses JSON that Postgres can't store or a worker can't read back.
+/// Whether Awa's other clients can hold the number: an `i64`, a `u64`, or a finite `f64`.
+/// `serde_json` refuses `1e400`, and it has no canonical form to hash.
+priv fn fits_f64(text: str) -> bool {
+    let signed: Option<i64> = try std.num.parse_i64(text)
+    if signed.is_some() { return true }
+    let unsigned: Option<u64> = try std.num.parse_u64(text)
+    if unsigned.is_some() { return true }
+    let float: Option<f64> = try std.num.parse_f64(text)
+    match float { .Some(f) => std.f64.is_finite(f), .None => false }
+}
+
 priv fn check_storable(what: str, v: std.json.Value, depth: u64) fails { Error } {
     match v {
         .Str(s) => { if has_nul(s) { fail .Invalid("$what must not contain null bytes") } }
+        .Number(n) => {
+            if !fits_f64(n.text) {
+                fail .Invalid("$what must not contain a number outside the range of a 64-bit float, got ${n.text}")
+            }
+        }
         .List(items) => {
             if depth == MAX_JSON_DEPTH { fail .Invalid("$what must not nest more than $MAX_JSON_DEPTH levels deep") }
             for i in 0..items.len() { check_storable(what, items[i], depth + 1)? }
