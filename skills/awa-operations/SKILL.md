@@ -266,6 +266,11 @@ A poison job (one that crashes, hangs or panics on every attempt) stops after
 To contain one, `awa job cancel <id>` it or `awa queue pause` its queue, ship
 the fix, then `awa dlq retry-bulk --queue <q> --kind <kind>`.
 
+To wait for running jobs before a deploy or upgrade window, pause the queues and
+run `awa queue await-drain --timeout <seconds>`: it exits 0 once nothing runs
+and 2 on timeout. It watches every queue unless `--queue` names some, and each
+partition of a `PartitionedQueue` needs naming.
+
 ```bash
 awa dlq depth --queue emails
 awa dlq list --queue emails --limit 20
