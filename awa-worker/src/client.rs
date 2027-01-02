@@ -3019,7 +3019,11 @@ impl RuntimeReporterState {
                     break;
                 }
                 _ = interval.tick() => {
-                    self.stop_on_ring_ledger().await;
+                    // A lock on the ring table must not hold up a shutdown.
+                    tokio::select! {
+                        _ = self.dispatch_cancel.cancelled() => {}
+                        _ = self.stop_on_ring_ledger() => {}
+                    }
                     if !self.dispatch_cancel.is_cancelled() {
                         self.publish_snapshot().await;
                     }

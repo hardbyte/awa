@@ -176,8 +176,13 @@ async fn a_running_worker_stops_when_the_cursors_move(pool: PgPool) {
         maintenance_lock_is_free(&pool)
     })
     .await;
+    // The lock goes first; maintenance may still finish its current branch.
+    wait_until("maintenance ends", || async {
+        !client.health_check().await.maintenance_alive
+    })
+    .await;
     let health = client.health_check().await;
-    assert!(!health.healthy && !health.leader && !health.maintenance_alive);
+    assert!(!health.healthy && !health.leader);
 
     // The job that was running still completes, and nothing else starts. The
     // new job goes in by hand, because this schema has no ledger to route it.

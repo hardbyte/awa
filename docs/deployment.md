@@ -186,7 +186,7 @@ Awa's current `health_check().healthy` result requires:
 - maintenance loop alive
 - not currently shutting down
 
-Since 0.6.24, a worker stops by itself and becomes unhealthy once awa 0.7 has taken over the storage, and it refuses to start after that. Replace it with a 0.7 worker.
+Since 0.6.24, a worker stops by itself and becomes unhealthy once awa 0.7 has taken over the storage, and it refuses to start after that. Replace it with a 0.7 worker. A Rust worker built with `canonical_storage()` has no such check.
 
 Recommended worker probes:
 
