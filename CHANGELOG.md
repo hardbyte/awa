@@ -14,7 +14,7 @@ Recommended for everyone on 0.6, and most of all before you upgrade to 0.7. Abou
 
 - **Old and new versions run together, in any order.** To go back, start the earlier version again and leave the database as it is.
 - **If you plan to move to 0.7, put every 0.6 worker on 0.6.24 first.** The check is in the worker, so an earlier 0.6 worker still doesn't notice the change.
-- **Let your platform restart a worker whose `health_check()` is unhealthy.** That is how a worker that stopped by itself shows up, next to its log line.
+- **Watch `health_check()`.** A worker that stopped by itself is unhealthy, and the log says why. Restarting 0.6.24 doesn't help, because it then refuses to start: replace it with a 0.7 worker.
 
 ### Added
 
