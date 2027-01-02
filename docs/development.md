@@ -37,6 +37,13 @@ uv run maturin develop
 uv run pytest tests/ -v
 ```
 
+After changing a `#[pyfunction]`, a `#[pymethods]` block or `python/awa/_awa.pyi`, check that the stubs still describe the built module (needs `mypy` in the environment):
+
+```bash
+cd awa-python && uv run --with mypy python scripts/check_stubs.py
+```
+
+
 Run the core correctness models with the repository wrapper:
 
 ```bash
