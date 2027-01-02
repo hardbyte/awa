@@ -4,6 +4,25 @@ Notable changes between releases. Detailed migration notes for storage transitio
 
 ## [Unreleased]
 
+## [0.6.24] — 2027-01-02
+
+Recommended for everyone on 0.6, and most of all before you upgrade to 0.7. About 10 minutes after the last 0.6 worker stops, 0.7 moves the storage rings to its own bookkeeping, and no 0.6 worker can clean up storage after that. Earlier 0.6 workers ran on regardless. If one of them led maintenance, storage grew, and 0.7 workers couldn't take over.
+
+### Upgrading
+
+**From 0.6.23,** there is nothing to migrate. From an earlier release, follow the notes of [0.6.23](https://github.com/hardbyte/awa/blob/v0.6.24/CHANGELOG.md#0623--2026-12-29).
+
+- **Old and new versions run together, in any order.** To go back, start the earlier version again and leave the database as it is.
+- **If you plan to move to 0.7, put every 0.6 worker on 0.6.24 first.** The check is in the worker, so an earlier 0.6 worker still doesn't notice the change.
+- **Let your platform restart a worker whose `health_check()` is unhealthy.** That is how a worker that stopped by itself shows up, next to its log line.
+
+### Added
+
+- **A 0.6 worker no longer runs on storage that 0.7 has taken over.** This needs no migration. A database that 0.7 has migrated but not switched yet still takes 0.6 workers, so you can go back to 0.6 until then.
+  - `start()` fails with an error that says to use 0.7, in Rust and as `awa.ValidationError` in Python.
+  - A worker that is already running looks every 10 seconds by default. This matters for one that was suspended or cut off from the database while 0.7 made the change, or if an operator forced it. It logs an error, takes no more jobs and hands maintenance over. Its running jobs get the same cancellation signal as on a shutdown, and can finish. The process stays up, and `health_check()` reports it unhealthy.
+  - Python logs that error to the `awa` logger, which prints to stderr if you have no logging set up.
+
 ### Fixed
 
 - **A maintenance leader without free connections hands over.** Jobs that held every connection of the leader's pool stopped promotion, rescue and ring rotation for every queue. After 10 seconds without a connection, the leader now lets another live runtime take over. This needs the table that `awa migrate` adds since 0.6.17; without it the leader stays, as before.

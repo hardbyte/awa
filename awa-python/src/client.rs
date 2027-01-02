@@ -2028,6 +2028,12 @@ impl PyClient {
                 set_runtime_lifecycle(&lifecycle, RuntimeLifecycle::Idle);
                 return Err(map_awa_error(e));
             }
+            let stopped = runtime.stopped_by_ring_ledger();
+            crate::async_bridge::spawn_background(async move {
+                if let Some(reason) = stopped.await {
+                    log_worker_stopped(&reason);
+                }
+            });
             Ok(())
         })
     }
@@ -3741,6 +3747,28 @@ fn normalize_queue_configs(
     }
 
     Ok(configured)
+}
+
+/// Report through Python's `logging`, because the extension installs no tracing
+/// subscriber. Without any logging setup, Python prints errors to stderr.
+fn log_worker_stopped(reason: &str) {
+    Python::attach(|py| {
+        let logged = py
+            .import("logging")
+            .and_then(|logging| logging.call_method1("getLogger", ("awa",)))
+            .and_then(|logger| {
+                logger.call_method1(
+                    "error",
+                    (
+                        "This worker has stopped taking jobs and running maintenance: %s",
+                        reason,
+                    ),
+                )
+            });
+        if let Err(err) = logged {
+            err.write_unraisable(py, None);
+        }
+    });
 }
 
 fn map_health_check(health: awa_worker::HealthCheck) -> PyHealthCheck {

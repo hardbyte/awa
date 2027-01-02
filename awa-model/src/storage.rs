@@ -268,6 +268,33 @@ where
     .map_err(AwaError::from)
 }
 
+/// Whether awa 0.7 has moved this schema's ring cursors into its own ledger
+/// tables, which no 0.6 runtime can rotate or prune.
+///
+/// 0.7 sets the old cursor to -1 when it makes that one-way change, and on a
+/// database it created. 0.6 never stores a negative slot, and its roles can
+/// always read this table, unlike the tables 0.7 adds. A later release may
+/// drop the column, which counts as moved too.
+#[doc(hidden)]
+pub async fn ring_cursors_moved_to_ledger(pool: &PgPool, schema: &str) -> Result<bool, AwaError> {
+    let installed: bool = sqlx::query_scalar(
+        "SELECT to_regclass(format('%I.queue_ring_state', $1::text)) IS NOT NULL",
+    )
+    .bind(schema)
+    .fetch_one(pool)
+    .await?;
+    if !installed {
+        return Ok(false);
+    }
+    let moved: Option<bool> = sqlx::query_scalar(&format!(
+        "SELECT COALESCE((to_jsonb(state) ->> 'current_slot')::int, -1) < 0 \
+         FROM {schema}.queue_ring_state AS state WHERE state.singleton"
+    ))
+    .fetch_optional(pool)
+    .await?;
+    Ok(moved.unwrap_or(false))
+}
+
 async fn canonical_live_backlog(pool: &PgPool) -> Result<i64, AwaError> {
     sqlx::query_scalar::<_, i64>(
         r#"
