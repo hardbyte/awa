@@ -4,6 +4,24 @@ Notable changes between releases. Upgrade steps are in the guides: [0.6 to 0.7](
 
 ## [Unreleased]
 
+## [0.7.0-rc.4] — 2027-01-02
+
+The fourth candidate for 0.7.0. It holds what testing and the first production
+use of rc.3 turned up. When you upgrade from 0.6, read the rc.3, rc.2, rc.1,
+alpha.2 and alpha.1 sections below too.
+
+### Known issues
+
+- The two [known issues of rc.1](#070-rc1--2026-12-26) remain: an upgraded
+  database can't turn on parked slots or claim routing while workers run a
+  prerelease, and on an overloaded server a storage ring can stop turning for a
+  few minutes.
+
+### Upgrading
+
+- **From rc.3, run `awa migrate` first.** It adds v081, which replaces the claim
+  functions. rc.3 and rc.4 workers can run side by side.
+
 ### Security
 
 - **Other websites can no longer use the admin API through your browser.**
