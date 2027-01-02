@@ -26,7 +26,8 @@
 #   AWA_SOAK_UPGRADE_FROM_BIN an earlier release's awa binary creates the schema and this build
 #                             migrates it; parked slots and claim routing then default to off
 #   AWA_SOAK_RING_SWITCH_SECONDS
-#                             how far into the load that database's rings move to the ledger
+#                             how far into the load to move that database's rings to the ledger,
+#                             under the 10 minutes after which the maintenance leader does it
 #   AWA_SOAK_ABANDON_CLAIMS   claims held by each killed process of the abandon persona (default 4000;
 #                             25000 or more reproduces a large abandoned-claim backlog)
 #   AWA_SOAK_ABANDON_KILLS, AWA_SOAK_ABANDON_KILL_SECONDS

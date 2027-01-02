@@ -1,6 +1,6 @@
 //! A soak of a database upgraded from an earlier release. The earlier `awa` binary creates
 //! the schema and this build migrates it, so the storage rings start on the cursors that
-//! 0.6 workers share. They must stay there until the operator moves them to the ledger.
+//! 0.6 workers share and move to the ledger during the run.
 
 use super::adminserver::locate_binary;
 use super::config::SoakConfig;
@@ -57,9 +57,10 @@ async fn authority(config: &SoakConfig) -> Result<String, sqlx::Error> {
     Ok(authority)
 }
 
-/// Checks that the rings are still on the columns, then moves them to the ledger at the
-/// configured time, as the upgrade guide's last step does. Without such a time it only
-/// checks, once the load has ended.
+/// Moves the rings to the ledger at the configured time, as an operator does who doesn't
+/// wait for the maintenance leader to do it. The leader waits ten minutes, so the
+/// configured time has to come first. Without one, this notes where the rings were when
+/// the load ended.
 pub async fn run(shared: Arc<Shared>) {
     let config = &shared.config;
     if config.upgrade_from.is_none() {
@@ -67,24 +68,27 @@ pub async fn run(shared: Arc<Shared>) {
     }
     let wait = config.ring_switch_after.unwrap_or(Duration::MAX);
     let ended = shared.load_stop.sleep(wait).await;
-    match read_authority(config).await {
-        Ok(authority) if authority == COLUMNS => {}
-        Ok(authority) => {
-            return shared.violation(
-                "ring_authority",
-                format!("the rings moved to {authority:?} before the operator asked for it"),
-                vec![],
-            )
-        }
+    let authority = match read_authority(config).await {
+        Ok(authority) => authority,
         Err(error) => {
             return shared.incomplete(format!("ring authority unreadable: {error}"), vec![])
         }
+    };
+    if config.ring_switch_after.is_none() {
+        return shared.note(
+            "upgrade",
+            format!("the rings were on {authority:?} when the load ended"),
+        );
     }
     if ended {
-        if config.ring_switch_after.is_some() {
-            shared.incomplete("the load ended before the ring switch", vec![]);
-        }
-        return;
+        return shared.incomplete("the load ended before the ring switch", vec![]);
+    }
+    if authority != COLUMNS {
+        return shared.violation(
+            "ring_authority",
+            format!("the rings moved to {authority:?} before the operator asked for it"),
+            vec![],
+        );
     }
     let binary = match locate_binary(config) {
         Ok(binary) => binary,
